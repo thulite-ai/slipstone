@@ -1,0 +1,511 @@
+//! `slipstone`: run, serve and benchmark Ternary-Bonsai-2.5-27B (NVIDIA CUDA)
+//! and Inkling 2 Mini (NVIDIA CUDA and Apple Silicon Metal).
+//!
+//! This file only reads the command and the model path and hands the rest
+//! to the backend's runner in its own spelling: `--model` becomes
+//! `--checkpoint` (an Inkling checkpoint directory) or `--gguf` (a Bonsai
+//! file), `--bind` becomes `--listen`, and `serve` gets the model's default
+//! alias when it is not given. The server's key is the runners' own
+//! business: each serve parser reads `--api-key` from its parsed options
+//! and falls back to `SLIPSTONE_API_KEY` (refusing a set but empty or
+//! invalid value), and refuses a non-loopback `--bind` without a key.
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+use std::process::ExitCode;
+
+#[cfg(target_os = "linux")]
+mod cuda;
+mod doctor;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "metal/run.rs"]
+mod metal;
+mod repack;
+#[cfg_attr(
+    not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+    allow(dead_code, reason = "only the GPU runners report through it")
+)]
+mod report;
+mod trace_cli;
+
+const HELP: &str = "\
+slipstone runs Ternary-Bonsai-2.5-27B (NVIDIA CUDA) and Inkling 2 Mini (NVIDIA
+CUDA, Apple Silicon Metal) on your own GPU.
+
+usage:
+  slipstone run    --model <path> --prompt \"...\"
+  slipstone serve  --model <path> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>]
+  slipstone bench  --model <path> [--out <json>]
+  slipstone check  --model <dir> [--bind 127.0.0.1:8080]
+  slipstone repack (--src <ollama-manifest-or-blob> | --hf <dir>) --out <dir>
+  slipstone doctor [--cuda-driver <path>]
+  slipstone trace  <record|compare|inspect> ...
+
+<path> is a Bonsai .gguf file (CUDA only) or an Inkling 2 Mini checkpoint
+directory made by `slipstone repack`.
+
+`slipstone help <command>` lists a command's flags.
+";
+
+const HELP_RUN: &str = "\
+slipstone run --model <path> --prompt \"...\" [--max-tokens N] [--think LEVEL]
+
+Answers one prompt. The answer goes to stdout; thinking and timings go to
+stderr.
+
+  --model <path>    Bonsai .gguf (CUDA) or Inkling checkpoint directory
+  --prompt \"...\"    the user message
+  --max-tokens N    longest answer, in tokens
+  --think LEVEL     Inkling: none, low, medium or high
+  --ctx-size N      context window to reserve
+  --out <json>      Inkling: also write the result as JSON
+";
+
+const HELP_SERVE: &str = "\
+slipstone serve --model <path> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>]
+
+Serves an OpenAI-style API on one GPU, with one active generation and a
+bounded FIFO for waiting requests:
+
+  GET  /health                 open, even with a key
+  GET  /v1/models
+  POST /v1/responses           streaming (stream: true, store: false)
+  POST /v1/chat/completions    streaming SSE or one JSON reply
+
+  --model <path>        Bonsai .gguf (CUDA) or Inkling checkpoint directory
+  --bind <addr:port>    where to listen (default 127.0.0.1:8080)
+  --allow-remote        allow an address other than loopback (it then needs
+                        an API key)
+  --api-key <key>       require `Authorization: Bearer <key>`; SLIPSTONE_API_KEY
+                        sets it without putting it on the command line (a set
+                        but empty value is refused)
+  --alias <name>        the model name clients send (default bonsai-2.5-27b
+                        or inkling-2-mini)
+  --ctx-size N          context window (default 262144)
+  --max-output-tokens N longest reply
+  --reasoning-effort L  Inkling: none, low, medium or high
+  --draft-gguf <gguf>   Inkling (CUDA): the dspark speculative drafter
+  --dflash2-dir <dir>   Inkling (Metal): the DFlash2 speculative drafter
+  --mmproj <gguf>       Inkling: the vision tower, for image inputs
+  --draft-len N         Bonsai (CUDA): MTP speculative draft length (0 disables)
+  --draft-adapt         Bonsai (CUDA): adapt MTP draft length per request
+  --sample              Bonsai (CUDA): enable non-greedy sampling chain
+  --sampled-draft       Bonsai (CUDA): Leviathan/Chen sampled MTP verification
+  --prefix-slots N      Bonsai (CUDA): host-pinned KV prefix cache slots
+  --max-queue N         waiting requests allowed (0 to 32, default 8)
+  --queue-timeout-s S   seconds a request may wait (default 60, minimum 1)
+  --stdin-shutdown      exit when stdin closes
+
+A drafter changes speed, not output. These are the main flags: the CUDA
+backend prints its full usage, tuning flags included, when it refuses a
+command line.
+
+The server speaks plain HTTP. Put it behind TLS before you let anything off
+your own machine reach it.
+";
+
+const HELP_BENCH: &str = "\
+slipstone bench --model <path> [--out <json>]
+
+Loads the model, runs the built-in prompts and prints a Markdown table of
+the timings and checks. `--out` writes the full JSON. Exit 0 when every
+check passed, 1 when one failed, 2 when the run was refused.
+
+  Bonsai (CUDA): prefill and decode speed, speculative acceptance and the
+    graph and prefix-cache parity checks.
+  Inkling (CUDA): the three-prompt suite; --speculative-suite with
+    --draft-gguf for the drafter.
+  Inkling (Metal): prompts, long-prompt prefill and needle recall; --profile
+    times one forward pass, --vision runs the image prompts.
+";
+
+const HELP_CHECK: &str = "\
+slipstone check --model <dir> [--bind 127.0.0.1:8080] [--alias inkling-2-mini] [--out <json>]
+
+Checks a running Inkling 2 Mini `slipstone serve` on this machine: request
+refusals, streaming events, tool calls, structured output, thinking levels
+and a long-context needle. Start the server without --api-key for it.
+";
+
+const HELP_REPACK: &str = "\
+slipstone repack (--src <path> | --hf <dir>) --out <dir> [--attn-quant q8|bf16] [--threads N]
+
+Makes the Inkling 2 Mini checkpoint directory the engines load.
+
+  --src <path>           an Ollama manifest or model blob of the NVFP4 release
+  --hf <dir>             a Hugging Face download: config.json, the tokenizer files
+                         and the model's .safetensors (with its index when sharded)
+  --out <dir>            the new checkpoint directory: it must not exist yet, and it
+                         appears only once the whole checkpoint is written
+  --attn-quant q8|bf16   attention projection quantization (default q8, required by
+                         Metal 4 and supported on CUDA)
+  --upgrade-from <dir>   reuse an older checkpoint's unchanged files
+
+Inputs must be regular files: symbolic links are refused (`hf download
+--local-dir` writes regular files).
+";
+
+const HELP_DOCTOR: &str = "\
+slipstone doctor [--cuda-driver <path>] [--out <json>]
+
+Reports what slipstone would run on: the CUDA driver it would open (path,
+size, SHA-256, version), each GPU's name, compute capability and memory, and
+whether a tiny kernel compiles and runs. On a Mac: the Metal device, its
+GPU family and working-set size. Exit 0 when a backend is usable.
+";
+
+fn help(topic: Option<&str>) -> ExitCode {
+    let text = match topic {
+        None => HELP,
+        Some("run") => HELP_RUN,
+        Some("serve") => HELP_SERVE,
+        Some("bench") => HELP_BENCH,
+        Some("check") => HELP_CHECK,
+        Some("repack") => HELP_REPACK,
+        Some("doctor") => HELP_DOCTOR,
+        Some("trace") => trace_cli::HELP,
+        Some(other) => {
+            eprintln!("slipstone: no command {other:?}\n\n{HELP}");
+            return ExitCode::from(2);
+        }
+    };
+    print!("{text}");
+    ExitCode::SUCCESS
+}
+
+/// What a `--model` path holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Model {
+    /// A Ternary-Bonsai-2.5-27B `.gguf` file.
+    Bonsai,
+    /// An Inkling 2 Mini checkpoint directory from `slipstone repack`.
+    Inkling,
+}
+
+impl Model {
+    fn alias(self) -> &'static str {
+        match self {
+            Model::Bonsai => "bonsai-2.5-27b",
+            Model::Inkling => "inkling-2-mini",
+        }
+    }
+}
+
+fn model_kind(path: &Path) -> Result<Model, String> {
+    if path.is_file() {
+        return if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
+            Ok(Model::Bonsai)
+        } else {
+            Err(format!(
+                "--model {}: not a .gguf file or a checkpoint directory",
+                path.display()
+            ))
+        };
+    }
+    if path.is_dir() {
+        return if path.join("globals.safetensors").is_file() {
+            Ok(Model::Inkling)
+        } else {
+            Err(format!(
+                "--model {}: no globals.safetensors here; make the checkpoint with `slipstone repack` first",
+                path.display()
+            ))
+        };
+    }
+    Err(format!(
+        "--model {}: no such file or directory",
+        path.display()
+    ))
+}
+
+/// A command line in a runner's spelling.
+#[derive(Debug)]
+struct Line {
+    /// The runner's arguments.
+    args: Vec<String>,
+    /// The model's kind, when `--model` was given.
+    model: Option<Model>,
+    /// `--out`, when the dispatcher writes it (Bonsai's bench).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only the CUDA runner's Bonsai bench reads it")
+    )]
+    out: Option<String>,
+}
+
+fn has(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+/// Rewrite `args` (after the command) for the runner: see the file doc.
+fn rewrite(command: &str, args: &[String]) -> Result<Line, String> {
+    let mut out = Vec::with_capacity(args.len().saturating_add(4));
+    let mut model = None;
+    let mut model_path = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--model" | "--checkpoint" | "--gguf" => {
+                let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
+                if model_path.is_some() {
+                    return Err("give the model once".to_owned());
+                }
+                let kind = model_kind(Path::new(v))?;
+                model = Some(kind);
+                model_path = Some(v.clone());
+            }
+            "--bind" | "--listen" => {
+                let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
+                out.extend(["--listen".to_owned(), v.clone()]);
+            }
+            _ => out.push(a.clone()),
+        }
+    }
+    let needs_model = matches!(command, "run" | "serve" | "bench" | "check");
+    let (Some(kind), Some(path)) = (model, model_path) else {
+        return if needs_model {
+            Err("--model <path> is required".to_owned())
+        } else {
+            Ok(Line {
+                args: out,
+                model: None,
+                out: None,
+            })
+        };
+    };
+    let flag = match kind {
+        Model::Bonsai => "--gguf",
+        Model::Inkling => "--checkpoint",
+    };
+    out.splice(0..0, [flag.to_owned(), path]);
+    if matches!(command, "serve" | "check") && !has(&out, "--alias") {
+        out.extend(["--alias".to_owned(), kind.alias().to_owned()]);
+    }
+    let mut dispatcher_out = None;
+    if kind == Model::Bonsai
+        && command == "bench"
+        && let Some(i) = out.iter().position(|a| a == "--out")
+    {
+        let v = out
+            .get(i.saturating_add(1))
+            .cloned()
+            .ok_or("--out needs a value")?;
+        out.drain(i..i.saturating_add(2));
+        dispatcher_out = Some(v);
+    }
+    Ok(Line {
+        args: out,
+        model: Some(kind),
+        out: dispatcher_out,
+    })
+}
+
+/// Hand `line` to the CUDA runner.
+#[cfg(target_os = "linux")]
+fn backend(command: &str, mut line: Line) -> ExitCode {
+    let mode: Option<&str> = match (command, line.model) {
+        ("run", Some(Model::Bonsai)) => Some("bonsai-run"),
+        ("serve", Some(Model::Bonsai)) => Some("bonsai-serve"),
+        ("bench", Some(Model::Bonsai)) => Some("bonsai-check"),
+        ("check", Some(Model::Bonsai)) => {
+            eprintln!(
+                "slipstone check: covers Inkling 2 Mini servers; use `slipstone bench` for Bonsai"
+            );
+            return ExitCode::from(2);
+        }
+        ("serve", _) => Some("serve"),
+        ("check", _) => Some("serve-check"),
+        ("bench", _) => {
+            const SUITES: [&str; 5] = [
+                "--benchmark-suite",
+                "--speculative-suite",
+                "--acceptance",
+                "--prefill-check",
+                "--prefill-profile",
+            ];
+            if !SUITES.iter().any(|s| has(&line.args, s)) {
+                line.args.push("--benchmark-suite".to_owned());
+            }
+            None
+        }
+        _ => None,
+    };
+    let mut argv = Vec::with_capacity(line.args.len().saturating_add(1));
+    argv.extend(mode.map(str::to_owned));
+    argv.append(&mut line.args);
+    if let Some(out) = line.out {
+        argv.extend(["--out".to_owned(), out]);
+    }
+    cuda::main(&argv)
+}
+
+/// Hand `line` to the Metal runner.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn backend(command: &str, mut line: Line) -> ExitCode {
+    if line.model == Some(Model::Bonsai) {
+        eprintln!("slipstone {command}: Bonsai runs on NVIDIA CUDA only (Linux)");
+        return ExitCode::from(2);
+    }
+    let take = |args: &mut Vec<String>, flag: &str| {
+        let at = args.iter().position(|a| a == flag);
+        at.map(|i| args.remove(i)).is_some()
+    };
+    let mode = match command {
+        "run" => "run",
+        "serve" => "serve",
+        "check" => "serve-check",
+        _ if take(&mut line.args, "--profile") => "profile",
+        _ if take(&mut line.args, "--vision") => "vision",
+        _ => "bench",
+    };
+    let mut argv = vec![mode.to_owned()];
+    argv.append(&mut line.args);
+    metal::main(&argv)
+}
+
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
+fn backend(command: &str, _line: Line) -> ExitCode {
+    eprintln!(
+        "slipstone {command}: this build has no GPU backend (Linux with CUDA, or an Apple Silicon Mac)"
+    );
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some((command, rest)) = args.split_first() else {
+        eprint!("{HELP}");
+        return ExitCode::from(2);
+    };
+    match command.as_str() {
+        // The CUDA loader check runs itself again under each loader variable.
+        #[cfg(target_os = "linux")]
+        "--expect-loader-refusal" => cuda::main(&args),
+        "-h" | "--help" => help(None),
+        "help" => help(rest.first().map(String::as_str)),
+        "-V" | "--version" => {
+            println!("slipstone {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        "repack" if has(rest, "--help") || has(rest, "-h") => help(Some("repack")),
+        "repack" => repack::main(rest),
+        "doctor" if has(rest, "--help") || has(rest, "-h") => help(Some("doctor")),
+        "doctor" => doctor::main(rest),
+        "trace" => trace_cli::main(rest),
+        c @ ("run" | "serve" | "bench" | "check") => {
+            if has(rest, "--help") || has(rest, "-h") {
+                return help(Some(c));
+            }
+            match rewrite(c, rest) {
+                Ok(line) => backend(c, line),
+                Err(e) => {
+                    eprintln!("slipstone {c}: {e}\n(see `slipstone help {c}`)");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        other => {
+            eprintln!("slipstone: no command {other:?}\n\n{HELP}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test assertions")]
+mod tests {
+    use super::{Model, rewrite};
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// A scratch `.gguf` file and checkpoint directory for the model checks.
+    fn models(tag: &str) -> (std::path::PathBuf, String, String) {
+        let root = std::env::temp_dir().join(format!("slipstone-cli-{tag}-{}", std::process::id()));
+        let ck = root.join("ck");
+        std::fs::create_dir_all(&ck).unwrap();
+        std::fs::write(ck.join("globals.safetensors"), b"").unwrap();
+        let gguf = root.join("m.gguf");
+        std::fs::write(&gguf, b"").unwrap();
+        let s = |p: std::path::PathBuf| p.to_str().unwrap().to_owned();
+        (root, s(gguf), s(ck))
+    }
+
+    #[test]
+    fn model_and_bind_become_the_runners_flags() {
+        let (root, gguf, ck) = models("rewrite");
+        let l = rewrite(
+            "serve",
+            &strings(&["--model", &gguf, "--bind", "127.0.0.1:9000"]),
+        )
+        .unwrap();
+        assert_eq!(l.model, Some(Model::Bonsai));
+        assert_eq!(
+            l.args,
+            strings(&[
+                "--gguf",
+                &gguf,
+                "--listen",
+                "127.0.0.1:9000",
+                "--alias",
+                "bonsai-2.5-27b"
+            ])
+        );
+        let l = rewrite("serve", &strings(&["--model", &ck, "--alias", "mine"])).unwrap();
+        assert_eq!(l.args, strings(&["--checkpoint", &ck, "--alias", "mine"]));
+        // The key passes through untouched: the runner's parser reads it
+        // (and SLIPSTONE_API_KEY) from its parsed options.
+        let l = rewrite("serve", &strings(&["--model", &ck, "--api-key", "k2"])).unwrap();
+        assert_eq!(
+            l.args,
+            strings(&[
+                "--checkpoint",
+                &ck,
+                "--api-key",
+                "k2",
+                "--alias",
+                "inkling-2-mini"
+            ])
+        );
+        // run gets no alias.
+        let l = rewrite("run", &strings(&["--model", &ck, "--prompt", "hi"])).unwrap();
+        assert_eq!(l.args, strings(&["--checkpoint", &ck, "--prompt", "hi"]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bonsai_bench_out_is_the_dispatchers() {
+        let (root, gguf, ck) = models("bench");
+        let l = rewrite("bench", &strings(&["--model", &gguf, "--out", "r.json"])).unwrap();
+        assert_eq!(l.args, strings(&["--gguf", &gguf]));
+        assert_eq!(l.out.as_deref(), Some("r.json"));
+        let l = rewrite("bench", &strings(&["--model", &ck, "--out", "r.json"])).unwrap();
+        assert_eq!(l.args, strings(&["--checkpoint", &ck, "--out", "r.json"]));
+        assert_eq!(l.out, None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn model_paths_are_checked() {
+        let (root, _, ck) = models("paths");
+        assert!(
+            rewrite("run", &strings(&["--prompt", "hi"]))
+                .unwrap_err()
+                .contains("--model")
+        );
+        let missing = root.join("missing");
+        let e = rewrite("run", &strings(&["--model", missing.to_str().unwrap()])).unwrap_err();
+        assert!(e.contains("no such file"), "{e}");
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let e = rewrite("run", &strings(&["--model", empty.to_str().unwrap()])).unwrap_err();
+        assert!(e.contains("slipstone repack"), "{e}");
+        let e = rewrite("run", &strings(&["--model", &ck, "--model", &ck])).unwrap_err();
+        assert!(e.contains("once"), "{e}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

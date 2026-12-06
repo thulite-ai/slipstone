@@ -1,0 +1,65 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # rustup reads rust-toolchain.toml and installs the pinned toolchain.
+      - run: rustup show active-toolchain
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # No GPU here: the CUDA tests find no driver and return early; the
+      # real-model tests are #[ignore]d and need SLIPSTONE_TEST_* paths.
+      - run: cargo test --workspace --locked
+      - run: sh scripts/check-zero-deps.sh
+      - run: sh scripts/leak-scan.sh
+      # The binary that ships: built with local paths mapped out, then its
+      # strings scanned for any absolute home path.
+      - run: sh scripts/build-release.sh
+      - run: ./target/release/slipstone --help
+      - run: |
+          ./target/release/slipstone trace record --model recurloop-synthetic --backend cpu --precision bf16 --out /tmp/ci-a.sliptrace
+          ./target/release/slipstone trace record --model recurloop-synthetic --backend cpu --precision bf16 --out /tmp/ci-b.sliptrace
+          ./target/release/slipstone trace inspect /tmp/ci-a.sliptrace --json >/dev/null
+          ./target/release/slipstone trace compare /tmp/ci-a.sliptrace /tmp/ci-b.sliptrace --abs 0 --rel 0
+          rm -f /tmp/ci-a.sliptrace /tmp/ci-b.sliptrace
+
+  macos:
+    name: macOS arm64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: sh scripts/build-release.sh
+      - run: ./target/release/slipstone --help
+      - run: |
+          ./target/release/slipstone trace record --model recurloop-synthetic --backend cpu --precision bf16 --out /tmp/ci-a.sliptrace
+          ./target/release/slipstone trace record --model recurloop-synthetic --backend cpu --precision bf16 --out /tmp/ci-b.sliptrace
+          ./target/release/slipstone trace inspect /tmp/ci-a.sliptrace --json >/dev/null
+          ./target/release/slipstone trace compare /tmp/ci-a.sliptrace /tmp/ci-b.sliptrace --abs 0 --rel 0
+          rm -f /tmp/ci-a.sliptrace /tmp/ci-b.sliptrace
+      # Hosted runners do not offer a Metal 4 GPU, so only the tests that
+      # dispatch Metal kernels are skipped (they are left to a real Apple
+      # Silicon machine, see CONTRIBUTING.md). The Metal sources' text and
+      # host-side checks (inkling2::metal::tests_source) still run here.
+      - run: >-
+          cargo test --workspace --locked --
+          --skip inkling2::metal::tests::
+          --skip inkling2::metal::tests_dflash2::
+          --skip inkling2::metal::tests_dspark::
+          --skip inkling2::metal::tests_vision::
+          --skip recurloop::metal::tests::

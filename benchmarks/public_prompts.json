@@ -1,0 +1,100 @@
+{
+  "suite": "slipstone-public-v1",
+  "license": "MIT OR Apache-2.0",
+  "description": "Reproducible public prompts for measuring decode speed, prefill speed, sampling, stop sequences, structured JSON, long-context needle retrieval, and system-prompt KV prefix cache reuse across OpenAI-compatible servers.",
+  "prompts": [
+    {
+      "id": "rust_lru_cache",
+      "category": "coding",
+      "max_tokens": 512,
+      "prompt": "Implement an LRU cache in Rust without external crates: a struct LruCache<K, V> with new(capacity), get(&mut self, key) -> Option<&V>, and put(&mut self, key, value), using a HashMap and an arena Vec of nodes. Include a concise unit test."
+    },
+    {
+      "id": "rust_ring_buffer",
+      "category": "coding",
+      "max_tokens": 512,
+      "prompt": "Write a safe, generic fixed-capacity ring buffer RingBuf<T> in Rust (no external crates, no unsafe) supporting push, pop, len, is_empty, and is_full. Handle wrap-around cleanly and include a brief test."
+    },
+    {
+      "id": "rust_is_prime",
+      "category": "coding",
+      "max_tokens": 256,
+      "prompt": "Write a concise Rust function is_prime(n: u64) -> bool without external crates using 6k +/- 1 wheel trial division, avoiding u64 multiplication overflow."
+    },
+    {
+      "id": "systems_tcp_half_close",
+      "category": "systems",
+      "max_tokens": 384,
+      "prompt": "Explain the difference between TCP half-close (shutdown(SHUT_WR)) and full close (close) in HTTP/1.1 servers, and why detecting client disconnects with non-blocking MSG_PEEK can interact with half-closed clients. Be concise and technical."
+    },
+    {
+      "id": "systems_cuda_graphs",
+      "category": "systems",
+      "max_tokens": 384,
+      "prompt": "Explain why replaying a single captured CUDA graph for an entire transformer decode step improves token latency on memory-bandwidth-bound LLMs compared to launching 500 individual kernels per token from the host CPU."
+    },
+    {
+      "id": "math_train_schedule",
+      "category": "reasoning",
+      "max_tokens": 256,
+      "prompt": "A train leaves at 3:40 PM and travels 245 km at 70 km/h. Another train leaves the destination at 4:10 PM traveling toward the first train at 80 km/h on a parallel track. At what exact time do they pass each other? Show the steps."
+    },
+    {
+      "id": "math_modular_pow",
+      "category": "reasoning",
+      "max_tokens": 256,
+      "prompt": "Compute 7^100 mod 13 step by step using Fermat's Little Theorem, then verify the final remainder."
+    },
+    {
+      "id": "algo_binary_search",
+      "category": "coding",
+      "max_tokens": 384,
+      "prompt": "Write a Rust function lower_bound<T: Ord>(slice: &[T], target: &T) -> usize returning the smallest index i where slice[i] >= target (or slice.len() if none), without integer overflow in midpoint calculation. Include edge-case tests."
+    },
+    {
+      "id": "debug_deadlock",
+      "category": "systems",
+      "max_tokens": 384,
+      "prompt": "Two threads acquire Mutex A and Mutex B in opposite orders while a third thread holds Mutex A and waits on a Condvar signaled only after Mutex B is acquired. Explain the exact deadlock cycle and the minimal lock-ordering fix."
+    },
+    {
+      "id": "facts_concise",
+      "category": "general",
+      "max_tokens": 128,
+      "prompt": "What is the capital of France, what is 17 * 23, and what IEEE 754 binary32 exponent bias is used for normal f32 values? Answer briefly."
+    },
+    {
+      "id": "json_schema_extract",
+      "category": "structured",
+      "max_tokens": 256,
+      "prompt": "Extract the server settings from this note into the required JSON schema: 'Bind on 127.0.0.1 port 8080, allow up to 8 queued requests with a 60 second queue timeout, and enable speculative decoding.'",
+      "response_format": {
+        "type": "json_schema",
+        "json_schema": {
+          "name": "server_settings",
+          "strict": true,
+          "schema": {
+            "type": "object",
+            "properties": {
+              "host": { "type": "string" },
+              "port": { "type": "integer" },
+              "max_queue": { "type": "integer" },
+              "queue_timeout_s": { "type": "integer" },
+              "speculative": { "type": "boolean" }
+            },
+            "required": ["host", "port", "max_queue", "queue_timeout_s", "speculative"],
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "id": "stop_sequence_check",
+      "category": "control",
+      "max_tokens": 512,
+      "stop": ["###END###"],
+      "prompt": "Count from 1 to 10 separated by commas, then print ###END###, then write a 200-word essay about mountains."
+    }
+  ],
+  "needle_code": "COBALT-4829-ZEPHYR"
+}

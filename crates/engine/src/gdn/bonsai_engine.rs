@@ -1,0 +1,4050 @@
+//! Full pure-Rust CUDA inference engine for **Ternary-Bonsai-2.5-27B**
+//! (`qwen35` hybrid 48× Gated DeltaNet + 16× Output-Gated Full Attention +
+//! `blk.64` native `Q4_0` MTP drafter + `PTQ1_0` ternary weights + `FWHT_1024`
+//! Hadamard rotations + `Q4_0` KV cache up to `262,144` context).
+//!
+//! Zero C++, zero `nvcc`, zero Python adapter, `#![forbid(unsafe_code)]`.
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::too_many_arguments,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::integer_division,
+    clippy::doc_markdown,
+    clippy::too_many_lines,
+    reason = "model dimensions are validated once at GGUF load; layer math follows qwen35 spec"
+)]
+
+use std::fs::File;
+use std::path::Path;
+use std::rc::Rc;
+
+use super::bonsai_sample::{MAX_TOP_K, SampleParams, pick, uniform, verify_speculative_step};
+use super::cuda_bonsai_attn::{
+    ARGMAX_STAGE1_BLOCKS, BONSAI_KV_Q4_ROW_BYTES, BonsaiAttnCudaKernels, GdnRecMode,
+    TOPK_STAGE1_ELEMS, rope_inv_freq_f64_bytes,
+};
+use super::cuda_ptq1::{HadamardMode, Ptq1CudaKernels, Q8_Q4_SLOT_BYTES, READ_XOR_THREADS};
+use super::ptq1::{
+    BonsaiConfig, BonsaiGguf, GGML_TYPE_F32, GGML_TYPE_PTQ1_0, GGML_TYPE_Q4_0, PTQ1_0_BLOCK_BYTES,
+    QK_PTQ1_0, repack_ptq1_0_pack16, repack_q4_0_pack16,
+};
+use crate::Refusal;
+use crate::ffi::cuda::{Context, GraphExec, PinnedBytes, Stream};
+use crate::inkling2::{DeviceSlice, shape, stage, staged};
+
+/// Maximum tokens processed in one speculative verify pass (`1` target + up to `7` MTP drafts,
+/// filling all `N = 8` columns of one `m16n8k32` Tensor Core MMA tile at zero extra trunk compute!).
+pub const MAX_DECODE_BATCH: usize = 8;
+
+/// Most tokens one prefill pass takes (the scratch is sized for it). With the
+/// `n128` double-buffered PTQ1.0 MMA kernel, two-stage chunkwise WY GDN, full-rate
+/// FP16 GQA, and TF32 GDN gates, `B = 256` launches 2 token tiles per row group,
+/// allowing `sk = 1` on `gdn_qkv`/`gdn_gate`/`attn_q`, halving split-K reduces and
+/// GQA combine traffic, and amortizing per-pass launch overhead across 256 tokens.
+pub const MAX_PREFILL_BATCH: usize = 256;
+
+/// The prefill batches come in steps of this many tokens (one tile of the wide
+/// Tensor Core kernel); it is also the batch that mops up what a larger one leaves.
+pub const PREFILL_STEP: usize = 32;
+
+/// The prefill batch used when none is chosen ([`BonsaiCudaEngine::set_prefill_batch`]).
+pub const DEFAULT_PREFILL_BATCH: usize = MAX_PREFILL_BATCH;
+
+/// Where the host stage holds the trunk position, after the token ids.
+const STAGE_POS: usize = 4 * MAX_PREFILL_BATCH;
+/// Where the host stage holds the MTP head's tokens, and its position.
+const STAGE_MTP: usize = STAGE_POS + 64;
+const STAGE_MTP_POS: usize = STAGE_MTP + 4 * MAX_DECODE_BATCH;
+/// Coalesced pinned readback slots (drafted tokens, argmax ids, target top-k,
+/// draft sampler seed/params, and draft top-k probs/ids) so every decode/verify
+/// round settles with a single GPU synchronization.
+const STAGE_RB_TOK: usize = STAGE_MTP_POS + 32;
+const STAGE_RB_AM: usize = STAGE_RB_TOK + 4 * MAX_DECODE_BATCH;
+const STAGE_RB_TOPK_V: usize = STAGE_RB_AM + 4 * MAX_DECODE_BATCH;
+const STAGE_RB_TOPK_I: usize = STAGE_RB_TOPK_V + 4 * MAX_DECODE_BATCH * MAX_TOP_K;
+const STAGE_DRAFT_SEED: usize = STAGE_RB_TOPK_I + 4 * MAX_DECODE_BATCH * MAX_TOP_K;
+const STAGE_DRAFT_PARAMS: usize = STAGE_DRAFT_SEED + 8;
+const STAGE_RB_DQ_P: usize = STAGE_DRAFT_PARAMS + 16;
+const STAGE_RB_DQ_I: usize = STAGE_RB_DQ_P + 4 * MAX_DRAFT_LEN * MAX_TOP_K;
+const STAGE_BYTES: usize = STAGE_RB_DQ_I + 4 * MAX_DRAFT_LEN * MAX_TOP_K;
+
+/// Per-kernel launch totals from [`BonsaiCudaEngine::profile_trunk`]: label, calls, milliseconds.
+pub type KernelTimes = Vec<(String, usize, f64)>;
+
+/// Split count for `Q4_0` GQA at decode and verify batches (`batch <= 8`). The
+/// kernel deals 32-key chunks to splits round-robin by absolute position, so with
+/// one split count for every such batch a row's attention is bitwise the same in
+/// plain decode and in MTP verify. `4 KV heads * 32 splits = 128` CTAs fits in
+/// one 2-CTA/SM wave of FP32-accum `bonsai_gqa_q4_tc_f32` (`140` slots on RTX 5070 Ti).
+const GQA_SPLITS_DECODE: usize = 32;
+
+/// Split count for `Q4_0` GQA at medium prefill batches (`9..=128`).
+const GQA_SPLITS_PREFILL_128: usize = 16;
+
+/// Split count for `Q4_0` GQA at wide prefill batches (`> 128`), keeping
+/// `batch * n_splits <= 2048` (`0` extra `part_o` VRAM and half the combine traffic).
+const GQA_SPLITS_PREFILL_256: usize = 8;
+
+/// GQA partials held per query head: the larger of the prefill (`128 * 16 == 256 * 8`)
+/// and decode (`8 * 32`) needs.
+const GQA_PARTIALS_PER_HEAD: usize =
+    if MAX_PREFILL_BATCH * GQA_SPLITS_PREFILL_256 > MAX_DECODE_BATCH * GQA_SPLITS_DECODE {
+        MAX_PREFILL_BATCH * GQA_SPLITS_PREFILL_256
+    } else {
+        MAX_DECODE_BATCH * GQA_SPLITS_DECODE
+    };
+
+/// Number of draft replay slots stored per GDN layer (`MAX_DECODE_BATCH - 1 = 7`).
+const MAX_DRAFT_LEN: usize = MAX_DECODE_BATCH - 1;
+
+/// Source buffer for `h_prev` in a `blk.64` MTP step (enables zero-copy ping-pong across drafts).
+#[derive(Clone, Copy)]
+enum MtpHSource {
+    PendingH,
+    MtpHIn,
+    MtpHOut,
+}
+
+/// Destination buffer for the post-`shared_head_norm` hidden state in a `blk.64` MTP step.
+#[derive(Clone, Copy)]
+enum MtpHDest {
+    MtpHOut,
+    MtpHIn,
+}
+
+fn upload_raw(
+    ctx: &Context,
+    gguf: &BonsaiGguf,
+    f: &mut File,
+    name: &str,
+    expected_type: u32,
+) -> Result<DeviceSlice<u8>, Refusal> {
+    let entry = gguf
+        .tensors
+        .get(name)
+        .ok_or_else(|| shape("bonsai_load", "missing tensor"))?;
+    if entry.ggml_type != expected_type {
+        return Err(shape("bonsai_load", "unexpected GGML tensor type"));
+    }
+    let bytes = gguf.read_raw(f, name)?;
+    DeviceSlice::upload(ctx, &bytes)
+}
+
+/// Read a `PTQ1_0` matrix `[rows, k]` (`dims[0] = k, dims[1] = rows`) from GGUF, repack it
+/// into our zero-overhead coalesced 16-row Tensor Core `PACK16` layout, and upload to CUDA.
+fn upload_ptq1_pack16(
+    ctx: &Context,
+    gguf: &BonsaiGguf,
+    f: &mut File,
+    name: &str,
+) -> Result<DeviceSlice<u8>, Refusal> {
+    let entry = gguf
+        .tensors
+        .get(name)
+        .ok_or_else(|| shape("bonsai_load", "missing PTQ1_0 tensor"))?;
+    if entry.ggml_type != GGML_TYPE_PTQ1_0 {
+        return Err(shape("bonsai_load", "expected PTQ1_0 tensor"));
+    }
+    let k = *entry
+        .dims
+        .first()
+        .ok_or_else(|| shape("bonsai_load", "missing k dim"))?;
+    let rows = *entry
+        .dims
+        .get(1)
+        .ok_or_else(|| shape("bonsai_load", "missing rows dim"))?;
+    let raw = gguf.read_raw(f, name)?;
+    let packed = repack_ptq1_0_pack16(&raw, rows, k)?;
+    DeviceSlice::upload(ctx, &packed)
+}
+
+/// Read a `Q4_0` matrix `[rows, k]` (`dims[0] = k, dims[1] = rows`) from GGUF, repack it
+/// into our zero-overhead coalesced 16-row Tensor Core `Q4_PACK16` layout, and upload to CUDA.
+fn upload_q4_pack16(
+    ctx: &Context,
+    gguf: &BonsaiGguf,
+    f: &mut File,
+    name: &str,
+) -> Result<DeviceSlice<u8>, Refusal> {
+    let entry = gguf
+        .tensors
+        .get(name)
+        .ok_or_else(|| shape("bonsai_load", "missing Q4_0 tensor"))?;
+    if entry.ggml_type != GGML_TYPE_Q4_0 {
+        return Err(shape("bonsai_load", "expected Q4_0 tensor"));
+    }
+    let k = *entry
+        .dims
+        .first()
+        .ok_or_else(|| shape("bonsai_load", "missing k dim"))?;
+    let rows = *entry
+        .dims
+        .get(1)
+        .ok_or_else(|| shape("bonsai_load", "missing rows dim"))?;
+    let raw = gguf.read_raw(f, name)?;
+    let packed = repack_q4_0_pack16(&raw, rows, k)?;
+    DeviceSlice::upload(ctx, &packed)
+}
+
+fn upload_f32(
+    ctx: &Context,
+    gguf: &BonsaiGguf,
+    f: &mut File,
+    name: &str,
+) -> Result<DeviceSlice<f32>, Refusal> {
+    let entry = gguf
+        .tensors
+        .get(name)
+        .ok_or_else(|| shape("bonsai_load", "missing f32 tensor"))?;
+    if entry.ggml_type != GGML_TYPE_F32 {
+        return Err(shape("bonsai_load", "expected F32 tensor"));
+    }
+    let raw = gguf.read_raw(f, name)?;
+    let (chunks, rem) = raw.as_chunks::<4>();
+    if !rem.is_empty() {
+        return Err(shape("bonsai_load", "f32 tensor length not multiple of 4"));
+    }
+    let vals: Vec<f32> = chunks.iter().map(|c| f32::from_le_bytes(*c)).collect();
+    DeviceSlice::upload(ctx, &vals)
+}
+
+/// Device weights for one Gated DeltaNet trunk layer (48 layers in Bonsai 2.5 27B).
+struct GdnLayerWeights {
+    attn_norm: DeviceSlice<f32>,
+    attn_qkv: DeviceSlice<u8>,   // PTQ1_0 [10240, 5120]
+    attn_gate: DeviceSlice<u8>,  // PTQ1_0 [6144, 5120]
+    ssm_alpha: DeviceSlice<f32>, // F32 [48, 5120]
+    ssm_beta: DeviceSlice<f32>,  // F32 [48, 5120]
+    ssm_a: DeviceSlice<f32>,     // F32 [48]
+    ssm_dt_bias: DeviceSlice<f32>,
+    ssm_conv1d: DeviceSlice<f32>, // F32 [10240, 4]
+    ssm_norm: DeviceSlice<f32>,   // F32 [128]
+    ssm_out: DeviceSlice<u8>,     // PTQ1_0 [5120, 6144]
+    post_attn_norm: DeviceSlice<f32>,
+    ffn_gate: DeviceSlice<u8>, // PTQ1_0 [17408, 5120]
+    ffn_up: DeviceSlice<u8>,   // PTQ1_0 [17408, 5120]
+    ffn_down: DeviceSlice<u8>, // PTQ1_0 [5120, 17408]
+}
+
+/// Device weights for one Output-Gated Full Attention trunk layer (16 layers in Bonsai 2.5 27B).
+struct FullAttnLayerWeights {
+    attn_norm: DeviceSlice<f32>,
+    attn_q: DeviceSlice<u8>,       // PTQ1_0 [12288, 5120]
+    attn_k: DeviceSlice<u8>,       // PTQ1_0 [1024, 5120]
+    attn_v: DeviceSlice<u8>,       // PTQ1_0 [1024, 5120]
+    attn_q_norm: DeviceSlice<f32>, // F32 [256]
+    attn_k_norm: DeviceSlice<f32>, // F32 [256]
+    attn_output: DeviceSlice<u8>,  // PTQ1_0 [5120, 6144]
+    post_attn_norm: DeviceSlice<f32>,
+    ffn_gate: DeviceSlice<u8>, // PTQ1_0 [17408, 5120]
+    ffn_up: DeviceSlice<u8>,   // PTQ1_0 [17408, 5120]
+    ffn_down: DeviceSlice<u8>, // PTQ1_0 [5120, 17408]
+}
+
+enum TrunkLayer {
+    Gdn {
+        w: GdnLayerWeights,
+        gdn_idx: usize,
+    },
+    FullAttn {
+        w: FullAttnLayerWeights,
+        attn_idx: usize,
+    },
+}
+
+impl TrunkLayer {
+    fn attn_norm(&self) -> &DeviceSlice<f32> {
+        match self {
+            Self::Gdn { w, .. } => &w.attn_norm,
+            Self::FullAttn { w, .. } => &w.attn_norm,
+        }
+    }
+}
+
+/// Device weights for the native `blk.64` `Q4_0` Multi-Token Prediction head.
+struct MtpWeights {
+    enorm: DeviceSlice<f32>,
+    hnorm: DeviceSlice<f32>,
+    eh_proj: DeviceSlice<u8>, // Q4_0 [5120, 10240]
+    attn_norm: DeviceSlice<f32>,
+    attn_q: DeviceSlice<u8>,       // Q4_0 [12288, 5120]
+    attn_k: DeviceSlice<u8>,       // Q4_0 [1024, 5120]
+    attn_v: DeviceSlice<u8>,       // Q4_0 [1024, 5120]
+    attn_q_norm: DeviceSlice<f32>, // F32 [256]
+    attn_k_norm: DeviceSlice<f32>, // F32 [256]
+    attn_output: DeviceSlice<u8>,  // Q4_0 [5120, 6144]
+    post_attn_norm: DeviceSlice<f32>,
+    ffn_gate: DeviceSlice<u8>, // Q4_0 [17408, 5120]
+    ffn_up: DeviceSlice<u8>,   // Q4_0 [17408, 5120]
+    ffn_down: DeviceSlice<u8>, // Q4_0 [5120, 17408]
+    shared_head_norm: DeviceSlice<f32>,
+}
+
+/// Live ping-pong recurrent state + speculative replay buffers for one GDN layer.
+struct GdnLayerState {
+    /// Ping-pong pair of causal conv histories `[keep=3, conv_c=10240]`.
+    /// `conv_hist[gdn_bank]` holds the live committed state; during speculative
+    /// verify (`PingPong`), the kernel reads `conv_hist[gdn_bank]` and writes
+    /// `conv_hist[gdn_bank ^ 1]` without overwriting the live bank.
+    conv_hist: [DeviceSlice<f32>; 2],
+    /// Ping-pong pair of GDN recurrent states `[nv=48, 128, 128]`.
+    ssm_state: [DeviceSlice<f32>; 2],
+    /// Saved post-GEMV inputs for ALL `MAX_DECODE_BATCH` verify slots (`0..=MAX_DRAFT_LEN`)
+    /// so partial MTP acceptance or `rewind_round` replays `1 + n_accept` microsecond GDN
+    /// steps from the untouched pre-round bank with zero `PTQ1_0` GEMVs and zero snapshot
+    /// writes during verify.
+    replay_qkv: DeviceSlice<f32>, // [MAX_DECODE_BATCH, 10240]
+    replay_decay: DeviceSlice<f32>, // [MAX_DECODE_BATCH, 48]
+    replay_beta: DeviceSlice<f32>,  // [MAX_DECODE_BATCH, 48]
+}
+
+/// `Q4_0` KV cache for one full-attention layer (`[n_kv_heads=4, max_seq, 144 B]`).
+struct Q4KvLayer {
+    k: DeviceSlice<u8>,
+    v: DeviceSlice<u8>,
+}
+
+/// Reusable activation scratch buffers on GPU (allocated once at engine load).
+struct Scratch {
+    tok_ids: DeviceSlice<u32>,     // [MAX_DECODE_BATCH]
+    pos_dev: DeviceSlice<u32>,     // [1] GPU cursor for CUDA-graph-captured trunk RoPE/KV/GQA
+    mtp_pos_dev: DeviceSlice<u32>, // [1] GPU cursor for CUDA-graph-captured blk.64 MTP RoPE/KV/GQA
+    h: DeviceSlice<f32>,           // [MAX_DECODE_BATCH, 5120]
+    norm_x: DeviceSlice<f32>,      // [MAX_DECODE_BATCH, 5120]
+    x_q8: DeviceSlice<u8>, // [(17408/128) * (MAX_PREFILL_BATCH/8) * 1152] Q8_PTQ by tile of 8 tokens
+    x_q4: DeviceSlice<u8>, // [(17408/32) * MAX_PREFILL_BATCH * 36] s8 activations for the Q4_0 MTP head
+    split_buf: DeviceSlice<f32>, // [4 * 128 * 10240] deterministic Split-K MMA scratch (20 MiB)
+    g5_sync: DeviceSlice<u32>, // [MAX_DECODE_BATCH * 16] monotone cross-CTA sync (512 B)
+    proj_out: DeviceSlice<f32>, // [MAX_PREFILL_BATCH, 5120]
+    // GDN batched zero-copy scratch
+    gdn_qkv_b: DeviceSlice<f32>,    // [MAX_PREFILL_BATCH, 10240]
+    gdn_conv_b: DeviceSlice<f32>,   // [MAX_PREFILL_BATCH, 10240]
+    gdn_q_norm_b: DeviceSlice<f32>, // [MAX_PREFILL_BATCH, 2048]
+    gdn_k_norm_b: DeviceSlice<f32>, // [MAX_PREFILL_BATCH, 2048]
+    gdn_z_b: DeviceSlice<f32>,      // [MAX_PREFILL_BATCH, 6144]
+    gdn_decay_b: DeviceSlice<f32>,  // [MAX_PREFILL_BATCH, 48]
+    gdn_beta_b: DeviceSlice<f32>,   // [MAX_PREFILL_BATCH, 48]
+    gdn_y_b: DeviceSlice<f32>,      // [MAX_PREFILL_BATCH, 6144]
+    // Full-attn scratch
+    q_full_b: DeviceSlice<f32>,      // [MAX_DECODE_BATCH, 12288]
+    q_b: DeviceSlice<f32>,           // [MAX_DECODE_BATCH, 6144]
+    gate_b: DeviceSlice<f32>,        // [MAX_DECODE_BATCH, 6144]
+    k_raw_b: DeviceSlice<f32>,       // [MAX_DECODE_BATCH, 1024]
+    v_raw_b: DeviceSlice<f32>,       // [MAX_DECODE_BATCH, 1024]
+    part_m: DeviceSlice<f32>,        // [24 * GQA_PARTIALS_PER_HEAD]
+    part_l: DeviceSlice<f32>,        // [24 * GQA_PARTIALS_PER_HEAD]
+    part_o: DeviceSlice<f32>,        // [24 * GQA_PARTIALS_PER_HEAD * 256]
+    attn_out_6144: DeviceSlice<f32>, // [16, 6144] (only used for GQA batch < 16 & blk.64 MTP)
+    // FFN scratch
+    ffn_gate_b: DeviceSlice<f32>, // [MAX_DECODE_BATCH, 17408]
+    ffn_up_b: DeviceSlice<f32>,   // [MAX_DECODE_BATCH, 17408]
+    ffn_mid_b: DeviceSlice<f32>,  // [MAX_DECODE_BATCH, 17408]
+    // Output + MTP scratch
+    h_nextn_b: DeviceSlice<f32>,        // [MAX_DECODE_BATCH, 5120]
+    pending_h: DeviceSlice<f32>,        // [5120] last committed trunk h_nextn
+    mtp_tok: DeviceSlice<u32>,          // [1]
+    mtp_embd: DeviceSlice<f32>,         // [MAX_PREFILL_BATCH, 5120]
+    mtp_h_in: DeviceSlice<f32>,         // [MAX_PREFILL_BATCH, 5120]
+    mtp_h: DeviceSlice<f32>,            // [MAX_PREFILL_BATCH, 5120]
+    mtp_h_out: DeviceSlice<f32>,        // [5120]
+    logits_b: DeviceSlice<f32>,         // [MAX_DECODE_BATCH, vocab]
+    am_val: DeviceSlice<f32>,           // [MAX_DECODE_BATCH * ARGMAX_STAGE1_BLOCKS]
+    am_idx: DeviceSlice<u32>,           // [MAX_DECODE_BATCH * ARGMAX_STAGE1_BLOCKS]
+    am_out: DeviceSlice<u32>,           // [MAX_DECODE_BATCH]
+    topk_val: DeviceSlice<f32>,         // [MAX_DECODE_BATCH * MAX_TOP_K] each row's largest logits
+    topk_id: DeviceSlice<u32>,          // [MAX_DECODE_BATCH * MAX_TOP_K] and their token ids
+    draft_seed_dev: DeviceSlice<u32>,   // [2] little-endian u64 seed for graph-captured draft draw
+    draft_params_dev: DeviceSlice<f32>, // [4] [temp, top_p, min_p.ln(), min_p]
+    draft_q_prob: DeviceSlice<f32>,     // [MAX_DRAFT_LEN * MAX_TOP_K] exact normalized draft Q
+    draft_q_id: DeviceSlice<u32>,       // [MAX_DRAFT_LEN * MAX_TOP_K] mapped vocab ids for Q
+}
+
+/// The captured graphs that end in the output head. What follows the head (an
+/// argmax alone, or the listing of each row's largest logits for a draw) is
+/// part of the graph, so each way of choosing tokens holds its own.
+#[derive(Default)]
+struct HeadGraphs {
+    decode_b1: [Option<GraphExec>; 2],
+    verify_b4: [Option<GraphExec>; 2],
+    mtp_draft_verify: [[Option<GraphExec>; MAX_DRAFT_LEN]; 2],
+}
+
+/// Committed KV rows `start..end` of the 16 attention layers and the `blk.64` MTP
+/// layer, in page-locked host memory. A row depends only on the tokens up to its
+/// position, so snapshots whose prompts share a prefix share its runs.
+#[derive(Debug)]
+struct KvRun {
+    start: usize,
+    end: usize,
+    bytes: PinnedBytes,
+}
+
+/// A prefix the engine can return to: the recurrent state at position `pos` (all
+/// 48 GDN states and the pending hidden row, about 157 MiB) and the KV rows below
+/// it, both in page-locked host memory. The rows are held as shared runs and may
+/// be left out ([`BonsaiCudaEngine::snapshot_prefix`]): the device keeps a
+/// prompt's rows until another prompt overwrites them, so a snapshot without rows
+/// still restores while the device rows below `pos` are that prefix's.
+#[derive(Debug)]
+pub struct BonsaiPrefixSnapshot {
+    pos: usize,
+    state: PinnedBytes,
+    runs: Vec<Rc<KvRun>>,
+}
+
+impl BonsaiPrefixSnapshot {
+    /// Sequence position of the snapshot (number of committed tokens).
+    #[must_use]
+    pub const fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// KV rows `0..rows_end` are held on the host.
+    #[must_use]
+    pub fn rows_end(&self) -> usize {
+        self.runs.last().map_or(0, |r| r.end)
+    }
+
+    /// Whether [`BonsaiCudaEngine::restore_prefix`] can restore it when the device
+    /// rows `0..device_valid` are already this prefix's.
+    #[must_use]
+    pub fn restorable(&self, device_valid: usize) -> bool {
+        device_valid >= self.pos || self.rows_end() >= self.pos
+    }
+
+    /// Page-locked bytes of the state block.
+    #[must_use]
+    pub fn state_bytes(&self) -> usize {
+        self.state.bytes()
+    }
+
+    /// Each row run as (an identity shared snapshots agree on, its page-locked
+    /// bytes): a holder of several snapshots counts a shared run once.
+    pub fn row_runs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.runs
+            .iter()
+            .map(|r| (Rc::as_ptr(r).addr(), r.bytes.bytes()))
+    }
+
+    /// Give up the row runs, keeping the state (a holder over its memory budget).
+    pub fn drop_rows(&mut self) {
+        self.runs.clear();
+    }
+
+    /// The state block, for the next snapshot to reuse (page-locking is slow).
+    #[must_use]
+    pub fn into_state_block(self) -> PinnedBytes {
+        self.state
+    }
+}
+
+/// Speculative MTP verification statistics for one call or session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MtpStats {
+    /// Number of speculative verify rounds executed.
+    pub rounds: usize,
+    /// Total draft tokens proposed by `blk.64`.
+    pub drafted: usize,
+    /// Total draft tokens accepted losslessly by the 64-layer trunk.
+    pub accepted: usize,
+    /// Total output tokens emitted (`accepted + rounds`).
+    pub emitted: usize,
+}
+
+/// Rows of the MTP drafts' own output head ([`DraftHead`]). A draft's output
+/// head costs what its rows take to read, and the whole vocabulary's is 278 MB:
+/// about four tenths of a draft step. This many rows are 37 MB.
+const DRAFT_HEAD_ROWS: usize = 32_768;
+
+/// Which token each row of the drafts' output head holds: the tokens seen most
+/// lately. It starts as the first [`DRAFT_HEAD_ROWS`] of the vocabulary and takes
+/// each token it lacks in place of the one unused longest.
+#[derive(Debug)]
+struct DraftRows {
+    /// Token to row, `u32::MAX` when it has none.
+    row_of: Vec<u32>,
+    /// Row to token.
+    tok_of: Vec<u32>,
+    /// Row to the clock of its last use, 0 when never.
+    used: Vec<u64>,
+    clock: u64,
+}
+
+impl DraftRows {
+    fn new(vocab: usize, rows: usize) -> Self {
+        let rows = rows.min(vocab);
+        let mut row_of = vec![u32::MAX; vocab];
+        let mut tok_of = Vec::with_capacity(rows);
+        for (tok, slot) in row_of.iter_mut().enumerate().take(rows) {
+            let id = u32::try_from(tok).unwrap_or(u32::MAX);
+            *slot = id;
+            tok_of.push(id);
+        }
+        Self {
+            row_of,
+            tok_of,
+            used: vec![0; rows],
+            clock: 0,
+        }
+    }
+
+    /// Mark `tok` used. When it had no row, it takes the row unused longest (the
+    /// last of them when several tie) and that row is returned for a rewrite.
+    fn touch(&mut self, tok: u32) -> Option<usize> {
+        let slot = self.row_of.get_mut(usize::try_from(tok).ok()?)?;
+        self.clock += 1;
+        if let Some(used) = usize::try_from(*slot)
+            .ok()
+            .and_then(|r| self.used.get_mut(r))
+        {
+            *used = self.clock;
+            return None;
+        }
+        let oldest = *self.used.iter().min()?;
+        let row = self.used.iter().rposition(|&u| u == oldest)?;
+        *slot = u32::try_from(row).ok()?;
+        let old = core::mem::replace(self.tok_of.get_mut(row)?, tok);
+        if let Some(gone) = usize::try_from(old)
+            .ok()
+            .and_then(|t| self.row_of.get_mut(t))
+        {
+            *gone = u32::MAX;
+        }
+        *self.used.get_mut(row)? = self.clock;
+        Some(row)
+    }
+}
+
+/// The MTP drafts' own output head: `output.weight` rows for the tokens seen
+/// lately instead of the whole vocabulary. A draft is only a guess the trunk
+/// checks against the full head, so a token missing here costs a refused draft
+/// and never a wrong token; it gets a row as soon as the model produces it.
+struct DraftHead {
+    /// `PTQ1_0` `PACK16` rows `[DRAFT_HEAD_ROWS, hidden]`.
+    w: DeviceSlice<u8>,
+    /// Row to token id, for the device.
+    ids: DeviceSlice<u32>,
+    logits: DeviceSlice<f32>,
+    /// Page-locked host copy of `w`, then of `ids`: a changed group of 16 rows is
+    /// written here and queued from here.
+    stage: PinnedBytes,
+    /// `output.weight` as the GGUF holds it, row-major.
+    raw: Vec<u8>,
+    row_bytes: usize,
+    k: usize,
+    rows: DraftRows,
+}
+
+impl core::fmt::Debug for DraftHead {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "DraftHead({} rows)", self.rows.tok_of.len())
+    }
+}
+
+/// Chooses each MTP round's draft count from the rounds before it.
+///
+/// It keeps, for each place in the draft chain, a running estimate of how often
+/// that draft is accepted once the ones before it were, and picks the count with
+/// the most expected tokens for the round's time. A draft costs a fixed part of a
+/// round whether it is accepted or not, so a longer chain pays only while the
+/// whole chain is likely to hold. What it picks changes speed alone: every draft
+/// is still checked by the trunk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DraftPolicy {
+    /// Chance that draft `i + 1` is accepted when drafts `1..=i` were.
+    accept: [f32; MAX_DRAFT_LEN],
+}
+
+impl DraftPolicy {
+    /// Where every estimate starts, and where one drifts back to while its place
+    /// in the chain goes untried.
+    const PRIOR: f32 = 0.8;
+    /// Weight of one round in an estimate.
+    const STEP: f32 = 1.0 / 16.0;
+    /// One more draft's share of a round with none: its `blk.64` step (~0.45 ms),
+    /// its draft head and its row of the verify pass (~0.07 ms), against the
+    /// trunk pass (~10.0 ms on RTX 5070 Ti with fused `blk.64` + 2-stage top-k).
+    const DRAFT_COST: f32 = 0.052;
+    /// The rollback's share of a round, paid when a draft is refused (~0.37 ms
+    /// ping-pong GDN replay against ~10.0 ms).
+    const ROLLBACK_COST: f32 = 0.037;
+
+    /// The draft count, `1..=max`, with the most expected tokens per round time.
+    #[must_use]
+    pub fn pick(&self, max: usize) -> usize {
+        let mut best = (1_usize, 0.0_f32);
+        let mut chain = 1.0_f32;
+        let mut tokens = 1.0_f32;
+        for (i, &q) in self.accept.iter().enumerate().take(max.max(1)) {
+            let k = i + 1;
+            chain *= q;
+            tokens += chain;
+            #[allow(clippy::cast_precision_loss, reason = "k is at most MAX_DRAFT_LEN")]
+            let time = 1.0 + Self::DRAFT_COST * k as f32 + Self::ROLLBACK_COST * (1.0 - chain);
+            let rate = tokens / time;
+            if rate > best.1 {
+                best = (k, rate);
+            }
+        }
+        best.0
+    }
+
+    /// Learn from a round that proposed `drafted` and had `accepted` of them taken.
+    pub fn observe(&mut self, drafted: usize, accepted: usize) {
+        for (i, q) in self.accept.iter_mut().enumerate() {
+            if i < accepted {
+                *q += Self::STEP * (1.0 - *q);
+            } else if i == accepted && i < drafted {
+                *q -= Self::STEP * *q;
+            } else {
+                *q += Self::STEP / 8.0 * (Self::PRIOR - *q);
+            }
+        }
+    }
+}
+
+impl Default for DraftPolicy {
+    fn default() -> Self {
+        Self {
+            accept: [Self::PRIOR; MAX_DRAFT_LEN],
+        }
+    }
+}
+
+/// Lab timing of MTP rounds, filled while [`BonsaiCudaEngine::round_timing`] is `Some`.
+/// Each phase is closed with a stream synchronize, so it slows the rounds a little.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MtpRoundTiming {
+    /// Rounds timed.
+    pub rounds: usize,
+    /// Rounds that rolled GDN state back (not every draft accepted).
+    pub rollbacks: usize,
+    /// Rounds that refreshed the MTP KV for accepted drafts.
+    pub kv_accepts: usize,
+    /// Drafts plus trunk verify (one graph) and the token read-back, milliseconds.
+    pub draft_verify_ms: f64,
+    /// GDN rollback and replay, milliseconds.
+    pub rollback_ms: f64,
+    /// MTP KV refresh for accepted drafts and the pending-state copy, milliseconds.
+    pub kv_accept_ms: f64,
+}
+
+/// Pure-Rust CUDA engine for `Ternary-Bonsai-2.5-27B`.
+pub struct BonsaiCudaEngine {
+    /// The context the buffers live in (page-locked blocks for prefix snapshots).
+    ctx: Context,
+    cfg: BonsaiConfig,
+    max_seq: usize,
+    pos: usize,
+    ptq1: Ptq1CudaKernels,
+    attn: BonsaiAttnCudaKernels,
+    // Global weights & tables
+    token_embd: DeviceSlice<u8>,   // PTQ1_0 [vocab, 5120]
+    output_norm: DeviceSlice<f32>, // F32 [5120]
+    output_w: DeviceSlice<u8>,     // PTQ1_0 [vocab, 5120]
+    signs_5120: DeviceSlice<f32>,
+    signs_6144: DeviceSlice<f32>,
+    signs_17408: DeviceSlice<f32>,
+    inv_freq_f64: DeviceSlice<u8>, // 32 * f64
+    // Trunk + MTP layers
+    layers: Vec<TrunkLayer>,
+    mtp: MtpWeights,
+    // States
+    gdn_states: Vec<GdnLayerState>,
+    /// Active ping-pong bank (`0` or `1`) holding committed `conv_hist` & `ssm_state`.
+    gdn_bank: usize,
+    attn_kv: Vec<Q4KvLayer>,
+    mtp_kv: Q4KvLayer,
+    mtp_pos: usize,
+    scratch: Scratch,
+    /// Pinned host staging buffer (64 bytes) for stream-ordered async uploads of
+    /// `tok_ids`/`pos_dev` and `mtp_tok`/`mtp_pos_dev` onto `stream` (prevents
+    /// default-stream `cuMemcpyHtoD` from racing `STREAM_NON_BLOCKING` graphs).
+    host_stage: PinnedBytes,
+    /// Reusable CUDA graphs captured lazily on first invocation of each shape.
+    /// The head graphs for the way tokens are chosen now (`top_k`).
+    head: HeadGraphs,
+    /// Those of the other way last in use, kept for the switch back (a request
+    /// may draw its thinking and take its answer by argmax).
+    head_idle: HeadGraphs,
+    /// Largest logits listed a row after the head: `0` takes the argmax alone.
+    top_k: usize,
+    /// The `top_k` that `head_idle` was captured for.
+    top_k_idle: usize,
+    /// Sampling in force: the chain's settings and the request's seed.
+    sampler: Option<(SampleParams, u64)>,
+    /// When `true` (and `sampler` is `Some`), draw MTP drafts from a calibrated
+    /// open-support proposal `Q` (`0.80 * temp`, `top_p = 1.0`, `min_p = 0.0`) and
+    /// verify with exact lossless Leviathan/Chen rejection/residual sampling.
+    /// When `false` (default), propose greedy argmax drafts and match `step_plain`
+    /// token for token at every position.
+    sampled_draft: bool,
+    /// The row of the last head pass that the token last handed out came from.
+    last_row: usize,
+    /// The draft round just made, while it can still be taken back
+    /// ([`Self::rewind_round`]): its input token's position and the drafts it kept.
+    last_round: Option<(usize, usize)>,
+    graph_mtp_kv_accept: [Option<GraphExec>; MAX_DRAFT_LEN],
+    graph_prefill_b4: [Option<GraphExec>; 2],
+    /// Prefill graphs by `(gdn_bank, batch)`: entry `i` is for `(i + 1) * PREFILL_STEP` tokens.
+    graph_prefill_wide: [Vec<Option<GraphExec>>; 2],
+    /// The prefill batch in use (a multiple of [`PREFILL_STEP`]).
+    prefill_batch: usize,
+    graph_mtp_draft: Option<GraphExec>,
+    graph_mtp_kv: Option<GraphExec>,
+    graph_mtp_kv_wide: Vec<Option<GraphExec>>,
+    graph_rollback: [[Option<GraphExec>; MAX_DRAFT_LEN]; 2],
+    /// Total VRAM allocated by weights + caches + scratch (bytes).
+    vram_bytes: usize,
+    /// Cumulative MTP statistics since last reset.
+    pub mtp_stats: MtpStats,
+    /// Lab timing of MTP rounds; `None` (the default) measures nothing.
+    pub round_timing: Option<MtpRoundTiming>,
+    /// Lab record of MTP rounds, (drafts proposed, drafts accepted) each; `None`
+    /// (the default) records nothing.
+    pub round_log: Option<Vec<(u8, u8)>>,
+    /// The draft counts [`Self::step_mtp_auto`] picks.
+    draft_policy: DraftPolicy,
+    draft_head: DraftHead,
+}
+
+impl core::fmt::Debug for BonsaiCudaEngine {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BonsaiCudaEngine")
+            .field("max_seq", &self.max_seq)
+            .field("pos", &self.pos)
+            .field("vram_bytes", &self.vram_bytes)
+            .field("mtp_stats", &self.mtp_stats)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BonsaiCudaEngine {
+    /// Load `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` directly onto CUDA with a
+    /// `Q4_0` KV cache sized for `max_seq` tokens (up to `262,144`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on GGUF validation error, OOM, or CUDA load failure.
+    pub fn load(ctx: &Context, gguf_path: &Path, max_seq: usize) -> Result<Self, Refusal> {
+        let gguf = BonsaiGguf::open(gguf_path)?;
+        let cfg = gguf.cfg.clone();
+        if max_seq == 0 || max_seq > cfg.context_length {
+            return Err(shape(
+                "bonsai_load",
+                "max_seq must be in 1..=context_length",
+            ));
+        }
+        if cfg.hidden != 5120
+            || cfg.ffn_dim != 17408
+            || cfg.num_q_heads != 24
+            || cfg.num_kv_heads != 4
+            || cfg.head_dim != 256
+            || cfg.ssm_group_count != 16
+            || cfg.ssm_time_step_rank != 48
+            || cfg.ssm_state_size != 128
+            || cfg.ssm_conv_kernel != 4
+            || cfg.ssm_inner_size != 6144
+        {
+            return Err(shape(
+                "bonsai_load",
+                "unexpected Bonsai 2.5 architecture dimensions",
+            ));
+        }
+
+        let (_, before_bytes) = ctx.live_allocations();
+        let ptq1 = Ptq1CudaKernels::load(ctx)?;
+        let attn = BonsaiAttnCudaKernels::load(ctx)?;
+
+        let mut f = File::open(gguf_path).map_err(|_| shape("bonsai_load", "open gguf failed"))?;
+
+        let token_embd = upload_raw(ctx, &gguf, &mut f, "token_embd.weight", GGML_TYPE_PTQ1_0)?;
+        let output_norm = upload_f32(ctx, &gguf, &mut f, "output_norm.weight")?;
+        let output_raw = gguf.read_raw(&mut f, "output.weight")?;
+        let output_packed = repack_ptq1_0_pack16(&output_raw, cfg.vocab_size, cfg.hidden)?;
+        let output_w = DeviceSlice::upload(ctx, &output_packed)?;
+        let head_row_bytes = cfg.hidden / QK_PTQ1_0 * PTQ1_0_BLOCK_BYTES;
+        let head_bytes = DRAFT_HEAD_ROWS * head_row_bytes;
+        let head_packed = output_packed
+            .get(..head_bytes)
+            .ok_or_else(|| shape("bonsai_load", "vocabulary smaller than the draft head"))?;
+        let head_w = DeviceSlice::upload(ctx, head_packed)?;
+        let head_rows = DraftRows::new(cfg.vocab_size, DRAFT_HEAD_ROWS);
+        let head_ids = DeviceSlice::upload(ctx, &head_rows.tok_of)?;
+        let head_logits = DeviceSlice::scratch(ctx, DRAFT_HEAD_ROWS)?;
+
+        let s5120 = cfg
+            .signs_by_width
+            .get(&5120)
+            .ok_or_else(|| shape("bonsai_load", "missing 5120 Hadamard signs"))?;
+        let s6144 = cfg
+            .signs_by_width
+            .get(&6144)
+            .ok_or_else(|| shape("bonsai_load", "missing 6144 Hadamard signs"))?;
+        let s17408 = cfg
+            .signs_by_width
+            .get(&17408)
+            .ok_or_else(|| shape("bonsai_load", "missing 17408 Hadamard signs"))?;
+        let signs_5120 = DeviceSlice::upload(ctx, s5120)?;
+        let signs_6144 = DeviceSlice::upload(ctx, s6144)?;
+        let signs_17408 = DeviceSlice::upload(ctx, s17408)?;
+
+        let inv_freq_bytes = rope_inv_freq_f64_bytes(cfg.rope_dim, f64::from(cfg.rope_freq_base));
+        let inv_freq_f64 = DeviceSlice::upload(ctx, &inv_freq_bytes)?;
+
+        let mut layers = Vec::with_capacity(cfg.trunk_layers);
+        let mut gdn_states = Vec::new();
+        let mut attn_kv = Vec::new();
+
+        let keep = cfg.ssm_conv_kernel - 1;
+        let conv_c = 2 * cfg.ssm_group_count * cfg.ssm_state_size + cfg.ssm_inner_size; // 10240
+        let kv_layer_bytes = cfg
+            .num_kv_heads
+            .checked_mul(max_seq)
+            .and_then(|n| n.checked_mul(BONSAI_KV_Q4_ROW_BYTES))
+            .ok_or(Refusal::Size)?;
+
+        for il in 0..cfg.trunk_layers {
+            let is_full = (il + 1).is_multiple_of(cfg.full_attn_interval);
+            let p = format!("blk.{il}");
+            if is_full {
+                let attn_idx = attn_kv.len();
+                let w = FullAttnLayerWeights {
+                    attn_norm: upload_f32(ctx, &gguf, &mut f, &format!("{p}.attn_norm.weight"))?,
+                    attn_q: upload_ptq1_pack16(ctx, &gguf, &mut f, &format!("{p}.attn_q.weight"))?,
+                    attn_k: upload_ptq1_pack16(ctx, &gguf, &mut f, &format!("{p}.attn_k.weight"))?,
+                    attn_v: upload_ptq1_pack16(ctx, &gguf, &mut f, &format!("{p}.attn_v.weight"))?,
+                    attn_q_norm: upload_f32(
+                        ctx,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.attn_q_norm.weight"),
+                    )?,
+                    attn_k_norm: upload_f32(
+                        ctx,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.attn_k_norm.weight"),
+                    )?,
+                    attn_output: upload_ptq1_pack16(
+                        ctx,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.attn_output.weight"),
+                    )?,
+                    post_attn_norm: upload_f32(
+                        ctx,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.post_attention_norm.weight"),
+                    )?,
+                    ffn_gate: upload_ptq1_pack16(
+                        ctx,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.ffn_gate.weight"),
+                    )?,
+                    ffn_up: upload_ptq1_pack16(ctx, &gguf, &mut f, &format!("{p}.ffn_up.weight"))?,
+                    ffn_down: upload_ptq1_pack16(
+                        ctx,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.ffn_down.weight"),
+                    )?,
+                };
+                attn_kv.push(Q4KvLayer {
+                    k: DeviceSlice::scratch(ctx, kv_layer_bytes)?,
+                    v: DeviceSlice::scratch(ctx, kv_layer_bytes)?,
+                });
+                layers.push(TrunkLayer::FullAttn { w, attn_idx });
+            } else {
+                let gdn_idx = gdn_states.len();
+                let w = GdnLayerWeights {
+                    attn_norm: upload_f32(ctx, &gguf, &mut f, &format!("{p}.attn_norm.weight"))?,
+                    attn_qkv: upload_ptq1_pack16(
+                        ctx,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.attn_qkv.weight"),
+                    )?,
+                    attn_gate: upload_ptq1_pack16(
+                        ctx,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.attn_gate.weight"),
+                    )?,
+                    ssm_alpha: upload_f32(ctx, &gguf, &mut f, &format!("{p}.ssm_alpha.weight"))?,
+                    ssm_beta: upload_f32(ctx, &gguf, &mut f, &format!("{p}.ssm_beta.weight"))?,
+                    ssm_a: upload_f32(ctx, &gguf, &mut f, &format!("{p}.ssm_a"))?,
+                    ssm_dt_bias: upload_f32(ctx, &gguf, &mut f, &format!("{p}.ssm_dt.bias"))?,
+                    ssm_conv1d: upload_f32(ctx, &gguf, &mut f, &format!("{p}.ssm_conv1d.weight"))?,
+                    ssm_norm: upload_f32(ctx, &gguf, &mut f, &format!("{p}.ssm_norm.weight"))?,
+                    ssm_out: upload_ptq1_pack16(
+                        ctx,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.ssm_out.weight"),
+                    )?,
+                    post_attn_norm: upload_f32(
+                        ctx,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.post_attention_norm.weight"),
+                    )?,
+                    ffn_gate: upload_ptq1_pack16(
+                        ctx,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.ffn_gate.weight"),
+                    )?,
+                    ffn_up: upload_ptq1_pack16(ctx, &gguf, &mut f, &format!("{p}.ffn_up.weight"))?,
+                    ffn_down: upload_ptq1_pack16(
+                        ctx,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.ffn_down.weight"),
+                    )?,
+                };
+                let ssm_len = cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size;
+                gdn_states.push(GdnLayerState {
+                    conv_hist: [
+                        DeviceSlice::zeroed(ctx, keep * conv_c)?,
+                        DeviceSlice::scratch(ctx, keep * conv_c)?,
+                    ],
+                    ssm_state: [
+                        DeviceSlice::zeroed(ctx, ssm_len)?,
+                        DeviceSlice::scratch(ctx, ssm_len)?,
+                    ],
+                    replay_qkv: DeviceSlice::scratch(ctx, MAX_DECODE_BATCH * conv_c)?,
+                    replay_decay: DeviceSlice::scratch(
+                        ctx,
+                        MAX_DECODE_BATCH * cfg.ssm_time_step_rank,
+                    )?,
+                    replay_beta: DeviceSlice::scratch(
+                        ctx,
+                        MAX_DECODE_BATCH * cfg.ssm_time_step_rank,
+                    )?,
+                });
+                layers.push(TrunkLayer::Gdn { w, gdn_idx });
+            }
+        }
+
+        // Load native blk.64 Q4_0 MTP head (repacked into coalesced Q4_PACK16 Tensor Core layout!)
+        let mp = format!("blk.{}", cfg.trunk_layers);
+        let mtp = MtpWeights {
+            enorm: upload_f32(ctx, &gguf, &mut f, &format!("{mp}.nextn.enorm.weight"))?,
+            hnorm: upload_f32(ctx, &gguf, &mut f, &format!("{mp}.nextn.hnorm.weight"))?,
+            eh_proj: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.nextn.eh_proj.weight"))?,
+            attn_norm: upload_f32(ctx, &gguf, &mut f, &format!("{mp}.attn_norm.weight"))?,
+            attn_q: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.attn_q.weight"))?,
+            attn_k: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.attn_k.weight"))?,
+            attn_v: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.attn_v.weight"))?,
+            attn_q_norm: upload_f32(ctx, &gguf, &mut f, &format!("{mp}.attn_q_norm.weight"))?,
+            attn_k_norm: upload_f32(ctx, &gguf, &mut f, &format!("{mp}.attn_k_norm.weight"))?,
+            attn_output: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.attn_output.weight"))?,
+            post_attn_norm: upload_f32(
+                ctx,
+                &gguf,
+                &mut f,
+                &format!("{mp}.post_attention_norm.weight"),
+            )?,
+            ffn_gate: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.ffn_gate.weight"))?,
+            ffn_up: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.ffn_up.weight"))?,
+            ffn_down: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.ffn_down.weight"))?,
+            shared_head_norm: upload_f32(
+                ctx,
+                &gguf,
+                &mut f,
+                &format!("{mp}.nextn.shared_head_norm.weight"),
+            )?,
+        };
+        let mtp_kv = Q4KvLayer {
+            k: DeviceSlice::scratch(ctx, kv_layer_bytes)?,
+            v: DeviceSlice::scratch(ctx, kv_layer_bytes)?,
+        };
+
+        let scratch = Scratch {
+            tok_ids: DeviceSlice::zeroed(ctx, MAX_PREFILL_BATCH)?,
+            pos_dev: DeviceSlice::zeroed(ctx, 1)?,
+            mtp_pos_dev: DeviceSlice::zeroed(ctx, 1)?,
+            h: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
+            norm_x: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
+            x_q8: DeviceSlice::scratch(
+                ctx,
+                Ptq1CudaKernels::pack16_x_bytes(cfg.ffn_dim / QK_PTQ1_0, MAX_PREFILL_BATCH),
+            )?,
+            x_q4: DeviceSlice::scratch(
+                ctx,
+                (cfg.ffn_dim / 32) * MAX_PREFILL_BATCH * Q8_Q4_SLOT_BYTES,
+            )?,
+            split_buf: DeviceSlice::scratch(ctx, 4 * 128 * conv_c)?,
+            g5_sync: DeviceSlice::zeroed(ctx, MAX_DECODE_BATCH * 16)?,
+            proj_out: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
+            gdn_qkv_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * conv_c)?,
+            gdn_conv_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * conv_c)?,
+            gdn_q_norm_b: DeviceSlice::scratch(
+                ctx,
+                MAX_PREFILL_BATCH * cfg.ssm_group_count * cfg.ssm_state_size,
+            )?,
+            gdn_k_norm_b: DeviceSlice::scratch(
+                ctx,
+                MAX_PREFILL_BATCH * cfg.ssm_group_count * cfg.ssm_state_size,
+            )?,
+            gdn_z_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.ssm_inner_size)?,
+            gdn_decay_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.ssm_time_step_rank)?,
+            gdn_beta_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.ssm_time_step_rank)?,
+            gdn_y_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.ssm_inner_size)?,
+            q_full_b: DeviceSlice::scratch(
+                ctx,
+                MAX_PREFILL_BATCH * cfg.num_q_heads * 2 * cfg.head_dim,
+            )?,
+            q_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.num_q_heads * cfg.head_dim)?,
+            gate_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.num_q_heads * cfg.head_dim)?,
+            k_raw_b: DeviceSlice::scratch(
+                ctx,
+                MAX_PREFILL_BATCH * cfg.num_kv_heads * cfg.head_dim,
+            )?,
+            v_raw_b: DeviceSlice::scratch(
+                ctx,
+                MAX_PREFILL_BATCH * cfg.num_kv_heads * cfg.head_dim,
+            )?,
+            part_m: DeviceSlice::scratch(ctx, cfg.num_q_heads * GQA_PARTIALS_PER_HEAD)?,
+            part_l: DeviceSlice::scratch(ctx, cfg.num_q_heads * GQA_PARTIALS_PER_HEAD)?,
+            part_o: DeviceSlice::scratch(
+                ctx,
+                cfg.num_q_heads * GQA_PARTIALS_PER_HEAD * cfg.head_dim,
+            )?,
+            attn_out_6144: DeviceSlice::scratch(ctx, 16 * cfg.ssm_inner_size)?,
+            ffn_gate_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.ffn_dim)?,
+            ffn_up_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.ffn_dim)?,
+            ffn_mid_b: DeviceSlice::scratch(ctx, MAX_DECODE_BATCH * cfg.ffn_dim)?,
+            h_nextn_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
+            pending_h: DeviceSlice::zeroed(ctx, cfg.hidden)?,
+            mtp_tok: DeviceSlice::zeroed(ctx, MAX_DECODE_BATCH)?,
+            mtp_embd: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
+            mtp_h_in: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
+            mtp_h: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
+            mtp_h_out: DeviceSlice::scratch(ctx, cfg.hidden)?,
+            logits_b: DeviceSlice::scratch(ctx, MAX_DECODE_BATCH * cfg.vocab_size)?,
+            am_val: DeviceSlice::scratch(
+                ctx,
+                (MAX_DECODE_BATCH * ARGMAX_STAGE1_BLOCKS)
+                    .max(MAX_DECODE_BATCH * cfg.vocab_size.div_ceil(TOPK_STAGE1_ELEMS) * MAX_TOP_K),
+            )?,
+            am_idx: DeviceSlice::scratch(
+                ctx,
+                (MAX_DECODE_BATCH * ARGMAX_STAGE1_BLOCKS)
+                    .max(MAX_DECODE_BATCH * cfg.vocab_size.div_ceil(TOPK_STAGE1_ELEMS) * MAX_TOP_K),
+            )?,
+            am_out: DeviceSlice::scratch(ctx, MAX_DECODE_BATCH)?,
+            topk_val: DeviceSlice::scratch(ctx, MAX_DECODE_BATCH * MAX_TOP_K)?,
+            topk_id: DeviceSlice::scratch(ctx, MAX_DECODE_BATCH * MAX_TOP_K)?,
+            draft_seed_dev: DeviceSlice::zeroed(ctx, 2)?,
+            draft_params_dev: DeviceSlice::zeroed(ctx, 4)?,
+            draft_q_prob: DeviceSlice::scratch(ctx, MAX_DRAFT_LEN * MAX_TOP_K)?,
+            draft_q_id: DeviceSlice::scratch(ctx, MAX_DRAFT_LEN * MAX_TOP_K)?,
+        };
+
+        let host_stage = ctx.pinned(STAGE_BYTES)?;
+        let (_, after_bytes) = ctx.live_allocations();
+        let vram_bytes = after_bytes.saturating_sub(before_bytes);
+        // The draft head's host copy (page-locked, not VRAM): the packed rows, then the ids.
+        let head_stage = ctx.pinned(head_bytes + DRAFT_HEAD_ROWS * size_of::<u32>())?;
+        head_stage.write(0, head_packed)?;
+        let id_bytes: Vec<u8> = head_rows
+            .tok_of
+            .iter()
+            .flat_map(|t| t.to_ne_bytes())
+            .collect();
+        head_stage.write(head_bytes, &id_bytes)?;
+        drop(output_packed);
+        let draft_head = DraftHead {
+            w: head_w,
+            ids: head_ids,
+            logits: head_logits,
+            stage: head_stage,
+            raw: output_raw,
+            row_bytes: head_row_bytes,
+            k: cfg.hidden,
+            rows: head_rows,
+        };
+
+        Ok(Self {
+            ctx: ctx.clone(),
+            cfg,
+            max_seq,
+            pos: 0,
+            ptq1,
+            attn,
+            token_embd,
+            output_norm,
+            output_w,
+            signs_5120,
+            signs_6144,
+            signs_17408,
+            inv_freq_f64,
+            layers,
+            mtp,
+            gdn_states,
+            gdn_bank: 0,
+            attn_kv,
+            mtp_kv,
+            mtp_pos: 0,
+            scratch,
+            host_stage,
+            head: HeadGraphs::default(),
+            head_idle: HeadGraphs::default(),
+            top_k: 0,
+            top_k_idle: 0,
+            sampler: None,
+            sampled_draft: false,
+            last_row: 0,
+            last_round: None,
+            graph_mtp_kv_accept: core::array::from_fn(|_| None),
+            graph_prefill_b4: [None, None],
+            graph_prefill_wide: core::array::from_fn(|_| {
+                (0..MAX_PREFILL_BATCH / PREFILL_STEP)
+                    .map(|_| None)
+                    .collect()
+            }),
+            prefill_batch: DEFAULT_PREFILL_BATCH,
+            graph_mtp_draft: None,
+            graph_mtp_kv: None,
+            graph_mtp_kv_wide: (0..MAX_PREFILL_BATCH / PREFILL_STEP)
+                .map(|_| None)
+                .collect(),
+            graph_rollback: core::array::from_fn(|_| core::array::from_fn(|_| None)),
+            vram_bytes,
+            mtp_stats: MtpStats::default(),
+            round_timing: None,
+            round_log: None,
+            draft_policy: DraftPolicy::default(),
+            draft_head,
+        })
+    }
+
+    /// Validated model configuration.
+    #[must_use]
+    pub const fn config(&self) -> &BonsaiConfig {
+        &self.cfg
+    }
+
+    /// Current sequence position (number of committed tokens).
+    #[must_use]
+    pub const fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// How many tokens a prefill pass takes.
+    #[must_use]
+    pub const fn prefill_batch(&self) -> usize {
+        self.prefill_batch
+    }
+
+    /// Choose how many tokens a prefill pass takes: a multiple of [`PREFILL_STEP`]
+    /// up to [`MAX_PREFILL_BATCH`].
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal`] for any other count.
+    pub fn set_prefill_batch(&mut self, batch: usize) -> Result<(), Refusal> {
+        if batch == 0 || !batch.is_multiple_of(PREFILL_STEP) || batch > MAX_PREFILL_BATCH {
+            return Err(shape(
+                "bonsai_prefill",
+                "prefill batch must be a multiple of 32, up to 256",
+            ));
+        }
+        self.prefill_batch = batch;
+        Ok(())
+    }
+
+    /// The context length in tokens.
+    #[must_use]
+    pub const fn max_seq(&self) -> usize {
+        self.max_seq
+    }
+
+    /// Total VRAM bytes allocated by this engine.
+    #[must_use]
+    pub const fn vram_bytes(&self) -> usize {
+        self.vram_bytes
+    }
+
+    /// Reset sequence position and zero all 48 GDN recurrent states on GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on CUDA launch failure.
+    pub fn reset(&mut self, stream: &Stream) -> Result<(), Refusal> {
+        for st in &mut self.gdn_states {
+            let clen = st.conv_hist[0].len();
+            let slen = st.ssm_state[0].len();
+            self.attn.zero_f32(stream, &mut st.conv_hist[0], clen)?;
+            self.attn.zero_f32(stream, &mut st.ssm_state[0], slen)?;
+        }
+        let hlen = self.scratch.pending_h.len();
+        self.attn
+            .zero_f32(stream, &mut self.scratch.pending_h, hlen)?;
+        self.gdn_bank = 0;
+        self.pos = 0;
+        self.mtp_pos = 0;
+        self.mtp_stats = MtpStats::default();
+        self.last_round = None;
+        Ok(())
+    }
+
+    /// Run `batch` tokens (`1..=4`) through all 64 trunk layers at `self.pos..self.pos+batch`.
+    /// Uses persistent captured CUDA graphs for `B=1` decode, `B=4` MTP verify, and `B=4` prefill
+    /// (eliminating ~900 per-step host kernel launches!).
+    fn run_trunk_batch(
+        &mut self,
+        stream: &Stream,
+        tokens: &[u32],
+        compute_logits: bool,
+        record_spec: bool,
+    ) -> Result<(), Refusal> {
+        let batch = tokens.len();
+        let wide = batch >= PREFILL_STEP
+            && batch.is_multiple_of(PREFILL_STEP)
+            && batch <= MAX_PREFILL_BATCH;
+        let valid_batch =
+            (1..=MAX_DECODE_BATCH).contains(&batch) || (wide && !compute_logits && !record_spec);
+        if !valid_batch {
+            return Err(shape(
+                "bonsai_trunk",
+                "batch must be 1..=8, or a multiple of 32 up to 256 with no logits",
+            ));
+        }
+        if self.pos + batch > self.max_seq {
+            return Err(shape("bonsai_trunk", "context length exceeded"));
+        }
+        let mut padded = [0_u32; MAX_PREFILL_BATCH];
+        for (i, &t) in tokens.iter().enumerate() {
+            if usize::try_from(t).map_err(|_| Refusal::Size)? >= self.cfg.vocab_size {
+                return Err(shape("bonsai_trunk", "token id out of vocab"));
+            }
+            if let Some(slot) = padded.get_mut(i) {
+                *slot = t;
+            }
+        }
+        let pos_u32 = u32::try_from(self.pos).map_err(|_| Refusal::Size)?;
+        // Stream-ordered async HtoD via pinned staging (ZERO race with STREAM_NON_BLOCKING!)
+        stage(&self.host_stage, 0, &padded)?;
+        stage(&self.host_stage, STAGE_POS, &[pos_u32])?;
+        self.scratch
+            .tok_ids
+            .upload_from(stream, (&self.host_stage, 0), MAX_PREFILL_BATCH)?;
+        self.scratch
+            .pos_dev
+            .upload_from(stream, (&self.host_stage, STAGE_POS), 1)?;
+
+        let bank = self.gdn_bank;
+        match (batch, compute_logits, record_spec) {
+            (1, true, false) => {
+                if self.head.decode_b1.get(bank).is_some_and(Option::is_none) {
+                    let g = stream.capture(|s| self.enqueue_trunk_batch(s, 1, true, false))?;
+                    if let Some(held) = self.head.decode_b1.get_mut(bank) {
+                        *held = Some(g);
+                    }
+                }
+                self.head
+                    .decode_b1
+                    .get(bank)
+                    .and_then(Option::as_ref)
+                    .ok_or(Refusal::Size)?
+                    .launch(stream)
+            }
+            (MAX_DECODE_BATCH, true, true) => {
+                if self.head.verify_b4.get(bank).is_some_and(Option::is_none) {
+                    let g = stream
+                        .capture(|s| self.enqueue_trunk_batch(s, MAX_DECODE_BATCH, true, true))?;
+                    if let Some(held) = self.head.verify_b4.get_mut(bank) {
+                        *held = Some(g);
+                    }
+                }
+                self.head
+                    .verify_b4
+                    .get(bank)
+                    .and_then(Option::as_ref)
+                    .ok_or(Refusal::Size)?
+                    .launch(stream)
+            }
+            (MAX_DECODE_BATCH, false, false) => {
+                if self.graph_prefill_b4.get(bank).is_some_and(Option::is_none) {
+                    let g = stream
+                        .capture(|s| self.enqueue_trunk_batch(s, MAX_DECODE_BATCH, false, false))?;
+                    if let Some(held) = self.graph_prefill_b4.get_mut(bank) {
+                        *held = Some(g);
+                    }
+                }
+                self.graph_prefill_b4
+                    .get(bank)
+                    .and_then(Option::as_ref)
+                    .ok_or(Refusal::Size)?
+                    .launch(stream)
+            }
+            (b, false, false) if wide => {
+                let slot = b / PREFILL_STEP - 1;
+                if self
+                    .graph_prefill_wide
+                    .get(bank)
+                    .and_then(|v| v.get(slot))
+                    .is_some_and(Option::is_none)
+                {
+                    let g = stream.capture(|s| self.enqueue_trunk_batch(s, b, false, false))?;
+                    if let Some(held) = self
+                        .graph_prefill_wide
+                        .get_mut(bank)
+                        .and_then(|v| v.get_mut(slot))
+                    {
+                        *held = Some(g);
+                    }
+                }
+                self.graph_prefill_wide
+                    .get(bank)
+                    .and_then(|v| v.get(slot))
+                    .and_then(Option::as_ref)
+                    .ok_or(Refusal::Size)?
+                    .launch(stream)
+            }
+            _ => self.enqueue_trunk_batch(stream, batch, compute_logits, record_spec),
+        }
+    }
+
+    /// Enqueue all 64 trunk layers (+ optional LM head + argmax) on `stream` reading
+    /// token IDs from `scratch.tok_ids` and sequence position from `scratch.pos_dev`.
+    /// 100% pure kernel launches so it captures cleanly into a persistent `GraphExec`.
+    fn enqueue_trunk_batch(
+        &mut self,
+        stream: &Stream,
+        batch: usize,
+        compute_logits: bool,
+        record_spec: bool,
+    ) -> Result<(), Refusal> {
+        let hid = self.cfg.hidden;
+        let ffn = self.cfg.ffn_dim;
+        let eps = self.cfg.rms_norm_eps;
+        let conv_c = 10_240_usize;
+        let d_inner = self.cfg.ssm_inner_size; // 6144
+        let nk = self.cfg.ssm_group_count; // 16
+        let nv = self.cfg.ssm_time_step_rank; // 48
+        let ssm_hd = self.cfg.ssm_state_size; // 128
+        let q_scale = 1.0_f32 / (128.0_f32).sqrt();
+        let n_splits = if batch > 128 {
+            GQA_SPLITS_PREFILL_256
+        } else if batch > MAX_DECODE_BATCH {
+            GQA_SPLITS_PREFILL_128
+        } else {
+            GQA_SPLITS_DECODE
+        };
+
+        // 1. Fused PTQ1_0 embedding unpack + 1024-pt inverse Hadamard + signs (1 launch)
+        self.attn.embed_ptq1_fwht_inv(
+            stream,
+            &self.token_embd,
+            &self.scratch.tok_ids,
+            &self.signs_5120,
+            &mut self.scratch.h,
+            self.cfg.vocab_size,
+            hid,
+            batch,
+        )?;
+
+        // 2. 64 trunk layers: loop invariant at every layer entry is that `x_q8` holds
+        //    `Q8_PTQ(FWHT_1024(RMSNorm(h, layer.attn_norm), signs_5120))` and (for GDN layers)
+        //    `norm_x` also holds `RMSNorm(h, layer.attn_norm)`. Each residual join fuses
+        //    Split-K reduce + residual add + RMSNorm + optional `norm_x` store + FWHT + Q8_PTQ.
+        let first_norm = self.layers.first().ok_or(Refusal::Size)?.attn_norm();
+        self.ptq1.rmsnorm(
+            stream,
+            &self.scratch.h,
+            first_norm,
+            &mut self.scratch.norm_x,
+            hid,
+            eps,
+            batch,
+        )?;
+        self.ptq1.fwht_1024_quant_ptq1(
+            stream,
+            &self.scratch.norm_x,
+            &self.signs_5120,
+            &mut self.scratch.x_q8,
+            hid,
+            batch,
+            HadamardMode::Forward,
+        )?;
+
+        let bank = self.gdn_bank;
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let next_layer = self.layers.get(layer_idx + 1);
+
+            let w_down = match layer {
+                TrunkLayer::Gdn { w, gdn_idx } => {
+                    let st = self.gdn_states.get_mut(*gdn_idx).ok_or(Refusal::Size)?;
+                    let [c0, c1] = &mut st.conv_hist;
+                    let (conv_cur, conv_alt) = if bank == 0 { (c0, c1) } else { (c1, c0) };
+                    let (conv_dst, conv_snap, gdn_mode) = if record_spec {
+                        (conv_alt, conv_cur, GdnRecMode::PingPong)
+                    } else {
+                        (conv_cur, conv_alt, GdnRecMode::Normal)
+                    };
+
+                    // Fused Split-K attn_qkv -> gdn_splitk_conv_silu_batch (eliminates standalone
+                    // splitk_reduce + gdn_qkv_b DRAM roundtrip when qkv_sk > 1).
+                    let qkv_sk = Ptq1CudaKernels::pack16_split_k_for_batch(conv_c, hid, batch);
+                    if qkv_sk > 1 {
+                        self.ptq1.ptq1_0_mma_pack16_splitk_raw(
+                            stream,
+                            &w.attn_qkv,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.split_buf,
+                            conv_c,
+                            hid,
+                            batch,
+                            qkv_sk,
+                        )?;
+                        self.attn.gdn_splitk_conv_silu_batch(
+                            stream,
+                            &self.scratch.split_buf,
+                            conv_dst,
+                            &w.ssm_conv1d,
+                            &mut self.scratch.gdn_conv_b,
+                            conv_snap,
+                            &mut st.replay_qkv,
+                            conv_c,
+                            batch,
+                            gdn_mode,
+                            qkv_sk,
+                        )?;
+                    } else {
+                        self.ptq1.ptq1_0_mma_pack16_b(
+                            stream,
+                            &w.attn_qkv,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.gdn_qkv_b,
+                            conv_c,
+                            hid,
+                            batch,
+                        )?;
+                        self.attn.gdn_conv_silu_batch(
+                            stream,
+                            &self.scratch.gdn_qkv_b,
+                            conv_dst,
+                            &w.ssm_conv1d,
+                            &mut self.scratch.gdn_conv_b,
+                            conv_snap,
+                            &mut st.replay_qkv,
+                            conv_c,
+                            batch,
+                            gdn_mode,
+                        )?;
+                    }
+
+                    // Fused alpha + beta GEMVs + decay/beta gates in exact FP32
+                    // (under `record_spec`, write directly to `st.replay_decay`/`st.replay_beta`
+                    // so replay skips slot 0 in place with zero `copy_f32` launches).
+                    {
+                        let (dec_dst, beta_dst) = if record_spec {
+                            (&mut st.replay_decay, &mut st.replay_beta)
+                        } else {
+                            (&mut self.scratch.gdn_decay_b, &mut self.scratch.gdn_beta_b)
+                        };
+                        self.attn.gdn_alpha_beta_decay(
+                            stream,
+                            &w.ssm_alpha,
+                            &w.ssm_beta,
+                            &self.scratch.norm_x,
+                            &w.ssm_a,
+                            &w.ssm_dt_bias,
+                            dec_dst,
+                            beta_dst,
+                            nv,
+                            hid,
+                            batch,
+                        )?;
+                    }
+
+                    let [s0, s1] = &mut st.ssm_state;
+                    let (ssm_cur, ssm_alt) = if bank == 0 { (s0, s1) } else { (s1, s0) };
+                    if batch == 1 && !record_spec {
+                        // Plain B=1 decode: standalone QK-norm + v4 stays faster than v5's in-CTA norm.
+                        self.attn.gdn_qk_l2norm_batch(
+                            stream,
+                            &self.scratch.gdn_conv_b,
+                            &mut self.scratch.gdn_q_norm_b,
+                            &mut self.scratch.gdn_k_norm_b,
+                            conv_c,
+                            nk,
+                            ssm_hd,
+                            eps,
+                            q_scale,
+                            batch,
+                        )?;
+                        self.attn.gdn_step_tiled_batch(
+                            stream,
+                            ssm_cur,
+                            ssm_alt,
+                            &self.scratch.gdn_q_norm_b,
+                            &self.scratch.gdn_k_norm_b,
+                            &self.scratch.gdn_conv_b,
+                            &self.scratch.gdn_decay_b,
+                            &self.scratch.gdn_beta_b,
+                            &mut self.scratch.gdn_y_b,
+                            conv_c,
+                            nk,
+                            nv,
+                            ssm_hd,
+                            batch,
+                            gdn_mode,
+                        )?;
+                    } else {
+                        // Exact FP32 GDN recurrence for prefill & verify (B >= 2): v5 fuses Q/K L2-norm
+                        // into smem load and holds the 128x128 state in registers with bit-exact FP32 math.
+                        let (dec_src, beta_src) = if record_spec {
+                            (&st.replay_decay, &st.replay_beta)
+                        } else {
+                            (&self.scratch.gdn_decay_b, &self.scratch.gdn_beta_b)
+                        };
+                        let (ssm_dst, ssm_snap) = if record_spec {
+                            (ssm_alt, ssm_cur)
+                        } else {
+                            (ssm_cur, ssm_alt)
+                        };
+                        self.attn.gdn_step_tiled_batch_v5(
+                            stream,
+                            ssm_dst,
+                            ssm_snap,
+                            &self.scratch.gdn_conv_b,
+                            dec_src,
+                            beta_src,
+                            &mut self.scratch.gdn_y_b,
+                            conv_c,
+                            nk,
+                            nv,
+                            ssm_hd,
+                            eps,
+                            q_scale,
+                            batch,
+                            gdn_mode,
+                        )?;
+                    }
+                    // Fused Split-K attn_gate -> GDN RMSNorm*w*silu(z) + ForwardGdnPerm + FWHT_1024 + Q8_PTQ
+                    // (`x_q8` is still untouched from pre-attention quant; we overwrite it cleanly here).
+                    let z_sk = Ptq1CudaKernels::pack16_split_k_for_batch(d_inner, hid, batch);
+                    if z_sk > 1 {
+                        self.ptq1.ptq1_0_mma_pack16_splitk_raw(
+                            stream,
+                            &w.attn_gate,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.split_buf,
+                            d_inner,
+                            hid,
+                            batch,
+                            z_sk,
+                        )?;
+                        self.ptq1.fwht_1024_gdn_norm_gate_quant_ptq1_sk(
+                            stream,
+                            &self.scratch.gdn_y_b,
+                            &self.scratch.split_buf,
+                            &w.ssm_norm,
+                            &self.signs_6144,
+                            &mut self.scratch.x_q8,
+                            nv,
+                            ssm_hd,
+                            eps,
+                            batch,
+                            z_sk,
+                        )?;
+                    } else {
+                        self.ptq1.ptq1_0_mma_pack16_b(
+                            stream,
+                            &w.attn_gate,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.gdn_z_b,
+                            d_inner,
+                            hid,
+                            batch,
+                        )?;
+                        self.ptq1.fwht_1024_gdn_norm_gate_quant_ptq1_sk(
+                            stream,
+                            &self.scratch.gdn_y_b,
+                            &self.scratch.gdn_z_b,
+                            &w.ssm_norm,
+                            &self.signs_6144,
+                            &mut self.scratch.x_q8,
+                            nv,
+                            ssm_hd,
+                            eps,
+                            batch,
+                            1,
+                        )?;
+                    }
+                    self.ptq1.ptq1_0_mma_pack16_add_rmsnorm_fwht_b(
+                        stream,
+                        &w.ssm_out,
+                        &mut self.scratch.x_q8,
+                        &mut self.scratch.proj_out,
+                        &mut self.scratch.split_buf,
+                        &mut self.scratch.h,
+                        &w.post_attn_norm,
+                        &mut self.scratch.norm_x,
+                        &self.signs_5120,
+                        &mut self.scratch.g5_sync,
+                        hid,
+                        d_inner,
+                        eps,
+                        batch,
+                        false,
+                    )?;
+
+                    // Dense SwiGLU FFN (x_q8 already populated by the fused residual join!)
+                    if batch <= MAX_DECODE_BATCH {
+                        self.ptq1.ptq1_0_mma_pack16_swiglu_b(
+                            stream,
+                            &w.ffn_gate,
+                            &w.ffn_up,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.ffn_mid_b,
+                            ffn,
+                            hid,
+                            batch,
+                        )?;
+                        self.ptq1.fwht_1024_quant_ptq1(
+                            stream,
+                            &self.scratch.ffn_mid_b,
+                            &self.signs_17408,
+                            &mut self.scratch.x_q8,
+                            ffn,
+                            batch,
+                            HadamardMode::Forward,
+                        )?;
+                    } else {
+                        self.ptq1.ptq1_0_mma_pack16_auto_b(
+                            stream,
+                            &w.ffn_gate,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.ffn_gate_b,
+                            &mut self.scratch.split_buf,
+                            ffn,
+                            hid,
+                            batch,
+                        )?;
+                        self.ptq1.ptq1_0_mma_pack16_auto_b(
+                            stream,
+                            &w.ffn_up,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.ffn_up_b,
+                            &mut self.scratch.split_buf,
+                            ffn,
+                            hid,
+                            batch,
+                        )?;
+                        self.ptq1.fwht_1024_swiglu_quant_ptq1(
+                            stream,
+                            &self.scratch.ffn_gate_b,
+                            &self.scratch.ffn_up_b,
+                            &self.signs_17408,
+                            &mut self.scratch.x_q8,
+                            ffn,
+                            batch,
+                        )?;
+                    }
+                    &w.ffn_down
+                }
+                TrunkLayer::FullAttn { w, attn_idx } => {
+                    let kv = self.attn_kv.get_mut(*attn_idx).ok_or(Refusal::Size)?;
+
+                    let q_sk = Ptq1CudaKernels::pack16_split_k_for_batch(12_288, hid, batch);
+                    if q_sk > 1 {
+                        self.ptq1.ptq1_0_mma_pack16_splitk_raw(
+                            stream,
+                            &w.attn_q,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.split_buf,
+                            12_288,
+                            hid,
+                            batch,
+                            q_sk,
+                        )?;
+                        self.attn.splitk_q_split_norm_rope(
+                            stream,
+                            &self.scratch.split_buf,
+                            &w.attn_q_norm,
+                            &self.inv_freq_f64,
+                            &mut self.scratch.q_b,
+                            &mut self.scratch.gate_b,
+                            self.cfg.num_q_heads,
+                            self.cfg.head_dim,
+                            self.cfg.rope_dim,
+                            &self.scratch.pos_dev,
+                            eps,
+                            batch,
+                            q_sk,
+                        )?;
+                    } else {
+                        self.ptq1.ptq1_0_mma_pack16_b(
+                            stream,
+                            &w.attn_q,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.q_full_b,
+                            12_288,
+                            hid,
+                            batch,
+                        )?;
+                        self.attn.q_split_norm_rope(
+                            stream,
+                            &self.scratch.q_full_b,
+                            &w.attn_q_norm,
+                            &self.inv_freq_f64,
+                            &mut self.scratch.q_b,
+                            &mut self.scratch.gate_b,
+                            self.cfg.num_q_heads,
+                            self.cfg.head_dim,
+                            self.cfg.rope_dim,
+                            &self.scratch.pos_dev,
+                            eps,
+                            batch,
+                        )?;
+                    }
+
+                    let kv_sk = Ptq1CudaKernels::pack16_split_k_for_batch(1024, hid, batch);
+                    if kv_sk > 1 {
+                        self.ptq1.ptq1_0_mma_pack16_splitk_raw(
+                            stream,
+                            &w.attn_k,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.split_buf,
+                            1024,
+                            hid,
+                            batch,
+                            kv_sk,
+                        )?;
+                        // `ffn_gate_b` (`256 * 17408` floats) is dead during FullAttn; reuse for V partials.
+                        self.ptq1.ptq1_0_mma_pack16_splitk_raw(
+                            stream,
+                            &w.attn_v,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.ffn_gate_b,
+                            1024,
+                            hid,
+                            batch,
+                            kv_sk,
+                        )?;
+                        self.attn.splitk_kv_norm_rope_q4_write(
+                            stream,
+                            &self.scratch.split_buf,
+                            &self.scratch.ffn_gate_b,
+                            &w.attn_k_norm,
+                            &self.inv_freq_f64,
+                            &mut kv.k,
+                            &mut kv.v,
+                            self.cfg.num_kv_heads,
+                            self.cfg.head_dim,
+                            self.cfg.rope_dim,
+                            &self.scratch.pos_dev,
+                            self.max_seq,
+                            eps,
+                            batch,
+                            kv_sk,
+                        )?;
+                    } else {
+                        self.ptq1.ptq1_0_mma_pack16_b(
+                            stream,
+                            &w.attn_k,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.k_raw_b,
+                            1024,
+                            hid,
+                            batch,
+                        )?;
+                        self.ptq1.ptq1_0_mma_pack16_b(
+                            stream,
+                            &w.attn_v,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.v_raw_b,
+                            1024,
+                            hid,
+                            batch,
+                        )?;
+                        self.attn.kv_norm_rope_q4_write(
+                            stream,
+                            &self.scratch.k_raw_b,
+                            &self.scratch.v_raw_b,
+                            &w.attn_k_norm,
+                            &self.inv_freq_f64,
+                            &mut kv.k,
+                            &mut kv.v,
+                            self.cfg.num_kv_heads,
+                            self.cfg.head_dim,
+                            self.cfg.rope_dim,
+                            &self.scratch.pos_dev,
+                            self.max_seq,
+                            eps,
+                            batch,
+                        )?;
+                    }
+                    if n_splits <= 128 {
+                        self.attn.gqa_q4_partials(
+                            stream,
+                            &self.scratch.q_b,
+                            &kv.k,
+                            &kv.v,
+                            &mut self.scratch.part_m,
+                            &mut self.scratch.part_l,
+                            &mut self.scratch.part_o,
+                            self.cfg.num_q_heads,
+                            self.cfg.num_kv_heads,
+                            self.cfg.head_dim,
+                            &self.scratch.pos_dev,
+                            self.max_seq,
+                            n_splits,
+                            batch,
+                        )?;
+                        self.ptq1.fwht_1024_gqa_combine_gate_quant_ptq1(
+                            stream,
+                            &self.scratch.part_m,
+                            &self.scratch.part_l,
+                            &self.scratch.part_o,
+                            &self.scratch.gate_b,
+                            &self.signs_6144,
+                            &mut self.scratch.x_q8,
+                            self.cfg.num_q_heads,
+                            self.cfg.head_dim,
+                            n_splits,
+                            batch,
+                        )?;
+                    } else {
+                        self.attn.gqa_q4_gated(
+                            stream,
+                            &self.scratch.q_b,
+                            &kv.k,
+                            &kv.v,
+                            &self.scratch.gate_b,
+                            &mut self.scratch.part_m,
+                            &mut self.scratch.part_l,
+                            &mut self.scratch.part_o,
+                            &mut self.scratch.attn_out_6144,
+                            self.cfg.num_q_heads,
+                            self.cfg.num_kv_heads,
+                            self.cfg.head_dim,
+                            &self.scratch.pos_dev,
+                            self.max_seq,
+                            n_splits,
+                            batch,
+                        )?;
+                        self.ptq1.fwht_1024_quant_ptq1(
+                            stream,
+                            &self.scratch.attn_out_6144,
+                            &self.signs_6144,
+                            &mut self.scratch.x_q8,
+                            d_inner,
+                            batch,
+                            HadamardMode::Forward,
+                        )?;
+                    }
+                    self.ptq1.ptq1_0_mma_pack16_add_rmsnorm_fwht_b(
+                        stream,
+                        &w.attn_output,
+                        &mut self.scratch.x_q8,
+                        &mut self.scratch.proj_out,
+                        &mut self.scratch.split_buf,
+                        &mut self.scratch.h,
+                        &w.post_attn_norm,
+                        &mut self.scratch.norm_x,
+                        &self.signs_5120,
+                        &mut self.scratch.g5_sync,
+                        hid,
+                        d_inner,
+                        eps,
+                        batch,
+                        false,
+                    )?;
+
+                    // Dense SwiGLU FFN (x_q8 already populated by the fused residual join!)
+                    if batch <= MAX_DECODE_BATCH {
+                        self.ptq1.ptq1_0_mma_pack16_swiglu_b(
+                            stream,
+                            &w.ffn_gate,
+                            &w.ffn_up,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.ffn_mid_b,
+                            ffn,
+                            hid,
+                            batch,
+                        )?;
+                        self.ptq1.fwht_1024_quant_ptq1(
+                            stream,
+                            &self.scratch.ffn_mid_b,
+                            &self.signs_17408,
+                            &mut self.scratch.x_q8,
+                            ffn,
+                            batch,
+                            HadamardMode::Forward,
+                        )?;
+                    } else {
+                        self.ptq1.ptq1_0_mma_pack16_auto_b(
+                            stream,
+                            &w.ffn_gate,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.ffn_gate_b,
+                            &mut self.scratch.split_buf,
+                            ffn,
+                            hid,
+                            batch,
+                        )?;
+                        self.ptq1.ptq1_0_mma_pack16_auto_b(
+                            stream,
+                            &w.ffn_up,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.ffn_up_b,
+                            &mut self.scratch.split_buf,
+                            ffn,
+                            hid,
+                            batch,
+                        )?;
+                        self.ptq1.fwht_1024_swiglu_quant_ptq1(
+                            stream,
+                            &self.scratch.ffn_gate_b,
+                            &self.scratch.ffn_up_b,
+                            &self.signs_17408,
+                            &mut self.scratch.x_q8,
+                            ffn,
+                            batch,
+                        )?;
+                    }
+                    &w.ffn_down
+                }
+            };
+
+            // Fused ffn_down + split-K residual add + next layer's attn_norm (or output_norm -> h_nextn_b!)
+            // + FWHT_1024 + Q8_PTQ directly into `x_q8` (skipping `norm_x` DRAM store before FullAttn).
+            if let Some(next) = next_layer {
+                let write_norm = matches!(next, TrunkLayer::Gdn { .. });
+                self.ptq1.ptq1_0_mma_pack16_add_rmsnorm_fwht_b(
+                    stream,
+                    w_down,
+                    &mut self.scratch.x_q8,
+                    &mut self.scratch.proj_out,
+                    &mut self.scratch.split_buf,
+                    &mut self.scratch.h,
+                    next.attn_norm(),
+                    &mut self.scratch.norm_x,
+                    &self.signs_5120,
+                    &mut self.scratch.g5_sync,
+                    hid,
+                    ffn,
+                    eps,
+                    batch,
+                    write_norm,
+                )?;
+            } else if compute_logits {
+                self.ptq1.ptq1_0_mma_pack16_add_rmsnorm_fwht_b(
+                    stream,
+                    w_down,
+                    &mut self.scratch.x_q8,
+                    &mut self.scratch.proj_out,
+                    &mut self.scratch.split_buf,
+                    &mut self.scratch.h,
+                    &self.output_norm,
+                    &mut self.scratch.h_nextn_b,
+                    &self.signs_5120,
+                    &mut self.scratch.g5_sync,
+                    hid,
+                    ffn,
+                    eps,
+                    batch,
+                    true,
+                )?;
+            } else {
+                self.ptq1.ptq1_0_mma_pack16_add_rmsnorm_b(
+                    stream,
+                    w_down,
+                    &self.scratch.x_q8,
+                    &mut self.scratch.proj_out,
+                    &mut self.scratch.split_buf,
+                    &mut self.scratch.h,
+                    &self.output_norm,
+                    &mut self.scratch.h_nextn_b,
+                    hid,
+                    ffn,
+                    eps,
+                    batch,
+                )?;
+            }
+        }
+
+        if compute_logits {
+            self.ptq1.ptq1_0_mma_pack16_auto_b(
+                stream,
+                &self.output_w,
+                &self.scratch.x_q8,
+                &mut self.scratch.logits_b,
+                &mut self.scratch.split_buf,
+                self.cfg.vocab_size,
+                hid,
+                batch,
+            )?;
+            if self.top_k > 0 {
+                self.attn.top_k_fast(
+                    stream,
+                    &self.scratch.logits_b,
+                    &mut self.scratch.am_val,
+                    &mut self.scratch.am_idx,
+                    &mut self.scratch.topk_val,
+                    &mut self.scratch.topk_id,
+                    &mut self.scratch.am_out,
+                    self.cfg.vocab_size,
+                    batch,
+                    self.top_k,
+                )?;
+            } else {
+                self.attn.argmax(
+                    stream,
+                    &self.scratch.logits_b,
+                    &mut self.scratch.am_val,
+                    &mut self.scratch.am_idx,
+                    &mut self.scratch.am_out,
+                    self.cfg.vocab_size,
+                    batch,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Chooses tokens by a draw under `sampler` (its settings and the request's
+    /// seed) from here on, or by the largest logit with `None` (the default).
+    /// A draw's number comes from the seed and the token's absolute position, so
+    /// the tokens written do not depend on how the rounds drafted.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` for settings out of range ([`SampleParams::valid`]).
+    pub fn set_sampler(&mut self, sampler: Option<(SampleParams, u64)>) -> Result<(), Refusal> {
+        if sampler.is_some_and(|(p, _)| !p.valid()) {
+            return Err(shape("bonsai_sampler", "sampling settings out of range"));
+        }
+        let top_k = sampler.map_or(0, |(p, _)| p.top_k);
+        if top_k != self.top_k {
+            core::mem::swap(&mut self.head, &mut self.head_idle);
+            core::mem::swap(&mut self.top_k, &mut self.top_k_idle);
+            if self.top_k != top_k {
+                self.head = HeadGraphs::default();
+                self.top_k = top_k;
+            }
+        }
+        self.sampler = sampler;
+        Ok(())
+    }
+
+    /// Enable or disable calibrated lossless Leviathan/Chen sampled MTP drafting
+    /// (`false` by default, keeping sampled MTP token-for-token identical to `step_plain`).
+    pub fn set_sampled_draft(&mut self, enabled: bool) {
+        if enabled != self.sampled_draft {
+            self.head = HeadGraphs::default();
+            self.head_idle = HeadGraphs::default();
+            self.sampled_draft = enabled;
+        }
+    }
+
+    /// The sampling in force ([`Self::set_sampler`]).
+    #[must_use]
+    pub const fn sampler(&self) -> Option<(SampleParams, u64)> {
+        self.sampler
+    }
+
+    /// The token each of rows `0..rows` of the last head pass leads to, row `r`'s
+    /// being the token at absolute position `first_pos + r`: the largest logit's,
+    /// or under a sampler the one that position's draw picks. Queues all tiny D2H
+    /// copies into `self.host_stage` so the caller settles once per step.
+    fn chosen(&self, stream: &Stream, rows: usize, first_pos: usize) -> Result<Vec<u32>, Refusal> {
+        let Some((params, seed)) = self.sampler else {
+            self.scratch
+                .am_out
+                .download_into(stream, (&self.host_stage, STAGE_RB_AM), rows)?;
+            return staged(&self.host_stage, STAGE_RB_AM, rows);
+        };
+        let k = self.top_k;
+        let n = rows * k;
+        self.scratch
+            .topk_val
+            .download_into(stream, (&self.host_stage, STAGE_RB_TOPK_V), n)?;
+        self.scratch
+            .topk_id
+            .download_into(stream, (&self.host_stage, STAGE_RB_TOPK_I), n)?;
+        let all_vals: Vec<f32> = staged(&self.host_stage, STAGE_RB_TOPK_V, n)?;
+        let all_ids: Vec<u32> = staged(&self.host_stage, STAGE_RB_TOPK_I, n)?;
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let vals = all_vals.get(r * k..(r + 1) * k).ok_or(Refusal::Size)?;
+            let ids = all_ids.get(r * k..(r + 1) * k).ok_or(Refusal::Size)?;
+            let pos = u64::try_from(first_pos + r).map_err(|_| Refusal::Size)?;
+            let at = pick(&params, vals, uniform(seed, pos));
+            out.push(*ids.get(at).ok_or(Refusal::Size)?);
+        }
+        Ok(out)
+    }
+
+    /// Replay `1 + n_accept` (`1..=MAX_DRAFT_LEN`) microsecond recurrent steps from the
+    /// untouched pre-round bank `src_bank` into `src_bank ^ 1` (zero GEMVs!), replayed
+    /// via a persistent CUDA graph.
+    fn rollback_gdn_and_replay(
+        &mut self,
+        stream: &Stream,
+        n_accept: usize,
+        src_bank: usize,
+    ) -> Result<(), Refusal> {
+        if n_accept < MAX_DRAFT_LEN {
+            if self
+                .graph_rollback
+                .get(src_bank)
+                .and_then(|b| b.get(n_accept))
+                .is_some_and(Option::is_none)
+            {
+                let g = stream
+                    .capture(|s| self.enqueue_rollback_gdn_and_replay(s, n_accept, src_bank))?;
+                if let Some(slot) = self
+                    .graph_rollback
+                    .get_mut(src_bank)
+                    .and_then(|b| b.get_mut(n_accept))
+                {
+                    *slot = Some(g);
+                }
+            }
+            return self
+                .graph_rollback
+                .get(src_bank)
+                .and_then(|b| b.get(n_accept))
+                .and_then(Option::as_ref)
+                .ok_or(Refusal::Size)?
+                .launch(stream);
+        }
+        self.enqueue_rollback_gdn_and_replay(stream, n_accept, src_bank)
+    }
+
+    fn enqueue_rollback_gdn_and_replay(
+        &mut self,
+        stream: &Stream,
+        n_accept: usize,
+        src_bank: usize,
+    ) -> Result<(), Refusal> {
+        let conv_c = 10_240_usize;
+        let nk = self.cfg.ssm_group_count;
+        let nv = self.cfg.ssm_time_step_rank;
+        let ssm_hd = self.cfg.ssm_state_size;
+        let eps = self.cfg.rms_norm_eps;
+        let q_scale = 1.0_f32 / (128.0_f32).sqrt();
+        let replay_len = 1 + n_accept;
+
+        for layer in &self.layers {
+            if let TrunkLayer::Gdn { w, gdn_idx } = layer {
+                let st = self.gdn_states.get_mut(*gdn_idx).ok_or(Refusal::Size)?;
+                let [c0, c1] = &mut st.conv_hist;
+                let (conv_src, conv_dst) = if src_bank == 0 { (c0, c1) } else { (c1, c0) };
+                self.attn.gdn_conv_silu_batch(
+                    stream,
+                    &st.replay_qkv,
+                    conv_dst,
+                    &w.ssm_conv1d,
+                    &mut self.scratch.gdn_conv_b,
+                    conv_src,
+                    &mut self.scratch.gdn_qkv_b,
+                    conv_c,
+                    replay_len,
+                    GdnRecMode::ReplayFromSnap,
+                )?;
+                let [s0, s1] = &mut st.ssm_state;
+                let (ssm_src, ssm_dst) = if src_bank == 0 { (s0, s1) } else { (s1, s0) };
+                // Fused K L2-norm + state-only rollback replay (skips Q norm, S*q, and y_b stores).
+                self.attn.gdn_step_tiled_batch_v5(
+                    stream,
+                    ssm_dst,
+                    ssm_src,
+                    &self.scratch.gdn_conv_b,
+                    &st.replay_decay,
+                    &st.replay_beta,
+                    &mut self.scratch.gdn_y_b,
+                    conv_c,
+                    nk,
+                    nv,
+                    ssm_hd,
+                    eps,
+                    q_scale,
+                    replay_len,
+                    GdnRecMode::PingPongNoY,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run one token through `blk.64` (`Q4_0` MTP head) at `mtp_pos`, using
+    /// `self.scratch.mtp_h_in` as `h_prev`. Uses persistent captured CUDA graphs
+    /// for both `sample=true` (draft) and `sample=false` (KV catch-up).
+    fn run_mtp_step(
+        &mut self,
+        stream: &Stream,
+        tok: u32,
+        mtp_pos: usize,
+        sample: bool,
+    ) -> Result<Option<u32>, Refusal> {
+        if mtp_pos >= self.max_seq {
+            return Err(shape("bonsai_mtp", "mtp_pos >= max_seq"));
+        }
+        let pos_u32 = u32::try_from(mtp_pos).map_err(|_| Refusal::Size)?;
+        stage(&self.host_stage, STAGE_MTP, &[tok])?;
+        stage(&self.host_stage, STAGE_MTP + 4, &[pos_u32])?;
+        self.scratch
+            .mtp_tok
+            .upload_from(stream, (&self.host_stage, STAGE_MTP), 1)?;
+        self.scratch
+            .mtp_pos_dev
+            .upload_from(stream, (&self.host_stage, STAGE_MTP + 4), 1)?;
+
+        if sample {
+            if self.graph_mtp_draft.is_none() {
+                let g = stream.capture(|s| {
+                    self.enqueue_mtp_step(s, true, MtpHSource::MtpHIn, MtpHDest::MtpHOut, None)
+                })?;
+                self.graph_mtp_draft = Some(g);
+            }
+            self.graph_mtp_draft
+                .as_ref()
+                .ok_or(Refusal::Size)?
+                .launch(stream)?;
+            let ids = self.scratch.am_out.read_on(stream)?;
+            Ok(ids.first().copied())
+        } else {
+            if self.graph_mtp_kv.is_none() {
+                let g = stream.capture(|s| {
+                    self.enqueue_mtp_step(s, false, MtpHSource::MtpHIn, MtpHDest::MtpHOut, None)
+                })?;
+                self.graph_mtp_kv = Some(g);
+            }
+            self.graph_mtp_kv
+                .as_ref()
+                .ok_or(Refusal::Size)?
+                .launch(stream)?;
+            Ok(None)
+        }
+    }
+
+    fn enqueue_mtp_step(
+        &mut self,
+        stream: &Stream,
+        sample: bool,
+        h_src: MtpHSource,
+        h_dst: MtpHDest,
+        chain_slot: Option<usize>,
+    ) -> Result<(), Refusal> {
+        let hid = self.cfg.hidden;
+        let ffn = self.cfg.ffn_dim;
+        let d_inner = self.cfg.ssm_inner_size;
+        let eps = self.cfg.rms_norm_eps;
+        let n_splits = GQA_SPLITS_DECODE;
+
+        // 1. Fused PTQ1_0 embedding unpack + 1024-pt inverse FWHT + signs (1 launch)
+        self.attn.embed_ptq1_fwht_inv(
+            stream,
+            &self.token_embd,
+            &self.scratch.mtp_tok,
+            &self.signs_5120,
+            &mut self.scratch.mtp_embd,
+            self.cfg.vocab_size,
+            hid,
+            1,
+        )?;
+        // 2. Fused dual RMSNorm + concat + Q4_0 activation quant (1 launch, ping-pong h_prev)
+        let h_prev = match h_src {
+            MtpHSource::PendingH => &self.scratch.pending_h,
+            MtpHSource::MtpHIn => &self.scratch.mtp_h_in,
+            MtpHSource::MtpHOut => &self.scratch.mtp_h_out,
+        };
+        self.attn.mtp_concat_norm_quant_q4(
+            stream,
+            &self.scratch.mtp_embd,
+            h_prev,
+            &self.mtp.enorm,
+            &self.mtp.hnorm,
+            &mut self.scratch.x_q4,
+            hid,
+            eps,
+            1,
+        )?;
+        // 3-4. eh_proj Split-K raw -> fused Split-K reduce + RMSNorm + Q4_0 quant (2 launches)
+        let eh_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
+            stream,
+            &self.mtp.eh_proj,
+            &self.scratch.x_q4,
+            &mut self.scratch.split_buf,
+            hid,
+            2 * hid,
+            1,
+        )?;
+        self.ptq1.splitk_rmsnorm_quant_q4(
+            stream,
+            &mut self.scratch.mtp_h,
+            &self.scratch.split_buf,
+            &self.mtp.attn_norm,
+            &mut self.scratch.x_q4,
+            hid,
+            eps,
+            1,
+            eh_sk,
+            false,
+        )?;
+
+        // 5-7. blk.64 K/V Split-K raw (V partials reuse dead ffn_gate_b) -> fused KV norm + RoPE + Q4 write
+        let k_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
+            stream,
+            &self.mtp.attn_k,
+            &self.scratch.x_q4,
+            &mut self.scratch.split_buf,
+            1024,
+            hid,
+            1,
+        )?;
+        let v_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
+            stream,
+            &self.mtp.attn_v,
+            &self.scratch.x_q4,
+            &mut self.scratch.ffn_gate_b,
+            1024,
+            hid,
+            1,
+        )?;
+        debug_assert_eq!(k_sk, v_sk);
+        self.attn.splitk_kv_norm_rope_q4_write(
+            stream,
+            &self.scratch.split_buf,
+            &self.scratch.ffn_gate_b,
+            &self.mtp.attn_k_norm,
+            &self.inv_freq_f64,
+            &mut self.mtp_kv.k,
+            &mut self.mtp_kv.v,
+            self.cfg.num_kv_heads,
+            self.cfg.head_dim,
+            self.cfg.rope_dim,
+            &self.scratch.mtp_pos_dev,
+            self.max_seq,
+            eps,
+            1,
+            k_sk,
+        )?;
+        if !sample {
+            return Ok(());
+        }
+
+        // 8-9. Q Split-K raw -> fused Split-K reduce + Q/Gate split + Q RMSNorm + RoPE
+        let q_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
+            stream,
+            &self.mtp.attn_q,
+            &self.scratch.x_q4,
+            &mut self.scratch.split_buf,
+            12_288,
+            hid,
+            1,
+        )?;
+        self.attn.splitk_q_split_norm_rope(
+            stream,
+            &self.scratch.split_buf,
+            &self.mtp.attn_q_norm,
+            &self.inv_freq_f64,
+            &mut self.scratch.q_b,
+            &mut self.scratch.gate_b,
+            self.cfg.num_q_heads,
+            self.cfg.head_dim,
+            self.cfg.rope_dim,
+            &self.scratch.mtp_pos_dev,
+            eps,
+            1,
+            q_sk,
+        )?;
+        // 10-11. GQA Q4 flash decode + fused combine + sigmoid gate + Q4_0 quant
+        self.attn.gqa_q4_gated_quant_q4(
+            stream,
+            &self.scratch.q_b,
+            &self.mtp_kv.k,
+            &self.mtp_kv.v,
+            &self.scratch.gate_b,
+            &mut self.scratch.part_m,
+            &mut self.scratch.part_l,
+            &mut self.scratch.part_o,
+            &mut self.scratch.x_q4,
+            self.cfg.num_q_heads,
+            self.cfg.num_kv_heads,
+            self.cfg.head_dim,
+            &self.scratch.mtp_pos_dev,
+            self.max_seq,
+            n_splits,
+            1,
+        )?;
+        // 12-13. attn_output Split-K raw -> fused Split-K + residual add + RMSNorm + Q4_0 quant
+        let o_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
+            stream,
+            &self.mtp.attn_output,
+            &self.scratch.x_q4,
+            &mut self.scratch.split_buf,
+            hid,
+            d_inner,
+            1,
+        )?;
+        self.ptq1.splitk_rmsnorm_quant_q4(
+            stream,
+            &mut self.scratch.mtp_h,
+            &self.scratch.split_buf,
+            &self.mtp.post_attn_norm,
+            &mut self.scratch.x_q4,
+            hid,
+            eps,
+            1,
+            o_sk,
+            true,
+        )?;
+        // 14-15. Fused Q4_0 Gate+Up+SwiGLU+Q4_0 quant (writes into dead x_q8) -> ffn_down Split-K raw
+        self.ptq1.q4_0_mma_pack16_swiglu_q4_b1(
+            stream,
+            &self.mtp.ffn_gate,
+            &self.mtp.ffn_up,
+            &self.scratch.x_q4,
+            &mut self.scratch.x_q8,
+            ffn,
+            hid,
+        )?;
+        let d_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
+            stream,
+            &self.mtp.ffn_down,
+            &self.scratch.x_q8,
+            &mut self.scratch.split_buf,
+            hid,
+            ffn,
+            1,
+        )?;
+        // 16. Fused Split-K + residual add + shared_head_norm (writes h_dst) + FWHT_1024 + Q8_PTQ
+        let h_out = match h_dst {
+            MtpHDest::MtpHOut => &mut self.scratch.mtp_h_out,
+            MtpHDest::MtpHIn => &mut self.scratch.mtp_h_in,
+        };
+        self.ptq1.splitk_add_rmsnorm_fwht_g5(
+            stream,
+            &mut self.scratch.mtp_h,
+            &self.scratch.split_buf,
+            &self.mtp.shared_head_norm,
+            h_out,
+            &self.signs_5120,
+            &mut self.scratch.x_q8,
+            &mut self.scratch.g5_sync,
+            hid,
+            eps,
+            1,
+            d_sk,
+            true,
+        )?;
+        // 17. The draft's own head: the rows of the tokens seen lately, then row -> token id.
+        self.ptq1.ptq1_0_mma_pack16_auto_b(
+            stream,
+            &self.draft_head.w,
+            &self.scratch.x_q8,
+            &mut self.draft_head.logits,
+            &mut self.scratch.split_buf,
+            DRAFT_HEAD_ROWS,
+            hid,
+            1,
+        )?;
+        if let Some(slot) = chain_slot {
+            if self.sampled_draft && self.top_k > 0 {
+                self.attn.draft_topk_sample_chain(
+                    stream,
+                    &self.draft_head.logits,
+                    &mut self.scratch.am_val,
+                    &mut self.scratch.am_idx,
+                    &self.draft_head.ids,
+                    &mut self.scratch.draft_q_prob,
+                    &mut self.scratch.draft_q_id,
+                    &mut self.scratch.tok_ids,
+                    slot,
+                    &mut self.scratch.mtp_tok,
+                    &mut self.scratch.mtp_pos_dev,
+                    &self.scratch.pos_dev,
+                    &self.scratch.draft_seed_dev,
+                    &self.scratch.draft_params_dev,
+                    DRAFT_HEAD_ROWS,
+                    self.top_k,
+                )?;
+            } else {
+                self.attn.argmax_map_chain(
+                    stream,
+                    &self.draft_head.logits,
+                    &mut self.scratch.am_val,
+                    &mut self.scratch.am_idx,
+                    &self.draft_head.ids,
+                    &mut self.scratch.tok_ids,
+                    slot,
+                    &mut self.scratch.mtp_tok,
+                    &mut self.scratch.mtp_pos_dev,
+                    &self.scratch.pos_dev,
+                    slot,
+                    DRAFT_HEAD_ROWS,
+                )?;
+            }
+        } else {
+            self.attn.argmax(
+                stream,
+                &self.draft_head.logits,
+                &mut self.scratch.am_val,
+                &mut self.scratch.am_idx,
+                &mut self.scratch.am_out,
+                DRAFT_HEAD_ROWS,
+                1,
+            )?;
+            self.attn
+                .map_tok(stream, &mut self.scratch.am_out, &self.draft_head.ids)?;
+        }
+        Ok(())
+    }
+
+    /// Tell the drafts' output head that `tokens` are in the text now: each one
+    /// it lacks takes a row, and the changed groups of 16 rows are queued onto
+    /// the device in order with the stream's launches.
+    fn note_tokens(&mut self, stream: &Stream, tokens: &[u32]) -> Result<(), Refusal> {
+        let head = &mut self.draft_head;
+        let mut groups: Vec<usize> = Vec::new();
+        for &tok in tokens {
+            if let Some(row) = head.rows.touch(tok) {
+                let group = row / 16;
+                if !groups.contains(&group) {
+                    groups.push(group);
+                }
+            }
+        }
+        if groups.is_empty() {
+            return Ok(());
+        }
+        groups.sort_unstable();
+        let group_bytes = 16 * head.row_bytes;
+        let ids_at = DRAFT_HEAD_ROWS * head.row_bytes;
+        let mut raw16 = vec![0_u8; group_bytes];
+        for &group in &groups {
+            let toks = head
+                .rows
+                .tok_of
+                .get(group * 16..group * 16 + 16)
+                .ok_or(Refusal::Size)?;
+            let mut id_bytes = [0_u8; 64];
+            for (i, &tok) in toks.iter().enumerate() {
+                let at = usize::try_from(tok).map_err(|_| Refusal::Size)? * head.row_bytes;
+                raw16
+                    .get_mut(i * head.row_bytes..(i + 1) * head.row_bytes)
+                    .ok_or(Refusal::Size)?
+                    .copy_from_slice(head.raw.get(at..at + head.row_bytes).ok_or(Refusal::Size)?);
+                id_bytes
+                    .get_mut(i * 4..i * 4 + 4)
+                    .ok_or(Refusal::Size)?
+                    .copy_from_slice(&tok.to_ne_bytes());
+            }
+            let packed = repack_ptq1_0_pack16(&raw16, 16, head.k)?;
+            head.stage.write(group * group_bytes, &packed)?;
+            head.stage.write(ids_at + group * 64, &id_bytes)?;
+        }
+        // Queue each run of neighbouring groups as one copy of the rows and one of the ids.
+        let mut i = 0_usize;
+        while let Some(&first) = groups.get(i) {
+            let mut n = 1_usize;
+            while groups.get(i + n) == Some(&(first + n)) {
+                n += 1;
+            }
+            head.w.buffer().upload_async(
+                stream,
+                first * group_bytes,
+                (&head.stage, first * group_bytes),
+                n * group_bytes,
+            )?;
+            head.ids.buffer().upload_async(
+                stream,
+                first * 64,
+                (&head.stage, ids_at + first * 64),
+                n * 64,
+            )?;
+            i += n;
+        }
+        Ok(())
+    }
+
+    /// Batched `B = n_accept` (`1..=MAX_DRAFT_LEN`) `blk.64` MTP KV refresh for accepted
+    /// drafts using TRUE trunk `h_nextn_b[0..n_accept]` in ONE weight pass (CUDA graph!).
+    fn run_mtp_kv_accept(
+        &mut self,
+        stream: &Stream,
+        accepted_toks: &[u32],
+        start_pos: usize,
+    ) -> Result<(), Refusal> {
+        let b = accepted_toks.len();
+        if b == 0 || b > MAX_DRAFT_LEN {
+            return Err(shape("bonsai_mtp_kv_accept", "invalid accepted count"));
+        }
+        let pos_u32 = u32::try_from(start_pos).map_err(|_| Refusal::Size)?;
+        let mut padded = [0_u32; MAX_DECODE_BATCH];
+        for (i, &t) in accepted_toks.iter().enumerate() {
+            if let Some(slot) = padded.get_mut(i) {
+                *slot = t;
+            }
+        }
+        stage(&self.host_stage, STAGE_MTP, &padded)?;
+        stage(&self.host_stage, STAGE_MTP_POS, &[pos_u32])?;
+        self.scratch
+            .mtp_tok
+            .upload_from(stream, (&self.host_stage, STAGE_MTP), b)?;
+        self.scratch
+            .mtp_pos_dev
+            .upload_from(stream, (&self.host_stage, STAGE_MTP_POS), 1)?;
+
+        let slot_idx = b - 1;
+        if self
+            .graph_mtp_kv_accept
+            .get(slot_idx)
+            .is_some_and(Option::is_none)
+        {
+            let g = stream.capture(|s| {
+                let hid = self.cfg.hidden;
+                let eps = self.cfg.rms_norm_eps;
+                self.attn.embed_ptq1_fwht_inv(
+                    s,
+                    &self.token_embd,
+                    &self.scratch.mtp_tok,
+                    &self.signs_5120,
+                    &mut self.scratch.mtp_embd,
+                    self.cfg.vocab_size,
+                    hid,
+                    b,
+                )?;
+                self.attn.mtp_concat_norm_quant_q4(
+                    s,
+                    &self.scratch.mtp_embd,
+                    &self.scratch.h_nextn_b,
+                    &self.mtp.enorm,
+                    &self.mtp.hnorm,
+                    &mut self.scratch.x_q4,
+                    hid,
+                    eps,
+                    b,
+                )?;
+                let eh_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
+                    s,
+                    &self.mtp.eh_proj,
+                    &self.scratch.x_q4,
+                    &mut self.scratch.split_buf,
+                    hid,
+                    2 * hid,
+                    b,
+                )?;
+                self.ptq1.splitk_rmsnorm_quant_q4(
+                    s,
+                    &mut self.scratch.mtp_h,
+                    &self.scratch.split_buf,
+                    &self.mtp.attn_norm,
+                    &mut self.scratch.x_q4,
+                    hid,
+                    eps,
+                    b,
+                    eh_sk,
+                    false,
+                )?;
+                let k_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
+                    s,
+                    &self.mtp.attn_k,
+                    &self.scratch.x_q4,
+                    &mut self.scratch.split_buf,
+                    1024,
+                    hid,
+                    b,
+                )?;
+                let v_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
+                    s,
+                    &self.mtp.attn_v,
+                    &self.scratch.x_q4,
+                    &mut self.scratch.ffn_gate_b,
+                    1024,
+                    hid,
+                    b,
+                )?;
+                debug_assert_eq!(k_sk, v_sk);
+                self.attn.splitk_kv_norm_rope_q4_write(
+                    s,
+                    &self.scratch.split_buf,
+                    &self.scratch.ffn_gate_b,
+                    &self.mtp.attn_k_norm,
+                    &self.inv_freq_f64,
+                    &mut self.mtp_kv.k,
+                    &mut self.mtp_kv.v,
+                    self.cfg.num_kv_heads,
+                    self.cfg.head_dim,
+                    self.cfg.rope_dim,
+                    &self.scratch.mtp_pos_dev,
+                    self.max_seq,
+                    eps,
+                    b,
+                    k_sk,
+                )
+            })?;
+            if let Some(slot) = self.graph_mtp_kv_accept.get_mut(slot_idx) {
+                *slot = Some(g);
+            }
+        }
+        self.graph_mtp_kv_accept
+            .get(slot_idx)
+            .and_then(Option::as_ref)
+            .ok_or(Refusal::Size)?
+            .launch(stream)
+    }
+
+    /// Batched `blk.64` MTP KV catch-up + `pending_h` update for a prefill pass of `b`
+    /// tokens (a multiple of [`PREFILL_STEP`]). Reads `scratch.tok_ids[0..b]` and
+    /// `scratch.pos_dev` already staged by `run_trunk_batch`.
+    fn run_mtp_kv_wide(&mut self, stream: &Stream, b: usize) -> Result<(), Refusal> {
+        let slot = (b / PREFILL_STEP).checked_sub(1).ok_or(Refusal::Size)?;
+        if self
+            .graph_mtp_kv_wide
+            .get(slot)
+            .is_some_and(Option::is_none)
+        {
+            let g = stream.capture(|s| self.enqueue_mtp_kv_wide(s, b))?;
+            if let Some(held) = self.graph_mtp_kv_wide.get_mut(slot) {
+                *held = Some(g);
+            }
+        }
+        self.graph_mtp_kv_wide
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or(Refusal::Size)?
+            .launch(stream)
+    }
+
+    fn enqueue_mtp_kv_wide(&mut self, stream: &Stream, b: usize) -> Result<(), Refusal> {
+        let hid = self.cfg.hidden;
+        let eps = self.cfg.rms_norm_eps;
+
+        // Build mtp_h_in[0..16]: row 0 = pending_h, rows 1..16 = h_nextn_b[0..15]
+        self.attn.copy_f32(
+            stream,
+            &mut self.scratch.mtp_h_in,
+            &self.scratch.pending_h,
+            0,
+            0,
+            hid,
+        )?;
+        self.attn.copy_f32(
+            stream,
+            &mut self.scratch.mtp_h_in,
+            &self.scratch.h_nextn_b,
+            hid,
+            0,
+            (b - 1) * hid,
+        )?;
+
+        self.attn.embed_ptq1_fwht_inv(
+            stream,
+            &self.token_embd,
+            &self.scratch.tok_ids,
+            &self.signs_5120,
+            &mut self.scratch.mtp_embd,
+            self.cfg.vocab_size,
+            hid,
+            b,
+        )?;
+        self.attn.mtp_concat_norm_quant_q4(
+            stream,
+            &self.scratch.mtp_embd,
+            &self.scratch.mtp_h_in,
+            &self.mtp.enorm,
+            &self.mtp.hnorm,
+            &mut self.scratch.x_q4,
+            hid,
+            eps,
+            b,
+        )?;
+        let eh_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
+            stream,
+            &self.mtp.eh_proj,
+            &self.scratch.x_q4,
+            &mut self.scratch.split_buf,
+            hid,
+            2 * hid,
+            b,
+        )?;
+        self.ptq1.splitk_rmsnorm_quant_q4(
+            stream,
+            &mut self.scratch.mtp_h,
+            &self.scratch.split_buf,
+            &self.mtp.attn_norm,
+            &mut self.scratch.x_q4,
+            hid,
+            eps,
+            b,
+            eh_sk,
+            false,
+        )?;
+        let k_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
+            stream,
+            &self.mtp.attn_k,
+            &self.scratch.x_q4,
+            &mut self.scratch.split_buf,
+            1024,
+            hid,
+            b,
+        )?;
+        let v_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
+            stream,
+            &self.mtp.attn_v,
+            &self.scratch.x_q4,
+            &mut self.scratch.ffn_gate_b,
+            1024,
+            hid,
+            b,
+        )?;
+        debug_assert_eq!(k_sk, v_sk);
+        self.attn.splitk_kv_norm_rope_q4_write(
+            stream,
+            &self.scratch.split_buf,
+            &self.scratch.ffn_gate_b,
+            &self.mtp.attn_k_norm,
+            &self.inv_freq_f64,
+            &mut self.mtp_kv.k,
+            &mut self.mtp_kv.v,
+            self.cfg.num_kv_heads,
+            self.cfg.head_dim,
+            self.cfg.rope_dim,
+            &self.scratch.pos_dev,
+            self.max_seq,
+            eps,
+            b,
+            k_sk,
+        )?;
+        // Advance pending_h to h_nextn_b[15]
+        self.attn.copy_f32(
+            stream,
+            &mut self.scratch.pending_h,
+            &self.scratch.h_nextn_b,
+            0,
+            (b - 1) * hid,
+            hid,
+        )?;
+        Ok(())
+    }
+
+    /// Prefill `tokens` using `B = 16` CUDA-graph GEMM chunks (and `B <= 4` for the final
+    /// tail chunk with LM head), keeping `blk.64` MTP KV warm in batched `B = 16` chunks.
+    /// Returns the next token after `tokens` (the largest logit's, or under a
+    /// sampler the one drawn for that position).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on empty prompt, context overflow, or CUDA error.
+    pub fn prefill(&mut self, stream: &Stream, tokens: &[u32]) -> Result<u32, Refusal> {
+        if tokens.is_empty() {
+            return Err(shape("bonsai_prefill", "empty prompt"));
+        }
+        self.last_round = None;
+        self.note_tokens(stream, tokens)?;
+        let hid = self.cfg.hidden;
+        let mut idx = 0_usize;
+
+        // Wide Tensor Core CUDA-graph passes for all full chunks, leaving at least 1 token
+        // for the final LM-head pass: step down through the chosen batch, 128, 64, and 32.
+        let mut last_size = 0_usize;
+        for size in [self.prefill_batch, 128, 64, PREFILL_STEP] {
+            if size > self.prefill_batch || size == last_size {
+                continue;
+            }
+            last_size = size;
+            while tokens.len() - idx > size {
+                let chunk = tokens.get(idx..idx + size).ok_or(Refusal::Size)?;
+                self.run_trunk_batch(stream, chunk, false, false)?;
+                self.run_mtp_kv_wide(stream, size)?;
+                self.pos += size;
+                self.mtp_pos = self.pos;
+                idx += size;
+            }
+        }
+
+        // Tail (1..=16 tokens) in B <= 4 chunks, computing LM head on the final chunk
+        while idx < tokens.len() {
+            let chunk_len = (tokens.len() - idx).min(MAX_DECODE_BATCH);
+            let is_last = idx + chunk_len == tokens.len();
+            let chunk = tokens.get(idx..idx + chunk_len).ok_or(Refusal::Size)?;
+            let base_pos = self.pos;
+
+            self.run_trunk_batch(stream, chunk, is_last, false)?;
+
+            // Keep blk.64 MTP KV warm via KV-only catch-up (zero Q/FFN/LM-head cost!)
+            for (k, &tok) in chunk.iter().enumerate() {
+                if k == 0 {
+                    self.attn.copy_f32(
+                        stream,
+                        &mut self.scratch.mtp_h_in,
+                        &self.scratch.pending_h,
+                        0,
+                        0,
+                        hid,
+                    )?;
+                } else {
+                    self.attn.copy_f32(
+                        stream,
+                        &mut self.scratch.mtp_h_in,
+                        &self.scratch.h_nextn_b,
+                        0,
+                        (k - 1) * hid,
+                        hid,
+                    )?;
+                }
+                let _ = self.run_mtp_step(stream, tok, base_pos + k, false)?;
+            }
+            // Save last row of h_nextn_b into pending_h
+            self.attn.copy_f32(
+                stream,
+                &mut self.scratch.pending_h,
+                &self.scratch.h_nextn_b,
+                0,
+                (chunk_len - 1) * hid,
+                hid,
+            )?;
+            self.pos += chunk_len;
+            self.mtp_pos = self.pos;
+            idx += chunk_len;
+
+            if is_last {
+                let ids = self.chosen(stream, chunk_len, self.pos + 1 - chunk_len)?;
+                self.last_row = chunk_len - 1;
+                return ids.last().copied().ok_or(Refusal::Size);
+            }
+        }
+        Err(shape("bonsai_prefill", "unreachable"))
+    }
+
+    /// Lab profiling: enqueue one trunk pass (+ head) of `batch` tokens with direct
+    /// launches (no graph) and a timed event after every kernel. Returns
+    /// `(kernel, calls, total ms)` sorted by time, and the whole pass's GPU ms.
+    /// It writes KV and GDN state at the current position like a real step, so call
+    /// it only after a check run is finished with the engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on an invalid batch or a CUDA error.
+    pub fn profile_trunk(
+        &mut self,
+        stream: &Stream,
+        ctx: &Context,
+        batch: usize,
+        by_grid: bool,
+    ) -> Result<(KernelTimes, f64), Refusal> {
+        let start = ctx.event()?;
+        stream.synchronize()?;
+        start.record_on(stream)?;
+        crate::ffi::cuda::launch_profile_begin();
+        // Prefill-sized batches take no logits and record no draft state, as in prefill.
+        let decode = batch <= MAX_DECODE_BATCH;
+        let r = self.enqueue_trunk_batch(stream, batch, decode, batch > 1 && decode);
+        let evs = crate::ffi::cuda::launch_profile_take();
+        r?;
+        stream.synchronize()?;
+        Self::aggregate_profile(&start, &evs, by_grid)
+    }
+
+    /// Lab: what the device reads in a second. Stretches of the output matrix are
+    /// XOR-ed with next to no arithmetic ([`Ptq1CudaKernels::read_xor`]), `reps`
+    /// launches a shape; each row is (CTAs, bytes a launch, GB/s). The weight
+    /// kernels' own bytes a second are held against these.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on CUDA error.
+    pub fn profile_read_ceiling(
+        &self,
+        stream: &Stream,
+        reps: usize,
+    ) -> Result<Vec<(usize, usize, f64)>, Refusal> {
+        const SHAPES: [(usize, usize); 8] = [
+            (80, 6 << 20),
+            (80, 20 << 20),
+            (272, 39 << 20),
+            (1088, 39 << 20),
+            (272, 256 << 20),
+            (1088, 256 << 20),
+            (3880, 256 << 20),
+            (15520, 256 << 20),
+        ];
+        let total = self.output_w.len();
+        let most = SHAPES.iter().map(|s| s.0).max().unwrap_or(1);
+        let mut out = DeviceSlice::<u32>::zeroed(&self.ctx, most * READ_XOR_THREADS)?;
+        let mut rows = Vec::with_capacity(SHAPES.len());
+        for (ctas, want) in SHAPES {
+            let words = want.min(total) / ctas / 4 / 512 * 512;
+            if words == 0 {
+                continue;
+            }
+            self.ptq1
+                .read_xor(stream, &self.output_w, &mut out, ctas, words)?;
+            stream.synchronize()?;
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                self.ptq1
+                    .read_xor(stream, &self.output_w, &mut out, ctas, words)?;
+            }
+            stream.synchronize()?;
+            let secs = t.elapsed().as_secs_f64();
+            let bytes = ctas * words * 4;
+            #[allow(clippy::cast_precision_loss, reason = "a lab rate")]
+            rows.push((ctas, bytes, (bytes * reps) as f64 / secs / 1e9));
+        }
+        Ok(rows)
+    }
+
+    /// Lab: registers a thread of each weight-kernel entry ([`Ptq1CudaKernels::registers`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on CUDA error.
+    pub fn profile_registers(&self) -> Result<Vec<(&'static str, i32)>, Refusal> {
+        self.ptq1.registers()
+    }
+
+    /// Lab profiling: one MTP draft step (`blk.64` and the LM head) by direct launches,
+    /// timed per kernel like [`Self::profile_trunk`]. Writes the MTP KV at the staged
+    /// MTP position, as a real draft does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on CUDA error.
+    pub fn profile_mtp_draft(
+        &mut self,
+        stream: &Stream,
+        ctx: &Context,
+        by_grid: bool,
+    ) -> Result<(KernelTimes, f64), Refusal> {
+        let hid = self.cfg.hidden;
+        self.attn.copy_f32(
+            stream,
+            &mut self.scratch.mtp_h_in,
+            &self.scratch.pending_h,
+            0,
+            0,
+            hid,
+        )?;
+        let start = ctx.event()?;
+        stream.synchronize()?;
+        start.record_on(stream)?;
+        crate::ffi::cuda::launch_profile_begin();
+        let r = self.enqueue_mtp_step(stream, true, MtpHSource::MtpHIn, MtpHDest::MtpHOut, None);
+        let evs = crate::ffi::cuda::launch_profile_take();
+        r?;
+        stream.synchronize()?;
+        Self::aggregate_profile(&start, &evs, by_grid)
+    }
+
+    fn aggregate_profile(
+        start: &crate::ffi::cuda::Event,
+        evs: &[crate::ffi::cuda::ProfiledLaunch],
+        by_grid: bool,
+    ) -> Result<(KernelTimes, f64), Refusal> {
+        let mut agg: KernelTimes = Vec::new();
+        let mut prev = start;
+        for (name, grid, ev) in evs {
+            let ms = f64::from(prev.elapsed_ms(ev)?);
+            let label = if by_grid {
+                format!("{name} grid={}x{}x{}", grid[0], grid[1], grid[2])
+            } else {
+                (*name).to_owned()
+            };
+            if let Some(e) = agg.iter_mut().find(|e| e.0 == label) {
+                e.1 += 1;
+                e.2 += ms;
+            } else {
+                agg.push((label, 1, ms));
+            }
+            prev = ev;
+        }
+        let total = match evs.last() {
+            Some((_, _, last)) => f64::from(start.elapsed_ms(last)?),
+            None => 0.0,
+        };
+        agg.sort_by(|a, b| b.2.total_cmp(&a.2));
+        Ok((agg, total))
+    }
+
+    /// Plain single-token `B = 1` trunk step (exact reference path, updates MTP KV too).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on context overflow or CUDA error.
+    pub fn step_plain(&mut self, stream: &Stream, tok: u32) -> Result<u32, Refusal> {
+        let hid = self.cfg.hidden;
+        let p = self.pos;
+        self.run_trunk_batch(stream, &[tok], true, false)?;
+        self.attn.copy_f32(
+            stream,
+            &mut self.scratch.mtp_h_in,
+            &self.scratch.pending_h,
+            0,
+            0,
+            hid,
+        )?;
+        let _ = self.run_mtp_step(stream, tok, p, false)?;
+        self.attn.copy_f32(
+            stream,
+            &mut self.scratch.pending_h,
+            &self.scratch.h_nextn_b,
+            0,
+            0,
+            hid,
+        )?;
+        self.pos += 1;
+        self.mtp_pos = self.pos;
+        let next = self
+            .chosen(stream, 1, self.pos)?
+            .first()
+            .copied()
+            .ok_or(Refusal::Size)?;
+        self.last_row = 0;
+        self.last_round = None;
+        self.note_tokens(stream, &[next])?;
+        Ok(next)
+    }
+
+    /// Lossless native speculative MTP decode step (`n_draft` in `1..=3`).
+    ///
+    /// 1. Chains `n_draft` greedy draft tokens from `blk.64` (`Q4_0`, ~0.35 ms/draft).
+    /// 2. Verifies `[tok, d_1, ..., d_n]` in ONE batched `B = 1 + n_draft` trunk pass
+    ///    (loading the `5.4 GB` of `PTQ1_0` weights ONCE for all `B` tokens!).
+    /// 3. Accepts all matching drafts + 1 bonus token, rolling back only the 48 GDN
+    ///    states if `n_accept < n_draft` and updating `blk.64` KV for accepted drafts.
+    ///
+    /// Every emitted token is **100% bit-identical** to `step_plain` greedy decode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on invalid `n_draft`, context overflow, or CUDA error.
+    pub fn step_mtp(
+        &mut self,
+        stream: &Stream,
+        tok: u32,
+        n_draft: usize,
+    ) -> Result<Vec<u32>, Refusal> {
+        self.step_mtp_until(stream, tok, n_draft, None)
+    }
+
+    /// [`Self::step_mtp_until`] with the draft count, up to `max_draft`, picked for
+    /// this round by the engine's [`DraftPolicy`], which then learns from the round.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::step_mtp_until`].
+    pub fn step_mtp_auto(
+        &mut self,
+        stream: &Stream,
+        tok: u32,
+        max_draft: usize,
+        stop_tok: Option<u32>,
+    ) -> Result<Vec<u32>, Refusal> {
+        let k = self.draft_policy.pick(max_draft.min(MAX_DRAFT_LEN));
+        let before = self.mtp_stats;
+        let out = self.step_mtp_until(stream, tok, k, stop_tok)?;
+        // A round cut short by `stop_tok` says nothing about the drafts after it.
+        let drafted = self.mtp_stats.drafted - before.drafted;
+        if drafted > 0 && stop_tok.is_none_or(|s| out.last() != Some(&s)) {
+            self.draft_policy
+                .observe(drafted, self.mtp_stats.accepted - before.accepted);
+        }
+        Ok(out)
+    }
+
+    /// Lossless speculative MTP step that stops accepting further drafts as soon as
+    /// `stop_tok` (e.g., `</think>`) is emitted, leaving `stop_tok` as the last unconsumed
+    /// token in the returned chunk so the caller can seamlessly switch into schema-guided
+    /// decoding with exact KV/GDN alignment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on invalid `n_draft`, context overflow, or CUDA error.
+    pub fn step_mtp_until(
+        &mut self,
+        stream: &Stream,
+        tok: u32,
+        n_draft: usize,
+        stop_tok: Option<u32>,
+    ) -> Result<Vec<u32>, Refusal> {
+        let avail = self.max_seq.saturating_sub(self.pos);
+        if avail == 0 {
+            return Err(shape("bonsai_mtp", "context full"));
+        }
+        let k_draft = n_draft.min(MAX_DRAFT_LEN).min(avail.saturating_sub(1));
+        if k_draft == 0 {
+            return Ok(vec![self.step_plain(stream, tok)?]);
+        }
+
+        let hid = self.cfg.hidden;
+        let base_pos = self.pos;
+
+        // Fast zero-sync fused CUDA Graph for ANY k_draft in 1..=MAX_DRAFT_LEN
+        // (k_draft blk.64 drafts -> B = 1 + k_draft Tensor Core verify in ONE graph launch!)
+        let pos_u32 = u32::try_from(base_pos).map_err(|_| Refusal::Size)?;
+        stage(&self.host_stage, 0, &[tok])?;
+        stage(&self.host_stage, STAGE_POS, &[pos_u32])?;
+        self.scratch
+            .tok_ids
+            .upload_from(stream, (&self.host_stage, 0), 1)?;
+        self.scratch
+            .mtp_tok
+            .upload_from(stream, (&self.host_stage, 0), 1)?;
+        self.scratch
+            .pos_dev
+            .upload_from(stream, (&self.host_stage, STAGE_POS), 1)?;
+        self.scratch
+            .mtp_pos_dev
+            .upload_from(stream, (&self.host_stage, STAGE_POS), 1)?;
+        if self.sampled_draft
+            && let Some((params, seed)) = self.sampler
+        {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "explicit low/high u32 split"
+            )]
+            let seed_words = [seed as u32, (seed >> 32) as u32];
+            // Calibrated open-support proposal Q: removes top_p/min_p support truncation
+            // on the 1-layer MTP head while sharpening 0.80x to match the 64-layer trunk's
+            // logit sharpness (measured +6.2% over Q=P across 6 seeds; exact target P
+            // is preserved identically by `verify_speculative_step`).
+            let q_temp = (params.temp * 0.80).max(1e-4);
+            let param_words = [q_temp, 1.0_f32, f32::NEG_INFINITY, 0.0_f32];
+            stage(&self.host_stage, STAGE_DRAFT_SEED, &seed_words)?;
+            stage(&self.host_stage, STAGE_DRAFT_PARAMS, &param_words)?;
+            self.scratch.draft_seed_dev.upload_from(
+                stream,
+                (&self.host_stage, STAGE_DRAFT_SEED),
+                2,
+            )?;
+            self.scratch.draft_params_dev.upload_from(
+                stream,
+                (&self.host_stage, STAGE_DRAFT_PARAMS),
+                4,
+            )?;
+        }
+
+        let bank = self.gdn_bank;
+        let g_idx = k_draft - 1;
+        if self
+            .head
+            .mtp_draft_verify
+            .get(bank)
+            .and_then(|b| b.get(g_idx))
+            .is_some_and(Option::is_none)
+        {
+            let g = stream.capture(|s| {
+                // Zero-copy ping-pong across all k_draft blk.64 steps:
+                // step 0 reads pending_h -> writes mtp_h_out; odd steps read mtp_h_out -> mtp_h_in;
+                // even steps read mtp_h_in -> mtp_h_out. Each step chains tok_ids[step+1], mtp_tok,
+                // and mtp_pos_dev directly inside argmax_map_chain (greedy) or
+                // draft_topk_sample_chain (exact lossless speculative sampling).
+                for step in 0..k_draft {
+                    let h_src = if step == 0 {
+                        MtpHSource::PendingH
+                    } else if step % 2 == 1 {
+                        MtpHSource::MtpHOut
+                    } else {
+                        MtpHSource::MtpHIn
+                    };
+                    let h_dst = if step % 2 == 0 {
+                        MtpHDest::MtpHOut
+                    } else {
+                        MtpHDest::MtpHIn
+                    };
+                    self.enqueue_mtp_step(s, true, h_src, h_dst, Some(step + 1))?;
+                }
+                self.enqueue_trunk_batch(s, 1 + k_draft, true, true)
+            })?;
+            if let Some(slot) = self
+                .head
+                .mtp_draft_verify
+                .get_mut(bank)
+                .and_then(|b| b.get_mut(g_idx))
+            {
+                *slot = Some(g);
+            }
+        }
+        let t_round = self.round_timing.is_some().then(std::time::Instant::now);
+        self.head
+            .mtp_draft_verify
+            .get(bank)
+            .and_then(|b| b.get(g_idx))
+            .and_then(Option::as_ref)
+            .ok_or(Refusal::Size)?
+            .launch(stream)?;
+        let n_rows = 1 + k_draft;
+        self.scratch
+            .tok_ids
+            .download_into(stream, (&self.host_stage, STAGE_RB_TOK), n_rows)?;
+
+        let mut emitted = Vec::with_capacity(n_rows);
+        let mut n_accept = 0_usize;
+        let drafts: Vec<u32>;
+        let ms_draft_verify: Option<f64>;
+
+        if self.sampled_draft
+            && let Some((params, seed)) = self.sampler
+        {
+            // Queue ALL tiny D2H copies into `host_stage` BEFORE the first `staged` read,
+            // so target top-k, draft tokens, and draft Q probs/ids settle in ONE GPU sync.
+            let k = self.top_k;
+            let n_t = n_rows * k;
+            let n_d = k_draft * k;
+            self.scratch.topk_val.download_into(
+                stream,
+                (&self.host_stage, STAGE_RB_TOPK_V),
+                n_t,
+            )?;
+            self.scratch
+                .topk_id
+                .download_into(stream, (&self.host_stage, STAGE_RB_TOPK_I), n_t)?;
+            self.scratch.draft_q_prob.download_into(
+                stream,
+                (&self.host_stage, STAGE_RB_DQ_P),
+                n_d,
+            )?;
+            self.scratch.draft_q_id.download_into(
+                stream,
+                (&self.host_stage, STAGE_RB_DQ_I),
+                n_d,
+            )?;
+
+            let tok_all: Vec<u32> = staged(&self.host_stage, STAGE_RB_TOK, n_rows)?;
+            let all_vals: Vec<f32> = staged(&self.host_stage, STAGE_RB_TOPK_V, n_t)?;
+            let all_ids: Vec<u32> = staged(&self.host_stage, STAGE_RB_TOPK_I, n_t)?;
+            let dq_probs: Vec<f32> = staged(&self.host_stage, STAGE_RB_DQ_P, n_d)?;
+            let dq_ids: Vec<u32> = staged(&self.host_stage, STAGE_RB_DQ_I, n_d)?;
+            ms_draft_verify = t_round.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+            drafts = tok_all.get(1..=k_draft).ok_or(Refusal::Size)?.to_vec();
+
+            // 3. Exact lossless Leviathan/Chen rejection sampling + residual draw:
+            //    mathematically identical marginal target distribution P at every position.
+            let mut hit_stop = false;
+            for (i, &d_tok) in drafts.iter().enumerate() {
+                let t_vals = all_vals.get(i * k..(i + 1) * k).ok_or(Refusal::Size)?;
+                let t_ids = all_ids.get(i * k..(i + 1) * k).ok_or(Refusal::Size)?;
+                let q_p = dq_probs.get(i * k..(i + 1) * k).ok_or(Refusal::Size)?;
+                let q_i = dq_ids.get(i * k..(i + 1) * k).ok_or(Refusal::Size)?;
+                let pos_u = u64::try_from(base_pos + 1 + i).map_err(|_| Refusal::Size)?;
+                let (v_tok, acc) = verify_speculative_step(
+                    &params,
+                    (t_vals, t_ids),
+                    d_tok,
+                    (q_p, q_i),
+                    seed,
+                    pos_u,
+                );
+                emitted.push(v_tok);
+                if stop_tok == Some(v_tok) {
+                    hit_stop = true;
+                    break;
+                }
+                if acc {
+                    n_accept += 1;
+                } else {
+                    break;
+                }
+            }
+            if !hit_stop && n_accept == k_draft {
+                let t_vals = all_vals
+                    .get(k_draft * k..(k_draft + 1) * k)
+                    .ok_or(Refusal::Size)?;
+                let t_ids = all_ids
+                    .get(k_draft * k..(k_draft + 1) * k)
+                    .ok_or(Refusal::Size)?;
+                let pos_u = u64::try_from(base_pos + 1 + k_draft).map_err(|_| Refusal::Size)?;
+                let at = pick(&params, t_vals, uniform(seed, pos_u));
+                emitted.push(*t_ids.get(at).ok_or(Refusal::Size)?);
+            }
+        } else {
+            // Greedy mode: 100% bit-identical to `step_plain`.
+            let verified = self.chosen(stream, n_rows, base_pos + 1)?;
+            let tok_all: Vec<u32> = staged(&self.host_stage, STAGE_RB_TOK, n_rows)?;
+            ms_draft_verify = t_round.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+            drafts = tok_all.get(1..=k_draft).ok_or(Refusal::Size)?.to_vec();
+
+            // 3. Count lossless prefix matches (stopping cleanly right on `stop_tok` if hit)
+            let mut hit_stop = false;
+            for (i, &d_tok) in drafts.iter().enumerate() {
+                let v_tok = *verified.get(i).ok_or(Refusal::Size)?;
+                emitted.push(v_tok);
+                if stop_tok == Some(v_tok) {
+                    hit_stop = true;
+                    break;
+                }
+                if v_tok == d_tok {
+                    n_accept += 1;
+                } else {
+                    break;
+                }
+            }
+            if !hit_stop && n_accept == k_draft {
+                let bonus = *verified.get(k_draft).ok_or(Refusal::Size)?;
+                emitted.push(bonus);
+            }
+        }
+
+        // 4. Roll back GDN state ONLY if fewer than all drafts were accepted, then flip ping-pong bank.
+        let t_rb = self.round_timing.is_some().then(std::time::Instant::now);
+        if n_accept < k_draft {
+            self.rollback_gdn_and_replay(stream, n_accept, bank)?;
+        }
+        self.gdn_bank = bank ^ 1;
+        let ms_rollback = match t_rb {
+            Some(t) => {
+                stream.synchronize()?;
+                Some(t.elapsed().as_secs_f64() * 1000.0)
+            }
+            None => None,
+        };
+        let t_kv = self.round_timing.is_some().then(std::time::Instant::now);
+
+        // 5. Refresh blk.64 MTP KV for ALL accepted drafts 1..=n_accept in ONE batched graph.
+        //    (slot 0 at base_pos was already written with exact pending_h!)
+        if n_accept > 0 {
+            let acc_slice = drafts.get(..n_accept).ok_or(Refusal::Size)?;
+            self.run_mtp_kv_accept(stream, acc_slice, base_pos + 1)?;
+        }
+
+        // Commit pending_h from row `n_accept` (the last accepted token's trunk hidden state)
+        self.attn.copy_f32(
+            stream,
+            &mut self.scratch.pending_h,
+            &self.scratch.h_nextn_b,
+            0,
+            n_accept * hid,
+            hid,
+        )?;
+        self.pos += 1 + n_accept;
+        self.mtp_pos = self.pos;
+        if let (Some(t), Some(a), Some(b)) = (t_kv, ms_draft_verify, ms_rollback) {
+            stream.synchronize()?;
+            let c = t.elapsed().as_secs_f64() * 1000.0;
+            if let Some(rt) = self.round_timing.as_mut() {
+                rt.rounds += 1;
+                rt.rollbacks += usize::from(n_accept < k_draft);
+                rt.kv_accepts += usize::from(n_accept > 0);
+                rt.draft_verify_ms += a;
+                rt.rollback_ms += b;
+                rt.kv_accept_ms += c;
+            }
+        }
+
+        if let Some(log) = self.round_log.as_mut() {
+            log.push((
+                u8::try_from(k_draft).unwrap_or(u8::MAX),
+                u8::try_from(n_accept).unwrap_or(u8::MAX),
+            ));
+        }
+        self.note_tokens(stream, &emitted)?;
+        self.mtp_stats.rounds += 1;
+        self.mtp_stats.drafted += k_draft;
+        self.mtp_stats.accepted += n_accept;
+        self.mtp_stats.emitted += emitted.len();
+        self.last_row = emitted.len().saturating_sub(1);
+        self.last_round = Some((base_pos, n_accept));
+
+        Ok(emitted)
+    }
+
+    /// The row of the last head pass that the token last handed out came from
+    /// (the last token of a round, the one token of a plain step, the token a
+    /// prefill ends with): where [`Self::read_logits_row`] finds its logits.
+    #[must_use]
+    pub const fn last_row(&self) -> usize {
+        self.last_row
+    }
+
+    /// Takes back the tail of the draft round just made, so that of the drafts
+    /// it kept only the first `keep` stay taken. The state is then as if the
+    /// round had kept `keep` drafts: the token after them is not yet taken, and
+    /// row `keep` of the round's logits ([`Self::read_logits_row`]) is the
+    /// engine's word on it. For a caller that must refuse a token a round took
+    /// (a schema guide). Only right after [`Self::step_mtp_until`] or
+    /// [`Self::step_mtp_auto`], with `keep` no more than the round kept.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` with no round to take back, or `keep` over what it kept; CUDA errors.
+    pub fn rewind_round(&mut self, stream: &Stream, keep: usize) -> Result<(), Refusal> {
+        let Some((base_pos, kept)) = self.last_round else {
+            return Err(shape("bonsai_rewind", "no draft round to take back"));
+        };
+        if keep > kept {
+            return Err(shape("bonsai_rewind", "more drafts than the round kept"));
+        }
+        if keep < kept {
+            // Replay `1 + keep` tokens from the untouched pre-round bank (`gdn_bank ^ 1`)
+            // into the live bank (`gdn_bank`); KV rows past the new position are overwritten
+            // before any read.
+            let src_bank = self.gdn_bank ^ 1;
+            self.rollback_gdn_and_replay(stream, keep, src_bank)?;
+            let hid = self.cfg.hidden;
+            self.attn.copy_f32(
+                stream,
+                &mut self.scratch.pending_h,
+                &self.scratch.h_nextn_b,
+                0,
+                keep * hid,
+                hid,
+            )?;
+            self.pos = base_pos + 1 + keep;
+            self.mtp_pos = self.pos;
+            self.mtp_stats.accepted = self.mtp_stats.accepted.saturating_sub(kept - keep);
+            self.mtp_stats.emitted = self.mtp_stats.emitted.saturating_sub(kept - keep);
+            self.last_round = Some((base_pos, keep));
+        }
+        self.last_row = keep;
+        Ok(())
+    }
+
+    /// Read one logit row (`vocab_size = 248,320` floats) from the last trunk step
+    /// (for `SpeculativeGuide` constrained decoding, temperature sampling, or parity tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on out-of-range row or CUDA download error.
+    pub fn read_logits_row(&self, stream: &Stream, row: usize) -> Result<Vec<f32>, Refusal> {
+        if row >= MAX_DECODE_BATCH {
+            return Err(shape("bonsai_logits", "row >= MAX_DECODE_BATCH"));
+        }
+        let all = self.scratch.logits_b.read_on(stream)?;
+        let v = self.cfg.vocab_size;
+        Ok(all
+            .get(row * v..(row + 1) * v)
+            .ok_or(Refusal::Size)?
+            .to_vec())
+    }
+
+    /// Page-locked bytes of one snapshot's state block: every GDN layer's
+    /// `conv_hist` and `ssm_state`, then the pending hidden row.
+    #[must_use]
+    pub fn prefix_state_bytes(&self) -> usize {
+        let words: usize = self
+            .gdn_states
+            .iter()
+            .map(|st| st.conv_hist[0].len() + st.ssm_state[0].len())
+            .sum();
+        (words + self.scratch.pending_h.len()) * size_of::<f32>()
+    }
+
+    /// Host bytes one position's KV rows take in a snapshot: K and V of every KV
+    /// head of the 16 attention layers and the MTP layer.
+    #[must_use]
+    pub const fn prefix_row_bytes(&self) -> usize {
+        (self.attn_kv.len() + 1) * 2 * self.cfg.num_kv_heads * BONSAI_KV_Q4_ROW_BYTES
+    }
+
+    /// Queue copies of the KV rows `from..to` between the device and `host`, whose
+    /// first row is position `host_start`: per layer (attention, then MTP), K then
+    /// V, per KV head.
+    fn copy_rows(
+        &self,
+        stream: &Stream,
+        host: &PinnedBytes,
+        host_start: usize,
+        (from, to): (usize, usize),
+        to_host: bool,
+    ) -> Result<(), Refusal> {
+        let row = BONSAI_KV_Q4_ROW_BYTES;
+        let host_rows = host.bytes() / self.prefix_row_bytes();
+        if from < host_start || to > host_start + host_rows || to > self.max_seq {
+            return Err(shape(
+                "bonsai_prefix_rows",
+                "rows outside the run or the cache",
+            ));
+        }
+        if from >= to {
+            return Ok(());
+        }
+        let len = (to - from) * row;
+        let mut slot = 0_usize;
+        for kv in self.attn_kv.iter().chain(core::iter::once(&self.mtp_kv)) {
+            for part in [&kv.k, &kv.v] {
+                for head in 0..self.cfg.num_kv_heads {
+                    let dev_off = (head * self.max_seq + from) * row;
+                    let host_off = (slot * host_rows + (from - host_start)) * row;
+                    if to_host {
+                        part.buffer()
+                            .download_async(stream, dev_off, (host, host_off), len)?;
+                    } else {
+                        part.buffer()
+                            .upload_async(stream, dev_off, (host, host_off), len)?;
+                    }
+                    slot += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Queue a snapshot of the committed prefix `0..self.pos` on `stream`, after
+    /// its launches (no host wait): the recurrent state always, and with `rows` the
+    /// KV rows below it. `share` names a held snapshot whose prompt agrees with
+    /// this one on its first `common` tokens: its row runs inside that prefix are
+    /// shared and only the rows after them are copied. `spare` is a state block to
+    /// reuse ([`BonsaiPrefixSnapshot::into_state_block`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] when page-locked memory or a copy is refused.
+    pub fn snapshot_prefix(
+        &self,
+        stream: &Stream,
+        share: Option<(&BonsaiPrefixSnapshot, usize)>,
+        spare: Option<PinnedBytes>,
+        rows: bool,
+    ) -> Result<BonsaiPrefixSnapshot, Refusal> {
+        let need = self.prefix_state_bytes();
+        let state = match spare {
+            Some(block) if block.bytes() == need => block,
+            _ => self.ctx.pinned(need)?,
+        };
+        let mut off = 0_usize;
+        let bank = self.gdn_bank;
+        for st in &self.gdn_states {
+            let conv = st.conv_hist.get(bank).ok_or(Refusal::Size)?;
+            let ssm = st.ssm_state.get(bank).ok_or(Refusal::Size)?;
+            for part in [conv, ssm] {
+                part.download_into(stream, (&state, off), part.len())?;
+                off += part.len() * size_of::<f32>();
+            }
+        }
+        let pending = &self.scratch.pending_h;
+        pending.download_into(stream, (&state, off), pending.len())?;
+
+        let mut runs: Vec<Rc<KvRun>> = Vec::new();
+        if rows {
+            if let Some((base, common)) = share {
+                let limit = common.min(self.pos);
+                runs.extend(base.runs.iter().take_while(|r| r.end <= limit).cloned());
+            }
+            let start = runs.last().map_or(0, |r| r.end);
+            if start < self.pos {
+                let bytes = self
+                    .ctx
+                    .pinned((self.pos - start) * self.prefix_row_bytes())?;
+                self.copy_rows(stream, &bytes, start, (start, self.pos), true)?;
+                runs.push(Rc::new(KvRun {
+                    start,
+                    end: self.pos,
+                    bytes,
+                }));
+            }
+        }
+        Ok(BonsaiPrefixSnapshot {
+            pos: self.pos,
+            state,
+            runs,
+        })
+    }
+
+    /// Return to `snap`: queue its state onto the device, and the KV rows the
+    /// device does not already hold. `device_valid` says the device rows
+    /// `0..device_valid` were written for this same prefix and nothing has
+    /// overwritten them since.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] for a snapshot of another engine shape, for rows that
+    /// are neither on the device nor in the snapshot, or when a copy is refused.
+    pub fn restore_prefix(
+        &mut self,
+        stream: &Stream,
+        snap: &BonsaiPrefixSnapshot,
+        device_valid: usize,
+    ) -> Result<(), Refusal> {
+        if snap.pos > self.max_seq || snap.state.bytes() != self.prefix_state_bytes() {
+            return Err(shape("bonsai_restore", "snapshot incompatible with engine"));
+        }
+        self.last_round = None;
+        if !snap.restorable(device_valid) {
+            return Err(shape(
+                "bonsai_restore",
+                "rows neither on the device nor in the snapshot",
+            ));
+        }
+        let mut off = 0_usize;
+        for st in &self.gdn_states {
+            for part in [&st.conv_hist[0], &st.ssm_state[0]] {
+                part.upload_from(stream, (&snap.state, off), part.len())?;
+                off += part.len() * size_of::<f32>();
+            }
+        }
+        self.gdn_bank = 0;
+        let pending = &self.scratch.pending_h;
+        pending.upload_from(stream, (&snap.state, off), pending.len())?;
+        let from = device_valid.min(snap.pos);
+        for run in &snap.runs {
+            let span = (run.start.max(from), run.end.min(snap.pos));
+            self.copy_rows(stream, &run.bytes, run.start, span, false)?;
+        }
+        self.pos = snap.pos;
+        self.mtp_pos = snap.pos;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "GPU integration tests over small fixed shapes"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_rows_hold_the_tokens_seen_most_lately() {
+        let mut rows = DraftRows::new(100, 32);
+        // It starts as the first 32 tokens, each in its own row.
+        assert_eq!(rows.tok_of, (0..32).collect::<Vec<u32>>());
+        assert_eq!(rows.touch(5), None);
+        assert_eq!(rows.touch(100), None, "no such token");
+
+        // A token it lacks takes a never-used row, the last of them, and the
+        // token that row held has none any more.
+        assert_eq!(rows.touch(50), Some(31));
+        assert_eq!(rows.tok_of.get(31), Some(&50));
+        assert_eq!(rows.row_of.get(50), Some(&31));
+        assert_eq!(rows.row_of.get(31), Some(&u32::MAX));
+        assert_eq!(rows.touch(50), None, "it has a row now");
+        assert_eq!(
+            rows.touch(31),
+            Some(30),
+            "the token put out comes back into the next unused row"
+        );
+
+        // Use every row, oldest first 0, 1, 2, ...; then each new token takes the
+        // row unused longest, and a token used again is spared.
+        let held: Vec<u32> = rows.tok_of.clone();
+        for &tok in &held {
+            assert_eq!(rows.touch(tok), None);
+        }
+        assert_eq!(rows.touch(held[0]), None);
+        assert_eq!(
+            rows.touch(60),
+            Some(1),
+            "row 0 was used again, so row 1 is the oldest"
+        );
+        assert_eq!(rows.touch(61), Some(2));
+        assert_eq!(
+            rows.row_of.get(usize::try_from(held[1]).unwrap()),
+            Some(&u32::MAX)
+        );
+
+        // Every token with a row is in exactly that row, and nothing else is.
+        for (tok, &row) in rows.row_of.iter().enumerate() {
+            if row != u32::MAX {
+                assert_eq!(
+                    rows.tok_of.get(row as usize).copied(),
+                    u32::try_from(tok).ok()
+                );
+            }
+        }
+        assert_eq!(rows.row_of.iter().filter(|&&r| r != u32::MAX).count(), 32);
+    }
+
+    #[test]
+    fn draft_policy_follows_how_the_drafts_fare() {
+        // Fresh, it drafts a chain of several (a draft is cheap beside a trunk pass),
+        // never the least.
+        let fresh = DraftPolicy::default();
+        let start = fresh.pick(MAX_DRAFT_LEN);
+        assert!((4..=MAX_DRAFT_LEN).contains(&start), "start {start}");
+        assert_eq!(fresh.pick(1), 1);
+        assert_eq!(fresh.pick(0), 1);
+
+        // Chains that hold every time earn the longest chain.
+        let mut easy = fresh;
+        for _ in 0..64 {
+            let k = easy.pick(MAX_DRAFT_LEN);
+            easy.observe(k, k);
+        }
+        assert_eq!(easy.pick(MAX_DRAFT_LEN), MAX_DRAFT_LEN);
+        assert_eq!(easy.pick(3), 3);
+
+        // First drafts refused every time bring it down to one draft, and it
+        // stays there: a place it no longer tries drifts back to the prior, which
+        // alone does not pay behind a first draft that fails.
+        let mut hard = easy;
+        for _ in 0..200 {
+            let k = hard.pick(MAX_DRAFT_LEN);
+            hard.observe(k, 0);
+        }
+        assert_eq!(hard.pick(MAX_DRAFT_LEN), 1);
+
+        // And it comes back when the drafts hold again.
+        for _ in 0..200 {
+            let k = hard.pick(MAX_DRAFT_LEN);
+            hard.observe(k, k);
+        }
+        assert_eq!(hard.pick(MAX_DRAFT_LEN), MAX_DRAFT_LEN);
+
+        // A chain that always breaks at its third draft is cut to two, bar the
+        // rounds that try the third again (about one in five, a draft being cheap).
+        let mut third = fresh;
+        let mut twos = 0_usize;
+        for round in 0..400 {
+            let k = third.pick(MAX_DRAFT_LEN);
+            third.observe(k, k.min(2));
+            twos += usize::from(round >= 100 && k == 2);
+        }
+        assert!(twos >= 210, "two drafts in {twos} of the last 300 rounds");
+    }
+
+    #[test]
+    #[ignore = "needs an NVIDIA GPU and SLIPSTONE_TEST_BONSAI_GGUF"]
+    fn cuda_bonsai25_real_gguf_loads_and_matches_plain_vs_mtp_parity() {
+        use crate::ffi::cuda::Cuda;
+        use std::time::Instant;
+
+        let Some(path_buf) =
+            std::env::var_os("SLIPSTONE_TEST_BONSAI_GGUF").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let path = path_buf.as_path();
+        if !path.exists() {
+            return;
+        }
+        let cuda = Cuda::load().unwrap();
+        let dev = cuda.device(0).unwrap();
+        let ctx = dev.context().unwrap();
+        let stream = ctx.stream().unwrap();
+
+        let t0 = Instant::now();
+        let mut eng = BonsaiCudaEngine::load(&ctx, path, 262_144).unwrap();
+        let load_s = t0.elapsed().as_secs_f64();
+        let vram_gib = eng.vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+        eprintln!("Bonsai 2.5 27B loaded @ 262144 ctx in {load_s:.2}s, VRAM={vram_gib:.2} GiB");
+
+        let tok = super::super::bonsai_tok::BonsaiTokenizer::from_gguf(path).unwrap();
+        let prompt = tok.encode(
+            "<|im_start|>user\nWrite hello world in Rust.<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        );
+
+        // 1. Plain decode 32 tokens
+        eng.reset(&stream).unwrap();
+        let mut cur = eng.prefill(&stream, &prompt).unwrap();
+        let mut plain_toks = vec![cur];
+        let tp0 = Instant::now();
+        for _ in 0..31 {
+            cur = eng.step_plain(&stream, cur).unwrap();
+            plain_toks.push(cur);
+        }
+        stream.synchronize().unwrap();
+        let plain_tps = 31.0 / tp0.elapsed().as_secs_f64();
+
+        // 2. Speculative MTP (n_draft = 3) decode 32 tokens
+        eng.reset(&stream).unwrap();
+        let mut cur_m = eng.prefill(&stream, &prompt).unwrap();
+        let mut mtp_toks = vec![cur_m];
+        let tm0 = Instant::now();
+        while mtp_toks.len() < plain_toks.len() {
+            let chunk = eng.step_mtp(&stream, cur_m, 3).unwrap();
+            for &t in &chunk {
+                if mtp_toks.len() < plain_toks.len() {
+                    mtp_toks.push(t);
+                }
+            }
+            cur_m = *chunk.last().unwrap();
+        }
+        stream.synchronize().unwrap();
+        let mtp_tps = (mtp_toks.len() - 1) as f64 / tm0.elapsed().as_secs_f64();
+
+        eprintln!(
+            "Plain={plain_tps:.1} tok/s | MTP(n=3)={mtp_tps:.1} tok/s | stats={:?}",
+            eng.mtp_stats
+        );
+        eprintln!("Plain first 12: {:?}", &plain_toks[..12]);
+        eprintln!("MTP   first 12: {:?}", &mtp_toks[..12]);
+        eprintln!("Decoded: {:?}", tok.decode(&plain_toks));
+        assert_eq!(
+            plain_toks, mtp_toks,
+            "MTP speculative decode MUST be 100% bit-identical to plain decode"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs an NVIDIA GPU and SLIPSTONE_TEST_BONSAI_GGUF"]
+    fn cuda_bonsai25_sampled_mtp_matches_exact_target_distribution() {
+        use super::super::bonsai_sample::{SampleParams, probs};
+        use crate::ffi::cuda::Cuda;
+        use std::collections::HashMap;
+
+        let Some(path_buf) =
+            std::env::var_os("SLIPSTONE_TEST_BONSAI_GGUF").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let path = path_buf.as_path();
+        if !path.exists() {
+            return;
+        }
+        let cuda = Cuda::load().unwrap();
+        let dev = cuda.device(0).unwrap();
+        let ctx = dev.context().unwrap();
+        let stream = ctx.stream().unwrap();
+        let mut eng = BonsaiCudaEngine::load(&ctx, path, 4096).unwrap();
+        let tok = super::super::bonsai_tok::BonsaiTokenizer::from_gguf(path).unwrap();
+
+        let prompt = tok.encode(
+            "<|im_start|>user\nBrainstorm a creative name for a new Rust networking library.<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        );
+        eng.reset(&stream).unwrap();
+        let mut cur = eng.prefill(&stream, &prompt).unwrap();
+
+        // Advance greedily for 40 steps and pick the highest-entropy position (lowest p[0]
+        // with >= 3 active tokens under SampleParams::MODEL).
+        let params = SampleParams::MODEL;
+        let topk_dist = |logits: &[f32]| -> (Vec<u32>, Vec<f64>) {
+            let mut pairs: Vec<(u32, f32)> = logits
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as u32, v))
+                .collect();
+            pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            pairs.truncate(params.top_k);
+            let vals: Vec<f32> = pairs.iter().map(|&(_, v)| v).collect();
+            let p = probs(&params, &vals);
+            let ids: Vec<u32> = pairs.iter().take(p.len()).map(|&(id, _)| id).collect();
+            (ids, p)
+        };
+
+        let mut best_snap = eng.snapshot_prefix(&stream, None, None, true).unwrap();
+        let mut feed_tok = cur;
+        let mut p0_ids = Vec::new();
+        let mut p0_probs = Vec::new();
+        let mut best_top_p = 2.0_f64;
+        for _ in 0..40 {
+            let s_before = eng.snapshot_prefix(&stream, None, None, true).unwrap();
+            let next = eng.step_plain(&stream, cur).unwrap();
+            let logits = eng.read_logits_row(&stream, 0).unwrap();
+            let (ids, p) = topk_dist(&logits);
+            if p.len() >= 3 && p[0] < best_top_p {
+                best_top_p = p[0];
+                best_snap = s_before;
+                feed_tok = cur;
+                p0_ids = ids;
+                p0_probs = p;
+                if best_top_p <= 0.45 {
+                    break;
+                }
+            }
+            cur = next;
+        }
+        let snap = best_snap;
+        assert!(
+            p0_ids.len() >= 3,
+            "failed to find a multi-token entropy position within 40 steps"
+        );
+        eprintln!(
+            "Target P0 at pos={} (support={}): top5={:?}",
+            snap.pos,
+            p0_ids.len(),
+            p0_ids
+                .iter()
+                .zip(p0_probs.iter())
+                .take(5)
+                .map(|(&id, &pr)| (id, tok.decode(&[id]), (pr * 1000.0).round() / 1000.0))
+                .collect::<Vec<_>>()
+        );
+
+        // Exact conditional target P1(. | top_tok) at pos + 1
+        let top_tok = p0_ids[0];
+        eng.restore_prefix(&stream, &snap, snap.pos).unwrap();
+        let _ = eng.step_plain(&stream, feed_tok).unwrap();
+        let _ = eng.step_plain(&stream, top_tok).unwrap();
+        let logits1 = eng.read_logits_row(&stream, 0).unwrap();
+        let (p1_ids, p1_probs) = topk_dist(&logits1);
+        eprintln!(
+            "Target P1(. | top_tok={top_tok}) (support={}): top5={:?}",
+            p1_ids.len(),
+            p1_ids
+                .iter()
+                .zip(p1_probs.iter())
+                .take(5)
+                .map(|(&id, &pr)| (id, tok.decode(&[id]), (pr * 1000.0).round() / 1000.0))
+                .collect::<Vec<_>>()
+        );
+
+        // Run N = 1,000 distinct seeds through sampled `step_mtp(d=7)` from `snap`.
+        eng.set_sampled_draft(true);
+        let n_trials = 1_000_usize;
+        let mut c0: HashMap<u32, usize> = HashMap::new();
+        let mut c1_accepted: HashMap<u32, usize> = HashMap::new();
+        let mut n1_accepted = 0_usize;
+        let mut oos0 = 0_usize;
+        let mut oos1 = 0_usize;
+        for s in 0..n_trials {
+            let seed = 0x1234_5678_9abc_def0_u64.wrapping_add(s as u64);
+            eng.set_sampler(Some((params, seed))).unwrap();
+            eng.restore_prefix(&stream, &snap, snap.pos).unwrap();
+            let chunk = eng.step_mtp(&stream, feed_tok, 7).unwrap();
+            let t0 = chunk[0];
+            if !p0_ids.contains(&t0) {
+                oos0 += 1;
+            }
+            *c0.entry(t0).or_insert(0) += 1;
+            if t0 == top_tok && chunk.len() >= 2 {
+                let t1 = chunk[1];
+                if !p1_ids.contains(&t1) {
+                    oos1 += 1;
+                }
+                *c1_accepted.entry(t1).or_insert(0) += 1;
+                n1_accepted += 1;
+            }
+        }
+        assert_eq!(oos0, 0, "slot 0 emitted {oos0} out-of-support tokens!");
+        assert_eq!(oos1, 0, "slot 1 emitted {oos1} out-of-support tokens!");
+
+        let mut max_err0 = 0.0_f64;
+        let mut chi2_0 = 0.0_f64;
+        let mut tvd0 = 0.0_f64;
+        for (&id, &want) in p0_ids.iter().zip(p0_probs.iter()) {
+            let obs = *c0.get(&id).unwrap_or(&0) as f64;
+            let exp = want * n_trials as f64;
+            let got = obs / n_trials as f64;
+            max_err0 = max_err0.max((got - want).abs());
+            tvd0 += 0.5 * (got - want).abs();
+            if exp >= 5.0 {
+                chi2_0 += (obs - exp).powi(2) / exp;
+            }
+            eprintln!("  P0 tok={id:6} want={want:.4} got={got:.4} ({obs:.0}/{n_trials})");
+        }
+        eprintln!(
+            "SLOT 0 (N={n_trials}): max_err={max_err0:.4}, TVD={tvd0:.4}, chi2={chi2_0:.2}, stats={:?}",
+            eng.mtp_stats
+        );
+
+        let mut max_err1 = 0.0_f64;
+        let mut tvd1 = 0.0_f64;
+        for (&id, &want) in p1_ids.iter().zip(p1_probs.iter()) {
+            let obs = *c1_accepted.get(&id).unwrap_or(&0) as f64;
+            let got = obs / n1_accepted.max(1) as f64;
+            max_err1 = max_err1.max((got - want).abs());
+            tvd1 += 0.5 * (got - want).abs();
+            eprintln!("  P1 tok={id:6} want={want:.4} got={got:.4} ({obs:.0}/{n1_accepted})");
+        }
+        eprintln!("SLOT 1 accepted (N={n1_accepted}): max_err={max_err1:.4}, TVD={tvd1:.4}");
+
+        assert!(
+            max_err0 < 0.045,
+            "slot 0 distribution mismatch: max_err={max_err0:.4}, chi2={chi2_0:.2}"
+        );
+        assert!(
+            n1_accepted >= 100 && max_err1 < 0.09,
+            "slot 1 conditional distribution mismatch: N={n1_accepted}, max_err={max_err1:.4}"
+        );
+    }
+}

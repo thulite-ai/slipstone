@@ -1,0 +1,108 @@
+slipstone
+Copyright 2026 Thulite Technologies
+
+Licensed under the MIT license (LICENSE-MIT) or the Apache License, Version
+2.0 (LICENSE-APACHE), at your option.
+
+No model weights are included in this repository. The models slipstone runs
+have their own licences; read them before you use the weights.
+
+Distributing slipstone in binary form: ship LICENSE-MIT, LICENSE-APACHE,
+this NOTICE, and crates/text/LICENSE-ollama, crates/text/LICENSE-go and
+crates/text/LICENSE-unicode with it. The binary holds code and data under
+each of them.
+
+
+Models
+------
+
+Ternary-Bonsai-2.5-27B
+  Created using Bonsai by Prism ML.
+  Prism ML's Ternary-Bonsai-2.5-27B is Apache-2.0. It is built on
+  Qwen3.8-27B (Apache-2.0, Copyright 2026 Alibaba Cloud), and its MTP head
+  descends from Unsloth's Qwen3.8-27B UD-Q4_K_M (Apache-2.0). slipstone reads
+  the PTQ1_0 weight format (GGML type 143) and the prism.hadamard.* keys as
+  Prism ML's fork of llama.cpp (MIT) defines them.
+
+Inkling 2 Mini
+  Thinking Machines' Inkling 2 Mini is Apache-2.0, with a Model Acceptable
+  Use Policy linked from its model card. `slipstone repack` reads the
+  published NVFP4/MXFP8 weights and writes a requantized copy (experts in
+  q3_g128 or q2_g128, attention in q8_0 by default or bf16); that copy is a
+  modified version of the weights under the same licence and policy.
+
+Drafters
+  dspark is Inkling 2 Mini's own block drafter, as converted to GGUF by
+  Unsloth (Apache-2.0).
+  DFlash2 is INCO AI's DFlash 2 drafter for Inkling 2 Mini (Apache-2.0);
+  the NVFP4 build slipstone was measured with is grant-ai's (Apache-2.0).
+  Please cite the DFlash 2 work as its model card asks.
+
+
+Code and data
+-------------
+
+Ollama (MIT, Copyright (c) Ollama)
+  crates/text ports parts of Ollama's Go code: the API types, the Inkling 2
+  renderer and output parser, the tokenizer, the thinking budget and the
+  UTF-8 buffer. See crates/text/LICENSE-ollama.
+
+The Go standard library (BSD-3-Clause, Copyright 2009 The Go Authors)
+  crates/text/src/go_json follows encoding/json's behaviour, and
+  crates/text/src/tokenizer/unicode_tables.rs is generated from Go 1.26.10's
+  src/unicode/tables.go. See crates/text/LICENSE-go.
+
+Unicode Character Database (Unicode License v3,
+Copyright © 1991-2024 Unicode, Inc.)
+  crates/text/src/tokenizer/norm_tables.rs holds data derived from the
+  Unicode 16.0.0 UCD (its data files are © 2024 Unicode, Inc.), and
+  crates/text/src/tokenizer/unicode_tables.rs data derived from the Unicode
+  15.0.0 UCD by way of Go 1.26.10's tables (© 2023 Unicode, Inc.). The notice
+  in crates/text/LICENSE-unicode covers both revisions; it goes with every
+  copy of the source and of a binary.
+
+GGML, GGUF and llama.cpp (MIT, ggml-org)
+  slipstone reads the GGUF container and the Q4_0, Q8_0, Q4_K and Q6_K block
+  layouts for interoperability, and several tests compare its output with
+  llama.cpp's.
+
+MLX (MIT, Apple)
+  The q8_0 matrices use MLX's affine 8-bit layout (groups of 64 with bf16
+  scale and bias).
+
+stb_image (Sean Barrett) and the Independent JPEG Group
+  crates/engine/src/inkling2/jpeg.rs is written in Rust from the JPEG
+  standard (ITU-T T.81) and follows stb_image v2.32's decoding procedures,
+  named after them in its comments, so that it gives the same RGB bytes:
+  its entropy reader, integer IDCT, chroma upsampling and fixed-point
+  colour conversion. No stb_image source is included. stb_image is offered
+  under two licences, the reader's choice; slipstone takes it under its
+  public-domain dedication (ALTERNATIVE B, the Unlicense). Its other
+  option is the MIT licence, Copyright (c) 2017 Sean Barrett.
+  stb_image's integer IDCT is derived from the IJG's jidctint.c (the
+  "DCT_ISLOW" method), and slipstone's uses the same twelve fixed-point
+  constants (scaled cosines at 12 bits); no IJG source is included either.
+  This software is based in part on the work of the Independent JPEG Group.
+
+NVIDIA CUDA
+  crates/engine/src/codes.rs lists the CUresult values and names of NVIDIA's
+  CUDA Driver API (CUDA 13.4). slipstone loads the NVIDIA driver at run time;
+  it does not include or link any part of it.
+
+
+Formats and papers
+------------------
+
+NVFP4 (NVIDIA TensorRT Model Optimizer) and the OCP Microscaling MXFP8
+format (E8M0 scales) are decoded by the repacker.
+
+Songlin Yang, Jan Kautz, Ali Hatamizadeh. Gated Delta Networks: Improving
+Mamba2 with Delta Rule. ICLR 2025. (Bonsai's Gated DeltaNet layers, in the
+Qwen3.5 hybrid layout.)
+
+Yaniv Leviathan, Matan Kalman, Yossi Matias. Fast Inference from
+Transformers via Speculative Decoding. ICML 2023.
+
+Charlie Chen, Sebastian Borgeaud, Geoffrey Irving, Jean-Baptiste Lespiau,
+Laurent Sifre, John Jumper. Accelerating Large Language Model Decoding with
+Speculative Sampling. 2023.

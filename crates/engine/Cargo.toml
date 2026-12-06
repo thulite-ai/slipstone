@@ -1,0 +1,37 @@
+[package]
+name = "slipstone-engine"
+description = "GPU inference engines for Ternary Bonsai 2.5 27B (CUDA) and Inkling 2 Mini (CUDA and Metal 4): the driver bindings, PTX and MSL source kernels, and the HTTP server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+# Only src/ffi/'s foreign calls differ from the workspace policy: the crate denies
+# unsafe code and src/ffi/mod.rs alone allows it. tests/lints.rs pins the rest.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+indexing_slicing = "warn"
+integer_division = "warn"
+arithmetic_side_effects = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[dependencies]
+# The tokenizer, prompt renderer, output parser and JSON reader (in-tree, no
+# dependencies of its own).
+slipstone-text = { path = "../text" }

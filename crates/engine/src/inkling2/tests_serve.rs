@@ -1,0 +1,3503 @@
+//! The server without a GPU: the loopback check, the request reader's
+//! refusals, the request checks, the event stream against the judge (and
+//! the judge against broken streams), the warm-prefix plans, and whole
+//! exchanges over loopback TCP with a byte-level stand-in model (health,
+//! models, text and reasoning, a tool call and its answer, a busy `503`,
+//! warm reuse and the shutdown; the end token at the output ceiling), and
+//! structured answers under a JSON schema (a reply schema, a stand-in that
+//! proposes illegal tokens first, free reasoning, a call under a schema,
+//! and refusals before the lease); the Chat Completions adapter, the API
+//! key and the listen address rules.
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    clippy::cast_possible_truncation,
+    reason = "test fixtures"
+)]
+
+use std::io::Cursor;
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use super::*;
+use slipstone_text::parsers::inkling2::{
+    INKLING_END, INKLING_MODEL, INKLING_TEXT, INKLING_THOUGHT, INKLING_TOOL,
+};
+
+const ALIAS: &str = "inkling-2-mini";
+
+#[test]
+fn listen_is_loopback_only() {
+    assert!(loopback_listen("127.0.0.1:8080").is_ok());
+    assert!(loopback_listen("[::1]:8080").is_ok());
+    for bad in [
+        "0.0.0.0:8080",
+        "[::]:8080",
+        "localhost:8080",
+        "127.0.0.2:8080",
+        "192.168.1.5:8080",
+        "127.0.0.1:80",
+        "127.0.0.1:1023",
+        "127.0.0.1",
+        "[0:0:0:0:0:0:0:1]:8080",
+        "127.000.000.001:8080",
+        " 127.0.0.1:8080",
+        "[::ffff:127.0.0.1]:8080",
+    ] {
+        assert!(loopback_listen(bad).is_err(), "{bad} accepted");
+    }
+}
+
+fn req(raw: &[u8]) -> Result<Request, HttpError> {
+    read_request(&mut Cursor::new(raw.to_vec()))
+}
+
+#[test]
+fn request_reader_frames_and_refuses() {
+    let r = req(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert_eq!((r.method.as_str(), r.target.as_str()), ("GET", "/health"));
+    let r = req(b"POST /v1/responses HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello").unwrap();
+    assert_eq!(r.body, b"hello");
+    // Bytes past the length are not the body.
+    let r = req(b"POST /v1/responses HTTP/1.1\r\ncontent-length: 2\r\n\r\nhello").unwrap();
+    assert_eq!(r.body, b"he");
+    let status = |raw: &[u8]| req(raw).unwrap_err().status;
+    assert_eq!(status(b"POST /v1/responses HTTP/1.1\r\n\r\n"), 411);
+    assert_eq!(
+        status(b"POST /v1/responses HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+        400
+    );
+    assert_eq!(
+        status(b"POST /v1/responses HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx"),
+        400
+    );
+    assert_eq!(
+        status(b"POST /v1/responses HTTP/1.1\r\nContent-Length: +1\r\n\r\nx"),
+        400
+    );
+    assert_eq!(
+        status(b"POST /v1/responses HTTP/1.1\r\nContent-Length: 1, 1\r\n\r\nx"),
+        400
+    );
+    assert_eq!(
+        status(
+            format!(
+                "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                BODY_BYTES_MAX + 1
+            )
+            .as_bytes()
+        ),
+        413
+    );
+    assert_eq!(status(b"GET / HTTP/1.0\r\n\r\n"), 505);
+    assert_eq!(status(b"GET / HTTP/1.1\r\n folded: x\r\n\r\n"), 400);
+    assert_eq!(status(b"GET /  HTTP/1.1\r\n\r\n"), 400);
+    assert_eq!(
+        status(b"GET / HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc"),
+        400
+    );
+    assert_eq!(
+        status(b"POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\nabc"),
+        408
+    );
+    let mut long = b"GET / HTTP/1.1\r\nX: ".to_vec();
+    long.resize(HEAD_BYTES_MAX + 10, b'a');
+    assert_eq!(status(&long), 431);
+    long.truncate(HEAD_BYTES_MAX - 4);
+    long.extend_from_slice(b"\r\n\r\n");
+    assert!(req(&long).is_ok(), "a head of exactly the bound");
+}
+
+fn body(extra: &str, input: &str) -> String {
+    format!(
+        "{{\"model\":\"{ALIAS}\",\"stream\":true,\"store\":false,\"max_output_tokens\":512{extra},\"input\":{input}}}"
+    )
+}
+
+const USER: &str =
+    r#"[{"role":"user","content":[{"type":"input_text","text":"Capital of France; 17*23?"}]}]"#;
+
+const TOOLS: &str = r#","tools":[{"type":"function","name":"get_temp","description":"Temperature","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},"strict":false}],"tool_choice":"auto","parallel_tool_calls":false"#;
+
+#[test]
+fn request_checks_refuse_what_the_route_does_not_take() {
+    let t = parse_turn(body("", USER).as_bytes(), ALIAS, 1000).unwrap();
+    assert_eq!(t.max_output_tokens, 512);
+    assert_eq!(t.messages.len(), 1);
+    let code = |b: &str| parse_turn(b.as_bytes(), ALIAS, 1000).unwrap_err().status;
+    assert_eq!(code(&body("", USER).replace(ALIAS, "other")), 404);
+    assert_eq!(
+        code(&body("", USER).replace("\"stream\":true", "\"stream\":false")),
+        400
+    );
+    assert_eq!(
+        code(&body("", USER).replace("\"store\":false", "\"store\":true")),
+        400
+    );
+    assert_eq!(code(&body("", USER).replace(":512", ":0")), 400);
+    assert_eq!(code(&body("", USER).replace(":512", ":1001")), 400);
+    assert_eq!(code(&body("", USER).replace(":512", ":1.5")), 400);
+    // Sampling is taken (and checked) on this route too.
+    let sampled = parse_turn(
+        body(",\"temperature\":1,\"seed\":3,\"stop\":\"END\"", USER).as_bytes(),
+        ALIAS,
+        1000,
+    )
+    .unwrap();
+    assert_eq!(sampled.sampling.temperature, Some(1.0));
+    assert_eq!(sampled.sampling.seed, Some(3));
+    assert_eq!(sampled.stop, ["END"]);
+    assert_eq!(code(&body(",\"temperature\":3", USER)), 400);
+    assert_eq!(code(&body(",\"logit_bias\":{}", USER)), 400);
+    assert_eq!(code(&body(",\"model\":\"x\"", USER)), 400, "a repeated key");
+    assert_eq!(
+        code(&body(",\"reasoning\":{\"effort\":\"max\"}", USER)),
+        400
+    );
+    assert_eq!(code(&body("", "[]")), 400);
+    assert_eq!(
+        code(&body(
+            "",
+            r#"[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]"#
+        )),
+        400
+    );
+    assert_eq!(code(&body(",\"tool_choice\":\"auto\"", USER)), 400);
+    assert_eq!(code(&body(&TOOLS.replace("false}", "true}"), USER)), 400);
+    let t = parse_turn(
+        body(
+            ",\"reasoning\":{\"effort\":\"high\"},\"text\":{\"format\":{\"type\":\"text\"}}",
+            USER,
+        )
+        .as_bytes(),
+        ALIAS,
+        1000,
+    )
+    .unwrap();
+    assert_eq!(t.effort.as_deref(), Some("high"));
+
+    // A tool turn replayed: the call, its output, reasoning before it.
+    let replay = r#"[{"role":"system","content":"Be brief."},{"role":"developer","content":[{"type":"input_text","text":"Use tools."}]},{"role":"user","content":[{"type":"input_text","text":"Boston?"}]},{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Ask the tool."}]},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"get_temp","arguments":"{\"city\":\"Boston\"}","status":"completed"},{"type":"function_call_output","call_id":"call_1","output":"7 C"},{"role":"assistant","content":[{"type":"output_text","text":"It is 7 C.","annotations":[],"logprobs":[]}]},{"role":"user","content":"Thanks"}]"#;
+    let t = parse_turn(body(TOOLS, replay).as_bytes(), ALIAS, 1000).unwrap();
+    let roles: Vec<&str> = t.messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(
+        roles,
+        [
+            "system",
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "user"
+        ]
+    );
+    assert_eq!(t.messages[3].thinking, "Ask the tool.");
+    assert_eq!(t.messages[3].tool_calls[0].function.name, "get_temp");
+    assert_eq!(t.messages[4].tool_call_id, "call_1");
+    let rendered = t.render().unwrap();
+    assert!(
+        rendered.contains("<|content_invoke_tool_json|>"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("<|message_tool|>get_temp"), "{rendered}");
+    assert!(rendered.contains("Ask the tool."));
+    assert_eq!(t.tool_names, ["get_temp"]);
+    // An undeclared call, a call with no output, bad arguments.
+    for bad in [
+        replay.replace("\"name\":\"get_temp\"", "\"name\":\"rm\""),
+        replay.replace(
+            r#"{"type":"function_call_output","call_id":"call_1","output":"7 C"},"#,
+            "",
+        ),
+        replay.replace(r#""{\"city\":\"Boston\"}""#, r#""[1]""#),
+        replay.replace(
+            "\"call_id\":\"call_1\",\"output\"",
+            "\"call_id\":\"call_2\",\"output\"",
+        ),
+    ] {
+        assert_eq!(code(&body(TOOLS, &bad)), 400, "{bad}");
+    }
+    assert_eq!(code(&body("", replay)), 400, "a call with no tools");
+}
+
+const PNG_1X1: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+/// Images: refused without the vision tower (`parse_turn`, as before), and
+/// with it taken as clients send them: each a user message's inline PNG
+/// or JPEG, tagged where its part stood so the renderer writes its frame
+/// there (`<|content_image|>` and the one marker token), at most four; a
+/// bad URL, an unknown detail, another field, an image in a
+/// system message and a fifth image are refused.
+#[test]
+fn images_are_taken_only_by_a_vision_server() {
+    let part =
+        |url: &str, extra: &str| format!(r#"{{"type":"input_image","image_url":"{url}"{extra}}}"#);
+    let user = |parts: &[String]| format!(r#"[{{"role":"user","content":[{}]}}]"#, parts.join(","));
+    let text = r#"{"type":"input_text","text":"What colour is it?"}"#.to_owned();
+    let one = user(&[part(PNG_1X1, r#","detail":"auto""#), text.clone()]);
+    let e = parse_turn(body("", &one).as_bytes(), ALIAS, 1000).unwrap_err();
+    assert_eq!((e.status, e.code), (400, "unsupported"));
+    let t = parse_turn_with(body("", &one).as_bytes(), ALIAS, 1000, true).unwrap();
+    assert_eq!(t.images.len(), 1);
+    assert_eq!(t.images[0].media, super::super::vision::ImageMedia::Png);
+    assert_eq!(t.messages[0].images, vec![t.images[0].bytes.clone()]);
+    assert_eq!(t.messages[0].content, "[img-0]What colour is it?");
+    let r = t.render().unwrap();
+    assert!(
+        r.contains("<|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>What colour is it?<|end_message|>"),
+        "{r}"
+    );
+    // A JPEG after the text, a second message's PNG: in order.
+    let jpeg = "data:image/jpeg;base64,/9j/4AAQ";
+    let two = format!(
+        r#"[{{"role":"user","content":[{text},{}]}},{{"role":"user","content":[{}]}}]"#,
+        part(jpeg, ""),
+        part(PNG_1X1, r#","detail":"high""#)
+    );
+    let t = parse_turn_with(body("", &two).as_bytes(), ALIAS, 1000, true).unwrap();
+    assert_eq!(t.images.len(), 2);
+    assert_eq!(t.images[0].media, super::super::vision::ImageMedia::Jpeg);
+    assert_eq!(t.messages[0].content, "What colour is it?[img-0]");
+    assert_eq!(t.messages[1].content, "[img-1]");
+    let r = t.render().unwrap();
+    assert_eq!(
+        r.matches("<|content_image|><|unused_200054|>").count(),
+        2,
+        "{r}"
+    );
+    let text_at = r.find("What colour").unwrap();
+    assert!(text_at < r.find("<|content_image|>").unwrap(), "{r}");
+    // Refusals.
+    let code = |b: &str| {
+        parse_turn_with(body("", b).as_bytes(), ALIAS, 1000, true)
+            .unwrap_err()
+            .status
+    };
+    for bad in [
+        user(&[part("http://127.0.0.1/a.png", "")]),
+        user(&[part("data:image/gif;base64,R0lGODlh", "")]),
+        user(&[part(PNG_1X1, r#","detail":"original""#)]),
+        user(&[part(PNG_1X1, r#","file_id":"f""#)]),
+        format!(r#"[{{"role":"system","content":[{}]}}]"#, part(PNG_1X1, "")),
+        user(&vec![part(PNG_1X1, ""); IMAGES_MAX + 1]),
+    ] {
+        assert_eq!(code(&bad), 400, "{bad}");
+    }
+    let four = user(&vec![part(PNG_1X1, ""); IMAGES_MAX]);
+    assert_eq!(
+        parse_turn_with(body("", &four).as_bytes(), ALIAS, 1000, true)
+            .unwrap()
+            .images
+            .len(),
+        IMAGES_MAX
+    );
+    // A model without the tower (the trait's default): the tokens pass
+    // untouched without images, any image refused.
+    let mut fake = Fake::new(None);
+    assert_eq!(fake.expand_images(vec![1, 2, 3], &[]), Ok(vec![1, 2, 3]));
+    let png = parse_turn_with(body("", &one).as_bytes(), ALIAS, 1000, true)
+        .unwrap()
+        .images;
+    assert!(fake.expand_images(vec![1, 2, 3], &png).is_err());
+}
+
+/// Replayed reasoning is the thinking of an assistant message right after
+/// it; a user (or system) message between drops it, so it never lands on a
+/// later assistant turn.
+#[test]
+fn replayed_reasoning_needs_its_assistant_message_next() {
+    let reasoning = r#"{"type":"reasoning","summary":[{"type":"summary_text","text":"Stray."}]}"#;
+    let user = r#"{"role":"user","content":"Hi"}"#;
+    let system = r#"{"role":"system","content":"Be brief."}"#;
+    let answer = r#"{"role":"assistant","content":[{"type":"output_text","text":"Hello."}]}"#;
+    let parse = |items: &[&str]| {
+        let input = format!("[{}]", items.join(","));
+        parse_turn(body("", &input).as_bytes(), ALIAS, 1000).unwrap()
+    };
+    let t = parse(&[user, reasoning, answer, user]);
+    assert_eq!(t.messages[1].role, "assistant");
+    assert_eq!(t.messages[1].thinking, "Stray.");
+    for between in [user, system] {
+        let t = parse(&[user, reasoning, between, answer, user]);
+        let roles: Vec<&str> = t.messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!((roles.len(), roles[2]), (4, "assistant"));
+        assert!(
+            t.messages.iter().all(|m| m.thinking.is_empty()),
+            "reasoning before {between} kept: {roles:?}"
+        );
+        assert!(!t.render().unwrap().contains("Stray."));
+    }
+    // Trailing reasoning with no assistant message after it: dropped.
+    let t = parse(&[user, reasoning]);
+    assert_eq!(t.messages.len(), 1);
+    assert!(!t.render().unwrap().contains("Stray."));
+}
+
+fn sample_stream(call: bool) -> Vec<u8> {
+    let ids = Ids::default();
+    let turn = Turn {
+        max_output_tokens: 64,
+        effort: Some("low".to_owned()),
+        ..Turn::default()
+    };
+    let mut rs = ResponseStream::new(ids.id("resp"), ALIAS, &turn);
+    let mut out = Vec::new();
+    rs.start(&mut out);
+    rs.thinking("Think", &ids, &mut out);
+    rs.thinking(" \"hard\".", &ids, &mut out);
+    rs.text("Paris; ", &ids, &mut out);
+    rs.text("391.\n", &ids, &mut out);
+    if call {
+        rs.call("get_temp", r#"{"city":"Boston"}"#, &ids, &mut out)
+            .unwrap();
+        assert!(rs.call("get_temp", "{}", &ids, &mut out).is_err());
+        rs.text("ignored", &ids, &mut out);
+    }
+    let usage = Usage {
+        input_tokens: 10,
+        cached_tokens: 4,
+        output_tokens: 6,
+        reasoning_tokens: 2,
+    };
+    rs.finish(Finish::Completed, usage, &mut out);
+    out
+}
+
+#[test]
+fn stream_passes_the_judge() {
+    let names = vec!["get_temp".to_owned()];
+    let j = check_stream(&sample_stream(false), &[]).unwrap();
+    assert_eq!(
+        j.joined("response.output_text.delta", "delta"),
+        "Paris; 391.\n"
+    );
+    assert_eq!(
+        j.joined("response.reasoning_summary_text.delta", "delta"),
+        "Think \"hard\"."
+    );
+    assert_eq!(
+        j.usage_number(&["input_tokens_details", "cached_tokens"]),
+        Some(4)
+    );
+    assert_eq!(j.usage_number(&["total_tokens"]), Some(16));
+    let seqs: Vec<u64> = j
+        .events
+        .iter()
+        .map(|(_, v)| match v {
+            Json::Object(m) => jint(m, "sequence_number").unwrap(),
+            _ => panic!(),
+        })
+        .collect();
+    assert_eq!(seqs, (0..seqs.len() as u64).collect::<Vec<_>>());
+    let j = check_stream(&sample_stream(true), &names).unwrap();
+    assert_eq!(
+        j.call(),
+        Some(("get_temp".to_owned(), r#"{"city":"Boston"}"#.to_owned()))
+    );
+    // A call stream with no tools declared is refused.
+    assert_eq!(
+        check_stream(&sample_stream(true), &[]).unwrap_err(),
+        "STREAM_PART"
+    );
+    // The incomplete terminal.
+    let ids = Ids::default();
+    let mut rs = ResponseStream::new(ids.id("resp"), ALIAS, &Turn::default());
+    let mut out = Vec::new();
+    rs.start(&mut out);
+    rs.text("cut", &ids, &mut out);
+    rs.finish(Finish::Incomplete, Usage::default(), &mut out);
+    let j = check_stream(&out, &[]).unwrap();
+    assert_eq!(j.events.last().unwrap().0, "response.incomplete");
+}
+
+#[test]
+fn the_judge_refuses_broken_streams() {
+    let names = vec!["get_temp".to_owned()];
+    let good = String::from_utf8(sample_stream(true)).unwrap();
+    let events: Vec<&str> = good.split_terminator("\n\n").collect();
+    let join = |e: &[&str]| {
+        e.iter().fold(String::new(), |mut s, x| {
+            s.push_str(x);
+            s.push_str("\n\n");
+            s
+        })
+    };
+    let check = |s: &str| check_stream(s.as_bytes(), &names).map(|_| ());
+    // A repeated sequence number.
+    let mut e = events.clone();
+    let dup = e[3].replace("\"sequence_number\":3", "\"sequence_number\":2");
+    e[3] = &dup;
+    assert_eq!(check(&join(&e)), Err("STREAM_SEQUENCE"));
+    // A done that is not its deltas.
+    let bad = good.replace(
+        "\"text\":\"Paris; 391.\\n\",\"logprobs\"",
+        "\"text\":\"Paris\",\"logprobs\"",
+    );
+    assert_ne!(bad, good);
+    assert_eq!(check(&bad), Err("STREAM_DONE_DIFFERS"));
+    // An extra key in the call's delta envelope.
+    let bad = good.replacen(
+        "\"type\":\"response.function_call_arguments.delta\",",
+        "\"type\":\"response.function_call_arguments.delta\",\"x\":1,",
+        1,
+    );
+    assert_eq!(check(&bad), Err("STREAM_SSE"));
+    // Arguments that are not an object.
+    let bad = good.replace(r#"{\"city\":\"Boston\"}"#, "[1]");
+    assert_eq!(check(&bad), Err("STREAM_PART"));
+    // An item after the call.
+    let at = e.len() - 1;
+    let mut e = events.clone();
+    let extra = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"sequence_number\":900,\"output_index\":3,\"item\":{\"id\":\"m\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}";
+    e.insert(at, extra);
+    assert_eq!(check(&join(&e)), Err("STREAM_ORDER"));
+    // No terminal; something after the terminal; not created first.
+    assert_eq!(check(&join(&events[..at])), Err("STREAM_TERMINAL"));
+    let mut e = events.clone();
+    e.push(events[1]);
+    assert_eq!(check(&join(&e)), Err("STREAM_TERMINAL"));
+    assert_eq!(check(&join(&events[1..])), Err("STREAM_CREATED"));
+    // An undeclared tool.
+    assert_eq!(
+        check_stream(good.as_bytes(), &["other".to_owned()]).map(|_| ()),
+        Err("STREAM_PART")
+    );
+    // An unknown event type; a name that is not the data's type.
+    assert_eq!(
+        check(&good.replacen("event: response.in_progress", "event: response.x", 1)),
+        Err("STREAM_EVENT_TYPE")
+    );
+    assert_eq!(
+        check(&good.replacen(
+            "event: response.in_progress",
+            "event: response.completed",
+            1
+        )),
+        Err("STREAM_SSE")
+    );
+}
+
+#[test]
+fn dechunk_is_strict() {
+    assert_eq!(
+        dechunk(b"3\r\nabc\r\n1\r\nd\r\n0\r\n\r\n").unwrap(),
+        b"abcd"
+    );
+    assert_eq!(
+        dechunk(b"A\r\n0123456789\r\n0\r\n\r\n").unwrap(),
+        b"0123456789"
+    );
+    for bad in [
+        &b"3;x=1\r\nabc\r\n0\r\n\r\n"[..],
+        b"3\r\nabc\r\n0\r\nT: 1\r\n\r\n",
+        b"3\r\nabcd\r\n0\r\n\r\n",
+        b"3\r\nabc\r\n0\r\n\r\nextra",
+        b"3\r\nabc\r\n",
+        b" 3\r\nabc\r\n0\r\n\r\n",
+    ] {
+        assert!(dechunk(bad).is_err(), "{:?}", String::from_utf8_lossy(bad));
+    }
+    let mut sse = ChunkedSse::start(Vec::new()).unwrap();
+    sse.chunk(b"event: a\n\n").unwrap();
+    sse.chunk(b"").unwrap();
+    sse.chunk(&[b'x'; 300]).unwrap();
+    let raw = sse.finish().unwrap();
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&raw[..end]);
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(head.contains("Transfer-Encoding: chunked") && head.contains("Connection: close"));
+    assert!(!head.to_ascii_lowercase().contains("content-length"));
+    let mut want = b"event: a\n\n".to_vec();
+    want.extend_from_slice(&[b'x'; 300]);
+    assert_eq!(dechunk(&raw[end + 4..]).unwrap(), want);
+}
+
+#[test]
+fn prefix_plans_take_the_longest_valid_checkpoint() {
+    let mut c = PrefixCache::new(2);
+    let a: Vec<u32> = (0..100).collect();
+    assert_eq!(
+        c.plan(&a),
+        PrefixPlan {
+            slot: None,
+            from: 0
+        }
+    );
+    let s0 = c.prefilled(&a).unwrap();
+    c.stepped(&[900, 901]);
+    // Turn 2: turn 1, its answer as rendered (not the sampled tokens), more.
+    let mut b = a.clone();
+    b.extend([900, 555, 556]);
+    let p = c.plan(&b);
+    assert_eq!(
+        p,
+        PrefixPlan {
+            slot: Some(s0),
+            from: 100
+        }
+    );
+    assert_eq!(c.live(), &a[..]);
+    let s1 = c.prefilled(&b).unwrap();
+    assert_ne!(s0, s1);
+    // The same prompt again: its own end cannot be restored (its last token
+    // must run), so the turn-1 checkpoint.
+    assert_eq!(
+        c.plan(&b),
+        PrefixPlan {
+            slot: Some(s0),
+            from: 100
+        }
+    );
+    c.prefilled(&b);
+    assert_eq!(c.positions(), vec![Some(100), Some(103)]);
+    // A prompt diverging at 50: both checkpoints are past it and dropped.
+    let mut d: Vec<u32> = (0..50).collect();
+    d.extend([7, 7, 7]);
+    assert_eq!(
+        c.plan(&d),
+        PrefixPlan {
+            slot: None,
+            from: 0
+        }
+    );
+    assert_eq!(c.positions(), vec![None, None]);
+    assert_eq!(c.live(), &[] as &[u32]);
+    c.prefilled(&d);
+    // Least recently used goes first with both full.
+    let mut c = PrefixCache::new(2);
+    c.plan(&a[..10]);
+    c.prefilled(&a[..10]);
+    c.plan(&a[..20]);
+    c.prefilled(&a[..20]);
+    assert_eq!(c.plan(&a[..30]).from, 20);
+    let i = c.prefilled(&a[..30]).unwrap();
+    assert_eq!(c.positions()[i], Some(30));
+    assert_eq!(
+        c.positions()
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>()
+            .len(),
+        2
+    );
+    assert!(
+        c.positions().contains(&Some(20)),
+        "the slot used last is kept"
+    );
+    c.forget();
+    assert_eq!(c.positions(), vec![None, None]);
+    assert_eq!(PrefixCache::new(0).prefilled(&a), None);
+}
+
+#[test]
+fn intermediate_checkpoint_survives_a_different_user_turn() {
+    let mut cache = PrefixCache::new(3);
+    let system: Vec<u32> = (0..32).collect();
+    let a = [system.as_slice(), &[71, 72]].concat();
+    let b = [system.as_slice(), &[81, 82]].concat();
+    let c = [b.as_slice(), &[90]].concat();
+    assert_eq!(cache.plan(&a).from, 0);
+    let shared = cache.checkpoint_at(&system).unwrap();
+    let end_a = cache.prefilled(&a).unwrap();
+    assert_ne!(shared, end_a);
+    assert_eq!(
+        cache.plan(&b),
+        PrefixPlan {
+            slot: Some(shared),
+            from: system.len()
+        }
+    );
+    assert_eq!(cache.positions()[end_a], None);
+    assert_eq!(cache.positions()[shared], Some(system.len()));
+    let end_b = cache.prefilled(&b).unwrap();
+    assert_eq!(
+        cache.plan(&c),
+        PrefixPlan {
+            slot: Some(end_b),
+            from: b.len()
+        }
+    );
+    assert_eq!(cache.positions()[shared], Some(system.len()));
+}
+
+/// A byte-level stand-in: each prompt byte a token; scripted answers; the
+/// warm prefix kept as the real engine keeps it (rows checked against each
+/// checkpoint's tokens on restore).
+/// The stand-in's answer to `USER`, a byte a token.
+const PARIS: &str = "<|message_model|><|content_thinking|>France: Paris. 17*23 = 391.<|end_message|><|message_model|><|content_text|>Paris; 391.<|end_message|>";
+
+struct Fake {
+    /// Whether each generation had a guide.
+    guided: Vec<bool>,
+    cache: PrefixCache,
+    system_prefix_hint: Option<usize>,
+    rows: Vec<u32>,
+    slots: Vec<Vec<u32>>,
+    /// Held at a WAIT prompt: tells `.0` it holds, then waits for `.1`.
+    gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    restores: usize,
+}
+
+impl Fake {
+    fn new(gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>) -> Self {
+        Fake {
+            guided: Vec::new(),
+            cache: PrefixCache::new(2),
+            system_prefix_hint: None,
+            rows: Vec::new(),
+            slots: vec![Vec::new(); 2],
+            gate,
+            restores: 0,
+        }
+    }
+}
+
+impl Model for Fake {
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+        Ok(text.bytes().map(u32::from).collect())
+    }
+
+    fn system_prefix_len(&self, turn: &Turn, prompt: &[u32]) -> Option<usize> {
+        inkling_system_prefix_len(turn, prompt, |system| self.tokenize(system))
+    }
+
+    fn set_system_prefix_hint(&mut self, prefix_len: Option<usize>) {
+        self.system_prefix_hint = prefix_len;
+    }
+
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        guide: Option<&mut AnswerGuide>,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        self.guided.push(guide.is_some());
+        let plan = self.cache.plan(prompt);
+        if let Some(i) = plan.slot {
+            let saved = &self.slots[i];
+            assert_eq!(saved.len(), plan.from);
+            assert_eq!(
+                &self.rows[..plan.from],
+                &saved[..],
+                "rows under a checkpoint changed"
+            );
+            self.restores += 1;
+        }
+        self.rows.truncate(plan.from);
+        if let Some(end) = self.system_prefix_hint.take()
+            && end > plan.from
+        {
+            self.rows.extend_from_slice(&prompt[plan.from..end]);
+            if let Some(i) = self.cache.checkpoint_at(&prompt[..end]) {
+                self.slots[i] = self.rows.clone();
+            }
+        }
+        self.rows.extend_from_slice(&prompt[self.rows.len()..]);
+        assert_eq!(self.rows, prompt);
+        if let Some(i) = self.cache.prefilled(prompt) {
+            self.slots[i] = prompt.to_vec();
+        }
+        let text: String = prompt.iter().map(|&b| char::from(b as u8)).collect();
+        if text.contains("WAIT")
+            && let Some((holding, release)) = &self.gate
+        {
+            holding.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        let last_user = text.rsplit("<|message_user|>").next().unwrap_or_default();
+        let answer = if last_user.contains("STRUCT-THINK") {
+            "<|message_model|><|content_thinking|>Think: {not json}<|end_message|><|message_model|><|content_text|>{\"slot_0\":\"Paris\"}<|end_message|>".to_owned()
+        } else if last_user.contains("STRUCT") {
+            "<|message_model|><|content_text|>Sure! {\"slot_0\":\"Paris\"}<|end_message|>"
+                .to_owned()
+        } else if last_user.contains("Boston") && !text.contains("<|message_tool|>") {
+            "<|message_model|>get_temp<|content_invoke_tool_json|>{\"name\":\"get_temp\",\"args\":{\"city\":\"Boston\"}}<|end_message|>".to_owned()
+        } else if text.contains("<|message_tool|>get_temp") {
+            "<|message_model|><|content_text|>It is 7 C in Boston.<|end_message|>".to_owned()
+        } else if text.contains("COBALT-") {
+            "<|message_model|><|content_text|>COBALT-4829-ZEPHYR<|end_message|>".to_owned()
+        } else {
+            PARIS.to_owned()
+        };
+        if let Some(g) = guide {
+            let (chosen, ended) = steer(&answer, max, g, emit);
+            let stepped = &chosen[..chosen.len().saturating_sub(1)];
+            self.cache.stepped(stepped);
+            self.rows.extend_from_slice(stepped);
+            return Ok(Generated {
+                cached_tokens: plan.from,
+                first_token_ms: 0.0,
+                tokens: chosen.len(),
+                decode_ms: 0.0,
+                ended,
+            });
+        }
+        let (mut n, mut ended) = (0, false);
+        let mut stepped = Vec::new();
+        for (i, b) in answer.bytes().enumerate() {
+            if n == max {
+                break;
+            }
+            n += 1;
+            if i > 0 {
+                stepped.push(u32::from(answer.as_bytes()[i - 1]));
+            }
+            if !emit(&[b]) {
+                break;
+            }
+        }
+        // The end token (no bytes) when the answer ran out first.
+        if n < max && n == answer.len() {
+            n += 1;
+            if let Some(&last) = answer.as_bytes().last() {
+                stepped.push(u32::from(last));
+            }
+            emit(&[]);
+            ended = true;
+        }
+        self.cache.stepped(&stepped);
+        self.rows.extend_from_slice(&stepped);
+        Ok(Generated {
+            cached_tokens: plan.from,
+            first_token_ms: 0.0,
+            tokens: n,
+            decode_ms: 0.0,
+            ended,
+        })
+    }
+}
+
+/// The guided stand-in's end token: after a token a byte (0 to 255), the
+/// markers (256 to 260) and one key token (261).
+const EOS: u32 = 262;
+
+/// The guided stand-in's vocabulary.
+fn pieces() -> Vec<Vec<u8>> {
+    let mut p: Vec<Vec<u8>> = (0..=255_u8).map(|b| vec![b]).collect();
+    for m in [
+        INKLING_MODEL,
+        INKLING_TEXT,
+        INKLING_THOUGHT,
+        INKLING_END,
+        INKLING_TOOL,
+    ] {
+        p.push(m.as_bytes().to_vec());
+    }
+    p.push(b"\"slot_0\"".to_vec());
+    p.push(Vec::new());
+    p
+}
+
+/// `text` as the guided stand-in's tokens: a marker or the key token
+/// where one starts, else a byte.
+fn script(text: &str, pieces: &[Vec<u8>]) -> Vec<u32> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let long = (256..EOS).find(|&t| b[i..].starts_with(&pieces[t as usize]));
+        let t = long.unwrap_or(u32::from(b[i]));
+        i += pieces[t as usize].len();
+        out.push(t);
+    }
+    out
+}
+
+/// The stand-in's own scores beside the scripted token's 10: `{` over `}`
+/// over `"` over the rest, whitespace last.
+fn base(t: u32) -> f32 {
+    match t {
+        123 => 3.0,
+        125 => 2.0,
+        34 => 1.0,
+        9 | 10 | 13 | 32 => -1.0,
+        _ => 0.0,
+    }
+}
+
+/// Decode `answer` under `guide` as a model would: each step's logits
+/// favour the script's next token, the guide picks; the script follows
+/// what was picked (past the picked token when it lies ahead). The tokens
+/// chosen and whether the end token came.
+fn steer(
+    answer: &str,
+    max: usize,
+    guide: &mut AnswerGuide,
+    emit: &mut dyn FnMut(&[u8]) -> bool,
+) -> (Vec<u32>, bool) {
+    let pieces = pieces();
+    let script = script(answer, &pieces);
+    let (mut p, mut chosen) = (0, Vec::new());
+    while chosen.len() < max {
+        let want = script.get(p).copied().unwrap_or(EOS);
+        let logits: Vec<f32> = (0..=EOS)
+            .map(|t| if t == want { 10.0 } else { base(t) })
+            .collect();
+        let tok = guide
+            .pick(&logits, &pieces, |t| t == EOS)
+            .expect("the guide allows a token");
+        chosen.push(tok);
+        if tok == want {
+            p += 1;
+        } else if let Some(k) = script[p.min(script.len())..].iter().position(|&x| x == tok) {
+            p += k + 1;
+        }
+        if !emit(&pieces[tok as usize]) {
+            return (chosen, false);
+        }
+        if tok == EOS {
+            return (chosen, true);
+        }
+    }
+    (chosen, false)
+}
+
+/// The end token as the ceiling's last token: a whole answer, so
+/// `response.completed` (counted in the output tokens); one token fewer
+/// stops before the end token, `response.incomplete`.
+#[test]
+fn an_end_token_at_the_ceiling_completes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let mut fake = Fake::new(None);
+        serve(listener, &config(), &mut fake, (tx, rx)).unwrap()
+    });
+    let whole = PARIS.len();
+    for (max, last, joined) in [
+        (whole + 1, "response.completed", "Paris; 391."),
+        (whole, "response.incomplete", "Paris; 391."),
+        (whole + 2, "response.completed", "Paris; 391."),
+    ] {
+        let r = fetch(
+            addr,
+            "POST",
+            "/v1/responses",
+            Some(&body("", USER).replace(":512", &format!(":{max}"))),
+        )
+        .unwrap();
+        assert_eq!(r.status, 200, "{}", r.head);
+        let j = check_stream(&r.body, &[])
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&r.body)));
+        assert_eq!(j.events.last().unwrap().0, last, "max {max}");
+        assert_eq!(
+            j.joined("response.output_text.delta", "delta"),
+            joined,
+            "max {max}"
+        );
+        let tokens = j.usage_number(&["output_tokens"]).unwrap();
+        assert_eq!(
+            tokens,
+            u64::try_from(max.min(whole + 1)).unwrap(),
+            "max {max}"
+        );
+    }
+    stop.send(Control::Shutdown).unwrap();
+    let stats = server.join().unwrap();
+    assert_eq!(stats.generations, 3);
+}
+
+fn config() -> ServeConfig {
+    ServeConfig {
+        alias: ALIAS.to_owned(),
+        fast_alias: None,
+        ctx_size: 1 << 20,
+        max_output_tokens: 2 << 10,
+        speculative: true,
+        vision: false,
+        think_budget: ThinkBudgetConfig::default(),
+        api_key: None,
+        ..ServeConfig::default()
+    }
+}
+
+#[test]
+fn whole_exchanges_over_loopback() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let (holding_tx, holding_rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let mut fake = Fake::new(Some((holding_tx, gate_rx)));
+        let cfg = ServeConfig {
+            max_queue: 0,
+            ..config()
+        };
+        let stats = serve(listener, &cfg, &mut fake, (tx, rx)).unwrap();
+        (stats, fake.restores, fake.guided)
+    });
+    let h = fetch(addr, "GET", "/health", None).unwrap();
+    assert_eq!(h.status, 200);
+    assert_eq!(
+        String::from_utf8(h.body).unwrap(),
+        format!(
+            "{{\"status\":\"ok\",\"model\":\"{ALIAS}\",\"ctx_size\":1048576,\"speculative\":true,\"busy\":false,\"queued\":0,\"max_queue\":0}}"
+        )
+    );
+    let m = fetch(addr, "GET", "/v1/models", None).unwrap();
+    assert_eq!(
+        String::from_utf8(m.body).unwrap(),
+        format!(
+            "{{\"object\":\"list\",\"data\":[{{\"id\":\"{ALIAS}\",\"object\":\"model\",\"owned_by\":\"slipstone\"}}]}}"
+        )
+    );
+    assert_eq!(fetch(addr, "GET", "/nope", None).unwrap().status, 404);
+    assert_eq!(
+        fetch(addr, "GET", "/v1/responses", None).unwrap().status,
+        405
+    );
+    assert_eq!(
+        fetch(
+            addr,
+            "POST",
+            "/v1/responses",
+            Some(&body("", USER).replace(ALIAS, "x"))
+        )
+        .unwrap()
+        .status,
+        404
+    );
+
+    // Text and reasoning.
+    let r = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(",\"reasoning\":{\"effort\":\"low\"}", USER)),
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.head);
+    assert!(r.chunked);
+    let j = check_stream(&r.body, &[]).unwrap();
+    assert_eq!(
+        j.joined("response.output_text.delta", "delta"),
+        "Paris; 391."
+    );
+    assert_eq!(
+        j.joined("response.reasoning_summary_text.delta", "delta"),
+        "France: Paris. 17*23 = 391."
+    );
+    assert_eq!(j.events.last().unwrap().0, "response.completed");
+    assert!(r.first_delta_ms.is_some());
+
+    // A tool call, then its answer replayed.
+    let ask =
+        r#"[{"role":"user","content":[{"type":"input_text","text":"Temperature in Boston?"}]}]"#;
+    let r = fetch(addr, "POST", "/v1/responses", Some(&body(TOOLS, ask))).unwrap();
+    let names = vec!["get_temp".to_owned()];
+    let j = check_stream(&r.body, &names).unwrap();
+    assert_eq!(
+        j.call(),
+        Some(("get_temp".to_owned(), r#"{"city":"Boston"}"#.to_owned()))
+    );
+    let replay = r#"[{"role":"user","content":[{"type":"input_text","text":"Temperature in Boston?"}]},{"type":"function_call","call_id":"call_9","name":"get_temp","arguments":"{\"city\":\"Boston\"}"},{"type":"function_call_output","call_id":"call_9","output":"7 C"}]"#;
+    let r = fetch(addr, "POST", "/v1/responses", Some(&body(TOOLS, replay))).unwrap();
+    let j = check_stream(&r.body, &names).unwrap();
+    assert_eq!(
+        j.joined("response.output_text.delta", "delta"),
+        "It is 7 C in Boston."
+    );
+    assert!(
+        j.usage_number(&["input_tokens_details", "cached_tokens"])
+            .unwrap()
+            > 0,
+        "the replay shares the asking turn's prefix"
+    );
+
+    // The output ceiling: incomplete.
+    let r = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body("", USER).replace(":512", ":5")),
+    )
+    .unwrap();
+    let j = check_stream(&r.body, &[])
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&r.body)));
+    assert_eq!(j.events.last().unwrap().0, "response.incomplete");
+    assert_eq!(j.usage_number(&["output_tokens"]), Some(5));
+
+    // Two turns over a long needle prompt: the second reuses the first.
+    let filler = "The sky was grey that day. ".repeat(400);
+    let turn1 = format!(
+        r#"[{{"role":"user","content":[{{"type":"input_text","text":"{filler} The code is COBALT-4829-ZEPHYR. {filler} What is the code?"}}]}}]"#
+    );
+    let r1 = fetch(addr, "POST", "/v1/responses", Some(&body("", &turn1))).unwrap();
+    let j1 = check_stream(&r1.body, &[]).unwrap();
+    let input1 = j1.usage_number(&["input_tokens"]).unwrap();
+    assert_eq!(
+        j1.usage_number(&["input_tokens_details", "cached_tokens"]),
+        Some(0)
+    );
+    let turn2 = format!(
+        r#"{},{{"role":"assistant","content":[{{"type":"output_text","text":"COBALT-4829-ZEPHYR"}}]}},{{"role":"user","content":[{{"type":"input_text","text":"Say the code again."}}]}}]"#,
+        turn1.strip_suffix(']').unwrap()
+    );
+    let r2 = fetch(addr, "POST", "/v1/responses", Some(&body("", &turn2))).unwrap();
+    let j2 = check_stream(&r2.body, &[]).unwrap();
+    assert_eq!(
+        j2.joined("response.output_text.delta", "delta"),
+        "COBALT-4829-ZEPHYR"
+    );
+    let cached = j2
+        .usage_number(&["input_tokens_details", "cached_tokens"])
+        .unwrap();
+    assert_eq!(cached, input1, "turn 2 takes all of turn 1's prompt");
+
+    // Busy: once the model holds a generation, a second POST is 503 at
+    // once and GETs still answer.
+    let slow = body("", r#"[{"role":"user","content":"WAIT please"}]"#);
+    let held = thread::spawn(move || fetch(addr, "POST", "/v1/responses", Some(&slow)).unwrap());
+    holding_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    let busy = fetch(addr, "POST", "/v1/responses", Some(&body("", USER))).unwrap();
+    assert_eq!(busy.status, 503, "a POST while the generation is held");
+    assert!(busy.head.contains("Connection: close"));
+    assert!(String::from_utf8_lossy(&busy.body).contains("\"code\":\"busy\""));
+    // The busy answer comes before the body is read: a POST declaring a
+    // huge body and sending none is answered at once.
+    let (early, _, _) = raw_exchange(
+        addr,
+        b"POST /v1/responses HTTP/1.1\r\nContent-Length: 30000000\r\n\r\n",
+    );
+    assert_eq!(early, 503, "busy before the body");
+    assert_eq!(fetch(addr, "GET", "/health", None).unwrap().status, 200);
+    gate_tx.send(()).unwrap();
+    let r = held.join().unwrap();
+    assert_eq!(r.status, 200);
+    check_stream(&r.body, &[]).unwrap();
+
+    stop.send(Control::Shutdown).unwrap();
+    let (stats, restores, guided) = server.join().unwrap();
+    assert!(
+        guided.iter().all(|g| !g),
+        "a request with no schema takes the unguided path"
+    );
+    assert!(stats.busy >= 1);
+    assert!(stats.generations >= 6);
+    assert!(restores >= 2);
+    assert!(
+        fetch(addr, "GET", "/health", None).is_err(),
+        "the listener is closed"
+    );
+}
+
+/// A reply schema: the whole reply as one string field of one object.
+const REPLY: &str = r#","text":{"format":{"type":"json_schema","name":"conversation_reply_v1","schema":{"type":"object","properties":{"slot_0":{"type":"string","description":"The assistant reply to the conversation message."}},"required":["slot_0"],"additionalProperties":false},"strict":true}}"#;
+
+/// `text.format`: plain, or exactly
+/// `type`, `name`, `schema` (an object) and `strict` (a boolean); the
+/// schema compiled, its refusals `400 invalid_json_schema`.
+#[test]
+fn json_schema_requests_are_checked() {
+    let t = parse_turn(body(REPLY, USER).as_bytes(), ALIAS, 1000).unwrap();
+    assert!(t.schema.is_some());
+    let echo = t.format.as_deref().unwrap();
+    assert!(echo.starts_with(r#"{"type":"json_schema","name":"conversation_reply_v1""#));
+    // Tools beside a schema.
+    let both = format!(
+        "{TOOLS},\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{{\"effort\":\"medium\"}}{REPLY}"
+    );
+    let t = parse_turn(body(&both, USER).as_bytes(), ALIAS, 1000).unwrap();
+    assert!(t.schema.is_some() && t.tool_names == ["get_temp"]);
+    let t = parse_turn(body("", USER).as_bytes(), ALIAS, 1000).unwrap();
+    assert!(t.schema.is_none() && t.format.is_none());
+    let refused = |extra: &str| parse_turn(body(extra, USER).as_bytes(), ALIAS, 1000).unwrap_err();
+    for shape in [
+        r#","text":{"format":{"type":"json_schema","name":"r","schema":{}}}"#,
+        r#","text":{"format":{"type":"json_schema","name":"r","schema":{},"strict":1}}"#,
+        r#","text":{"format":{"type":"json_schema","schema":{},"strict":true}}"#,
+        r#","text":{"format":{"type":"json_schema","name":7,"schema":{},"strict":true}}"#,
+        r#","text":{"format":{"type":"json_schema","name":"r","schema":[],"strict":true}}"#,
+        r#","text":{"format":{"type":"json_schema","name":"r","schema":{},"strict":true,"x":1}}"#,
+        r#","text":{"format":{"type":"json_object"}}"#,
+        r#","text":{"format":{"type":"text","name":"r"}}"#,
+    ] {
+        let e = refused(shape);
+        assert_eq!(e.status, 400, "{shape}");
+        assert_ne!(e.code, "invalid_json_schema", "{shape}");
+    }
+    for schema in [
+        r##"{"$ref":"#"}"##,
+        r##"{"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"$ref":"#/$defs/a"}"##,
+        r#"{"type":"object","properties":{"x":{"type":"strin"}}}"#,
+        r#"{"type":"string","pattern":"^a"}"#,
+        r#"{"type":"object","required":["a"],"additionalProperties":false}"#,
+        r#"{"type":"string","minLength":-1}"#,
+    ] {
+        let e = refused(&format!(
+            r#","text":{{"format":{{"type":"json_schema","name":"r","schema":{schema},"strict":true}}}}"#
+        ));
+        assert_eq!(
+            (e.status, e.code),
+            (400, "invalid_json_schema"),
+            "{schema}: {}",
+            e.message
+        );
+    }
+}
+
+/// The answer under a schema: the response echoes the format; the text
+/// is the schema's JSON whatever the stand-in proposed first.
+#[test]
+fn structured_answers_over_loopback() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let (holding_tx, holding_rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let mut fake = Fake::new(Some((holding_tx, gate_rx)));
+        let cfg = ServeConfig {
+            max_queue: 0,
+            ..config()
+        };
+        let stats = serve(listener, &cfg, &mut fake, (tx, rx)).unwrap();
+        (stats, fake.guided)
+    });
+    let ask = |text: &str| format!(r#"[{{"role":"user","content":"{text}"}}]"#);
+    let reply = |j: &Judged| {
+        let t = j.joined("response.output_text.delta", "delta");
+        let doc = go_json::parse(&t).unwrap();
+        match &doc {
+            Json::Object(m) => match m.as_slice() {
+                [(k, Json::String(v))] if k == "slot_0" => v.clone(),
+                _ => panic!("not the reply object: {t}"),
+            },
+            _ => panic!("not an object: {t}"),
+        }
+    };
+
+    // 1. "Sure. " first: refused byte by byte, the object instead.
+    let r = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(REPLY, &ask("STRUCT please"))),
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.head);
+    let j = check_stream(&r.body, &[])
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&r.body)));
+    assert_eq!(
+        j.joined("response.output_text.delta", "delta"),
+        r#"{"slot_0":"Paris"}"#
+    );
+    assert_eq!(j.events.last().unwrap().0, "response.completed");
+    let created = String::from_utf8_lossy(&r.body);
+    assert!(created.contains(
+        r#""text":{"format":{"type":"json_schema","name":"conversation_reply_v1","schema":{"#
+    ));
+
+    // 2. Reasoning stays free (its braces are no JSON); only the answer is held.
+    let low = format!(",\"reasoning\":{{\"effort\":\"low\"}}{REPLY}");
+    let r = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(&low, &ask("STRUCT-THINK"))),
+    )
+    .unwrap();
+    let j = check_stream(&r.body, &[]).unwrap();
+    assert_eq!(
+        j.joined("response.reasoning_summary_text.delta", "delta"),
+        "Think: {not json}"
+    );
+    assert_eq!(reply(&j), "Paris");
+
+    // At effort none no thought may open: the answer frame instead.
+    let none = format!(",\"reasoning\":{{\"effort\":\"none\"}}{REPLY}");
+    let r = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(&none, &ask("STRUCT-THINK"))),
+    )
+    .unwrap();
+    let j = check_stream(&r.body, &[]).unwrap();
+    assert_eq!(
+        j.joined("response.reasoning_summary_text.delta", "delta"),
+        ""
+    );
+    reply(&j);
+    assert_eq!(j.events.last().unwrap().0, "response.completed");
+
+    // A call under a schema: the call frame is allowed and held to
+    // `{"name","args"}`.
+    let names = vec!["get_temp".to_owned()];
+    let r = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(
+            &format!("{TOOLS}{REPLY}"),
+            &ask("Temperature in Boston?"),
+        )),
+    )
+    .unwrap();
+    let j = check_stream(&r.body, &names)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&r.body)));
+    assert_eq!(
+        j.call(),
+        Some(("get_temp".to_owned(), r#"{"city":"Boston"}"#.to_owned()))
+    );
+
+    // The ceiling inside the answer: incomplete, as any answer.
+    let r = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(REPLY, &ask("STRUCT please")).replace(":512", ":6")),
+    )
+    .unwrap();
+    let j = check_stream(&r.body, &[]).unwrap();
+    assert_eq!(j.events.last().unwrap().0, "response.incomplete");
+
+    // 3. Refusals never take the lease: a cyclic or malformed schema is a
+    // 400, the model untouched.
+    let cyclic = r##","text":{"format":{"type":"json_schema","name":"r","schema":{"$defs":{"a":{"type":"object","properties":{"next":{"$ref":"#/$defs/a"}}}},"$ref":"#/$defs/a"},"strict":true}}"##;
+    let r = fetch(addr, "POST", "/v1/responses", Some(&body(cyclic, USER))).unwrap();
+    assert_eq!(r.status, 400, "{}", r.head);
+    let e = String::from_utf8_lossy(&r.body).into_owned();
+    assert!(
+        e.contains("\"code\":\"invalid_json_schema\"") && e.contains("cyclic"),
+        "{e}"
+    );
+    assert!(e.contains("\"type\":\"invalid_request_error\""), "{e}");
+    let shapeless = r#","text":{"format":{"type":"json_schema","name":"r","schema":{}}}"#;
+    let r = fetch(addr, "POST", "/v1/responses", Some(&body(shapeless, USER))).unwrap();
+    assert_eq!(r.status, 400);
+    // While a generation holds the lease, every generation request is
+    // answered 503 before its body is read, good or bad.
+    let slow = body("", r#"[{"role":"user","content":"WAIT please"}]"#);
+    let held = thread::spawn(move || fetch(addr, "POST", "/v1/responses", Some(&slow)).unwrap());
+    holding_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    for b in [body(REPLY, USER), body(cyclic, USER)] {
+        let busy = fetch(addr, "POST", "/v1/responses", Some(&b)).unwrap();
+        assert_eq!(busy.status, 503, "the held lease, before the body");
+    }
+    gate_tx.send(()).unwrap();
+    assert_eq!(held.join().unwrap().status, 200);
+
+    stop.send(Control::Shutdown).unwrap();
+    let (stats, guided) = server.join().unwrap();
+    // Five structured generations and the held plain one; the refusals
+    // never reached the model.
+    assert_eq!(guided, [true, true, true, true, true, false]);
+    assert_eq!(stats.generations, 6);
+    assert!(stats.refused >= 2 && stats.busy >= 1);
+}
+
+/// A vision stand-in that only counts: images held from `expand_images`
+/// until the generation or a discard.
+#[derive(Default)]
+struct Eyes {
+    held: usize,
+    discards: usize,
+    generations: usize,
+}
+
+impl Model for Eyes {
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+        Ok(text.bytes().map(u32::from).collect())
+    }
+
+    fn generate(
+        &mut self,
+        _prompt: &[u32],
+        _max: usize,
+        _guide: Option<&mut AnswerGuide>,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        self.held = 0;
+        self.generations += 1;
+        emit(&[]);
+        Ok(Generated {
+            cached_tokens: 0,
+            first_token_ms: 0.0,
+            tokens: 1,
+            decode_ms: 0.0,
+            ended: true,
+        })
+    }
+
+    fn expand_images(
+        &mut self,
+        tokens: Vec<u32>,
+        images: &[DataUrlImage],
+    ) -> Result<Vec<u32>, String> {
+        self.held = images.len();
+        Ok(tokens)
+    }
+
+    fn discard_images(&mut self) {
+        self.held = 0;
+        self.discards += 1;
+    }
+}
+
+/// Images encoded for a request refused after the encode (its prompt and
+/// output past the context) are dropped at the refusal, not held for the
+/// next request.
+#[test]
+fn images_of_a_refused_request_are_dropped_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let cfg = ServeConfig {
+        ctx_size: 600,
+        vision: true,
+        ..config()
+    };
+    let server = thread::spawn(move || {
+        let mut eyes = Eyes::default();
+        serve(listener, &cfg, &mut eyes, (tx, rx)).unwrap();
+        eyes
+    });
+    let image = format!(
+        r#"[{{"role":"user","content":[{{"type":"input_image","image_url":"{PNG_1X1}"}},{{"type":"input_text","text":"What is it?"}}]}}]"#
+    );
+    let r = fetch(addr, "POST", "/v1/responses", Some(&body("", &image))).unwrap();
+    assert_eq!(r.status, 400, "{}", r.head);
+    assert!(String::from_utf8_lossy(&r.body).contains("context_length_exceeded"));
+    stop.send(Control::Shutdown).unwrap();
+    let eyes = server.join().unwrap();
+    assert_eq!((eyes.held, eyes.discards, eyes.generations), (0, 1, 0));
+}
+
+/// The tools a Bonsai tool-call test declares: a string, a number, a flag, a
+/// list, and a parameter that may be a string or nothing.
+fn qwen_tools() -> Vec<Tool> {
+    let doc = r#"[{"type":"function","function":{"name":"write_file","description":"Write a file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"integer"},"append":{"type":"boolean"},"tags":{"type":"array","items":{"type":"string"}},"note":{"type":["string","null"]}},"required":["path","content"]}}}]"#;
+    Tool::list_from_json(doc).unwrap()
+}
+
+/// The one call the parser makes of `output`, as its arguments' JSON.
+fn qwen_call(output: &str) -> (String, String) {
+    let mut p = Qwen35Parser::new(false, &qwen_tools());
+    let (_, _, calls) = p.add(output, true);
+    assert_eq!(calls.len(), 1, "{output:?}");
+    (
+        calls[0].function.name.clone(),
+        calls[0].function.arguments.marshal_json().unwrap(),
+    )
+}
+
+#[test]
+fn a_bonsai_call_keeps_a_declared_string_as_the_text_written() {
+    // The model's own format: each value bare, on lines of its own.
+    let (name, args) = qwen_call(
+        "<tool_call>\n<function=write_file>\n<parameter=path>\na.json\n</parameter>\n<parameter=content>\n{\"n\": 1}\n</parameter>\n<parameter=mode>\n420\n</parameter>\n<parameter=append>\ntrue\n</parameter>\n<parameter=tags>\n[\"x\", \"y\"]\n</parameter>\n</function>\n</tool_call>",
+    );
+    assert_eq!(name, "write_file");
+    // `content` is declared a string: a JSON document stays text. The rest are read as JSON.
+    assert_eq!(
+        args,
+        r#"{"path":"a.json","content":"{\"n\": 1}","mode":420,"append":true,"tags":["x","y"]}"#
+    );
+    // A string that spells a number, a flag or nothing is still a string.
+    for text in ["123", "true", "null", "[1]", "\"quoted\""] {
+        let (_, args) = qwen_call(&format!(
+            "<tool_call>\n<function=write_file>\n<parameter=content>\n{text}\n</parameter>\n</function>\n</tool_call>"
+        ));
+        let mut want = String::from("{\"content\":");
+        want.push_str(&go_json::write_json(&Json::String(text.to_owned())));
+        want.push('}');
+        assert_eq!(args, want, "{text:?}");
+    }
+    // Only the format's own line end each side is dropped: the text's own
+    // blank lines and spaces stay.
+    let (_, args) = qwen_call(
+        "<tool_call>\n<function=write_file>\n<parameter=content>\n\n  two\nlines  \n\n</parameter>\n</function>\n</tool_call>",
+    );
+    assert_eq!(args, r#"{"content":"\n  two\nlines  \n"}"#);
+    // A value written on the tag's own line has no line ends to drop.
+    let (_, args) = qwen_call(
+        "<tool_call><function=write_file><parameter=path>a b </parameter></function></tool_call>",
+    );
+    assert_eq!(args, r#"{"path":"a b "}"#);
+}
+
+#[test]
+fn a_bonsai_call_reads_other_values_as_json_or_else_text() {
+    // A parameter that may be a string or nothing, one the tool does not
+    // declare, and a tool that is not declared: JSON when it reads as JSON.
+    let (_, args) = qwen_call(
+        "<tool_call>\n<function=write_file>\n<parameter=note>\nnull\n</parameter>\n<parameter=extra>\n 7 \n</parameter>\n<parameter=mode>\nrw\n</parameter>\n</function>\n</tool_call>",
+    );
+    assert_eq!(args, r#"{"note":null,"extra":7,"mode":"rw"}"#);
+    let (name, args) = qwen_call(
+        "<tool_call>\n<function=other>\n<parameter=content>\n12\n</parameter>\n</function>\n</tool_call>",
+    );
+    assert_eq!(
+        (name.as_str(), args.as_str()),
+        ("other", r#"{"content":12}"#)
+    );
+    // The JSON form of a call is read as before.
+    let (name, args) = qwen_call(
+        r#"<tool_call>{"name": "write_file", "arguments": {"path": "a", "content": "123"}}</tool_call>"#,
+    );
+    assert_eq!(
+        (name.as_str(), args.as_str()),
+        ("write_file", r#"{"path":"a","content":"123"}"#)
+    );
+}
+
+#[test]
+fn a_bonsai_reply_is_split_into_thinking_text_and_a_call() {
+    let mut p = Qwen35Parser::new(true, &qwen_tools());
+    let mut content = String::new();
+    let mut thinking = String::new();
+    let mut calls = Vec::new();
+    let whole = "Plan it.\n</think>\n\nWriting now.\n\n<tool_call>\n<function=write_file>\n<parameter=path>\nx\n</parameter>\n</function>\n</tool_call>";
+    // Fed a few bytes at a time, as tokens come.
+    let bytes = whole.as_bytes();
+    for (i, piece) in bytes.chunks(5).enumerate() {
+        let (c, t, k) = p.add(
+            core::str::from_utf8(piece).unwrap(),
+            (i + 1) * 5 >= bytes.len(),
+        );
+        content.push_str(&c);
+        thinking.push_str(&t);
+        calls.extend(k);
+    }
+    assert_eq!(thinking, "Plan it.\n");
+    assert_eq!(content, "\n\nWriting now.\n\n");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].function.arguments.marshal_json().unwrap(),
+        r#"{"path":"x"}"#
+    );
+}
+
+/// A Bonsai-dialect stand-in: a byte a token, one scripted reply after a
+/// prompt that opens the thinking.
+struct BonsaiFake(&'static str);
+
+impl Model for BonsaiFake {
+    fn dialect(&self) -> PromptDialect {
+        PromptDialect::Qwen35
+    }
+
+    fn render_turn(&self, _turn: &Turn) -> Result<String, HttpError> {
+        Ok("<|im_start|>assistant\n<think>\n".to_owned())
+    }
+
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+        Ok(text.bytes().map(u32::from).collect())
+    }
+
+    fn generate(
+        &mut self,
+        _prompt: &[u32],
+        max: usize,
+        _guide: Option<&mut AnswerGuide>,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        let mut tokens = 0;
+        for b in self.0.bytes().take(max) {
+            tokens += 1;
+            if !emit(&[b]) {
+                break;
+            }
+        }
+        Ok(Generated {
+            cached_tokens: 0,
+            first_token_ms: 0.0,
+            tokens,
+            decode_ms: 0.0,
+            ended: tokens == self.0.len(),
+        })
+    }
+}
+
+/// A whole exchange in the Bonsai dialect: the reply's thinking, its text and
+/// its call come out as events, and the call's arguments are typed by the
+/// tools the request declared (a declared string stays the text written).
+#[test]
+fn a_bonsai_exchange_types_its_call_by_the_declared_tools() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let mut fake = BonsaiFake(
+            "Plan it.\n</think>\n\nWriting.\n\n<tool_call>\n<function=write_file>\n<parameter=path>\na.json\n</parameter>\n<parameter=content>\n{\"n\": 1}\n</parameter>\n<parameter=mode>\n420\n</parameter>\n</function>\n</tool_call>",
+        );
+        serve(listener, &config(), &mut fake, (tx, rx)).unwrap()
+    });
+    let tools = r#","tools":[{"type":"function","name":"write_file","description":"Write a file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"integer"}},"required":["path","content"]},"strict":false}],"tool_choice":"auto","parallel_tool_calls":false"#;
+    let ask = r#"[{"role":"user","content":[{"type":"input_text","text":"Write it."}]}]"#;
+    let r = fetch(addr, "POST", "/v1/responses", Some(&body(tools, ask))).unwrap();
+    assert_eq!(r.status, 200, "{}", r.head);
+    let names = vec!["write_file".to_owned()];
+    let j = check_stream(&r.body, &names)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&r.body)));
+    assert_eq!(
+        j.joined("response.reasoning_summary_text.delta", "delta"),
+        "Plan it.\n"
+    );
+    assert_eq!(
+        j.joined("response.output_text.delta", "delta"),
+        "\n\nWriting.\n\n"
+    );
+    assert_eq!(
+        j.call(),
+        Some((
+            "write_file".to_owned(),
+            r#"{"path":"a.json","content":"{\"n\": 1}","mode":420}"#.to_owned()
+        ))
+    );
+    stop.send(Control::Shutdown).unwrap();
+    let stats = server.join().unwrap();
+    assert_eq!(stats.generations, 1);
+}
+
+#[test]
+fn tool_input_cap_admits_256_items_and_refuses_257() {
+    let make = |pairs: usize| {
+        let mut items = vec![r#"{"role":"user","content":"go"}"#.to_owned()];
+        for i in 0..pairs {
+            items.push(format!(
+                r#"{{"type":"function_call","call_id":"c{i}","name":"get_temp","arguments":"{{\"city\":\"Boston\"}}"}}"#
+            ));
+            items.push(format!(
+                r#"{{"type":"function_call_output","call_id":"c{i}","output":"20C"}}"#
+            ));
+        }
+        format!("[{}]", items.join(","))
+    };
+    // 1 + 2*40 = 81 items (> old 64 cap) and 1 + 2*127 = 255 items both pass.
+    assert!(parse_turn(body(TOOLS, &make(40)).as_bytes(), ALIAS, 1024).is_ok());
+    assert!(parse_turn(body(TOOLS, &make(127)).as_bytes(), ALIAS, 1024).is_ok());
+    // 1 + 2*128 = 257 items (> 256) is refused with 400.
+    assert_eq!(
+        parse_turn(body(TOOLS, &make(128)).as_bytes(), ALIAS, 1024)
+            .unwrap_err()
+            .status,
+        400
+    );
+}
+
+#[test]
+fn think_budget_config_defaults_and_overrides() {
+    let def = default_think_budget();
+    assert!(def.enabled && def.has_fraction && (def.max_fraction - 0.75).abs() < 1e-12);
+    assert_eq!(def.reserve_tokens, 0);
+
+    let off = resolve_think_budget(Some("0"), Some("0")).unwrap();
+    assert!(!off.enabled);
+
+    let custom = resolve_think_budget(Some("0.5"), Some("512")).unwrap();
+    assert!(custom.enabled && custom.has_fraction && (custom.max_fraction - 0.5).abs() < 1e-12);
+    assert_eq!(custom.reserve_tokens, 512);
+
+    assert!(resolve_think_budget(Some("1.0"), None).is_err());
+    assert!(resolve_think_budget(Some("-0.1"), None).is_err());
+    assert!(resolve_think_budget(None, Some("-1")).is_err());
+}
+
+#[derive(Default)]
+struct ThinkProbe {
+    seen_force_close: Option<String>,
+}
+
+impl Model for ThinkProbe {
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+        Ok(text.bytes().map(u32::from).collect())
+    }
+
+    fn generate(
+        &mut self,
+        _prompt: &[u32],
+        _max: usize,
+        _guide: Option<&mut AnswerGuide>,
+        _emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        unreachable!("stream_generation must call generate_with_think")
+    }
+
+    fn generate_with_think(
+        &mut self,
+        _prompt: &[u32],
+        _max: usize,
+        _guide: Option<&mut AnswerGuide>,
+        think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        self.seen_force_close = think.map(|(f, _)| f.force_close.clone());
+        let reply = format!(
+            "{INKLING_MODEL}{INKLING_THOUGHT}looping{INKLING_END}{INKLING_MODEL}{INKLING_TEXT}done{INKLING_END}"
+        );
+        let _ = emit(reply.as_bytes());
+        Ok(Generated {
+            cached_tokens: 0,
+            first_token_ms: 1.0,
+            tokens: 4,
+            decode_ms: 1.0,
+            ended: true,
+        })
+    }
+}
+
+#[test]
+fn stream_generation_forwards_think_budget_frame_and_judges_forced_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let cfg = ServeConfig {
+        think_budget: default_think_budget(),
+        api_key: None,
+        ..config()
+    };
+    let server = thread::spawn(move || {
+        let mut probe = ThinkProbe::default();
+        serve(listener, &cfg, &mut probe, (tx, rx)).unwrap();
+        probe
+    });
+    let r = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(r#","reasoning":{"effort":"low"}"#, USER)),
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    let j = check_stream(&r.body, &[]).unwrap();
+    assert_eq!(
+        j.joined("response.reasoning_summary_text.delta", "delta"),
+        "looping"
+    );
+    assert_eq!(j.joined("response.output_text.delta", "delta"), "done");
+    stop.send(Control::Shutdown).unwrap();
+    let probe = server.join().unwrap();
+    assert_eq!(
+        probe.seen_force_close.as_deref(),
+        Some("<|end_message|><|message_model|><|content_text|>")
+    );
+}
+
+#[derive(Default)]
+struct FastProbe {
+    modes: Vec<bool>,
+    fast_active: bool,
+}
+
+impl Model for FastProbe {
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+        Ok(text.bytes().map(u32::from).collect())
+    }
+
+    fn set_fast_mode(&mut self, fast: bool) {
+        self.fast_active = fast;
+        self.modes.push(fast);
+    }
+
+    fn generate(
+        &mut self,
+        _prompt: &[u32],
+        _max: usize,
+        _guide: Option<&mut AnswerGuide>,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        let tag = if self.fast_active { "fast" } else { "std" };
+        let reply = format!("{INKLING_MODEL}{INKLING_TEXT}{tag}{INKLING_END}");
+        let _ = emit(reply.as_bytes());
+        Ok(Generated {
+            cached_tokens: 0,
+            first_token_ms: 1.0,
+            tokens: 2,
+            decode_ms: 1.0,
+            ended: true,
+        })
+    }
+}
+
+#[test]
+fn dual_alias_fast_mode_lists_both_models_and_toggles_per_request() {
+    let fast_alias = format!("{ALIAS}-fast");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let cfg = ServeConfig {
+        fast_alias: Some(fast_alias.clone()),
+        ctx_size: 4096,
+        ..config()
+    };
+    let server = thread::spawn(move || {
+        let mut probe = FastProbe::default();
+        serve(listener, &cfg, &mut probe, (tx, rx)).unwrap();
+        probe
+    });
+    let m = fetch(addr, "GET", "/v1/models", None).unwrap();
+    assert_eq!(m.status, 200);
+    let m_body = String::from_utf8(m.body).unwrap();
+    assert!(m_body.contains(&format!("\"id\":\"{ALIAS}\"")), "{m_body}");
+    assert!(
+        m_body.contains(&format!("\"id\":\"{fast_alias}\"")),
+        "{m_body}"
+    );
+
+    let req_for = |model: &str, max_out: usize| {
+        format!(
+            "{{\"model\":\"{model}\",\"stream\":true,\"store\":false,\"max_output_tokens\":{max_out},\"input\":{USER}}}"
+        )
+    };
+    let r1 = fetch(addr, "POST", "/v1/responses", Some(&req_for(ALIAS, 64))).unwrap();
+    assert_eq!(r1.status, 200);
+    assert!(String::from_utf8_lossy(&r1.body).contains(&format!("\"model\":\"{ALIAS}\"")));
+    assert_eq!(
+        check_stream(&r1.body, &[])
+            .unwrap()
+            .joined("response.output_text.delta", "delta"),
+        "std"
+    );
+
+    let r2 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&req_for(&fast_alias, 64)),
+    )
+    .unwrap();
+    assert_eq!(r2.status, 200);
+    assert!(String::from_utf8_lossy(&r2.body).contains(&format!("\"model\":\"{fast_alias}\"")));
+    assert_eq!(
+        check_stream(&r2.body, &[])
+            .unwrap()
+            .joined("response.output_text.delta", "delta"),
+        "fast"
+    );
+
+    let r3 = fetch(addr, "POST", "/v1/responses", Some(&req_for(ALIAS, 64))).unwrap();
+    assert_eq!(r3.status, 200);
+    assert_eq!(
+        check_stream(&r3.body, &[])
+            .unwrap()
+            .joined("response.output_text.delta", "delta"),
+        "std"
+    );
+
+    // Refused request (ctx exceeded) targeting fast_alias must not flip active mode.
+    let r4 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&req_for(&fast_alias, 4096)),
+    )
+    .unwrap();
+    assert_eq!(r4.status, 400);
+
+    // Unknown alias still gets 404.
+    let r5 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&req_for("no-such-model", 64)),
+    )
+    .unwrap();
+    assert_eq!(r5.status, 404);
+
+    stop.send(Control::Shutdown).unwrap();
+    let probe = server.join().unwrap();
+    assert_eq!(probe.modes, vec![false, true, false]);
+    assert!(!probe.fast_active);
+}
+
+// ---- Chat Completions, the API key, the listen address ----
+
+/// The `data:` payloads of a chat stream, `[DONE]` last.
+fn chat_events(body: &[u8]) -> Vec<String> {
+    String::from_utf8(body.to_vec())
+        .unwrap()
+        .split("\n\n")
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            e.strip_prefix("data: ")
+                .unwrap_or_else(|| panic!("not data: {e:?}"))
+                .to_owned()
+        })
+        .collect()
+}
+
+/// The member at `path` of a JSON document (array indices as numbers).
+fn at<'a>(mut v: &'a Json, path: &[&str]) -> Option<&'a Json> {
+    for key in path {
+        v = match v {
+            Json::Object(m) => &m.iter().find(|(k, _)| k == key)?.1,
+            Json::Array(items) => items.get(key.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(v)
+}
+
+fn at_str<'a>(v: &'a Json, path: &[&str]) -> Option<&'a str> {
+    match at(v, path)? {
+        Json::String(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// Every chunk's `choices[0].delta.<field>`, joined.
+fn chat_joined(events: &[String], field: &str) -> String {
+    events
+        .iter()
+        .filter(|e| *e != "[DONE]")
+        .filter_map(|e| {
+            let j = go_json::parse(e).unwrap();
+            at_str(&j, &["choices", "0", "delta", field]).map(str::to_owned)
+        })
+        .collect()
+}
+
+/// The last chunk's `finish_reason`.
+fn chat_finish(events: &[String]) -> String {
+    events
+        .iter()
+        .filter(|e| *e != "[DONE]")
+        .filter_map(|e| {
+            let j = go_json::parse(e).unwrap();
+            at_str(&j, &["choices", "0", "finish_reason"]).map(str::to_owned)
+        })
+        .next_back()
+        .unwrap()
+}
+
+const CHAT_TOOLS: &str = r#""tools":[{"type":"function","function":{"name":"get_temp","description":"Temperature","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]"#;
+
+#[test]
+fn chat_requests_map_onto_a_turn() {
+    let cfg = config();
+    let body = format!(
+        r#"{{"model":"{ALIAS}","messages":[{{"role":"developer","content":"Be brief."}},{{"role":"user","content":[{{"type":"text","text":"Oslo?"}}]}},{{"role":"assistant","content":null,"reasoning_content":"Look it up.","tool_calls":[{{"id":"c1","type":"function","function":{{"name":"get_temp","arguments":"{{\"city\":\"Oslo\"}}"}}}}]}},{{"role":"tool","tool_call_id":"c1","content":"3 C"}}],{CHAT_TOOLS},"tool_choice":"auto","temperature":0.2,"seed":7,"max_tokens":64,"reasoning_effort":"low","stream":true,"stream_options":{{"include_usage":true}}}}"#
+    );
+    let (t, o) = chat::parse_chat(body.as_bytes(), &cfg).unwrap();
+    let roles: Vec<&str> = t.messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+    assert_eq!(t.messages[0].content, "Be brief.");
+    assert_eq!(t.messages[1].content, "Oslo?");
+    assert_eq!(t.messages[2].thinking, "Look it up.");
+    assert_eq!(t.messages[2].tool_calls.len(), 1);
+    assert_eq!(t.messages[3].tool_name, "get_temp");
+    assert_eq!(t.messages[3].tool_call_id, "c1");
+    assert_eq!(t.tool_names, ["get_temp"]);
+    assert_eq!(t.max_output_tokens, 64);
+    assert!(!t.fit_output_to_context);
+    assert_eq!(t.effort.as_deref(), Some("low"));
+    assert!(o.stream && o.include_usage);
+    // Sampling is applied, never named as ignored.
+    assert_eq!(t.sampling.temperature, Some(0.2));
+    assert_eq!(t.sampling.seed, Some(7));
+    assert!(o.ignored.is_empty() && o.header().is_empty(), "{o:?}");
+
+    // No ceiling named: the server's, fitted to the context at run time.
+    let plain = format!(r#"{{"model":"{ALIAS}","messages":[{{"role":"user","content":"Hi"}}]}}"#);
+    let (t, o) = chat::parse_chat(plain.as_bytes(), &cfg).unwrap();
+    assert_eq!(t.max_output_tokens, cfg.max_output_tokens);
+    assert!(t.fit_output_to_context);
+    assert!(!o.stream && o.ignored.is_empty() && o.header().is_empty());
+
+    let status = |extra: &str, messages: &str| {
+        let b = format!(r#"{{"model":"{ALIAS}"{extra},"messages":{messages}}}"#);
+        chat::parse_chat(b.as_bytes(), &cfg).map_or_else(|e| e.status, |_| 200)
+    };
+    let user = r#"[{"role":"user","content":"Hi"}]"#;
+    assert_eq!(status("", user), 200);
+    assert_eq!(status(r#","n":1"#, user), 200);
+    assert_eq!(status(r#","n":2"#, user), 400);
+    assert_eq!(status(r#","logprobs":true"#, user), 400);
+    assert_eq!(status(r#","logprobs":false"#, user), 200);
+    assert_eq!(
+        status(r#","response_format":{"type":"json_object"}"#, user),
+        400
+    );
+    assert_eq!(status(r#","response_format":{"type":"text"}"#, user), 200);
+    assert_eq!(status(r#","reasoning_effort":"huge""#, user), 400);
+    assert_eq!(status(r#","stream":"yes""#, user), 400);
+    assert_eq!(status("", "[]"), 400);
+    assert_eq!(status("", r#"[{"role":"robot","content":"Hi"}]"#), 400);
+    assert_eq!(
+        status(
+            "",
+            r#"[{"role":"tool","tool_call_id":"nope","content":"3 C"}]"#
+        ),
+        400
+    );
+    assert_eq!(status("", r#"[{"role":"assistant","content":null}]"#), 400);
+    let other = format!(r#"{{"model":"other","messages":{user}}}"#);
+    assert_eq!(
+        chat::parse_chat(other.as_bytes(), &cfg).unwrap_err().status,
+        404
+    );
+}
+
+/// Write `raw` on a fresh connection and read the answer (5 s at most):
+/// its status, head and body.
+fn raw_exchange(addr: SocketAddr, raw: &[u8]) -> (u16, String, Vec<u8>) {
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(raw).unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0_u8; 4096];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) if got.windows(4).any(|w| w == b"\r\n\r\n") => {
+                // A reset after the whole answer still leaves the answer.
+                let _ = e;
+                break;
+            }
+            Err(e) => panic!("no answer: {e}"),
+        }
+    }
+    let end = got
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a head");
+    let head = String::from_utf8(got[..end].to_vec()).unwrap();
+    let status = head[9..12].parse().unwrap();
+    (status, head, got[end + 4..].to_vec())
+}
+
+/// The head's lines after the status line, as `name: value` pairs.
+fn head_fields(head: &str) -> Vec<(String, String)> {
+    head.split("\r\n")
+        .skip(1)
+        .map(|l| {
+            let (n, v) = l.split_once(": ").unwrap_or_else(|| panic!("{l:?}"));
+            (n.to_owned(), v.to_owned())
+        })
+        .collect()
+}
+
+/// A request key that decodes to CR LF and a header of its own.
+const INJECTED_KEY: &str = r#""\r\nX-Injected: evil\r\n\r\nHTTP/1.1 200 OK""#;
+
+#[test]
+fn ignored_fields_reach_the_header_only_as_static_names() {
+    let cfg = config();
+    let parse = |extra: &str| {
+        let b = format!(
+            r#"{{"model":"{ALIAS}"{extra},"messages":[{{"role":"user","content":"Hi"}}]}}"#
+        );
+        chat::parse_chat(b.as_bytes(), &cfg)
+    };
+    // A key carrying CR LF is `other`, never its own text.
+    let (_, o) = parse(&format!(",{INJECTED_KEY}:1")).unwrap();
+    assert_eq!(o.ignored, ["other"]);
+    assert_eq!(o.header(), "X-Slipstone-Ignored: other\r\n");
+    // Known names keep their spelling; any number of unknown keys, however
+    // long, add one `other`.
+    let mut many = String::from(r#","temperature":0.1,"seed":3"#);
+    for i in 0..200 {
+        let _ = write!(many, r#","x-{i}\u0000\u007f":{i}"#);
+    }
+    let _ = write!(many, r#","{}":true"#, "k".repeat(1 << 20));
+    many.push_str(r#","top_p":null,"user":"u","stop":["x"]"#);
+    let (t, o) = parse(&many).unwrap();
+    // Sampling fields and `stop` are applied, so never named.
+    assert_eq!(o.ignored, ["other", "user"]);
+    assert_eq!(
+        (t.sampling.temperature, t.sampling.seed),
+        (Some(0.1), Some(3))
+    );
+    assert_eq!(t.stop, ["x"]);
+    let h = o.header();
+    assert_eq!(h, "X-Slipstone-Ignored: other, user\r\n");
+    assert!(header_lines_ok(&h));
+    // parallel_tool_calls: noted when true, nothing when false, refused
+    // when not a boolean.
+    assert_eq!(
+        parse(r#","parallel_tool_calls":true"#).unwrap().1.ignored,
+        ["parallel_tool_calls"]
+    );
+    assert_eq!(
+        parse(r#","parallel_tool_calls":false"#).unwrap().1.ignored,
+        [] as [&str; 0]
+    );
+    for bad in [
+        r#","parallel_tool_calls":"yes""#,
+        r#","parallel_tool_calls":1"#,
+        r#","stream_options":"yes""#,
+        r#","stream_options":[]"#,
+        r#","stream_options":{"include_usage":"yes"}"#,
+        r#","stream_options":{"include_usage":true,"extra":1}"#,
+        r#","stream_options":{"include_usage":true,"include_usage":true}"#,
+        r#","temperature":1,"temperature":2"#,
+    ] {
+        assert_eq!(parse(bad).unwrap_err().status, 400, "{bad}");
+    }
+    assert!(parse(r#","stream_options":null"#).is_ok());
+    let (_, o) = parse(
+        r#","stream":true,"stream_options":{"include_usage":true,"include_obfuscation":false}"#,
+    )
+    .unwrap();
+    assert!(o.include_usage);
+    // An object past the member bound is refused before any key is
+    // compared or listed.
+    let mut wide = String::new();
+    for i in 0..OBJECT_MEMBERS_MAX {
+        let _ = write!(wide, r#","k{i}":0"#);
+    }
+    let e = parse(&wide).unwrap_err();
+    assert_eq!(e.status, 400);
+    assert!(e.message.contains("members"), "{}", e.message);
+    let mut fits = String::new();
+    for i in 0..OBJECT_MEMBERS_MAX - 2 {
+        let _ = write!(fits, r#","k{i}":0"#);
+    }
+    assert_eq!(parse(&fits).unwrap().1.ignored, ["other"]);
+    let wide_message = format!(
+        r#"{{"model":"{ALIAS}","messages":[{{"role":"user","content":"Hi"{}}}]}}"#,
+        (0..=OBJECT_MEMBERS_MAX).fold(String::new(), |mut m, i| {
+            let _ = write!(m, r#","m{i}":0"#);
+            m
+        })
+    );
+    assert_eq!(
+        chat::parse_chat(wide_message.as_bytes(), &cfg)
+            .unwrap_err()
+            .status,
+        400
+    );
+
+    // The names are HTTP tokens, and a header built of anything else is
+    // never written.
+    for n in chat::IGNORED_KNOWN.iter().chain([&chat::IGNORED_OTHER]) {
+        assert!(chat::header_token(n), "{n}");
+    }
+    let forged = ChatOptions {
+        ignored: vec!["user", "x\r\nX-Injected: evil"],
+        ..ChatOptions::default()
+    };
+    assert_eq!(forged.header(), "");
+    for bad in [
+        "X-A: b",
+        "X-A: b\r\nX-B: c",
+        "X-A: b\r\n\r\n",
+        "X-A: b\nX-B: c\r\n",
+        "X-A: b\rX-B: c\r\n",
+        "X A: b\r\n",
+        "X-A: b\u{0}\r\n",
+        "X-A: b\tc\r\n",
+        "X-A: caf\u{e9}\r\n",
+        ": b\r\n",
+    ] {
+        assert!(!header_lines_ok(bad), "{bad:?}");
+        let mut out = Vec::new();
+        write_json_with(&mut out, 200, "{}", bad).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("X-B") && !text.contains("X A"), "{text}");
+        assert_eq!(
+            head_fields(text.split("\r\n\r\n").next().unwrap()).len(),
+            4,
+            "{text}"
+        );
+        let sse = ChunkedSse::start_with(Vec::new(), bad)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let text = String::from_utf8_lossy(&sse);
+        assert_eq!(
+            head_fields(text.split("\r\n\r\n").next().unwrap()).len(),
+            4,
+            "{text}"
+        );
+    }
+    assert!(header_lines_ok(""));
+    assert!(header_lines_ok("X-A: b c\r\nX-B: d\r\n"));
+}
+
+#[test]
+fn injected_keys_never_reach_the_response_head_over_loopback() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let mut fake = Fake::new(None);
+        serve(listener, &config(), &mut fake, (tx, rx)).unwrap()
+    });
+    let mut unknown = String::new();
+    for i in 0..100 {
+        let _ = write!(unknown, r#","{i}\r\nX-Many-{i}: x":{i}"#);
+    }
+    let paris = r#"[{"role":"user","content":"Capital of France; 17*23?"}]"#;
+    for stream in [false, true] {
+        let b = format!(
+            r#"{{"model":"{ALIAS}","stream":{stream},{INJECTED_KEY}:1,"user":"u","temperature":0.5{unknown},"messages":{paris}}}"#
+        );
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{b}",
+            b.len()
+        );
+        let (status, head, body) = raw_exchange(addr, raw.as_bytes());
+        assert_eq!(status, 200, "{head}");
+        assert!(
+            !head.contains("Injected") && !head.contains("X-Many"),
+            "{head}"
+        );
+        let fields = head_fields(&head);
+        let ignored: Vec<&str> = fields
+            .iter()
+            .filter(|(n, _)| n == "X-Slipstone-Ignored")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(ignored, ["other, user"], "{head}");
+        // Well framed: the length or the chunks hold exactly the answer.
+        if stream {
+            assert!(
+                fields
+                    .iter()
+                    .any(|(n, v)| n == "Transfer-Encoding" && v == "chunked")
+            );
+            let events = chat_events(&dechunk(&body).unwrap());
+            assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+            assert_eq!(chat_joined(&events, "content"), "Paris; 391.");
+        } else {
+            let len: usize = fields
+                .iter()
+                .find(|(n, _)| n == "Content-Length")
+                .unwrap()
+                .1
+                .parse()
+                .unwrap();
+            assert_eq!(len, body.len());
+            let whole = go_json::parse(core::str::from_utf8(&body).unwrap()).unwrap();
+            assert_eq!(
+                at_str(&whole, &["choices", "0", "message", "content"]),
+                Some("Paris; 391.")
+            );
+        }
+    }
+    stop.send(Control::Shutdown).unwrap();
+    assert_eq!(server.join().unwrap().generations, 2);
+}
+
+#[test]
+fn a_deadline_bounds_the_whole_read_not_each_byte() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let trickle = thread::spawn(move || {
+        let mut c = TcpStream::connect(addr).unwrap();
+        // A byte every 50 ms, forever: no single read ever waits long.
+        for b in b"POST /v1/responses HTTP/1.1\r\nX-Slow: "
+            .iter()
+            .chain([b'a'; 200].iter())
+        {
+            if c.write_all(&[*b]).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let (s, _) = listener.accept().unwrap();
+    let t0 = Instant::now();
+    let e = read_head(&mut Deadline::new(&s, Duration::from_millis(400))).unwrap_err();
+    let took = t0.elapsed();
+    assert_eq!(e.status, 408);
+    assert!(
+        took >= Duration::from_millis(350) && took < Duration::from_secs(3),
+        "{took:?}"
+    );
+    drop(s);
+    trickle.join().unwrap();
+}
+
+#[test]
+fn unauthenticated_requests_are_refused_before_their_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let mut fake = Fake::new(None);
+        let cfg = ServeConfig {
+            api_key: Some("s3cret".to_owned()),
+            ..config()
+        };
+        serve(listener, &cfg, &mut fake, (tx, rx)).unwrap()
+    });
+    // A huge declared body that never comes, a wrong key, a partial body:
+    // each 401 at once, without waiting for the bytes.
+    for raw in [
+        &b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 30000000\r\n\r\n"[..],
+        b"POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer nope\r\nContent-Length: 33554432\r\n\r\n",
+        b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 30000000\r\n\r\n{\"model\":\"x\",",
+    ] {
+        let t0 = Instant::now();
+        let (status, head, body) = raw_exchange(addr, raw);
+        assert_eq!(status, 401, "{head}");
+        assert!(String::from_utf8_lossy(&body).contains("invalid_api_key"));
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    }
+    // A client stalled in its body does not hold up health or another
+    // client: each connection is read on its own thread.
+    let mut stalled = TcpStream::connect(addr).unwrap();
+    stalled
+        .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer s3cret\r\nContent-Length: 1000\r\n\r\n{")
+        .unwrap();
+    let t0 = Instant::now();
+    assert_eq!(fetch(addr, "GET", "/health", None).unwrap().status, 200);
+    assert_eq!(
+        fetch_with(addr, "GET", "/v1/models", None, Some("s3cret"))
+            .unwrap()
+            .status,
+        200
+    );
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    drop(stalled);
+    stop.send(Control::Shutdown).unwrap();
+    let stats = server.join().unwrap();
+    assert_eq!(stats.generations, 0, "no refused request reached the model");
+    assert!(stats.refused >= 4, "{stats:?}");
+}
+
+#[test]
+fn connections_past_the_bound_are_answered_503_unread() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let mut fake = Fake::new(None);
+        serve(listener, &config(), &mut fake, (tx, rx)).unwrap()
+    });
+    // Idle connections hold every place (each waits in its head).
+    let idle: Vec<TcpStream> = (0..CONNECTIONS_MAX)
+        .map(|_| TcpStream::connect(addr).unwrap())
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let over = loop {
+        let (status, _, body) = raw_exchange(addr, b"GET /health HTTP/1.1\r\n\r\n");
+        if status == 503 || Instant::now() > deadline {
+            break (status, body);
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(over.0, 503);
+    assert!(String::from_utf8_lossy(&over.1).contains("overloaded"));
+    // Their places come back when they go.
+    drop(idle);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let back = loop {
+        let s = fetch(addr, "GET", "/health", None).unwrap().status;
+        if s == 200 || Instant::now() > deadline {
+            break s;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(back, 200);
+    stop.send(Control::Shutdown).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn the_generating_connection_keeps_its_place_until_it_closes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let (holding_tx, holding_rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let mut fake = Fake::new(Some((holding_tx, gate_rx)));
+        serve(listener, &config(), &mut fake, (tx, rx)).unwrap()
+    });
+    let slow =
+        format!(r#"{{"model":"{ALIAS}","messages":[{{"role":"user","content":"WAIT please"}}]}}"#);
+    let held =
+        thread::spawn(move || fetch(addr, "POST", "/v1/chat/completions", Some(&slow)).unwrap());
+    holding_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    // Idle connections fill the remaining places, and the next connection
+    // is answered 503 unread.
+    let idle: Vec<TcpStream> = (0..CONNECTIONS_MAX - 1)
+        .map(|_| TcpStream::connect(addr).unwrap())
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let over = loop {
+        let (status, _, body) = raw_exchange(addr, b"GET /health HTTP/1.1\r\n\r\n");
+        if status == 503 || Instant::now() > deadline {
+            break (status, body);
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(over.0, 503, "the generating connection holds its place");
+    assert!(String::from_utf8_lossy(&over.1).contains("overloaded"));
+    gate_tx.send(()).unwrap();
+    assert_eq!(held.join().unwrap().status, 200);
+    // With the generation over its place is back.
+    drop(idle);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let back = loop {
+        let s = fetch(addr, "GET", "/health", None).unwrap().status;
+        if s == 200 || Instant::now() > deadline {
+            break s;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(back, 200);
+    stop.send(Control::Shutdown).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn over_wide_chat_requests_are_400_over_loopback_in_both_modes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let mut fake = Fake::new(None);
+        serve(listener, &config(), &mut fake, (tx, rx)).unwrap()
+    });
+    let mut wide = String::new();
+    for i in 0..=OBJECT_MEMBERS_MAX {
+        let _ = write!(wide, r#","k{i}":0"#);
+    }
+    for stream in [false, true] {
+        let b = format!(
+            r#"{{"model":"{ALIAS}","stream":{stream}{wide},"messages":[{{"role":"user","content":"Hi"}}]}}"#
+        );
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{b}",
+            b.len()
+        );
+        let (status, head, body) = raw_exchange(addr, raw.as_bytes());
+        assert_eq!(status, 400, "stream {stream}: {head}");
+        assert!(head.contains("application/json"), "{head}");
+        let text = String::from_utf8_lossy(&body);
+        let doc = go_json::parse(&text).unwrap();
+        assert!(text.contains("members"), "{text}");
+        assert!(matches!(doc, Json::Object(_)), "{text}");
+    }
+    stop.send(Control::Shutdown).unwrap();
+    assert_eq!(server.join().unwrap().generations, 0);
+}
+
+#[test]
+fn chat_stream_writes_chunks_then_done() {
+    let ids = Ids::default();
+    let opts = ChatOptions {
+        stream: true,
+        include_usage: true,
+        ignored: Vec::new(),
+    };
+    let mut s = ChatStream::new("chatcmpl-1".to_owned(), ALIAS, opts.clone());
+    let mut out = Vec::new();
+    s.start(&mut out);
+    s.thinking("Hmm.", &mut out);
+    s.text("Hi", &mut out);
+    s.text("!", &mut out);
+    s.finish(Finish::Completed, Usage::default(), &mut out);
+    s.text("late", &mut out);
+    let events = chat_events(&out);
+    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+    assert_eq!(chat_joined(&events, "role"), "assistant");
+    assert_eq!(chat_joined(&events, "reasoning_content"), "Hmm.");
+    assert_eq!(chat_joined(&events, "content"), "Hi!");
+    assert_eq!(chat_finish(&events), "stop");
+    let usage = go_json::parse(&events[events.len() - 2]).unwrap();
+    assert!(at(&usage, &["usage", "total_tokens"]).is_some());
+    assert!(matches!(at(&usage, &["choices"]), Some(Json::Array(c)) if c.is_empty()));
+
+    // A call ends the answer with tool_calls; text after it is dropped.
+    let mut s = ChatStream::new("chatcmpl-2".to_owned(), ALIAS, opts.clone());
+    let mut out = Vec::new();
+    s.start(&mut out);
+    s.call("get_temp", r#"{"city":"Oslo"}"#, &ids, &mut out)
+        .unwrap();
+    assert!(s.call("get_temp", "{}", &ids, &mut out).is_err());
+    s.text("ignored", &mut out);
+    s.finish(Finish::Completed, Usage::default(), &mut out);
+    let events = chat_events(&out);
+    assert_eq!(chat_finish(&events), "tool_calls");
+    assert_eq!(chat_joined(&events, "content"), "");
+    assert!(events.iter().any(|e| e.contains(r#""name":"get_temp""#)));
+    let mut bad_args = ChatStream::new("chatcmpl-3".to_owned(), ALIAS, opts.clone());
+    assert!(
+        bad_args
+            .call("get_temp", "[1]", &ids, &mut Vec::new())
+            .is_err()
+    );
+
+    // An error ends the stream too.
+    let mut s = ChatStream::new("chatcmpl-4".to_owned(), ALIAS, opts);
+    let mut out = Vec::new();
+    s.error("the engine stopped", &mut out);
+    let events = chat_events(&out);
+    assert_eq!(events.len(), 2);
+    assert!(events[0].starts_with(r#"{"error":{"message":"the engine stopped""#));
+
+    // Not streaming: nothing goes out until the whole object.
+    let mut s = ChatStream::new("chatcmpl-5".to_owned(), ALIAS, ChatOptions::default());
+    let mut out = Vec::new();
+    s.start(&mut out);
+    s.text("Hi", &mut out);
+    assert!(s.whole().is_none());
+    s.finish(Finish::Incomplete, Usage::default(), &mut out);
+    assert_eq!(out, b"", "nothing is sent before the whole object");
+    let whole = go_json::parse(&s.whole().unwrap()).unwrap();
+    assert_eq!(at_str(&whole, &["object"]), Some("chat.completion"));
+    assert_eq!(
+        at_str(&whole, &["choices", "0", "message", "content"]),
+        Some("Hi")
+    );
+    assert_eq!(
+        at_str(&whole, &["choices", "0", "finish_reason"]),
+        Some("length")
+    );
+}
+
+#[test]
+fn chat_completions_over_loopback() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let mut fake = Fake::new(None);
+        serve(listener, &config(), &mut fake, (tx, rx)).unwrap()
+    });
+    let chat_body = |extra: &str, messages: &str| {
+        format!(r#"{{"model":"{ALIAS}"{extra},"messages":{messages}}}"#)
+    };
+    let paris = r#"[{"role":"user","content":"Capital of France; 17*23?"}]"#;
+
+    // Streaming, with the usage chunk.
+    let r = fetch(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&chat_body(
+            r#","stream":true,"stream_options":{"include_usage":true}"#,
+            paris,
+        )),
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.head);
+    assert!(r.head.contains("text/event-stream"), "{}", r.head);
+    assert!(r.first_delta_ms.is_some());
+    let events = chat_events(&r.body);
+    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+    assert_eq!(
+        chat_joined(&events, "reasoning_content"),
+        "France: Paris. 17*23 = 391."
+    );
+    assert_eq!(chat_joined(&events, "content"), "Paris; 391.");
+    assert_eq!(chat_finish(&events), "stop");
+    let usage = go_json::parse(&events[events.len() - 2]).unwrap();
+    assert!(
+        matches!(at(&usage, &["usage", "completion_tokens"]), Some(Json::Number(n)) if n != "0")
+    );
+
+    // A tool call.
+    let boston = r#"[{"role":"user","content":"Temperature in Boston?"}]"#;
+    let r = fetch(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&chat_body(
+            &format!(r#","stream":true,{CHAT_TOOLS}"#),
+            boston,
+        )),
+    )
+    .unwrap();
+    let events = chat_events(&r.body);
+    assert_eq!(chat_finish(&events), "tool_calls");
+    let call = events
+        .iter()
+        .find_map(|e| {
+            let j = go_json::parse(e).ok()?;
+            let f = at(
+                &j,
+                &["choices", "0", "delta", "tool_calls", "0", "function"],
+            )?;
+            Some((
+                at_str(f, &["name"])?.to_owned(),
+                at_str(f, &["arguments"])?.to_owned(),
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        call,
+        ("get_temp".to_owned(), r#"{"city":"Boston"}"#.to_owned())
+    );
+
+    // One JSON object, the ignored fields named (sampling never is).
+    let r = fetch(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&chat_body(r#","temperature":0.5,"user":"u""#, paris)),
+    )
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.head);
+    assert!(!r.chunked);
+    assert!(
+        r.head.contains("X-Slipstone-Ignored: user\r\n"),
+        "{}",
+        r.head
+    );
+    let whole = go_json::parse(core::str::from_utf8(&r.body).unwrap()).unwrap();
+    assert_eq!(at_str(&whole, &["object"]), Some("chat.completion"));
+    assert_eq!(
+        at_str(&whole, &["choices", "0", "message", "content"]),
+        Some("Paris; 391.")
+    );
+    assert_eq!(
+        at_str(&whole, &["choices", "0", "message", "reasoning_content"]),
+        Some("France: Paris. 17*23 = 391.")
+    );
+    assert_eq!(
+        at_str(&whole, &["choices", "0", "finish_reason"]),
+        Some("stop")
+    );
+
+    // The ceiling: length.
+    let r = fetch(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&chat_body(r#","max_tokens":5"#, paris)),
+    )
+    .unwrap();
+    let whole = go_json::parse(core::str::from_utf8(&r.body).unwrap()).unwrap();
+    assert_eq!(
+        at_str(&whole, &["choices", "0", "finish_reason"]),
+        Some("length")
+    );
+
+    assert_eq!(
+        fetch(addr, "GET", "/v1/chat/completions", None)
+            .unwrap()
+            .status,
+        405
+    );
+    let refused = fetch(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&chat_body(r#","n":3"#, paris)),
+    )
+    .unwrap();
+    assert_eq!(refused.status, 400);
+
+    stop.send(Control::Shutdown).unwrap();
+    let stats = server.join().unwrap();
+    assert!(stats.generations >= 4);
+}
+
+#[test]
+fn the_api_key_guards_every_route_but_health() {
+    assert!(authorized(None, "/v1/models", None).is_ok());
+    assert!(authorized(Some("k1"), "/health", None).is_ok());
+    assert!(authorized(Some("k1"), "/v1/models", Some("Bearer k1")).is_ok());
+    for sent in [
+        None,
+        Some("Bearer k2"),
+        Some("Bearer k1x"),
+        Some("Bearer "),
+        Some("bearer k1"),
+        Some("k1"),
+    ] {
+        assert_eq!(
+            authorized(Some("k1"), "/v1/models", sent)
+                .unwrap_err()
+                .status,
+            401,
+            "{sent:?}"
+        );
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let mut fake = Fake::new(None);
+        let cfg = ServeConfig {
+            api_key: Some("s3cret".to_owned()),
+            ..config()
+        };
+        serve(listener, &cfg, &mut fake, (tx, rx)).unwrap()
+    });
+    assert_eq!(fetch(addr, "GET", "/health", None).unwrap().status, 200);
+    let r = fetch(addr, "GET", "/v1/models", None).unwrap();
+    assert_eq!(r.status, 401);
+    assert!(r.head.contains("WWW-Authenticate: Bearer"), "{}", r.head);
+    assert!(String::from_utf8_lossy(&r.body).contains("invalid_api_key"));
+    assert_eq!(
+        fetch_with(addr, "GET", "/v1/models", None, Some("wrong"))
+            .unwrap()
+            .status,
+        401
+    );
+    assert_eq!(
+        fetch_with(addr, "GET", "/v1/models", None, Some("s3cret"))
+            .unwrap()
+            .status,
+        200
+    );
+    let chat = format!(r#"{{"model":"{ALIAS}","messages":[{{"role":"user","content":"Hi"}}]}}"#);
+    assert_eq!(
+        fetch(addr, "POST", "/v1/chat/completions", Some(&chat))
+            .unwrap()
+            .status,
+        401
+    );
+    assert_eq!(
+        fetch_with(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(&chat),
+            Some("s3cret")
+        )
+        .unwrap()
+        .status,
+        200
+    );
+    assert_eq!(
+        fetch_with(
+            addr,
+            "POST",
+            "/v1/responses",
+            Some(&body("", USER)),
+            Some("s3cret")
+        )
+        .unwrap()
+        .status,
+        200
+    );
+    stop.send(Control::Shutdown).unwrap();
+    let stats = server.join().unwrap();
+    assert_eq!(stats.generations, 2, "no refused request reached the model");
+}
+
+#[path = "tests_stop.rs"]
+mod stop;
+
+#[test]
+fn remote_listening_takes_the_flag_and_an_exact_address() {
+    assert!(listen_address("127.0.0.1:8080", false).is_ok());
+    let e = listen_address("0.0.0.0:8080", false).unwrap_err();
+    assert!(e.contains("--allow-remote"), "{e}");
+    for ok in [
+        "0.0.0.0:8080",
+        "192.168.1.5:8080",
+        "[::]:8080",
+        "127.0.0.1:8080",
+    ] {
+        assert!(listen_address(ok, true).is_ok(), "{ok} refused");
+    }
+    for bad in [
+        "localhost:8080",
+        "0.0.0.0:80",
+        "0.0.0.0",
+        "000.0.0.0:8080",
+        " 0.0.0.0:8080",
+    ] {
+        assert!(listen_address(bad, true).is_err(), "{bad} accepted");
+    }
+    let valid_key = "sk-local-0123456";
+    assert_eq!(api_key(valid_key).unwrap(), valid_key);
+    assert!(api_key("k").is_err(), "1-byte key must be refused");
+    assert!(
+        api_key(&"k".repeat(API_KEY_MIN_BYTES - 1)).is_err(),
+        "15-byte key must be refused"
+    );
+    assert!(
+        api_key(&"k".repeat(API_KEY_MIN_BYTES)).is_ok(),
+        "16-byte key must be accepted"
+    );
+    for bad in [
+        "",
+        "two words sixteen!",
+        "tab\there-sixteen!",
+        "éééééééééééééééé",
+    ] {
+        assert!(api_key(bad).is_err(), "{bad:?} accepted");
+    }
+    assert!(api_key(&"k".repeat(API_KEY_BYTES_MAX)).is_ok());
+    assert!(api_key(&"k".repeat(API_KEY_BYTES_MAX + 1)).is_err());
+}
+
+const QUEUE_TEST_WAIT: Duration = Duration::from_secs(5);
+
+fn spawn_server<M: Model + Send + 'static>(
+    cfg: ServeConfig,
+    mut model: M,
+) -> (
+    SocketAddr,
+    mpsc::Sender<Control>,
+    JoinHandle<(ServeStats, M)>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let stats = serve(listener, &cfg, &mut model, (tx, rx)).unwrap();
+        (stats, model)
+    });
+    (addr, stop, server)
+}
+
+#[derive(Debug)]
+struct QueueProbe {
+    started: mpsc::Sender<String>,
+    release: mpsc::Receiver<()>,
+    attempts: Vec<usize>,
+}
+
+impl Model for QueueProbe {
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+        Ok(text.bytes().map(u32::from).collect())
+    }
+
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        _: Option<&mut AnswerGuide>,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        let mut attempts = 1_usize;
+        let alive = emit(PARIS.as_bytes());
+        let text: String = prompt.iter().map(|&b| char::from(b as u8)).collect();
+        self.started.send(text).unwrap();
+        self.release.recv_timeout(QUEUE_TEST_WAIT).unwrap();
+        if alive {
+            for _ in 1..max {
+                attempts = attempts.saturating_add(1);
+                if !emit(&[]) {
+                    break;
+                }
+            }
+        }
+        self.attempts.push(attempts);
+        Ok(Generated {
+            tokens: attempts,
+            ended: true,
+            ..Generated::default()
+        })
+    }
+}
+
+struct QueueTest {
+    addr: SocketAddr,
+    stop: mpsc::Sender<Control>,
+    started: mpsc::Receiver<String>,
+    release: mpsc::Sender<()>,
+    server: JoinHandle<(ServeStats, QueueProbe)>,
+}
+
+impl QueueTest {
+    fn new(max_queue: usize, queue_timeout: Duration) -> Self {
+        let (start, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (addr, stop, server) = spawn_server(
+            ServeConfig {
+                max_queue,
+                queue_timeout,
+                ..config()
+            },
+            QueueProbe {
+                started: start,
+                release: gate,
+                attempts: Vec::new(),
+            },
+        );
+        Self {
+            addr,
+            stop,
+            started,
+            release,
+            server,
+        }
+    }
+
+    fn expect_started(&self, expected: &str) {
+        let prompt = self.started.recv_timeout(QUEUE_TEST_WAIT).unwrap();
+        assert!(prompt.contains(expected), "{prompt}");
+    }
+
+    fn request(&self, ask: &str) -> TcpStream {
+        send_post(
+            self.addr,
+            "/v1/responses",
+            &body("", &format!(r#"[{{"role":"user","content":"{ask}"}}]"#)),
+        )
+    }
+
+    fn health(&self, queued: usize) -> String {
+        let start = Instant::now();
+        let field = format!("\"queued\":{queued},");
+        loop {
+            let health = fetch(self.addr, "GET", "/health", None).unwrap();
+            assert_eq!(health.status, 200);
+            let body = String::from_utf8(health.body).unwrap();
+            if body.contains(&field) {
+                return body;
+            }
+            assert!(start.elapsed() < QUEUE_TEST_WAIT, "{body}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn finish(self) -> ServeStats {
+        self.stop.send(Control::Shutdown).unwrap();
+        self.server.join().unwrap().0
+    }
+}
+
+fn send_post(addr: SocketAddr, path: &str, body: &str) -> TcpStream {
+    let mut client = TcpStream::connect_timeout(&addr, QUEUE_TEST_WAIT).unwrap();
+    client.set_read_timeout(Some(QUEUE_TEST_WAIT)).unwrap();
+    write!(
+        client,
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    client
+}
+
+fn read_answer(mut client: TcpStream, status: u16) -> String {
+    let mut raw = String::new();
+    client.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with(&format!("HTTP/1.1 {status} ")), "{raw}");
+    raw
+}
+
+#[test]
+fn overlapping_requests_generate_in_fifo_order() {
+    let server = QueueTest::new(2, DEFAULT_QUEUE_TIMEOUT);
+    let a = server.request("request-alpha");
+    server.expect_started("request-alpha");
+    let b = server.request("request-bravo");
+    server.health(1);
+    let c = server.request("request-charlie");
+    server.health(2);
+    for (client, next) in [
+        (a, Some("request-bravo")),
+        (b, Some("request-charlie")),
+        (c, None),
+    ] {
+        server.release.send(()).unwrap();
+        read_answer(client, 200);
+        if let Some(prompt) = next {
+            server.expect_started(prompt);
+        }
+    }
+    let stats = server.finish();
+    assert_eq!((stats.generations, stats.queued, stats.busy), (3, 2, 0));
+}
+
+#[test]
+fn full_queue_refuses_at_the_head_and_health_and_models_bypass_it() {
+    let server = QueueTest::new(1, DEFAULT_QUEUE_TIMEOUT);
+    let running = server.request("request-running");
+    server.expect_started("request-running");
+    // Bad bodies are refused before they can consume a waiting slot.
+    assert!(read_answer(send_post(server.addr, "/v1/responses", "{}"), 400).contains("\"error\""));
+    let waiting = server.request("request-waiting");
+    let health = server.health(1);
+    assert!(health.contains("\"busy\":true"));
+    assert!(health.contains("\"max_queue\":1"));
+    let (code, head, body) = raw_exchange(
+        server.addr,
+        b"POST /v1/responses HTTP/1.1\r\nContent-Length: 30000000\r\n\r\n",
+    );
+    assert_eq!(code, 429);
+    assert!(head.contains("\r\nRetry-After: 1\r\n"));
+    assert!(String::from_utf8_lossy(&body).contains("\"code\":\"queue_full\""));
+    assert_eq!(
+        fetch(server.addr, "GET", "/v1/models", None)
+            .unwrap()
+            .status,
+        200
+    );
+    server.release.send(()).unwrap();
+    read_answer(running, 200);
+    server.expect_started("request-waiting");
+    server.release.send(()).unwrap();
+    read_answer(waiting, 200);
+    let stats = server.finish();
+    assert_eq!((stats.generations, stats.queued, stats.busy), (2, 1, 1));
+}
+
+#[test]
+fn queue_can_be_disabled() {
+    let server = QueueTest::new(0, DEFAULT_QUEUE_TIMEOUT);
+    let running = server.request("request-running");
+    server.expect_started("request-running");
+    let busy = read_answer(server.request("request-refused"), 503);
+    assert!(busy.contains("\"code\":\"busy\""));
+    assert!(!busy.contains("Retry-After"));
+    server.release.send(()).unwrap();
+    read_answer(running, 200);
+    let stats = server.finish();
+    assert_eq!((stats.generations, stats.queued, stats.busy), (1, 0, 1));
+}
+
+#[test]
+fn waiting_request_times_out_while_model_is_still_held() {
+    let server = QueueTest::new(1, Duration::from_millis(150));
+    let running = server.request("request-running");
+    server.expect_started("request-running");
+    let start = Instant::now();
+    let timed_out = read_answer(server.request("request-timeout"), 503);
+    assert!(timed_out.contains("\"code\":\"queue_timeout\""));
+    assert!(start.elapsed() >= Duration::from_millis(150));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(server.health(0).contains("\"busy\":true"));
+    server.release.send(()).unwrap();
+    read_answer(running, 200);
+    let stats = server.finish();
+    assert_eq!(
+        (stats.generations, stats.queued, stats.timed_out),
+        (1, 1, 1)
+    );
+}
+
+#[test]
+fn disconnected_waiter_frees_its_slot_without_reaching_the_model() {
+    let server = QueueTest::new(1, DEFAULT_QUEUE_TIMEOUT);
+    let running = server.request("request-running");
+    server.expect_started("request-running");
+    let abandoned = server.request("should-never-generate");
+    server.health(1);
+    drop(abandoned);
+    assert!(server.health(0).contains("\"busy\":true"));
+    let replacement = server.request("request-replacement");
+    server.health(1);
+    server.release.send(()).unwrap();
+    read_answer(running, 200);
+    server.expect_started("request-replacement");
+    server.release.send(()).unwrap();
+    read_answer(replacement, 200);
+    let stats = server.finish();
+    assert_eq!(
+        (stats.generations, stats.queued, stats.cancelled),
+        (2, 2, 1)
+    );
+}
+
+#[test]
+fn disconnect_stops_both_sse_and_whole_generation_at_the_next_emit() {
+    for streaming in [false, true] {
+        let server = QueueTest::new(1, DEFAULT_QUEUE_TIMEOUT);
+        let body = format!(
+            r#"{{"model":"{ALIAS}","messages":[{{"role":"user","content":"disconnect-me"}}],"stream":{streaming},"max_tokens":512}}"#
+        );
+        let mut client = send_post(server.addr, "/v1/chat/completions", &body);
+        server.expect_started("disconnect-me");
+        if streaming {
+            let mut head = [0_u8; 12];
+            client.read_exact(&mut head).unwrap();
+            assert_eq!(&head, b"HTTP/1.1 200");
+        }
+        client.shutdown(Shutdown::Both).unwrap();
+        drop(client);
+        server.release.send(()).unwrap();
+        assert!(server.health(0).contains("\"max_queue\":1"));
+        server.stop.send(Control::Shutdown).unwrap();
+        let (stats, probe) = server.server.join().unwrap();
+        assert_eq!(stats.cancelled, 1);
+        assert_eq!(stats.generations, 0);
+        assert_eq!(probe.attempts, [2], "decode must stop on the next emit");
+    }
+}
+
+#[test]
+fn shutdown_rejects_waiters_before_active_generation_releases_the_model() {
+    let server = QueueTest::new(2, DEFAULT_QUEUE_TIMEOUT);
+    let running = server.request("request-running");
+    server.expect_started("request-running");
+    let first = server.request("request-waiting-first");
+    server.health(1);
+    let second = server.request("request-waiting-second");
+    server.health(2);
+    server.stop.send(Control::Shutdown).unwrap();
+    for client in [first, second] {
+        let answer = read_answer(client, 503);
+        assert!(answer.contains("\"code\":\"shutting_down\""));
+    }
+    server.release.send(()).unwrap();
+    read_answer(running, 200);
+    let (stats, probe) = server.server.join().unwrap();
+    assert_eq!((stats.generations, stats.queued, stats.refused), (1, 2, 2));
+    assert_eq!(probe.attempts.len(), 1);
+    assert!(TcpStream::connect(server.addr).is_err());
+}
+
+#[test]
+fn independent_requests_reuse_the_verified_system_prefix() {
+    const SYSTEM: &str = "Follow these directions. Keep the same system frame for each request.";
+    let first = body(
+        "",
+        &format!(
+            r#"[{{"role":"system","content":"{SYSTEM}"}},{{"role":"user","content":"user alpha"}}]"#
+        ),
+    );
+    let second = body(
+        "",
+        &format!(
+            r#"[{{"role":"system","content":"{SYSTEM}"}},{{"role":"user","content":"user bravo"}}]"#
+        ),
+    );
+    let system_len = format!("<|message_system|><|content_text|>{SYSTEM}<|end_message|>").len();
+    let (addr, stop, server) = spawn_server(config(), Fake::new(None));
+    for (request, cached) in [(&first, 0), (&second, system_len)] {
+        let answer = fetch(addr, "POST", "/v1/responses", Some(request)).unwrap();
+        assert_eq!(answer.status, 200);
+        let checked = check_stream(&answer.body, &[]).unwrap();
+        assert_eq!(
+            checked.usage_number(&["input_tokens_details", "cached_tokens"]),
+            Some(u64::try_from(cached).unwrap())
+        );
+    }
+    stop.send(Control::Shutdown).unwrap();
+    let (stats, fake) = server.join().unwrap();
+    assert_eq!(stats.generations, 2);
+    assert_eq!(fake.restores, 1);
+}
+
+struct Preparing {
+    started: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+    discards: usize,
+}
+
+impl Model for Preparing {
+    fn tokenize(&self, _: &str) -> Result<Vec<u32>, String> {
+        Ok(vec![1, 2, 3])
+    }
+
+    fn expand_images(&mut self, tokens: Vec<u32>, _: &[DataUrlImage]) -> Result<Vec<u32>, String> {
+        self.started.send(()).unwrap();
+        self.release.recv_timeout(QUEUE_TEST_WAIT).unwrap();
+        Ok(tokens)
+    }
+
+    fn discard_images(&mut self) {
+        self.discards = self.discards.saturating_add(1);
+    }
+
+    fn generate(
+        &mut self,
+        _: &[u32],
+        _: usize,
+        _: Option<&mut AnswerGuide>,
+        _: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        panic!("a disconnected request must not prefill");
+    }
+}
+
+#[test]
+fn disconnect_during_preparation_discards_images_and_skips_generation() {
+    let (started, ready) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let (addr, stop, server) = spawn_server(
+        config(),
+        Preparing {
+            started,
+            release: gate,
+            discards: 0,
+        },
+    );
+    let client = send_post(addr, "/v1/responses", &body("", USER));
+    ready.recv_timeout(QUEUE_TEST_WAIT).unwrap();
+    client.shutdown(Shutdown::Both).unwrap();
+    drop(client);
+    release.send(()).unwrap();
+    stop.send(Control::Shutdown).unwrap();
+    let (stats, model) = server.join().unwrap();
+    assert_eq!(stats.cancelled, 1);
+    assert_eq!(model.discards, 1);
+}
+
+#[test]
+fn connection_gate_caps_pre_auth_per_peer_and_rate_limits_failed_auth() {
+    let gate = ConnectionGate::new();
+    let attacker: IpAddr = "203.0.113.10".parse().unwrap();
+    let attacker_mapped: IpAddr = "::ffff:203.0.113.10".parse().unwrap();
+    let legitimate: IpAddr = "198.51.100.5".parse().unwrap();
+    let v6_a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+    let v6_b: IpAddr = "2001:db8:1:2::ffff".parse().unwrap();
+    let v6_other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+    let lo_v4: IpAddr = "127.0.0.1".parse().unwrap();
+    let lo_v6: IpAddr = "::1".parse().unwrap();
+    let lo_mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+
+    // Canonicalization: IPv4-mapped -> IPv4, ::1 preserved, native IPv6 -> /64.
+    assert_eq!(peer_bucket(attacker_mapped), attacker);
+    assert_eq!(peer_bucket(lo_mapped), lo_v4);
+    assert_eq!(peer_bucket(lo_v6), lo_v6);
+    assert!(peer_bucket(lo_v6).is_loopback());
+    assert_eq!(peer_bucket(v6_a), peer_bucket(v6_b));
+    assert_ne!(peer_bucket(v6_a), peer_bucket(v6_other));
+
+    // M05: keyed head deadline is 5 s while unkeyed head deadline is 10 s.
+    assert_eq!(
+        ConnectionGate::head_deadline(Some("sk-valid-key-12345678")),
+        Duration::from_secs(5)
+    );
+    assert_eq!(ConnectionGate::head_deadline(None), Duration::from_secs(10));
+
+    // #3, #7: one remote peer (including IPv4-mapped IPv6) can hold at most
+    // PRE_AUTH_PER_PEER_MAX pre-head slots, leaving capacity for other peers.
+    let mut held = Vec::new();
+    for _ in 0..PRE_AUTH_PER_PEER_MAX {
+        held.push(gate.take(attacker).expect("slot within per-peer cap"));
+    }
+    assert!(gate.take(attacker).is_none(), "peer exceeded pre-auth cap");
+    assert!(
+        gate.take(attacker_mapped).is_none(),
+        "IPv4-mapped peer shares the same IPv4 bucket"
+    );
+    let legit_slot = gate.take(legitimate);
+    assert!(legit_slot.is_some(), "other peer must still be admitted");
+    drop(legit_slot);
+    drop(held);
+    assert!(gate.take(attacker).is_some(), "slots released on drop");
+
+    // H2 + L2.1: remote IPv6 peers share one /64 bucket and cap at 8,
+    // while a peer in another /64 is unaffected.
+    let mut v6_held = Vec::new();
+    for i in 1..=PRE_AUTH_PER_PEER_MAX {
+        let ip: IpAddr = format!("2001:db8:1:2::{i:x}").parse().unwrap();
+        v6_held.push(gate.take(ip).expect("within /64 pre-auth cap"));
+    }
+    assert!(
+        gate.take(v6_b).is_none(),
+        "rotating host bits inside one /64 must not bypass per-peer cap"
+    );
+    assert!(
+        gate.take(v6_other).is_some(),
+        "peer in another /64 must still be admitted"
+    );
+    drop(v6_held);
+
+    // H2: loopback peers (127.0.0.1, ::1, ::ffff:127.0.0.1) are exempt from
+    // the 8-per-peer cap and share the full CONNECTIONS_MAX (64) pool.
+    let mut lo_held = Vec::new();
+    for i in 0..(PRE_AUTH_PER_PEER_MAX * 2) {
+        let peer = match i % 3 {
+            0 => lo_v4,
+            1 => lo_v6,
+            _ => lo_mapped,
+        };
+        lo_held.push(
+            gate.take(peer)
+                .expect("loopback peer must be exempt from per-peer pre-auth cap"),
+        );
+    }
+    drop(lo_held);
+
+    // H1 + M04 + #22: repeated wrong bearer keys trigger 429 rate limiting on
+    // subsequent bad attempts, while a VALID key NEVER locks out AND clears
+    // the peer's failure record so the next bad attempt returns 401 (not 429).
+    let secret = "sk-valid-key-12345678";
+    let valid_hdr = format!("Bearer {secret}");
+    for _ in 0..AUTH_FAIL_MAX {
+        let err = gate
+            .check_auth(
+                attacker,
+                Some(secret),
+                "/v1/responses",
+                Some("Bearer wrong"),
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 401);
+    }
+    let limited = gate
+        .check_auth(
+            attacker_mapped,
+            Some(secret),
+            "/v1/responses",
+            Some("Bearer wrong"),
+        )
+        .unwrap_err();
+    assert_eq!(limited.status, 429);
+    assert_eq!(limited.code, "rate_limited");
+    // Valid key from the SAME peer MUST still succeed even while rate-limited!
+    assert!(
+        gate.check_auth(attacker, Some(secret), "/v1/responses", Some(&valid_hdr))
+            .is_ok(),
+        "valid key must never be locked out by prior failed attempts"
+    );
+    // M04: success cleared the failure record, so the next wrong attempt gets 401, not 429.
+    let after_reset = gate
+        .check_auth(
+            attacker,
+            Some(secret),
+            "/v1/responses",
+            Some("Bearer wrong"),
+        )
+        .unwrap_err();
+    assert_eq!(
+        after_reset.status, 401,
+        "successful auth must clear prior failures"
+    );
+    // Legitimate peer is completely unaffected.
+    assert!(
+        gate.check_auth(legitimate, Some(secret), "/v1/responses", Some(&valid_hdr))
+            .is_ok()
+    );
+
+    // L2.1: IPv6 /64 bucketing applies to failed-auth rate limiting too.
+    for i in 1..=AUTH_FAIL_MAX {
+        let ip: IpAddr = format!("2001:db8:1:2::{i:x}").parse().unwrap();
+        let err = gate
+            .check_auth(ip, Some(secret), "/v1/responses", None)
+            .unwrap_err();
+        assert_eq!(err.status, 401);
+    }
+    let v6_limited = gate
+        .check_auth(v6_b, Some(secret), "/v1/responses", None)
+        .unwrap_err();
+    assert_eq!(v6_limited.status, 429);
+    let v6_other_err = gate
+        .check_auth(v6_other, Some(secret), "/v1/responses", None)
+        .unwrap_err();
+    assert_eq!(v6_other_err.status, 401);
+}
+
+#[test]
+fn loopback_exempt_from_pre_auth_cap_and_valid_key_never_locked_out() {
+    let secret = "sk-valid-key-12345678";
+    let cfg = ServeConfig {
+        api_key: Some(secret.to_owned()),
+        ..config()
+    };
+    let (addr, stop, server) = spawn_server(cfg, Fake::new(None));
+
+    // H2 e2e: holding PRE_AUTH_PER_PEER_MAX (8) idle loopback TCP connections
+    // must NOT starve loopback /health (still 200, not 503).
+    let idle: Vec<TcpStream> = (0..PRE_AUTH_PER_PEER_MAX)
+        .map(|_| TcpStream::connect(addr).unwrap())
+        .collect();
+    assert_eq!(fetch(addr, "GET", "/health", None).unwrap().status, 200);
+    drop(idle);
+
+    // H1 + M04 e2e: 8 failed keyless requests return 401, 9th returns 429,
+    // then the valid key STILL gets 200 and resets the counter so the next
+    // keyless request returns 401 (not 429).
+    for _ in 0..AUTH_FAIL_MAX {
+        assert_eq!(fetch(addr, "GET", "/v1/models", None).unwrap().status, 401);
+    }
+    assert_eq!(fetch(addr, "GET", "/v1/models", None).unwrap().status, 429);
+    assert_eq!(
+        fetch_with(addr, "GET", "/v1/models", None, Some(secret))
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(fetch(addr, "GET", "/v1/models", None).unwrap().status, 401);
+
+    stop.send(Control::Shutdown).unwrap();
+    let _ = server.join().unwrap();
+}
+
+#[test]
+fn parse_gate_bounds_concurrent_permits_and_releases_on_drop() {
+    // M07: ParseGate enforces max concurrency, blocks waiters, releases on drop,
+    // and wakes blocked waiters with None on shutdown.
+    let gate = Arc::new(ParseGate::new(2));
+    let queue = Arc::new(ServeQueue::new(DEFAULT_MAX_QUEUE));
+    let p1 = gate.acquire(&queue).expect("first permit");
+    let p2 = gate.acquire(&queue).expect("second permit");
+
+    let (tx, rx) = mpsc::channel();
+    let g_clone = Arc::clone(&gate);
+    let q_clone = Arc::clone(&queue);
+    let waiter = thread::spawn(move || {
+        let p3 = g_clone
+            .acquire(&q_clone)
+            .expect("third permit after release");
+        tx.send(()).unwrap();
+        drop(p3);
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "third acquire must block while both permits are held"
+    );
+    drop(p1);
+    rx.recv_timeout(QUEUE_TEST_WAIT)
+        .expect("third acquire must proceed once a permit drops");
+    waiter.join().unwrap();
+
+    // Blocking acquire returns None once ServeQueue begins shutdown.
+    let p_hold = gate.acquire(&queue).expect("re-acquire second slot");
+    let (tx2, rx2) = mpsc::channel();
+    let g_clone2 = Arc::clone(&gate);
+    let q_clone2 = Arc::clone(&queue);
+    let waiter2 = thread::spawn(move || {
+        tx2.send(g_clone2.acquire(&q_clone2).is_none()).unwrap();
+    });
+    assert!(rx2.recv_timeout(Duration::from_millis(80)).is_err());
+    queue.begin_shutdown();
+    assert!(
+        rx2.recv_timeout(QUEUE_TEST_WAIT).unwrap(),
+        "waiter must return None on shutdown"
+    );
+    waiter2.join().unwrap();
+    drop(p_hold);
+    drop(p2);
+}
+
+#[test]
+fn run_job_refuses_rendered_prompt_exceeding_byte_cap_before_tokenizing() {
+    // M26: a rendered prompt exceeding cfg.ctx_size * 256 (min 4096) bytes is
+    // refused with 400 context_length_exceeded BEFORE tokenize_turn runs.
+    struct NoTokenize {
+        tokenize_calls: usize,
+    }
+    impl Model for NoTokenize {
+        fn tokenize(&self, _: &str) -> Result<Vec<u32>, String> {
+            panic!("tokenize must not run when rendered prompt exceeds byte cap");
+        }
+        fn tokenize_turn(&self, _: &Turn, _: &str) -> Result<Vec<u32>, String> {
+            panic!("tokenize_turn must not run when rendered prompt exceeds byte cap");
+        }
+        fn generate(
+            &mut self,
+            _: &[u32],
+            _: usize,
+            _: Option<&mut AnswerGuide>,
+            _: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            self.tokenize_calls += 1;
+            panic!("generate must not run when rendered prompt exceeds byte cap");
+        }
+    }
+
+    let cfg = ServeConfig {
+        ctx_size: 16,
+        ..config()
+    };
+    let (addr, stop, server) = spawn_server(cfg, NoTokenize { tokenize_calls: 0 });
+    let huge_text = "x".repeat(5_000);
+    let req_body = body(
+        "",
+        &format!(r#"[{{"role":"user","content":"{huge_text}"}}]"#),
+    );
+    let answer = fetch(addr, "POST", "/v1/responses", Some(&req_body)).unwrap();
+    assert_eq!(answer.status, 400);
+    let body_text = String::from_utf8_lossy(&answer.body);
+    assert!(
+        body_text.contains("context_length_exceeded") && body_text.contains("rendered prompt"),
+        "expected rendered-prompt byte-cap refusal, got: {body_text}"
+    );
+    stop.send(Control::Shutdown).unwrap();
+    let (stats, model) = server.join().unwrap();
+    assert_eq!(stats.generations, 0);
+    assert_eq!(model.tokenize_calls, 0);
+}
+
+#[test]
+fn json_node_cap_and_chat_tool_call_id_lookup_stay_bounded_and_fast() {
+    // M06b / #16: a valid top-level JSON object whose value count exceeds
+    // REQUEST_JSON_NODES_MAX (131,072) is refused specifically by the node cap.
+    let dense_vals = format!("[{}]", "0,".repeat(REQUEST_JSON_NODES_MAX) + "0");
+    let dense_responses = format!(r#"{{"model":"{ALIAS}","input":{dense_vals}}}"#);
+    let err = parse_turn_for(dense_responses.as_bytes(), &config()).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert!(
+        err.message.contains("131072"),
+        "expected JSON node cap error, got: {}",
+        err.message
+    );
+    let dense_chat = format!(r#"{{"model":"{ALIAS}","messages":{dense_vals}}}"#);
+    let err_chat = chat::parse_chat(dense_chat.as_bytes(), &config()).unwrap_err();
+    assert_eq!(err_chat.status, 400);
+    assert!(
+        err_chat.message.contains("131072"),
+        "expected JSON node cap error, got: {}",
+        err_chat.message
+    );
+    // M06b: a dense tool-call `arguments` JSON object string (only one outer
+    // string value, but > REQUEST_JSON_NODES_MAX values inside) is also refused.
+    let dense_args_obj = format!(r#"{{"a":{dense_vals}}}"#);
+    let args_input = |args: &str| {
+        let esc = args.replace('"', r#"\""#);
+        body(
+            TOOLS,
+            &format!(
+                r#"[{{"type":"function_call","call_id":"c1","name":"get_temp","arguments":"{esc}"}},{{"type":"function_call_output","call_id":"c1","output":"ok"}},{{"role":"user","content":"go"}}]"#
+            ),
+        )
+    };
+    assert!(
+        parse_turn_for(args_input(r#"{"a":[0]}"#).as_bytes(), &config()).is_ok(),
+        "control: a small arguments object reaches arguments_ok and passes"
+    );
+    let err_args = parse_turn_for(args_input(&dense_args_obj).as_bytes(), &config()).unwrap_err();
+    assert_eq!(err_args.status, 400);
+    assert!(
+        err_args.message.contains("function call arguments"),
+        "dense tool-call arguments must be refused by arguments_ok's node cap, got: {}",
+        err_args.message
+    );
+
+    // M28: duplicate tool_call_id lookup preserves last-wins semantics.
+    let dup_payload = format!(
+        r#"{{"model":"{ALIAS}","tools":[{{"type":"function","function":{{"name":"first_fn"}}}},{{"type":"function","function":{{"name":"second_fn"}}}}],"messages":[{{"role":"user","content":"go"}},{{"role":"assistant","content":null,"tool_calls":[{{"id":"dup","type":"function","function":{{"name":"first_fn","arguments":"{{}}"}}}},{{"id":"dup","type":"function","function":{{"name":"second_fn","arguments":"{{}}"}}}}]}},{{"role":"tool","tool_call_id":"dup","content":"ok"}}]}}"#
+    );
+    let (dup_turn, _) = chat::parse_chat(dup_payload.as_bytes(), &config()).unwrap();
+    assert_eq!(
+        dup_turn.messages.last().unwrap().tool_name,
+        "second_fn",
+        "duplicate tool_call_id must resolve last-wins"
+    );
+
+    // #12: 2,000 tool calls + 2,000 tool messages resolve in O(n), not O(n^2).
+    let n = 2_000_usize;
+    let calls: Vec<String> = (0..n)
+        .map(|i| {
+            format!(
+                r#"{{"id":"c{i}","type":"function","function":{{"name":"f","arguments":"{{}}"}}}}"#
+            )
+        })
+        .collect();
+    let tools_msgs: Vec<String> = (0..n)
+        .map(|i| {
+            format!(
+                r#"{{"role":"tool","tool_call_id":"c{}","content":"ok"}}"#,
+                i % 10
+            )
+        })
+        .collect();
+    let payload = format!(
+        r#"{{"model":"{ALIAS}","tools":[{{"type":"function","function":{{"name":"f"}}}}],"messages":[{{"role":"user","content":"go"}},{{"role":"assistant","content":null,"tool_calls":[{}]}},{}]}}"#,
+        calls.join(","),
+        tools_msgs.join(",")
+    );
+    let t0 = Instant::now();
+    let (turn, _) = chat::parse_chat(payload.as_bytes(), &config()).unwrap();
+    assert_eq!(turn.messages.len(), 2 + n);
+    assert!(t0.elapsed() < Duration::from_secs(2));
+}

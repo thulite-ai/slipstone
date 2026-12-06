@@ -1,0 +1,21 @@
+[package]
+name = "slipstone"
+description = "The slipstone command: run, serve, bench, repack and doctor for the slipstone GPU engines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "slipstone"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+slipstone-engine = { path = "../engine" }
+slipstone-text = { path = "../text" }

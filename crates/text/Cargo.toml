@@ -1,0 +1,17 @@
+[package]
+name = "slipstone-text"
+description = "The text side of the Inkling 2 Mini and Bonsai engines: tokenizer, prompt renderer, output parser and thinking-budget logic, ported from Ollama's Go engine, plus the Go-compatible JSON reader they rely on"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# No dependencies. The Go code's JSON behaviour (numbers kept as text, map keys sorted, raw
+# messages kept in their own order) is ported in `go_json`.
+[dependencies]
