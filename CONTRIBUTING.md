@@ -57,8 +57,10 @@ same; set `SLIPSTONE_REQUIRE_METAL=1` to fail instead of skipping if a
 Metal 4 device is unavailable. You can also compare numerical traces
 across backends with `slipstone trace record` and `slipstone trace compare`.
 
-Tests that need real model files are `#[ignore]`d and read their paths
-from the environment:
+Tests that need real model files read their paths from the environment.
+Most are `#[ignore]`d; a few that only check files when present return early
+and pass when the variable is unset, so a green `cargo test` does not mean
+the real-model checks ran:
 
 | Variable | What it points at |
 |---|---|
@@ -71,7 +73,7 @@ from the environment:
 | `SLIPSTONE_TEST_QWEN36_GGUF` | a Qwen3.6-35B-A3B GGUF (layout checks only) |
 | `SLIPSTONE_TEST_REFERENCE_TOKENIZER`, `SLIPSTONE_TEST_REFERENCE_MODEL`, `SLIPSTONE_TEST_JSON_DIR`, `SLIPSTONE_TEST_GO_SRC` | reference data for the tokenizer and JSON parity tests |
 
-Run them with `cargo test --release -- --ignored <name>`.
+Run the ignored ones with `cargo test --release -- --ignored <name>`.
 
 ## Licence
 

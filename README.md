@@ -6,6 +6,8 @@
 
 ## Try it in 60 seconds (no GPU or weights required)
 
+You need [rustup](https://rustup.rs), a C linker (`cc`) and `strings` (binutils, or the Xcode command line tools on macOS). `rust-toolchain.toml` pins the Rust version (currently `1.99.1`) and rustup downloads it the first time you run `cargo` in this checkout; a system `rustc` older than the workspace's `rust-version` (`1.96`) is refused with "rustc ... is not supported". The build takes about a minute on 8 cores.
+
 Build the binary and run the built-in CPU numerical tracer on the synthetic Recurloop fixture:
 
 ```sh
@@ -15,6 +17,8 @@ sh scripts/build-release.sh
 ./target/release/slipstone trace record --model recurloop-synthetic --backend cpu --precision bf16 --out /tmp/b.sliptrace
 ./target/release/slipstone trace compare /tmp/a.sliptrace /tmp/b.sliptrace --abs 0 --rel 0
 ```
+
+`slipstone doctor` checks for a GPU, so on a machine without a supported NVIDIA or Apple GPU it prints `not ready` and exits `1`. That is expected here: the `trace` commands above run on the CPU and need no GPU. The last command prints `**PASS**` and exits `0`.
 
 `scripts/build-release.sh` remaps local source, `CARGO_HOME`, `HOME`, and sysroot paths out of panic strings and scans the binary with `strings` so no personal paths leak into release artifacts.
 
@@ -168,7 +172,7 @@ Measured on the `8,909,832`-byte (`8.50 MiB`) Linux x86_64 release binary (drive
 | Checks (`12/12` visible, JSON schema, `stop`, `3/3` needles) | **All pass** | **All pass** | **All pass** |
 
 Notes on the Bonsai comparison:
-- Stock `llama.cpp` does not yet load `PTQ1_0`, so the comparison uses Prism ML's fork (`prism-b12232`), which does not draft with Bonsai's `blk.64` MTP head. The **slipstone plain (`--draft-len 0`)** column isolates non-speculative engine speed (`103.2` vs `99.1 tok/s` decode, `1.39×–1.46×` faster prefill).
+- Stock `llama.cpp` does not yet load `PTQ1_0`, so the comparison uses Prism ML's fork (`prism-b12232`), which does not draft with Bonsai's `blk.64` MTP head. The **slipstone plain (`--draft-len 0`)** column isolates non-speculative engine speed (`103.2` vs `99.1 tok/s` decode, `1.38×–1.46×` faster prefill).
 - `json_schema_extract` (`57` tokens) is the slowest prompt on Slipstone Bonsai (`34.3` MTP / `39.6` plain vs `86.8 tok/s` on `llama-server`) because grammar-guided JSON masking evaluates the vocabulary mask on CPU per token.
 - Under `--draft-len 0`, `seed` is strictly deterministic across repeated requests (`seed42_deterministic: true`). Under `--draft-adapt --sampled-draft`, adaptive draft-length updates persist across requests and shift per-step rejection-sampling RNG draws, so repeat requests with the same seed preserve the exact target distribution without guaranteeing identical token sequences across requests.
 - Sampled MTP preserves the exact target distribution (1,000-seed audit on the real model: χ² = 5.73, df = 4, p ≈ 0.22).
@@ -199,7 +203,7 @@ Measured on the exact `0.2.1` Linux binary (`--ctx-size 196608 --draft-gguf dspa
 - **Platforms:** Linux x86_64 with NVIDIA compute capability `8.0+` and macOS arm64 with Apple Silicon Metal 4. No Windows, AMD ROCm, Vulkan, or multi-GPU tensor parallelism.
 - **Concurrency:** one generation runs on the GPU at a time (continuous batching is not implemented); concurrent requests wait in the bounded FIFO queue.
 - **Parsers & network:** HTTP, JSON, GGUF, safetensors, PNG, JPEG, and `.sliptrace` readers are written in safe Rust and fail closed on invalid bounds, with unit tests, but have not been continuously fuzz-tested. Plain HTTP only.
-- **CUDA Inkling module layout:** `crates/engine/src/inkling2/` retains numbered kernel stage files (`p3`–`p12`, `ptx4`–`ptx12`, `engine7.rs`) from iterative kernel optimization so stages remain directly comparable.
+- **CUDA Inkling module layout:** `crates/engine/src/inkling2/` keeps one numbered file per kernel phase (`p3`–`p12` with their `ptx*`, `reference*` and `tests*` files, plus `engine6`, `engine6p`, `engine7` and `engine8`). Each phase adds a PTX module of its own so the text of every earlier phase stays exactly as reviewed. Every kernel and engine file is compiled in and reached from the decode, prefill, speculation and serving paths. The `reference*.rs` and `engine_ref.rs` files are the `f64` oracles the tests check the kernels against. The map is in the `inkling2` module docs (`cargo doc --open`).
 
 ## Repository layout
 
