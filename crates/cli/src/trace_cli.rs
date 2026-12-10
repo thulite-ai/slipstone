@@ -809,8 +809,13 @@ fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
         Command::Record(args) => record_recurloop(&args, out)?,
         Command::Inspect { path, json } => {
             let file = File::open(path).map_err(|error| format!("{path:?}: {error}"))?;
-            inspect(BufReader::new(file), json, out)
-                .map_err(|error| format!("{path:?}: {error}"))?;
+            match inspect(BufReader::new(file), json, out) {
+                // The reader of a pipe (`| head`) closed it early: stop quietly,
+                // as other command-line tools do, instead of reporting the
+                // input path with "Broken pipe".
+                Err(TraceError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe => {}
+                result => result.map_err(|error| format!("{path:?}: {error}"))?,
+            }
         }
         Command::Compare(args) => {
             let report = compare_files(args.reference, args.candidate, &args.policy)
@@ -833,8 +838,14 @@ fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
 
 pub(crate) fn main(args: &[String]) -> ExitCode {
     let mut stdout = io::stdout().lock();
+    // `inspect` stops quietly when its reader closes the pipe (see `run`); the
+    // final flush of what it had buffered must not turn that into an error.
+    let inspecting = args.first().is_some_and(|command| command == "inspect");
     match run(args, &mut stdout).and_then(|code| {
-        stdout.flush().map_err(|error| error.to_string())?;
+        match stdout.flush() {
+            Err(error) if inspecting && error.kind() == io::ErrorKind::BrokenPipe => {}
+            result => result.map_err(|error| error.to_string())?,
+        }
         Ok(code)
     }) {
         Ok(code) => ExitCode::from(code),
@@ -992,6 +1003,46 @@ mod tests {
         assert!(go_json::parse(&json).is_ok());
         assert!(json.contains(r#""model_id":"test \"model\"""#));
         assert!(json.contains(r#""layout":"row_major","dtype":"bf16","shape":[2, 2],"min":-3,"max":3,"rms":3,"nan_count":1,"inf_count":1"#));
+    }
+
+    struct FailingWriter(io::ErrorKind);
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(self.0))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn inspect_stops_quietly_when_the_output_pipe_closes() {
+        let fixtures = FixtureDir::new("inspect-pipe");
+        let path = fixtures.trace("example.sliptrace", "hc_mix", &[1.0, 2.0, 3.0, 4.0]);
+        for json in [false, true] {
+            let args = if json {
+                strings(&["inspect", &path, "--json"])
+            } else {
+                strings(&["inspect", &path])
+            };
+            let mut closed = FailingWriter(io::ErrorKind::BrokenPipe);
+            assert_eq!(run(&args, &mut closed).unwrap(), 0);
+        }
+        // Any other write failure is still an error that names the input.
+        let mut full = FailingWriter(io::ErrorKind::StorageFull);
+        let error = run(&strings(&["inspect", &path]), &mut full).unwrap_err();
+        assert!(error.contains("example.sliptrace"), "{error}");
+        // So is a missing or invalid input.
+        let mut closed = FailingWriter(io::ErrorKind::BrokenPipe);
+        assert!(
+            run(
+                &strings(&["inspect", &fixtures.path("missing.sliptrace")]),
+                &mut closed
+            )
+            .is_err()
+        );
     }
 
     #[test]

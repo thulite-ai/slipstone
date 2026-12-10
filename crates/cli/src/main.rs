@@ -93,7 +93,7 @@ bounded FIFO for waiting requests:
   --sampled-draft       Bonsai (CUDA): Leviathan/Chen sampled MTP verification
   --prefix-slots N      Bonsai (CUDA): host-pinned KV prefix cache slots
   --max-queue N         waiting requests allowed (0 to 32, default 8)
-  --queue-timeout-s S   seconds a request may wait (default 60, minimum 1)
+  --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)
   --stdin-shutdown      exit when stdin closes
 
 A drafter changes speed, not output. These are the main flags: the CUDA
