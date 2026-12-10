@@ -10,14 +10,17 @@
 //!   divided by it, any other multiplied, once a distinct token), then
 //!   OpenAI's frequency and presence penalties over the tokens generated
 //!   (`l -= frequency * count + presence`). [`History`] keeps both.
-//! - [`sample_from_logits`]: the chain of [`bonsai_sample`] over the whole
+//! - [`sample_from_logits`]: the chain of
+//!   [`bonsai_sample`](crate::gdn::bonsai_sample) over the whole
 //!   vocabulary: keep the `top_k` largest logits (`0` keeps all), of those the
 //!   shortest leading run whose probability reaches `top_p`, of those the ones
 //!   at least `min_p` times as likely as the first, then divide by the
 //!   temperature and draw with [`uniform`]`(seed, position)`. Temperature `0`
 //!   takes the largest logit (ties to the lower id). Over the same candidates
-//!   it picks exactly what [`bonsai_sample::pick`] picks over a device's top-k
-//!   list, so Bonsai's fast top-k path and this one write the same tokens.
+//!   it picks exactly what
+//!   [`bonsai_sample::pick`](crate::gdn::bonsai_sample::pick) picks over a
+//!   device's top-k list, so Bonsai's fast top-k path and this one write the
+//!   same tokens.
 //! - [`sample_guided`]: the same chain over only the tokens an [`AnswerGuide`]
 //!   allows (masked first, then cut). The vocabulary is ranked lazily and a
 //!   token's legality is asked only while it can still change the draw, so a

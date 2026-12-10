@@ -8,13 +8,13 @@
 //!
 //! - [`config`]: fail-closed `HybridMoEConfig` metadata parser + 41-layer GGUF
 //!   tensor layout validator (trunk GDN/`FullAttn` + native MTP layer `blk.40`).
-//! - [`reference`]: `f64`/`f32` reference oracle for Gated `DeltaNet` (with
-//!   `checkpoint`/`restore` for lossless MTP rollback), output-gated attention,
-//!   softmax top-k sparse MoE + gated shared expert, and MTP `[enorm, hnorm]`
-//!   fusion.
+//! - [`reference`](mod@reference): `f64`/`f32` reference oracle for Gated `DeltaNet`
+//!   (with `checkpoint`/`restore` for lossless MTP rollback), output-gated
+//!   attention, softmax top-k sparse MoE + gated shared expert, and MTP
+//!   `[enorm, hnorm]` fusion.
 //! - [`ptx`] & [`cuda`]: direct PTX ISA 7.8 (`sm_80`) kernels and safe
 //!   length-checked CUDA wrappers (`GdnCudaKernels`), GPU-verified against
-//!   [`reference`].
+//!   [`reference`](mod@reference).
 //! - [`msl`]: direct Metal 4 MSL kernels for Apple Silicon (M6 Mac mini).
 #![forbid(unsafe_code)]
 #![allow(

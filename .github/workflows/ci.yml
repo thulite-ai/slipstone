@@ -22,7 +22,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # No GPU here: the CUDA tests find no driver and return early; the
-      # real-model tests are #[ignore]d and need SLIPSTONE_TEST_* paths.
+      # real-model tests are #[ignore]d or return early unless their
+      # SLIPSTONE_TEST_* path is set.
       - run: cargo test --workspace --locked
       - run: sh scripts/check-zero-deps.sh
       - run: sh scripts/leak-scan.sh

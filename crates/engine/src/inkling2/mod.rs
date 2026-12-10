@@ -30,6 +30,34 @@
 //! position), with its references in [`reference5`]; [`repack`] turns the
 //! NVFP4/MXFP8 Inkling 2 Mini checkpoint into the banks those kernels read.
 //!
+//! # File naming
+//!
+//! Each numbered phase is its own PTX module, so the text of every earlier
+//! phase stays exactly as reviewed; the numbers are that history, and every
+//! file is live. `pN.rs` holds a phase's typed launch wrappers and `ptxN.rs`
+//! its PTX text (`ptx.rs` is phases 2 and 3). `engineN.rs` is the engine
+//! code a phase added to [`engine`], and `testsN.rs` and `tests_*.rs` are
+//! `#[cfg(test)]` modules.
+//!
+//! | phase | kernels and engine code |
+//! |---|---|
+//! | [`p6`], `engine6` | turbo decode step: high-bandwidth GEMVs and fused kernels, about fifteen launches a visit |
+//! | [`p6p`], `engine6p` | batched prefill, `n` tokens a step |
+//! | [`p7`], `engine7` | the `dspark` drafter on the device and batched verification |
+//! | [`p8`], `engine8` | faster speculation, the device word copy, engine state checkpoints |
+//! | [`p9`] | faster batched verification projections and the drafter's k-quant projections |
+//! | [`p10`] | tensor-core prefill GEMMs and attention, shared-KV verification attention |
+//! | [`p11`] | tree speculation's verification and commit on the device |
+//! | [`p12`] | the `inkling2v` vision tower on the device |
+//!
+//! `engine6`, `engine6p`, `engine7` and `engine8` are not declared here:
+//! `engine.rs` pulls them in with `#[path]` (`engine6` declares `engine6p`,
+//! which declares `engine7`), so their paths read
+//! `engine::engine6::engine6p::engine7`. [`reference4`], [`reference5`],
+//! [`reference6`] and [`engine_ref`] are `f64` oracles the kernel and engine
+//! tests compare against; only tests call them, so they are reference code
+//! rather than part of a serving path.
+//!
 //! [`engine`] builds two whole decode engines on the three modules (the
 //! looped Inkling2 decoder and the `dspark` drafter), checked against the
 //! `f64` engines of [`engine_ref`].
