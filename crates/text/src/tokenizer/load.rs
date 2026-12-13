@@ -350,6 +350,20 @@ fn build_tokenizer(
         t.pretokenizer = Some(load_pretokenizers(pre_tokenizer)?);
     }
 
+    // Hugging Face ignores empty added_tokens entries and uses last-entry-wins per id.
+    let mut special_by_id: HashMap<i32, bool> = HashMap::new();
+    for tok in &added_tokens {
+        if tok.content.is_empty() {
+            continue;
+        }
+        special_by_id.insert(tok.id, tok.special);
+    }
+    t.special_token_ids = special_by_id
+        .into_iter()
+        .filter_map(|(id, is_special)| is_special.then_some(id))
+        .collect();
+    t.special_token_ids.sort_unstable();
+
     // Hugging Face gives special tokens precedence when normalization maps
     // different added-token spellings to the same pattern.
     for special in [true, false] {
@@ -365,6 +379,7 @@ fn build_tokenizer(
             }
         }
     }
+    t.parallel_cut_mode = t.compute_parallel_cut_mode();
 
     Ok(t)
 }

@@ -139,6 +139,12 @@ impl Class {
             (self.ascii[1] & (1u64 << (b - 64))) != 0
         }
     }
+    #[inline]
+    fn contains_ascii_letter(&self) -> bool {
+        const ASCII_LETTER_HI_MASK: u64 =
+            (((1u64 << 26) - 1) << (b'A' - 64)) | (((1u64 << 26) - 1) << (b'a' - 64));
+        (self.ascii[1] & ASCII_LETTER_HI_MASK) != 0
+    }
     fn contains(&self, c: char) -> bool {
         let c = c as u32;
         if let Ok(b) = u8::try_from(c)
@@ -905,6 +911,97 @@ impl Regex {
     pub(super) fn match_string(&self, s: &str) -> bool {
         let mut scratch = RegexScratch::new();
         self.find_submatch_index_in(s, &mut scratch)
+    }
+
+    /// Static NFA soundness check for zero-copy parallel cut-point pretokenization:
+    /// returns `true` iff (1) no match of this regex can ever consume `'\n'` immediately followed
+    /// by an ASCII letter (`A-Z`/`a-z`), and (2) every single ASCII letter matches `[0, 1]` at
+    /// index 0 so no unmatched gap can extend into an ASCII letter.
+    pub(super) fn safe_newline_letter_cut(&self) -> bool {
+        let n = self.prog.len();
+        let mut visited = vec![false; n];
+        let mut queue: Vec<usize> = Vec::new();
+        for (pc, inst) in self.prog.iter().enumerate() {
+            match *inst {
+                Inst::Class(ci) => {
+                    if self.classes[ci].contains_ascii(b'\n') && pc + 1 < n && !visited[pc + 1] {
+                        visited[pc + 1] = true;
+                        queue.push(pc + 1);
+                    }
+                }
+                Inst::Possessive(ci, _, max) => {
+                    if max != Some(0) && self.classes[ci].contains_ascii(b'\n') {
+                        if max != Some(1) && self.classes[ci].contains_ascii_letter() {
+                            return false;
+                        }
+                        if pc + 1 < n && !visited[pc + 1] {
+                            visited[pc + 1] = true;
+                            queue.push(pc + 1);
+                        }
+                    }
+                }
+                Inst::Dot | Inst::Split(_, _) | Inst::Jmp(_) | Inst::Save(_) | Inst::Match => {}
+            }
+        }
+        let mut head = 0;
+        while head < queue.len() {
+            let pc = queue[head];
+            head += 1;
+            match self.prog[pc] {
+                Inst::Dot => return false,
+                Inst::Class(ci) => {
+                    if self.classes[ci].contains_ascii_letter() {
+                        return false;
+                    }
+                }
+                Inst::Possessive(ci, min, max) => {
+                    if max != Some(0) && self.classes[ci].contains_ascii_letter() {
+                        return false;
+                    }
+                    if min == 0 && pc + 1 < n && !visited[pc + 1] {
+                        visited[pc + 1] = true;
+                        queue.push(pc + 1);
+                    }
+                }
+                Inst::Split(a, b) => {
+                    if a < n && !visited[a] {
+                        visited[a] = true;
+                        queue.push(a);
+                    }
+                    if b < n && !visited[b] {
+                        visited[b] = true;
+                        queue.push(b);
+                    }
+                }
+                Inst::Jmp(a) => {
+                    if a < n && !visited[a] {
+                        visited[a] = true;
+                        queue.push(a);
+                    }
+                }
+                Inst::Save(_) => {
+                    if pc + 1 < n && !visited[pc + 1] {
+                        visited[pc + 1] = true;
+                        queue.push(pc + 1);
+                    }
+                }
+                Inst::Match => {}
+            }
+        }
+        let mut scratch = RegexScratch::new();
+        for b in (b'A'..=b'Z').chain(b'a'..=b'z') {
+            let buf = [b];
+            let Ok(s) = std::str::from_utf8(&buf) else {
+                return false;
+            };
+            if !self.find_submatch_index_in(s, &mut scratch)
+                || scratch.caps.first().copied().flatten() != Some(0)
+                || scratch.caps.get(1).copied().flatten() != Some(1)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// `FindStringSubmatchIndex` reusing `scratch`: stores the leftmost-first match's byte offsets

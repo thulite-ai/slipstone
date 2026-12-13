@@ -4,10 +4,98 @@
 // in order; the ids are the same either way (Go's TestEncodeDeterministicAcrossGOMAXPROCS), and
 // this port keeps the sequential path only.
 
+use std::sync::OnceLock;
+
 use super::added::EncodeChunk;
 use super::bpe::BpeScratch;
 use super::regex::RegexScratch;
-use super::{BYTE_TO_RUNE, Tokenizer, TokenizerType, unicode};
+use super::{BYTE_TO_RUNE, ParallelCutMode, Tokenizer, TokenizerType, unicode};
+
+const PARALLEL_CUT_MIN_BYTES: usize = 16_384;
+const PARALLEL_CUT_MAX_WORKERS: usize = 8;
+
+fn cached_parallel_workers() -> usize {
+    static WORKERS: OnceLock<usize> = OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(PARALLEL_CUT_MAX_WORKERS)
+    })
+}
+
+/// Finds up to `num_workers - 1` zero-copy safe byte cut offsets inside `text`.
+/// Returns strictly increasing offsets starting with `0` and ending with `text.len()`.
+fn find_safe_cuts(text: &str, mode: ParallelCutMode, num_workers: usize) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut cuts = Vec::with_capacity(num_workers.saturating_add(1));
+    cuts.push(0);
+    if mode == ParallelCutMode::None || num_workers < 2 || len < PARALLEL_CUT_MIN_BYTES {
+        cuts.push(len);
+        return cuts;
+    }
+    let is_safe_cut = |idx: usize| -> bool {
+        if idx == 0 || idx >= len {
+            return false;
+        }
+        let Some(&prev) = bytes.get(idx.saturating_sub(1)) else {
+            return false;
+        };
+        let Some(&next) = bytes.get(idx) else {
+            return false;
+        };
+        if prev != b'\n' || !next.is_ascii_alphabetic() {
+            return false;
+        }
+        match mode {
+            ParallelCutMode::None => false,
+            ParallelCutMode::AnyNewlineLetter => true,
+            ParallelCutMode::NonWsNewlineLetter => {
+                idx >= 2
+                    && bytes
+                        .get(idx.saturating_sub(2))
+                        .is_some_and(|&b| (0x21..=0x7e).contains(&b))
+            }
+        }
+    };
+
+    let slice_len = len.checked_div(num_workers).unwrap_or(0);
+    let min_gap = slice_len >> 2;
+    let mut last_cut = 0_usize;
+    for k in 1..num_workers {
+        let target = len.saturating_mul(k).checked_div(num_workers).unwrap_or(0);
+        let lo = last_cut.saturating_add(min_gap).max(1);
+        let hi = len.saturating_sub(min_gap.max(1));
+        if target < lo || target > hi {
+            continue;
+        }
+        let max_radius = target.saturating_sub(lo).max(hi.saturating_sub(target));
+        let mut found = None;
+        for d in 0..=max_radius {
+            if let Some(right) = target.checked_add(d)
+                && right <= hi
+                && is_safe_cut(right)
+            {
+                found = Some(right);
+                break;
+            }
+            if d > 0
+                && let Some(left) = target.checked_sub(d)
+                && left >= lo
+                && is_safe_cut(left)
+            {
+                found = Some(left);
+                break;
+            }
+        }
+        if let Some(cut) = found {
+            cuts.push(cut);
+            last_cut = cut;
+        }
+    }
+    cuts.push(len);
+    cuts
+}
 
 /// Test-only counters reported by the Linux bench (`RULINGS-1` sections 1 and 2) and allocation
 /// guards (`RULINGS-2` F2).
@@ -19,6 +107,11 @@ pub(crate) struct EncodeStats {
     pub(crate) merge_ns: u64,
     pub(crate) overflow_spills: u64,
     pub(crate) bpe_capacities: [usize; 4],
+}
+
+enum SliceWork<'s> {
+    Spawned(std::thread::ScopedJoinHandle<'s, Vec<i32>>),
+    Inline(&'s str),
 }
 
 impl Tokenizer {
@@ -164,6 +257,88 @@ impl Tokenizer {
         self.encode_with_added_matching(s, add_bos, false)
     }
 
+    fn encode_part_into(
+        &self,
+        part: &str,
+        ids: &mut Vec<i32>,
+        regex_scratch: &mut RegexScratch,
+        bpe_scratch: &mut BpeScratch,
+    ) {
+        if part.len() >= PARALLEL_CUT_MIN_BYTES && self.parallel_cut_mode != ParallelCutMode::None {
+            let num_workers = cached_parallel_workers();
+            if num_workers >= 2 {
+                let cuts = find_safe_cuts(part, self.parallel_cut_mode, num_workers);
+                let num_slices = cuts.len().saturating_sub(1);
+                if num_slices >= 2 {
+                    let results: Vec<Vec<i32>> = std::thread::scope(|scope| {
+                        let mut slices: Vec<&str> = Vec::with_capacity(num_slices);
+                        for pair in cuts.windows(2) {
+                            if let Some(&[start, end]) = <[usize; 2]>::try_from(pair).ok().as_ref()
+                                && let Some(slice) = part.get(start..end)
+                            {
+                                slices.push(slice);
+                            }
+                        }
+                        let mut work: Vec<SliceWork<'_>> = Vec::with_capacity(slices.len());
+                        let mut iter = slices.into_iter();
+                        let first = iter.next();
+                        if let Some(slice) = first {
+                            work.push(SliceWork::Inline(slice));
+                        }
+                        for slice in iter {
+                            match std::thread::Builder::new().spawn_scoped(scope, move || {
+                                let mut r_scratch = RegexScratch::new();
+                                let mut b_scratch = BpeScratch::new();
+                                let mut out = Vec::with_capacity(slice.len() >> 2);
+                                self.for_each_part_piece(slice, &mut r_scratch, |piece| {
+                                    self.encode_chunk_into_with_scratch(
+                                        piece,
+                                        &mut out,
+                                        &mut b_scratch,
+                                    );
+                                });
+                                out
+                            }) {
+                                Ok(handle) => work.push(SliceWork::Spawned(handle)),
+                                Err(_) => work.push(SliceWork::Inline(slice)),
+                            }
+                        }
+                        let mut outputs: Vec<Vec<i32>> = Vec::with_capacity(work.len());
+                        for item in work {
+                            match item {
+                                SliceWork::Inline(slice) => {
+                                    let mut out = Vec::with_capacity(slice.len() >> 2);
+                                    self.for_each_part_piece(slice, regex_scratch, |piece| {
+                                        self.encode_chunk_into_with_scratch(
+                                            piece,
+                                            &mut out,
+                                            bpe_scratch,
+                                        );
+                                    });
+                                    outputs.push(out);
+                                }
+                                SliceWork::Spawned(handle) => match handle.join() {
+                                    Ok(out) => outputs.push(out),
+                                    Err(payload) => std::panic::resume_unwind(payload),
+                                },
+                            }
+                        }
+                        outputs
+                    });
+                    let extra: usize = results.iter().map(Vec::len).sum();
+                    ids.reserve(extra);
+                    for r in results {
+                        ids.extend(r);
+                    }
+                    return;
+                }
+            }
+        }
+        self.for_each_part_piece(part, regex_scratch, |piece| {
+            self.encode_chunk_into_with_scratch(piece, ids, bpe_scratch);
+        });
+    }
+
     /// Encode a sequence of template/content [`crate::renderers::PromptSegment`]s,
     /// matching special/added tokens only inside `Control` segments and encoding
     /// `Text` segments with added-token matching disabled.
@@ -192,9 +367,7 @@ impl Tokenizer {
                     }
                     continue;
                 }
-                self.for_each_part_piece(&part.text, &mut regex_scratch, |piece| {
-                    self.encode_chunk_into_with_scratch(piece, &mut ids, &mut bpe_scratch);
-                });
+                self.encode_part_into(&part.text, &mut ids, &mut regex_scratch, &mut bpe_scratch);
             }
         }
         ids
@@ -212,11 +385,34 @@ impl Tokenizer {
                 }
                 continue;
             }
+            self.encode_part_into(&part.text, &mut ids, &mut regex_scratch, &mut bpe_scratch);
+        }
+
+        if add_bos && self.vocab.bos >= 0 {
+            ids.insert(0, self.vocab.bos);
+        }
+        ids
+    }
+
+    /// Test-only strictly sequential encoder for exact differential parity against parallel
+    /// cut-point encoding.
+    #[cfg(test)]
+    pub(crate) fn encode_serial_for_test(&self, s: &str, add_bos: bool) -> Vec<i32> {
+        let parts = self.prepare_parts(s, true);
+        let mut ids = Vec::new();
+        let mut regex_scratch = RegexScratch::new();
+        let mut bpe_scratch = BpeScratch::new();
+        for part in &parts {
+            if part.is_special {
+                if let Some(&id) = self.special_tokens.get(&part.text) {
+                    ids.push(id);
+                }
+                continue;
+            }
             self.for_each_part_piece(&part.text, &mut regex_scratch, |piece| {
                 self.encode_chunk_into_with_scratch(piece, &mut ids, &mut bpe_scratch);
             });
         }
-
         if add_bos && self.vocab.bos >= 0 {
             ids.insert(0, self.vocab.bos);
         }

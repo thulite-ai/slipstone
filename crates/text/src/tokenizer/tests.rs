@@ -3415,3 +3415,121 @@ fn inkling2_render_segments_and_encode_segments_isolate_all_untrusted_fields() {
     // <|end_message|>: 7 (tool_declare, effort, user, assistant thinking, assistant text, tool call, tool result)
     assert_eq!(ids.iter().filter(|&&id| id == 208).count(), 7);
 }
+
+#[test]
+fn gcpu_parallel_cut_mode_nfa_soundness_and_exact_differential_parity() {
+    let make_doc = |regex_json: &str| -> String {
+        let mut vocab = String::from("{");
+        for b in 0u8..=255 {
+            if b > 0 {
+                vocab.push(',');
+            }
+            let r = BYTE_TO_RUNE[usize::from(b)];
+            let escaped = match r {
+                '"' => "\\\"".to_owned(),
+                '\\' => "\\\\".to_owned(),
+                c => c.to_string(),
+            };
+            let _ = std::fmt::Write::write_fmt(&mut vocab, format_args!("\"{escaped}\":{b}"));
+        }
+        vocab.push_str(r#","hello":256,"world":257,"Ġhello":258,"Ġworld":259,"<|special|>":260,"<|norm|>":261}"#);
+        format!(
+            r#"{{"model":{{"type":"BPE","vocab":{vocab},"merges":["h e","he l","hel l","hell o","w o","wo r","wor l","worl d","Ġ h","Ġh e","Ġhe l","Ġhel l","Ġhell o"]}},"added_tokens":[{{"id":260,"content":"<|special|>","special":true,"normalized":false}},{{"id":261,"content":"<|norm|>","special":false,"normalized":false}}],"pre_tokenizer":{{"type":"Split","pattern":{{"Regex":{regex_json}}},"behavior":"Isolated","invert":false}}}}"#
+        )
+    };
+
+    // 1. Regexes with \s+(?!\S) (whitespace_group > 0) ALWAYS use NonWsNewlineLetter (never
+    //    AnyNewlineLetter), closing Unicode-whitespace and handcrafted-sample counterexamples.
+    let inkling_re = r#""[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+""#;
+    let tok_inkling = load_from_bytes(make_doc(inkling_re).as_bytes()).unwrap();
+    assert_eq!(
+        tok_inkling.parallel_cut_mode,
+        ParallelCutMode::NonWsNewlineLetter
+    );
+    assert!(tok_inkling.is_special_id(260));
+    assert!(!tok_inkling.is_special_id(261));
+    assert!(!tok_inkling.is_special_id(0));
+    assert!(!tok_inkling.is_special_id(-1));
+    assert!(!tok_inkling.is_special_id(i32::MAX));
+
+    // 2. Regex without \s+(?!\S) (whitespace_group <= 0) safely uses AnyNewlineLetter.
+    let no_ws_lookahead_re =
+        r#""[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+""#;
+    let tok_any = load_from_bytes(make_doc(no_ws_lookahead_re).as_bytes()).unwrap();
+    assert_eq!(tok_any.parallel_cut_mode, ParallelCutMode::AnyNewlineLetter);
+
+    // 3. Default GPT-2 regex and both adversarial whitespace-group counterexamples ->
+    //    NonWsNewlineLetter (100% sound on NBSP/EM-space/double-newline boundaries).
+    let gpt2_re =
+        r#""'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+""#;
+    let ascii_ws_re =
+        r#""[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|[ \\t]*[\\r\\n]+|\\s+(?!\\S)|\\s+""#;
+    let literal_sample_re = r#""[a-zA-Z\\p{L}]+|  \\n\\n|  \\n|\\t\\r\\n|\\s+(?!\\S)|\\s+""#;
+    let tok_nonws = load_from_bytes(make_doc(gpt2_re).as_bytes()).unwrap();
+    let tok_ascii_ws = load_from_bytes(make_doc(ascii_ws_re).as_bytes()).unwrap();
+    let tok_literal_sample = load_from_bytes(make_doc(literal_sample_re).as_bytes()).unwrap();
+    for tok in [&tok_nonws, &tok_ascii_ws, &tok_literal_sample] {
+        assert_eq!(tok.parallel_cut_mode, ParallelCutMode::NonWsNewlineLetter);
+    }
+
+    // 4. Hostile regexes that can cross '\n' into a letter OR omit ASCII letters -> None!
+    for hostile in [
+        r#""[\\n a-zA-Z]+""#,
+        r#""\\s?[a-zA-Z]+""#,
+        r#""[0-9]+""#,
+        r#""[a-y]+""#,
+    ] {
+        let tok_bad = load_from_bytes(make_doc(hostile).as_bytes()).unwrap();
+        assert_eq!(
+            tok_bad.parallel_cut_mode,
+            ParallelCutMode::None,
+            "hostile regex {hostile} must disable parallel cut-points"
+        );
+    }
+
+    // 5. Empty special entries ignored & duplicate ids follow Hugging Face last-entry-wins.
+    let dup_doc = make_doc(inkling_re).replace(
+        r#"{"id":261,"content":"<|norm|>","special":false,"normalized":false}"#,
+        r#"{"id":65,"content":"","special":true,"normalized":false},{"id":260,"content":"<|override|>","special":false,"normalized":false},{"id":261,"content":"<|norm|>","special":true,"normalized":false}"#,
+    );
+    let tok_dup = load_from_bytes(dup_doc.as_bytes()).unwrap();
+    assert!(
+        !tok_dup.is_special_id(65),
+        "empty added_tokens must be ignored"
+    );
+    assert!(
+        !tok_dup.is_special_id(260),
+        "later special:false must override earlier special:true"
+    );
+    assert!(tok_dup.is_special_id(261));
+
+    // 6. Exact differential parity across 28 KiB adversarial inputs packed with trailing spaces,
+    // NBSP/EM-space/IDEOGRAPHIC-space before newline, double newlines, punctuation + newline,
+    // CJK, emoji, and embedded special tokens.
+    let unit = "Alpha beta\u{00A0}\nGamma\u{2003}\nDelta\u{3000}\nEpsilon!\nFoo  \n\nBar\t\r\nBaz   \nQuux123\nhello!<|special|>world\n中文🌍\nEnd\n";
+    let mut big = String::with_capacity(unit.len() * 320);
+    for _ in 0..320 {
+        big.push_str(unit);
+    }
+    assert!(big.len() > 24_000);
+
+    for tok in [
+        &tok_inkling,
+        &tok_any,
+        &tok_nonws,
+        &tok_ascii_ws,
+        &tok_literal_sample,
+    ] {
+        for add_bos in [false, true] {
+            let got = tok.encode(&big, add_bos);
+            let want = tok.encode_serial_for_test(&big, add_bos);
+            assert_eq!(got, want, "parallel vs serial mismatch");
+        }
+        // Also verify encode_as_text & encode_segments match serial piece-by-piece.
+        let got_text = tok.encode_as_text(&big, false);
+        let segs = [crate::renderers::PromptSegment::Text(big.clone())];
+        let got_seg = tok.encode_segments(&segs, false);
+        assert_eq!(got_text, got_seg);
+        assert!(!got_text.contains(&260));
+    }
+}

@@ -132,6 +132,19 @@ impl Default for Vocabulary {
     }
 }
 
+/// Static cut-point mode proven safe at tokenizer load time for zero-copy parallel BPE.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ParallelCutMode {
+    /// Fall back to sequential pretokenization + BPE.
+    #[default]
+    None,
+    /// Safe to cut right after `'\n'` when preceded by ASCII non-whitespace (`0x21..=0x7E`)
+    /// and followed by an ASCII letter (`A-Z`/`a-z`).
+    NonWsNewlineLetter,
+    /// Safe to cut right after any `'\n'` followed by an ASCII letter (`A-Z`/`a-z`).
+    AnyNewlineLetter,
+}
+
 /// `Tokenizer`: BPE and `SentencePiece` tokenization.
 #[derive(Clone, Default)]
 pub struct Tokenizer {
@@ -139,6 +152,8 @@ pub struct Tokenizer {
     /// `None` for Go's nil stage list.
     pretokenizer: Option<Vec<Pretokenizer>>,
     special_tokens: HashMap<String, i32>,
+    /// Sorted, deduplicated token ids marked `special: true` in `added_tokens`.
+    special_token_ids: Vec<i32>,
     special_token_matcher: AddedTokenMatcher,
     normalized_token_matcher: AddedTokenMatcher,
     typ: TokenizerType,
@@ -146,6 +161,7 @@ pub struct Tokenizer {
     normalize_spaces: bool,
     ignore_merges: bool,
     metaspace: Option<Metaspace>,
+    parallel_cut_mode: ParallelCutMode,
 }
 
 /// Counts and flags only: no `Debug` prints a token's text or id. bos and pad are "set" when not
@@ -180,6 +196,7 @@ impl std::fmt::Debug for Tokenizer {
                 &self.pretokenizer.as_ref().map(Vec::len),
             )
             .field("special_tokens", &self.special_tokens.len())
+            .field("special_token_ids", &self.special_token_ids.len())
             .field("special_token_matcher", &self.special_token_matcher)
             .field("normalized_token_matcher", &self.normalized_token_matcher)
             .field("typ", &self.typ)
@@ -187,6 +204,7 @@ impl std::fmt::Debug for Tokenizer {
             .field("normalize_spaces", &self.normalize_spaces)
             .field("ignore_merges", &self.ignore_merges)
             .field("metaspace", &self.metaspace.is_some())
+            .field("parallel_cut_mode", &self.parallel_cut_mode)
             .finish()
     }
 }
@@ -234,6 +252,42 @@ impl Tokenizer {
     #[must_use]
     pub fn vocab_size(&self) -> usize {
         self.vocab.values.len()
+    }
+
+    /// Whether `id` is an admitted `special: true` added token id.
+    #[must_use]
+    pub fn is_special_id(&self, id: i32) -> bool {
+        self.special_token_ids.binary_search(&id).is_ok()
+    }
+
+    /// Computes the static cut-point eligibility once at tokenizer load time.
+    pub(crate) fn compute_parallel_cut_mode(&self) -> ParallelCutMode {
+        if self.metaspace.is_some() {
+            return ParallelCutMode::None;
+        }
+        let Some(stages) = &self.pretokenizer else {
+            return ParallelCutMode::None;
+        };
+        let [pt] = stages.as_slice() else {
+            return ParallelCutMode::None;
+        };
+        if pt.prefix_space || pt.invert || pt.right_digits || pt.behavior != "Isolated" {
+            return ParallelCutMode::None;
+        }
+        let Some(re) = &pt.re else {
+            return ParallelCutMode::None;
+        };
+        if !re.safe_newline_letter_cut() {
+            return ParallelCutMode::None;
+        }
+        if pt.whitespace_group <= 0 {
+            ParallelCutMode::AnyNewlineLetter
+        } else {
+            // When `\s+(?!\S)` is present, requiring an ASCII non-whitespace byte before `\n`
+            // guarantees any whitespace-group match ending at the cut is a lone `"\n"`, which is
+            // never trimmed at EOF or before a letter.
+            ParallelCutMode::NonWsNewlineLetter
+        }
     }
 
     /// `BOS`.

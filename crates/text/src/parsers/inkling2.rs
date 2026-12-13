@@ -281,6 +281,122 @@ impl Inkling2Parser {
         .collect()
     }
 
+    /// Token-ID-aware frame parser: recognizes Inkling 2 control markers ONLY when `is_special` is
+    /// `true`, preventing ordinary text tokens whose spelling happens to match a control marker
+    /// from forging tool calls or breaking out of a content/thinking frame.
+    ///
+    /// # Errors
+    /// Same as [`Self::add`] when closing a malformed tool-call frame.
+    pub fn add_token(
+        &mut self,
+        piece: &str,
+        is_special: bool,
+        done: bool,
+    ) -> Result<AddResult, (AddResult, Error)> {
+        const MARKERS: [&str; 8] = [
+            INKLING_MODEL,
+            INKLING_TEXT,
+            INKLING_THOUGHT,
+            INKLING_TOOL,
+            INKLING_TOOL_TEXT,
+            INKLING_TOOL_ERROR,
+            INKLING_END,
+            INKLING_END_SAMPLE,
+        ];
+        let mut content = String::new();
+        let mut thinking = String::new();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let at_boundary =
+            self.mode.is_empty() || self.mode == INKLING_END || self.mode == INKLING_END_SAMPLE;
+
+        let special_marker = if is_special {
+            MARKERS.into_iter().find(|&m| m == piece).filter(|&token| {
+                if self.structured && self.mode == INKLING_TEXT {
+                    return false;
+                }
+                if self.mode == INKLING_TOOL {
+                    return token == INKLING_END || token == INKLING_END_SAMPLE;
+                }
+                if (token == INKLING_TOOL_TEXT || token == INKLING_TOOL_ERROR)
+                    && self.mode != INKLING_MODEL
+                    && !at_boundary
+                {
+                    return false;
+                }
+                true
+            })
+        } else {
+            None
+        };
+
+        if let Some(marker) = special_marker {
+            let body = std::mem::take(&mut self.buffer);
+            match self.mode {
+                INKLING_MODEL => self.name = body,
+                INKLING_THOUGHT => {
+                    if !self.suppress_thinking {
+                        thinking.push_str(&body);
+                    }
+                }
+                INKLING_TOOL_ERROR => {}
+                INKLING_TOOL => match self.invocation(&body) {
+                    Ok(call) => {
+                        calls.push(call);
+                        self.call_index += 1;
+                    }
+                    Err(e) => return Err(((content, thinking, calls), e)),
+                },
+                _ => content.push_str(&body),
+            }
+            if marker != INKLING_TOOL {
+                self.name.clear();
+            }
+            self.mode = marker;
+            return Ok((content, thinking, calls));
+        }
+
+        if !piece.is_empty() {
+            match self.mode {
+                INKLING_MODEL | INKLING_TOOL => self.buffer.push_str(piece),
+                INKLING_THOUGHT => {
+                    if !self.suppress_thinking {
+                        thinking.push_str(piece);
+                    }
+                }
+                INKLING_TOOL_ERROR => {}
+                _ => {
+                    if at_boundary {
+                        self.mode = INKLING_UNFRAMED;
+                    }
+                    content.push_str(piece);
+                }
+            }
+        }
+
+        if done && !self.buffer.is_empty() {
+            let body = std::mem::take(&mut self.buffer);
+            match self.mode {
+                INKLING_MODEL => self.name = body,
+                INKLING_TOOL => {
+                    let decoded = go_json::decode_first(&body);
+                    if decoded != DecodeFirst::Eof
+                        && !(decoded == DecodeFirst::UnexpectedEof && body.trim().starts_with('{'))
+                    {
+                        match self.invocation(&body) {
+                            Ok(call) => {
+                                calls.push(call);
+                                self.call_index += 1;
+                            }
+                            Err(e) => return Err(((content, thinking, calls), e)),
+                        }
+                    }
+                }
+                _ => content.push_str(&body),
+            }
+        }
+        Ok((content, thinking, calls))
+    }
+
     /// `Add`: one streamed chunk; `done` on the last.
     ///
     /// # Errors
