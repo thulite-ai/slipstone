@@ -3753,3 +3753,709 @@ fn token_flag_real_tool_call_and_dangling_utf8_before_special_marker() {
         "stop on flushed dangling UTF-8 must halt on step 5 before later tokens"
     );
 }
+
+struct SessionTurnPlan {
+    tokens: Vec<(u32, Vec<u8>, Option<bool>)>,
+    ended_eos: bool,
+}
+
+struct SessionModel {
+    plans: VecDeque<SessionTurnPlan>,
+    seen_prompts: Vec<Vec<u32>>,
+    seen_prefix_hints: Vec<Option<usize>>,
+    last_tokens: Vec<u32>,
+}
+
+impl SessionModel {
+    fn new(plans: Vec<SessionTurnPlan>) -> Self {
+        Self {
+            plans: plans.into(),
+            seen_prompts: Vec::new(),
+            seen_prefix_hints: Vec::new(),
+            last_tokens: Vec::new(),
+        }
+    }
+}
+
+impl Model for SessionModel {
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+        Ok(text.bytes().map(u32::from).collect())
+    }
+
+    fn system_prefix_len(&self, _turn: &Turn, prompt_tokens: &[u32]) -> Option<usize> {
+        (prompt_tokens.len() >= 4).then_some(4)
+    }
+
+    fn set_system_prefix_hint(&mut self, prefix_len: Option<usize>) {
+        self.seen_prefix_hints.push(prefix_len);
+    }
+
+    fn generate(
+        &mut self,
+        _prompt: &[u32],
+        _max: usize,
+        _guide: Option<&mut AnswerGuide>,
+        _emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        unreachable!("stream_generation must call generate_with_tokens")
+    }
+
+    fn generate_with_tokens(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        _guide: Option<&mut AnswerGuide>,
+        _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
+    ) -> Result<Generated, String> {
+        self.last_tokens.clear();
+        self.seen_prompts.push(prompt.to_vec());
+        let plan = self
+            .plans
+            .pop_front()
+            .ok_or_else(|| "no scripted session turn left".to_owned())?;
+        let mut ended = false;
+        for (idx, (tok_id, piece, is_special)) in plan.tokens.iter().enumerate() {
+            if self.last_tokens.len() >= max {
+                break;
+            }
+            self.last_tokens.push(*tok_id);
+            let cont = emit(piece, *is_special);
+            if idx + 1 == plan.tokens.len() && plan.ended_eos {
+                ended = true;
+            }
+            if !cont {
+                break;
+            }
+        }
+        Ok(Generated {
+            cached_tokens: 0,
+            first_token_ms: 1.0,
+            tokens: self.last_tokens.len(),
+            decode_ms: 1.0,
+            ended,
+        })
+    }
+
+    fn supports_token_sessions(&self) -> bool {
+        true
+    }
+
+    fn last_generated_tokens(&self) -> Option<&[u32]> {
+        Some(&self.last_tokens)
+    }
+
+    fn tokenize_delta(
+        &self,
+        need_end_sampling: bool,
+        turn: &Turn,
+    ) -> Result<(String, Vec<u32>), HttpError> {
+        let (text, _segments) = turn.render_delta_segments(need_end_sampling)?;
+        let mut toks = Vec::with_capacity(text.len() + 1);
+        let rest = if need_end_sampling {
+            toks.push(99_000);
+            text.strip_prefix("<|content_model_end_sampling|>")
+                .unwrap_or(&text)
+        } else {
+            text.as_str()
+        };
+        toks.extend(rest.bytes().map(u32::from));
+        Ok((text, toks))
+    }
+}
+
+fn response_completed_json(body: &[u8]) -> Json {
+    let j = check_stream(body, &["get_temp".to_owned()]).unwrap();
+    let (_, event) = j
+        .events
+        .iter()
+        .find(|(name, _)| name == "response.completed" || name == "response.incomplete")
+        .unwrap();
+    at(event, &["response"]).unwrap().clone()
+}
+
+#[test]
+fn token_session_resume_preserves_exact_generated_ids_tool_inheritance_and_lru() {
+    // 1. Default max_sessions = 0 refuses store:true and previous_response_id.
+    let default_cfg = config();
+    assert_eq!(default_cfg.max_sessions, 0);
+    assert_eq!(
+        parse_turn_for(
+            body("", USER)
+                .replace("\"store\":false", "\"store\":true")
+                .as_bytes(),
+            &default_cfg
+        )
+        .unwrap_err()
+        .status,
+        400
+    );
+    assert_eq!(
+        parse_turn_for(
+            body(",\"previous_response_id\":\"resp_1\"", USER).as_bytes(),
+            &default_cfg
+        )
+        .unwrap_err()
+        .status,
+        400
+    );
+
+    // 2. Live server with max_sessions = 2 + fast_alias for mismatch check.
+    let mut cfg = config();
+    cfg.max_sessions = 2;
+    cfg.fast_alias = Some(format!("{ALIAS}-fast"));
+    cfg.vision = true;
+
+    // store:true with input_image refused before generation.
+    assert_eq!(
+        parse_turn_for(
+            body(
+                "",
+                r#"[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]"#
+            )
+            .replace("\"store\":false", "\"store\":true")
+            .as_bytes(),
+            &cfg
+        )
+        .unwrap_err()
+        .status,
+        400
+    );
+
+    // Synthetic non-ASCII-byte token IDs 7001..7005 prove Turn 2 receives the
+    // exact generated IDs (impossible via text re-tokenization which emits 0..255).
+    let plain_plan = |text_bytes: &[u8], base_id: u32| SessionTurnPlan {
+        tokens: vec![
+            (base_id, INKLING_MODEL.as_bytes().to_vec(), Some(true)),
+            (base_id + 1, INKLING_TEXT.as_bytes().to_vec(), Some(true)),
+            (base_id + 2, text_bytes.to_vec(), Some(false)),
+            (base_id + 3, INKLING_END.as_bytes().to_vec(), Some(true)),
+            (base_id + 4, Vec::new(), Some(false)),
+        ],
+        ended_eos: true,
+    };
+    let tool_plan = SessionTurnPlan {
+        tokens: vec![
+            (8001, INKLING_MODEL.as_bytes().to_vec(), Some(true)),
+            (8002, b"get_temp".to_vec(), Some(false)),
+            (8003, INKLING_TOOL.as_bytes().to_vec(), Some(true)),
+            (
+                8004,
+                br#"{"name":"get_temp","args":{"city":"Boston"}}"#.to_vec(),
+                Some(false),
+            ),
+            (8005, INKLING_END.as_bytes().to_vec(), Some(true)),
+        ],
+        ended_eos: false,
+    };
+    let stopped_plan = SessionTurnPlan {
+        tokens: vec![
+            (9001, INKLING_MODEL.as_bytes().to_vec(), Some(true)),
+            (9002, INKLING_TEXT.as_bytes().to_vec(), Some(true)),
+            (9003, b"cutHALTmore".to_vec(), Some(false)),
+            (9004, INKLING_END.as_bytes().to_vec(), Some(true)),
+        ],
+        ended_eos: true,
+    };
+
+    let plans = vec![
+        // Req 1: Turn 1 stored (resp_1) with synthetic IDs 7001..7005.
+        plain_plan(b"ab", 7001),
+        // Req 2: Turn 2 resuming resp_1 (store:false) — verifies anti-BPE-drift.
+        plain_plan(b"second", 7101),
+        // Req 3: Tool-call turn stored (resp_tool) — fills slot 2 of max_sessions=2.
+        tool_plan,
+        // Req 4: Fork off resp_1 (store:false) — touches resp_1 so resp_tool becomes LRU.
+        plain_plan(b"fork", 7201),
+        // Req 5: Tool output resuming resp_tool (omitting tools & effort, store:true -> resp_3).
+        // First touch resp_tool by resuming it, then store resp_3 to evict the other LRU!
+        plain_plan(b"It is 7 C.", 7301),
+        // Req 6: Stopped turn (store:true, stop:"HALT") -> must NOT be stored!
+        stopped_plan,
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let cfg_s = cfg.clone();
+    let server = thread::spawn(move || {
+        let mut m = SessionModel::new(plans);
+        serve(listener, &cfg_s, &mut m, (tx, rx)).unwrap();
+        m
+    });
+
+    let stored_body =
+        |extra: &str, input: &str| body(extra, input).replace("\"store\":false", "\"store\":true");
+
+    // Req 1: Turn 1 (store: true)
+    let r1 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&stored_body(r#","reasoning":{"effort":"low"}"#, USER)),
+    )
+    .unwrap();
+    assert_eq!(r1.status, 200, "{}", r1.head);
+    let resp1 = response_completed_json(&r1.body);
+    let resp1_id = at_str(&resp1, &["id"]).unwrap().to_owned();
+    assert!(matches!(at(&resp1, &["store"]), Some(Json::Bool(true))));
+    assert!(matches!(
+        at(&resp1, &["previous_response_id"]),
+        Some(Json::Null)
+    ));
+
+    // Req 2: Turn 2 resuming resp1_id — must carry exact IDs 7001..7005!
+    let r2 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(
+            &format!(r#","previous_response_id":"{resp1_id}""#),
+            r#"[{"role":"user","content":"Follow up?"}]"#,
+        )),
+    )
+    .unwrap();
+    assert_eq!(r2.status, 200, "{}", r2.head);
+    let resp2 = response_completed_json(&r2.body);
+    assert_eq!(
+        at_str(&resp2, &["previous_response_id"]),
+        Some(resp1_id.as_str())
+    );
+    assert!(matches!(at(&resp2, &["store"]), Some(Json::Bool(false))));
+
+    // Refusal checks against resp1_id (must not consume any plan):
+    // - unknown previous_response_id -> 404
+    let r_404 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(
+            r#","previous_response_id":"resp_missing""#,
+            r#"[{"role":"user","content":"hi"}]"#,
+        )),
+    )
+    .unwrap();
+    assert_eq!(r_404.status, 404);
+    // - effort mismatch -> 400
+    let r_eff = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(
+            &format!(r#","previous_response_id":"{resp1_id}","reasoning":{{"effort":"high"}}"#),
+            r#"[{"role":"user","content":"hi"}]"#,
+        )),
+    )
+    .unwrap();
+    assert_eq!(r_eff.status, 400);
+    // - fast_mode model mismatch -> 400
+    let r_fast = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(
+            &body(
+                &format!(r#","previous_response_id":"{resp1_id}""#),
+                r#"[{"role":"user","content":"hi"}]"#,
+            )
+            .replace(ALIAS, &format!("{ALIAS}-fast")),
+        ),
+    )
+    .unwrap();
+    assert_eq!(r_fast.status, 400);
+    // - system message in delta -> 400
+    let r_sys = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(
+            &format!(r#","previous_response_id":"{resp1_id}""#),
+            r#"[{"role":"system","content":"override"}]"#,
+        )),
+    )
+    .unwrap();
+    assert_eq!(r_sys.status, 400);
+    // - tools mismatch -> 400
+    let r_tools = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(
+            &format!(r#","previous_response_id":"{resp1_id}"{TOOLS}"#),
+            r#"[{"role":"user","content":"hi"}]"#,
+        )),
+    )
+    .unwrap();
+    assert_eq!(r_tools.status, 400);
+
+    // Req 3: Store tool-call turn (resp_tool, slot 2 of 2).
+    let r3 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&stored_body(
+            &format!(r#","reasoning":{{"effort":"low"}}{TOOLS}"#),
+            r#"[{"role":"user","content":"Boston temp?"}]"#,
+        )),
+    )
+    .unwrap();
+    assert_eq!(r3.status, 200, "{}", r3.head);
+    let resp_tool = response_completed_json(&r3.body);
+    let resp_tool_id = at_str(&resp_tool, &["id"]).unwrap().to_owned();
+    let call_id = at_str(&resp_tool, &["output", "0", "call_id"])
+        .unwrap()
+        .to_owned();
+
+    // Unknown call_id on resp_tool -> 400 (does not consume plan or touch LRU).
+    let r_bad_cid = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(
+            &format!(r#","previous_response_id":"{resp_tool_id}""#),
+            r#"[{"type":"function_call_output","call_id":"call_wrong","output":"7 C"}]"#,
+        )),
+    )
+    .unwrap();
+    assert_eq!(r_bad_cid.status, 400);
+
+    // Req 4: Fork off resp1_id (store: false) -> touches resp1_id so resp_tool_id is LRU.
+    let r4 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(
+            &format!(r#","previous_response_id":"{resp1_id}""#),
+            r#"[{"role":"user","content":"Branch B"}]"#,
+        )),
+    )
+    .unwrap();
+    assert_eq!(r4.status, 200, "{}", r4.head);
+
+    // Req 5: Resume resp_tool_id with standalone function_call_output (omitting
+    // tools & effort) and store: true -> touches resp_tool_id (making resp1_id
+    // LRU!), then inserts resp_3, evicting resp1_id while keeping resp_tool_id!
+    let r5 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&stored_body(
+            &format!(r#","previous_response_id":"{resp_tool_id}""#),
+            &format!(r#"[{{"type":"function_call_output","call_id":"{call_id}","output":"7 C"}}]"#),
+        )),
+    )
+    .unwrap();
+    assert_eq!(r5.status, 200, "{}", r5.head);
+    let j5 = check_stream(&r5.body, &["get_temp".to_owned()]).unwrap();
+    assert_eq!(
+        j5.joined("response.output_text.delta", "delta"),
+        "It is 7 C."
+    );
+
+    // Verify LRU eviction: resp1_id was evicted (404), while resp_tool_id is still live!
+    let r_evicted = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(
+            &format!(r#","previous_response_id":"{resp1_id}""#),
+            r#"[{"role":"user","content":"gone?"}]"#,
+        )),
+    )
+    .unwrap();
+    assert_eq!(r_evicted.status, 404);
+
+    // Req 6: Turn terminated by stop sequence ("HALT") with store:true MUST NOT
+    // be committed to the session store.
+    let r6 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&stored_body(r#","stop":"HALT""#, USER)),
+    )
+    .unwrap();
+    assert_eq!(r6.status, 200, "{}", r6.head);
+    let resp_stopped = response_completed_json(&r6.body);
+    let resp_stopped_id = at_str(&resp_stopped, &["id"]).unwrap().to_owned();
+    let r_stopped_resume = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(
+            &format!(r#","previous_response_id":"{resp_stopped_id}""#),
+            r#"[{"role":"user","content":"resume?"}]"#,
+        )),
+    )
+    .unwrap();
+    assert_eq!(r_stopped_resume.status, 404);
+
+    stop.send(Control::Shutdown).unwrap();
+    let m = server.join().unwrap();
+    assert_eq!(m.seen_prompts.len(), 6);
+
+    // Exact anti-BPE-drift assertion: Req 2's prompt starts with Req 1's exact
+    // prompt + exact synthetic generated token IDs [7001..=7005], followed by
+    // only the delta user message (no <|content_model_end_sampling|> marker 99_000).
+    let p1 = &m.seen_prompts[0];
+    let p2 = &m.seen_prompts[1];
+    assert_eq!(&p2[..p1.len()], p1.as_slice());
+    assert_eq!(&p2[p1.len()..p1.len() + 5], &[7001, 7002, 7003, 7004, 7005]);
+    assert_ne!(
+        p2[p1.len() + 5],
+        99_000,
+        "EOS-completed turn must not prepend extra end_sampling"
+    );
+    let delta2 = String::from_utf8(
+        p2[p1.len() + 5..]
+            .iter()
+            .map(|&id| u8::try_from(id).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(
+        delta2,
+        "<|message_user|><|content_text|>Follow up?<|end_message|>"
+    );
+
+    // Exact tool-output delta assertion: Req 5 starts with Req 3's prompt +
+    // exact tool-call token IDs [8001..=8005], then prepends 99_000
+    // (need_end_sampling == true) + resolved `<|message_tool|>get_temp` frame!
+    let p3 = &m.seen_prompts[2];
+    let p5 = &m.seen_prompts[4];
+    assert_eq!(&p5[..p3.len()], p3.as_slice());
+    assert_eq!(&p5[p3.len()..p3.len() + 5], &[8001, 8002, 8003, 8004, 8005]);
+    assert_eq!(
+        p5[p3.len() + 5],
+        99_000,
+        "tool-call turn stopped before EOS must prepend <|content_model_end_sampling|>"
+    );
+    let delta5 = String::from_utf8(
+        p5[p3.len() + 6..]
+            .iter()
+            .map(|&id| u8::try_from(id).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(
+        delta5,
+        "<|message_tool|>get_temp<|content_text|>7 C<|end_message|>"
+    );
+    // System prefix hint carried over cleanly from Turn 1 to resumed turns!
+    assert_eq!(m.seen_prefix_hints[0], Some(4));
+    assert_eq!(m.seen_prefix_hints[1], Some(4));
+    assert_eq!(m.seen_prefix_hints[4], Some(4));
+    // Stored session IDs are 128-bit random hex tokens (32 hex chars after "resp_"),
+    // never sequential counter IDs sharing a 16-char base prefix.
+    let hex1 = resp1_id.strip_prefix("resp_").unwrap();
+    let hex_tool = resp_tool_id.strip_prefix("resp_").unwrap();
+    assert_eq!(hex1.len(), 32);
+    assert_eq!(hex_tool.len(), 32);
+    assert!(hex1.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(hex_tool.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_ne!(&hex1[..16], &hex_tool[..16]);
+}
+
+#[test]
+fn token_session_refuses_unclosed_tool_calls_and_does_not_touch_lru_on_overflow() {
+    let mut cfg = config();
+    cfg.max_sessions = 2;
+    cfg.ctx_size = 512;
+
+    // H1 repro: tool call closed by EOS without `<|end_message|>` (only
+    // completed by the final done-flush) MUST NOT be stored.
+    let eos_closed_call = SessionTurnPlan {
+        tokens: vec![
+            (8101, INKLING_MODEL.as_bytes().to_vec(), Some(true)),
+            (8102, b"get_temp".to_vec(), Some(false)),
+            (8103, INKLING_TOOL.as_bytes().to_vec(), Some(true)),
+            (
+                8104,
+                br#"{"name":"get_temp","args":{"city":"Boston"}}"#.to_vec(),
+                Some(false),
+            ),
+            (8105, Vec::new(), Some(false)),
+        ],
+        ended_eos: true,
+    };
+    // H2 repro: tool call cut off by max_output_tokens = 4 right before
+    // `<|end_message|>` (only completed by done-flush) MUST NOT be stored.
+    let limit_cut_call = SessionTurnPlan {
+        tokens: vec![
+            (8201, INKLING_MODEL.as_bytes().to_vec(), Some(true)),
+            (8202, b"get_temp".to_vec(), Some(false)),
+            (8203, INKLING_TOOL.as_bytes().to_vec(), Some(true)),
+            (
+                8204,
+                br#"{"name":"get_temp","args":{"city":"Halifax"}}"#.to_vec(),
+                Some(false),
+            ),
+            (8205, INKLING_END.as_bytes().to_vec(), Some(true)),
+        ],
+        ended_eos: false,
+    };
+    let plain = |base: u32| SessionTurnPlan {
+        tokens: vec![
+            (base, INKLING_MODEL.as_bytes().to_vec(), Some(true)),
+            (base + 1, INKLING_TEXT.as_bytes().to_vec(), Some(true)),
+            (base + 2, b"ok".to_vec(), Some(false)),
+            (base + 3, INKLING_END.as_bytes().to_vec(), Some(true)),
+            (base + 4, Vec::new(), Some(false)),
+        ],
+        ended_eos: true,
+    };
+
+    let plans = vec![
+        eos_closed_call,
+        limit_cut_call,
+        plain(8301), // stored slot 1 (s1)
+        plain(8401), // stored slot 2 (s2)
+        plain(8501), // stored slot 3 (s3) -> must evict s1, NOT s2!
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let cfg_s = cfg.clone();
+    let server = thread::spawn(move || {
+        let mut m = SessionModel::new(plans);
+        serve(listener, &cfg_s, &mut m, (tx, rx)).unwrap();
+    });
+
+    let stored_req = |max_out: usize, extra: &str, input: &str| {
+        format!(
+            "{{\"model\":\"{ALIAS}\",\"stream\":true,\"store\":true,\"max_output_tokens\":{max_out}{extra},\"input\":{input}}}"
+        )
+    };
+
+    // H1: EOS-closed tool call (missing <|end_message|>) completes on wire, NOT stored.
+    let r_h1 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&stored_req(32, TOOLS, USER)),
+    )
+    .unwrap();
+    assert_eq!(r_h1.status, 200, "{}", r_h1.head);
+    let h1_id = at_str(&response_completed_json(&r_h1.body), &["id"])
+        .unwrap()
+        .to_owned();
+    let r_h1_res = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(
+            &format!(r#","previous_response_id":"{h1_id}""#),
+            r#"[{"role":"user","content":"next"}]"#,
+        )),
+    )
+    .unwrap();
+    assert_eq!(r_h1_res.status, 404, "H1 turn must not be stored");
+
+    // H2: max_output_tokens=4 cuts right before <|end_message|> -> NOT stored.
+    let r_h2 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&stored_req(4, TOOLS, USER)),
+    )
+    .unwrap();
+    assert_eq!(r_h2.status, 200, "{}", r_h2.head);
+    let h2_id = at_str(&response_completed_json(&r_h2.body), &["id"])
+        .unwrap()
+        .to_owned();
+    let r_h2_res = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body(
+            &format!(r#","previous_response_id":"{h2_id}""#),
+            r#"[{"role":"user","content":"next"}]"#,
+        )),
+    )
+    .unwrap();
+    assert_eq!(r_h2_res.status, 404, "H2 turn must not be stored");
+
+    // N1: Store slot A, store slot B, send a context-overflow 400 resume on A
+    // (MUST NOT touch A's LRU), then store slot C -> A must be evicted, B stays!
+    let slot_a = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&stored_req(32, "", USER)),
+    )
+    .unwrap();
+    assert_eq!(slot_a.status, 200);
+    let first_id = at_str(&response_completed_json(&slot_a.body), &["id"])
+        .unwrap()
+        .to_owned();
+
+    let slot_b = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&stored_req(32, "", USER)),
+    )
+    .unwrap();
+    assert_eq!(slot_b.status, 200);
+    let second_id = at_str(&response_completed_json(&slot_b.body), &["id"])
+        .unwrap()
+        .to_owned();
+
+    // Context overflow (max_output_tokens = 500 + ~200 prompt > ctx_size 512) -> 400.
+    let overflow_res = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&format!(
+            "{{\"model\":\"{ALIAS}\",\"stream\":true,\"store\":false,\"max_output_tokens\":500,\"previous_response_id\":\"{first_id}\",\"input\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}"
+        )),
+    )
+    .unwrap();
+    assert_eq!(overflow_res.status, 400);
+
+    // Store slot C -> evicts true LRU (slot A, NOT slot B!).
+    let slot_c = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&stored_req(32, "", USER)),
+    )
+    .unwrap();
+    assert_eq!(slot_c.status, 200);
+
+    // slot A was evicted (404).
+    let evicted_res = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&format!(
+            "{{\"model\":\"{ALIAS}\",\"stream\":true,\"store\":false,\"max_output_tokens\":32,\"previous_response_id\":\"{first_id}\",\"input\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}"
+        )),
+    )
+    .unwrap();
+    assert_eq!(
+        evicted_res.status, 404,
+        "overflow-refused slot A must stay LRU and be evicted"
+    );
+
+    // slot B is STILL live (proving 400 overflow didn't bump A ahead of B; bad
+    // effort returns 400 instead of 404 without needing a plan).
+    let live_res = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&format!(
+            "{{\"model\":\"{ALIAS}\",\"stream\":true,\"store\":false,\"max_output_tokens\":32,\"previous_response_id\":\"{second_id}\",\"reasoning\":{{\"effort\":\"high\"}},\"input\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}"
+        )),
+    )
+    .unwrap();
+    assert_eq!(
+        live_res.status, 400,
+        "slot B must still be present in the session store"
+    );
+
+    stop.send(Control::Shutdown).unwrap();
+    server.join().unwrap();
+}

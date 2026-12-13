@@ -303,6 +303,8 @@ struct Cuda2<'a> {
     sampling: SamplingOptions,
     /// Requests that drew without a seed of their own (each takes a fresh one).
     unseeded: u64,
+    /// Exact generated token IDs emitted by the most recent generation.
+    last_tokens: Vec<u32>,
 }
 
 impl Cuda2<'_> {
@@ -745,6 +747,9 @@ impl Cuda2<'_> {
                         (p, s)
                     };
                     alive &= emit(&piece, Some(is_special));
+                    if !alive {
+                        break;
+                    }
                 }
                 alive
             };
@@ -843,6 +848,9 @@ impl Cuda2<'_> {
                             (p, s)
                         };
                         alive &= emit(&piece, Some(is_special));
+                        if !alive {
+                            break;
+                        }
                     }
                     alive
                 };
@@ -894,7 +902,7 @@ impl Cuda2<'_> {
         guide: &mut AnswerGuide,
         think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
         emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
-    ) -> Result<Generated, Refusal> {
+    ) -> Result<(Generated, Vec<u32>), Refusal> {
         let mut reference = guide.clone();
         self.pool.invalidate_live();
         let a = self.run(
@@ -967,7 +975,7 @@ impl Cuda2<'_> {
             );
         }
         self.ab.push(row);
-        Ok(b.generated)
+        Ok((b.generated, b.tokens))
     }
 }
 
@@ -1036,6 +1044,7 @@ impl Model for Cuda2<'_> {
         think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
         emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
     ) -> Result<Generated, String> {
+        self.last_tokens.clear();
         // The request's sampling over this server's greedy decoding: greedy
         // with no penalty keeps the zero-readback paths as they are.
         let req = self.sampling;
@@ -1070,32 +1079,68 @@ impl Model for Cuda2<'_> {
                 } else {
                     Structured::Fast
                 };
-                self.run(prompt, max, (guide, mode, sampled), think, emit).map(|r| {
-                    if structured {
-                        eprintln!(
-                            "structured ({}): {} tokens at {:.1} tok/s, {} logit reads ({:.1}% saved), pick max {:.3} ms",
-                            mode.name(),
-                            r.tokens.len(),
-                            r.tok_s(),
-                            r.record.reads,
-                            100.0 * r.record.saved(),
-                            r.record.pick_ms_max
-                        );
-                        if mode == Structured::Fast {
-                            self.guided.add(&r);
+                self.run(prompt, max, (guide, mode, sampled), think, emit)
+                    .map(|r| {
+                        if structured {
+                            eprintln!(
+                                "structured ({}): {} tokens at {:.1} tok/s, {} logit reads ({:.1}% saved), pick max {:.3} ms",
+                                mode.name(),
+                                r.tokens.len(),
+                                r.tok_s(),
+                                r.record.reads,
+                                100.0 * r.record.saved(),
+                                r.record.pick_ms_max
+                            );
+                            if mode == Structured::Fast {
+                                self.guided.add(&r);
+                            }
                         }
-                    }
-                    r.generated
-                })
+                        (r.generated, r.tokens)
+                    })
             }
         };
         self.system_prefix_hint = None;
-        if r.is_err() {
-            // The rows are unknown after a failure; the host checkpoints
-            // stay (each restores only onto the rows it was saved over).
-            self.pool.invalidate_live();
+        match r {
+            Ok((generated, tokens)) => {
+                self.last_tokens = tokens;
+                Ok(generated)
+            }
+            Err(e) => {
+                // The rows are unknown after a failure; the host checkpoints
+                // stay (each restores only onto the rows it was saved over).
+                self.pool.invalidate_live();
+                Err(e.to_string())
+            }
         }
-        r.map_err(|e| e.to_string())
+    }
+
+    fn supports_token_sessions(&self) -> bool {
+        true
+    }
+
+    fn last_generated_tokens(&self) -> Option<&[u32]> {
+        Some(&self.last_tokens)
+    }
+
+    fn tokenize_delta(
+        &self,
+        need_end_sampling: bool,
+        turn: &wire::Turn,
+    ) -> Result<(String, Vec<u32>), wire::HttpError> {
+        let (text, segments) = turn.render_delta_segments(need_end_sampling)?;
+        let t = &self.text.tokenizer;
+        let tokens = t
+            .encode_segments(&segments, false)
+            .into_iter()
+            .map(|i| {
+                u32::try_from(i).map_err(|_| wire::HttpError {
+                    status: 400,
+                    code: "tokenize",
+                    message: format!("token {i}"),
+                })
+            })
+            .collect::<Result<Vec<u32>, wire::HttpError>>()?;
+        Ok((text, tokens))
     }
 
     fn expand_images(
@@ -1321,6 +1366,7 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
             encodes: CopyTimes::default(),
             sampling: SamplingOptions::default(),
             unseeded: 0,
+            last_tokens: Vec::new(),
         };
         // Warm-up: one short answer captures the drafter's and the
         // verifier's graphs before the first request.
@@ -1376,6 +1422,7 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
             api_key: o.api_key.clone(),
             max_queue: o.max_queue,
             queue_timeout: o.queue_timeout,
+            max_sessions: 0,
         };
         let listener =
             TcpListener::bind(o.listen).map_err(|e| bad(format!("listen {}: {e}", o.listen)))?;

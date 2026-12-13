@@ -95,13 +95,14 @@ pub const BODY_BYTES_MAX: usize = 32 << 20;
 pub const EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
 
 /// The top-level `/v1/responses` fields taken.
-const REQUEST_FIELDS: [&str; 20] = [
+const REQUEST_FIELDS: [&str; 21] = [
     "model",
     "input",
     "text",
     "reasoning",
     "max_output_tokens",
     "store",
+    "previous_response_id",
     "stream",
     "tools",
     "tool_choice",
@@ -1314,6 +1315,14 @@ pub struct Turn {
     /// The stop sequences (at most [`STOP_MAX`], none empty): the visible
     /// answer ends before the first one met, and the reply is complete.
     pub stop: Vec<String>,
+    /// Whether the `/v1/responses` caller asked to store this completed turn's
+    /// exact token-ID prefix for subsequent [`Self::previous_response_id`]
+    /// resumption (requires [`ServeConfig::max_sessions`] > 0).
+    pub store: bool,
+    /// Optional stored response ID whose exact token-ID prefix this
+    /// `/v1/responses` turn resumes by appending only its delta input
+    /// (requires [`ServeConfig::max_sessions`] > 0).
+    pub previous_response_id: Option<String>,
 }
 
 /// The images a request may carry.
@@ -1361,6 +1370,29 @@ impl Turn {
         Inkling2Renderer::new(false)
             .render_segments(&self.messages, &self.tools, self.think().as_ref())
             .map_err(|e| http_err(400, "render", format!("render: {}", e.0)))
+    }
+
+    /// Render only this turn's follow-up `user`/`tool` messages as Inkling 2
+    /// `(joined_text, control/text segments)` to append onto a stored token-ID
+    /// session prefix.
+    ///
+    /// # Errors
+    ///
+    /// `400` with the renderer's reason.
+    pub fn render_delta_segments(
+        &self,
+        need_end_sampling: bool,
+    ) -> Result<(String, Vec<PromptSegment>), HttpError> {
+        let segments = Inkling2Renderer::new(false)
+            .render_delta_segments(&self.messages, need_end_sampling)
+            .map_err(|e| http_err(400, "render", format!("render: {}", e.0)))?;
+        let mut text = String::new();
+        for seg in &segments {
+            match seg {
+                PromptSegment::Control(s) | PromptSegment::Text(s) => text.push_str(s),
+            }
+        }
+        Ok((text, segments))
     }
 }
 
@@ -1592,11 +1624,12 @@ pub fn parse_turn_with(
     ceiling: usize,
     vision: bool,
 ) -> Result<Turn, HttpError> {
-    parse_turn_inner(body, alias, None, ceiling, vision)
+    parse_turn_inner(body, alias, None, ceiling, vision, false)
 }
 
 /// [`parse_turn_with`], also accepting [`ServeConfig::fast_alias`] (setting
-/// [`Turn::fast_mode`] when matched).
+/// [`Turn::fast_mode`] when matched) and, when [`ServeConfig::max_sessions`]
+/// is non-zero, `store: true` and `previous_response_id`.
 ///
 /// # Errors
 ///
@@ -1608,6 +1641,7 @@ pub fn parse_turn_for(body: &[u8], cfg: &ServeConfig) -> Result<Turn, HttpError>
         cfg.fast_alias.as_deref(),
         cfg.max_output_tokens,
         cfg.vision,
+        cfg.max_sessions > 0,
     )
 }
 
@@ -1621,6 +1655,7 @@ fn parse_turn_inner(
     fast_alias: Option<&str>,
     ceiling: usize,
     vision: bool,
+    sessions: bool,
 ) -> Result<Turn, HttpError> {
     let bad = |m: String| http_err(400, "bad_request", m);
     let text = core::str::from_utf8(body).map_err(|_| bad("the body is not UTF-8".to_owned()))?;
@@ -1643,9 +1678,24 @@ fn parse_turn_inner(
     if !matches!(get(top, "stream"), Some(Json::Bool(true))) {
         return Err(bad("stream: only true".to_owned()));
     }
-    if !matches!(get(top, "store"), Some(Json::Bool(false))) {
-        return Err(bad("store: only false".to_owned()));
-    }
+    let store = match get(top, "store") {
+        Some(Json::Bool(false)) => false,
+        Some(Json::Bool(true)) if sessions => true,
+        _ => return Err(bad("store: only false".to_owned())),
+    };
+    let previous_response_id = match get(top, "previous_response_id") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(s)) if sessions && !s.is_empty() => Some(s.clone()),
+        Some(Json::String(_)) if sessions => {
+            return Err(bad("previous_response_id: empty string".to_owned()));
+        }
+        Some(_) if !sessions => {
+            return Err(bad("previous_response_id: sessions are disabled".to_owned()));
+        }
+        Some(_) => {
+            return Err(bad("previous_response_id: not a string".to_owned()));
+        }
+    };
     let max = match get(top, "max_output_tokens") {
         Some(Json::Number(n)) => n
             .parse::<usize>()
@@ -1657,6 +1707,8 @@ fn parse_turn_inner(
     let mut turn = Turn {
         max_output_tokens: max,
         fast_mode,
+        store,
+        previous_response_id,
         ..Turn::default()
     };
     sampling_fields(top, &mut turn)?;
@@ -1718,7 +1770,8 @@ fn parse_turn_inner(
     let Some(Json::Array(input)) = get(top, "input") else {
         return Err(bad("input: not an array".to_owned()));
     };
-    if input.is_empty() || (stepping && input.len() > TOOL_INPUT_MAX) {
+    let resuming = turn.previous_response_id.is_some();
+    if input.is_empty() || ((stepping || resuming) && input.len() > TOOL_INPUT_MAX) {
         return Err(bad(
             "input: 1 item or more (64 at most with tools)".to_owned()
         ));
@@ -1741,6 +1794,12 @@ fn parse_turn_inner(
                     "developer" => "system",
                     other => return Err(bad(format!("input role {other:?}"))),
                 };
+                if resuming && role != "user" {
+                    return Err(bad(
+                        "previous_response_id input accepts only user messages and function_call_output items"
+                            .to_owned(),
+                    ));
+                }
                 if role != "assistant" && (get(m, "id").is_some() || get(m, "status").is_some()) {
                     return Err(bad(format!("a {role} message with an id or status")));
                 }
@@ -1775,6 +1834,12 @@ fn parse_turn_inner(
                 }
             }
             Some("reasoning") => {
+                if resuming {
+                    return Err(bad(
+                        "previous_response_id input accepts only user messages and function_call_output items"
+                            .to_owned(),
+                    ));
+                }
                 only(
                     m,
                     &["id", "type", "summary", "encrypted_content"],
@@ -1803,6 +1868,12 @@ fn parse_turn_inner(
                 thinking.get_or_insert_with(String::new).push_str(&text);
             }
             Some("function_call") => {
+                if resuming {
+                    return Err(bad(
+                        "previous_response_id input accepts only user messages and function_call_output items"
+                            .to_owned(),
+                    ));
+                }
                 if !stepping {
                     return Err(bad("a function call with no tools".to_owned()));
                 }
@@ -1862,11 +1933,29 @@ fn parse_turn_inner(
                     ..Message::default()
                 });
             }
+            Some("function_call_output") if resuming => {
+                only(m, &["type", "call_id", "output"], "function call output")?;
+                let call_id = string(get(m, "call_id"), "output call_id")?;
+                if call_id.is_empty() {
+                    return Err(bad("an empty call_id".to_owned()));
+                }
+                let output = string(get(m, "output"), "function call output")?;
+                thinking = None;
+                turn.messages.push(Message {
+                    role: "tool".to_owned(),
+                    content: output.to_owned(),
+                    tool_call_id: call_id.to_owned(),
+                    ..Message::default()
+                });
+            }
             Some(other) => return Err(bad(format!("an input item of type {other:?}"))),
         }
     }
     if turn.messages.is_empty() {
         return Err(bad("input: no messages".to_owned()));
+    }
+    if (turn.store || resuming) && !turn.images.is_empty() {
+        return Err(bad("token sessions do not support input_image".to_owned()));
     }
     Ok(turn)
 }
@@ -1897,6 +1986,29 @@ impl Ids {
     pub fn id(&self, prefix: &str) -> String {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}_{:016x}{n:08x}", self.base)
+    }
+
+    /// An unguessable 128-bit random identifier for stored sessions whose ID
+    /// acts as a capability token (`previous_response_id`).
+    #[must_use]
+    pub fn session_id(&self, prefix: &str) -> String {
+        let mut bytes = [0_u8; 16];
+        let filled = std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .is_ok();
+        if !filled {
+            use std::collections::hash_map::RandomState;
+            use std::hash::BuildHasher as _;
+            let n = self.next.fetch_add(1, Ordering::Relaxed);
+            let t = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let hi = RandomState::new().hash_one((self.base, n, t));
+            let lo = RandomState::new().hash_one((t, n, self.base));
+            bytes[..8].copy_from_slice(&hi.to_be_bytes());
+            bytes[8..].copy_from_slice(&lo.to_be_bytes());
+        }
+        format!("{prefix}_{:032x}", u128::from_be_bytes(bytes))
     }
 }
 
@@ -1939,8 +2051,11 @@ pub struct ResponseStream {
     max_output_tokens: usize,
     effort: Option<String>,
     format: String,
+    store: bool,
+    previous_response_id: Option<String>,
     output: Vec<String>,
     open: Option<Item>,
+    last_call: Option<(String, String)>,
     called: bool,
     ended: bool,
 }
@@ -1964,11 +2079,26 @@ impl ResponseStream {
                 .format
                 .clone()
                 .unwrap_or_else(|| "{\"type\":\"text\"}".to_owned()),
+            store: turn.store,
+            previous_response_id: turn.previous_response_id.clone(),
             output: Vec::new(),
             open: None,
+            last_call: None,
             called: false,
             ended: false,
         }
+    }
+
+    /// The response's identifier (`resp_...`).
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The `(call_id, tool_name)` emitted if a function call completed.
+    #[must_use]
+    pub fn last_call(&self) -> Option<&(String, String)> {
+        self.last_call.as_ref()
     }
 
     /// Whether a function call was sent (nothing may follow it).
@@ -2020,8 +2150,13 @@ impl ResponseStream {
                 .map_or(0, |d| d.as_secs())
                 .to_string()
         };
+        let prev = self
+            .previous_response_id
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), q);
+        let store = if self.store { "true" } else { "false" };
         format!(
-            "{{\"id\":{},\"object\":\"response\",\"created_at\":{},\"completed_at\":{completed_at},\"status\":\"{status}\",\"model\":{},\"output\":[{}],\"usage\":{usage},\"error\":null,\"incomplete_details\":{incomplete},\"instructions\":null,\"max_output_tokens\":{},\"parallel_tool_calls\":false,\"previous_response_id\":null,\"reasoning\":{{\"effort\":{effort},\"summary\":null}},\"store\":false,\"text\":{{\"format\":{}}},\"tool_choice\":\"auto\",\"tools\":[],\"truncation\":\"disabled\"}}",
+            "{{\"id\":{},\"object\":\"response\",\"created_at\":{},\"completed_at\":{completed_at},\"status\":\"{status}\",\"model\":{},\"output\":[{}],\"usage\":{usage},\"error\":null,\"incomplete_details\":{incomplete},\"instructions\":null,\"max_output_tokens\":{},\"parallel_tool_calls\":false,\"previous_response_id\":{prev},\"reasoning\":{{\"effort\":{effort},\"summary\":null}},\"store\":{store},\"text\":{{\"format\":{}}},\"tool_choice\":\"auto\",\"tools\":[],\"truncation\":\"disabled\"}}",
             q(&self.id),
             self.created_at,
             q(&self.model),
@@ -2244,6 +2379,7 @@ impl ResponseStream {
             &format!("\"output_index\":{at},\"item\":{done}"),
         );
         self.output.push(done);
+        self.last_call = Some((call_id, name.to_owned()));
         self.called = true;
         Ok(())
     }
@@ -3143,6 +3279,40 @@ pub trait Model {
     /// serving engine takes it; the default (a stand-in that writes scripted
     /// tokens) keeps nothing.
     fn set_sampling(&mut self, _sampling: &SamplingOptions) {}
+
+    /// Whether this model records exact generated token IDs and can tokenize
+    /// follow-up delta messages for `/v1/responses` `store: true` /
+    /// `previous_response_id` token-ID session resumption. Defaults to `false`.
+    fn supports_token_sessions(&self) -> bool {
+        false
+    }
+
+    /// Exact generated token IDs emitted by the most recent generation (in
+    /// emission order, excluding any un-emitted speculative overshoot).
+    /// Defaults to `None`.
+    fn last_generated_tokens(&self) -> Option<&[u32]> {
+        None
+    }
+
+    /// Render and tokenize ONLY the delta follow-up messages of `turn` (with
+    /// NO BOS token and with trusted control framing isolated from untrusted
+    /// text) to append onto a stored session's token-ID prefix. Returns
+    /// `(delta_prompt_text, delta_tokens)`.
+    ///
+    /// # Errors
+    ///
+    /// `400` if token-ID delta resumption is unsupported or rendering fails.
+    fn tokenize_delta(
+        &self,
+        _need_end_sampling: bool,
+        _turn: &Turn,
+    ) -> Result<(String, Vec<u32>), HttpError> {
+        Err(http_err(
+            400,
+            "unsupported",
+            "token-ID session resumption is not supported by this model",
+        ))
+    }
 }
 
 /// Waiting requests allowed by default.
@@ -3256,6 +3426,10 @@ pub struct ServeConfig {
     pub max_queue: usize,
     /// Time allowed to wait after the request is validated.
     pub queue_timeout: Duration,
+    /// Maximum stored `/v1/responses` token-ID sessions for `store: true` and
+    /// `previous_response_id` resumption (LRU-evicted). Zero (the default)
+    /// keeps the server strictly stateless and refuses `store: true`.
+    pub max_sessions: usize,
 }
 
 impl Default for ServeConfig {
@@ -3271,8 +3445,90 @@ impl Default for ServeConfig {
             api_key: None,
             max_queue: DEFAULT_MAX_QUEUE,
             queue_timeout: DEFAULT_QUEUE_TIMEOUT,
+            max_sessions: 0,
         }
     }
+}
+
+/// One completed `/v1/responses` turn stored as its exact token-ID sequence so
+/// follow-up turns resume with zero re-tokenization and zero BPE drift.
+#[derive(Clone, Debug)]
+struct SessionEntry {
+    id: String,
+    fast_mode: bool,
+    dialect: PromptDialect,
+    tokens: Vec<u32>,
+    ended_eos: bool,
+    tools: Vec<Tool>,
+    tool_names: Vec<String>,
+    tool_docs: Vec<String>,
+    effort: Option<String>,
+    system_prefix_len: Option<usize>,
+    call_names: Vec<(String, String)>,
+    last_used: u64,
+}
+
+/// Bounded LRU store of token-ID sessions owned on the model thread.
+#[derive(Debug, Default)]
+struct SessionStore {
+    cap: usize,
+    clock: u64,
+    entries: Vec<SessionEntry>,
+}
+
+impl SessionStore {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            clock: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.saturating_add(1);
+        self.clock
+    }
+
+    fn get(&self, id: &str) -> Option<&SessionEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    fn touch(&mut self, id: &str) {
+        let now = self.tick();
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            entry.last_used = now;
+        }
+    }
+
+    fn insert(&mut self, mut entry: SessionEntry) {
+        if self.cap == 0 {
+            return;
+        }
+        entry.last_used = self.tick();
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.id == entry.id) {
+            *existing = entry;
+            return;
+        }
+        if self.entries.len() >= self.cap
+            && let Some((lru_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.swap_remove(lru_idx);
+        }
+        self.entries.push(entry);
+    }
+}
+
+struct CompletedSession {
+    id: String,
+    gen_tokens: Vec<u32>,
+    ended_eos: bool,
+    system_prefix_len: Option<usize>,
+    last_call: Option<(String, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -3902,13 +4158,14 @@ pub fn serve_shared<M: Model>(
             .inspect_err(|_| queue.begin_shutdown())?;
 
         let ids = Ids::default();
+        let mut sessions = SessionStore::new(cfg.max_sessions);
         let mut generations = 0;
         for job in ready {
             if queue.is_shutting_down() {
                 refuse_job(*job, counts);
                 continue;
             }
-            match run_job(*job, cfg, model, &ids) {
+            match run_job(*job, cfg, model, &ids, &mut sessions) {
                 JobOutcome::Generated => generations += 1,
                 JobOutcome::Refused => {
                     counts.refused.fetch_add(1, Ordering::Relaxed);
@@ -4039,7 +4296,17 @@ fn finish_turn_preparation(
 }
 
 /// Render and tokenize the checked request and run its generation.
-fn run_job<M: Model>(job: Job, cfg: &ServeConfig, model: &mut M, ids: &Ids) -> JobOutcome {
+#[allow(
+    clippy::too_many_lines,
+    reason = "session lookup, prompt preparation, generation, and optional session commit"
+)]
+fn run_job<M: Model>(
+    job: Job,
+    cfg: &ServeConfig,
+    model: &mut M,
+    ids: &Ids,
+    sessions: &mut SessionStore,
+) -> JobOutcome {
     // `_slot` binds first, so it drops last: the connection's place is
     // given back only after its socket is closed.
     let Job {
@@ -4053,11 +4320,99 @@ fn run_job<M: Model>(job: Job, cfg: &ServeConfig, model: &mut M, ids: &Ids) -> J
         return JobOutcome::Cancelled;
     }
     let t0 = Instant::now();
+    let max_prompt_bytes = cfg.ctx_size.saturating_mul(256).max(4096);
+    let mut prior_call_names: Vec<(String, String)> = Vec::new();
+    let mut prefix_hint = PrefixHint::Compute;
+    let mut resumed_id: Option<String> = None;
     let prepared = (|| {
+        let uses_session = turn.store || turn.previous_response_id.is_some();
+        if uses_session && !model.supports_token_sessions() {
+            return Err(http_err(
+                400,
+                "unsupported",
+                "token-ID sessions are not supported by this model",
+            ));
+        }
+        if let Some(prev_id) = turn.previous_response_id.clone() {
+            let Some(prev) = sessions.get(&prev_id).cloned() else {
+                return Err(http_err(
+                    404,
+                    "previous_response_id_not_found",
+                    format!("no stored response {prev_id:?}"),
+                ));
+            };
+            if prev.fast_mode != turn.fast_mode || prev.dialect != model.dialect() {
+                return Err(http_err(
+                    400,
+                    "bad_request",
+                    "previous_response_id: model mismatch",
+                ));
+            }
+            if turn.tools.is_empty() {
+                turn.tools.clone_from(&prev.tools);
+                turn.tool_names.clone_from(&prev.tool_names);
+                turn.tool_docs.clone_from(&prev.tool_docs);
+            } else if turn.tool_docs != prev.tool_docs {
+                return Err(http_err(
+                    400,
+                    "bad_request",
+                    "previous_response_id: tools must match the stored response",
+                ));
+            }
+            if turn.effort.is_none() {
+                turn.effort.clone_from(&prev.effort);
+            } else if turn.effort != prev.effort {
+                return Err(http_err(
+                    400,
+                    "bad_request",
+                    "previous_response_id: reasoning.effort must match the stored response",
+                ));
+            }
+            for msg in &mut turn.messages {
+                if msg.role == "tool" {
+                    let Some((_, name)) = prev
+                        .call_names
+                        .iter()
+                        .rev()
+                        .find(|(cid, _)| cid == &msg.tool_call_id)
+                    else {
+                        return Err(http_err(
+                            400,
+                            "bad_request",
+                            format!(
+                                "unknown call_id {:?} for previous_response_id",
+                                msg.tool_call_id
+                            ),
+                        ));
+                    };
+                    msg.tool_name = name.clone();
+                }
+            }
+            let (delta_text, delta_tokens) = model.tokenize_delta(!prev.ended_eos, &turn)?;
+            if delta_text.len() > max_prompt_bytes {
+                return Err(http_err(
+                    400,
+                    "context_length_exceeded",
+                    format!(
+                        "rendered delta ({} bytes) exceeds the context of {} tokens",
+                        delta_text.len(),
+                        cfg.ctx_size
+                    ),
+                ));
+            }
+            let mut tokens =
+                Vec::with_capacity(prev.tokens.len().saturating_add(delta_tokens.len()));
+            tokens.extend_from_slice(&prev.tokens);
+            tokens.extend_from_slice(&delta_tokens);
+            prior_call_names = prev.call_names;
+            prefix_hint = PrefixHint::Inherit(prev.system_prefix_len);
+            resumed_id = Some(prev_id);
+            return Ok((delta_text, tokens));
+        }
+
         let text = model.render_turn(&turn)?;
         // Refuse prompts whose raw UTF-8 byte length cannot possibly fit in the
         // context window before spending CPU in the tokenizer (#11, #32).
-        let max_prompt_bytes = cfg.ctx_size.saturating_mul(256).max(4096);
         if text.len() > max_prompt_bytes {
             return Err(http_err(
                 400,
@@ -4075,6 +4430,13 @@ fn run_job<M: Model>(job: Job, cfg: &ServeConfig, model: &mut M, ids: &Ids) -> J
         let tokens = model
             .expand_images(tokens, &turn.images)
             .map_err(|e| http_err(400, "invalid_image", e))?;
+        for msg in &turn.messages {
+            for call in &msg.tool_calls {
+                if !call.id.is_empty() {
+                    prior_call_names.push((call.id.clone(), call.function.name.clone()));
+                }
+            }
+        }
         Ok((text, tokens))
     })();
     if sys::peer_disconnected(&stream) {
@@ -4092,6 +4454,9 @@ fn run_job<M: Model>(job: Job, cfg: &ServeConfig, model: &mut M, ids: &Ids) -> J
             return JobOutcome::Refused;
         }
     };
+    if let Some(prev_id) = resumed_id {
+        sessions.touch(&prev_id);
+    }
     let streamed = !matches!(&wire, Wire::Chat(o) if !o.stream);
     let extra = match &wire {
         Wire::Chat(o) => o.header(),
@@ -4108,14 +4473,54 @@ fn run_job<M: Model>(job: Job, cfg: &ServeConfig, model: &mut M, ids: &Ids) -> J
     };
     model.set_fast_mode(turn.fast_mode);
     model.set_sampling(&turn.sampling);
-    let alive = stream_generation(
+    let (alive, completed_session) = stream_generation(
         out,
-        (&turn, &wire, &tokens, &text, guide),
+        StreamInput {
+            turn: &turn,
+            wire: &wire,
+            tokens: &tokens,
+            prompt: &text,
+            guide,
+            prefix_hint,
+        },
         cfg,
         (model, lease),
         ids,
         t0,
     );
+    if alive
+        && turn.store
+        && cfg.max_sessions > 0
+        && let Some(done) = completed_session
+    {
+        let total = tokens.len().saturating_add(done.gen_tokens.len());
+        if total <= cfg.ctx_size {
+            let mut full = Vec::with_capacity(total);
+            full.extend_from_slice(&tokens);
+            full.extend_from_slice(&done.gen_tokens);
+            if let Some(pair) = done.last_call {
+                prior_call_names.push(pair);
+            }
+            if prior_call_names.len() > TOOL_INPUT_MAX {
+                let drop_n = prior_call_names.len().saturating_sub(TOOL_INPUT_MAX);
+                prior_call_names.drain(..drop_n);
+            }
+            sessions.insert(SessionEntry {
+                id: done.id,
+                fast_mode: turn.fast_mode,
+                dialect: model.dialect(),
+                tokens: full,
+                ended_eos: done.ended_eos,
+                tools: turn.tools,
+                tool_names: turn.tool_names,
+                tool_docs: turn.tool_docs,
+                effort: turn.effort,
+                system_prefix_len: done.system_prefix_len,
+                call_names: prior_call_names,
+                last_used: 0,
+            });
+        }
+    }
     let _ = stream.shutdown(Shutdown::Both);
     if alive {
         JobOutcome::Generated
@@ -4423,6 +4828,20 @@ impl Events {
             Events::Chat(c) => c.error(message, out),
         }
     }
+
+    fn response_id(&self) -> Option<&str> {
+        match self {
+            Events::Responses(r) => Some(r.id()),
+            Events::Chat(_) => None,
+        }
+    }
+
+    fn last_call(&self) -> Option<(String, String)> {
+        match self {
+            Events::Responses(r) => r.last_call().cloned(),
+            Events::Chat(_) => None,
+        }
+    }
 }
 
 /// The stop sequences over a stream of visible answer text. The answer ends
@@ -4646,18 +5065,39 @@ impl Answer<'_> {
 /// back once the model is done, before the last bytes go out, so a client
 /// that sends its next request on seeing the end never finds it held (one
 /// that arrives sooner waits its turn on the model's thread).
+enum PrefixHint {
+    Compute,
+    Inherit(Option<usize>),
+}
+
+struct StreamInput<'a> {
+    turn: &'a Turn,
+    wire: &'a Wire,
+    tokens: &'a [u32],
+    prompt: &'a str,
+    guide: Option<AnswerGuide>,
+    prefix_hint: PrefixHint,
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one generation from first token to last event, both wires"
 )]
 fn stream_generation<M: Model>(
     mut sse: Out<'_>,
-    (turn, wire, tokens, prompt, mut guide): (&Turn, &Wire, &[u32], &str, Option<AnswerGuide>),
+    StreamInput {
+        turn,
+        wire,
+        tokens,
+        prompt,
+        mut guide,
+        prefix_hint,
+    }: StreamInput<'_>,
     cfg: &ServeConfig,
     (model, lease): (&mut M, Lease),
     ids: &Ids,
     t0: Instant,
-) -> bool {
+) -> (bool, Option<CompletedSession>) {
     let parser = match model.dialect() {
         PromptDialect::Inkling2 => {
             let mut p = Inkling2Parser::default();
@@ -4679,7 +5119,12 @@ fn stream_generation<M: Model>(
     };
     let events = match wire {
         Wire::Responses => {
-            Events::Responses(ResponseStream::new(ids.id("resp"), served_alias, turn))
+            let resp_id = if turn.store && cfg.max_sessions > 0 {
+                ids.session_id("resp")
+            } else {
+                ids.id("resp")
+            };
+            Events::Responses(ResponseStream::new(resp_id, served_alias, turn))
         }
         Wire::Chat(o) => Events::Chat(ChatStream::new(ids.id("chatcmpl"), served_alias, o.clone())),
     };
@@ -4701,7 +5146,7 @@ fn stream_generation<M: Model>(
     a.rs.start(&mut a.out);
     if sse.disconnected() || sse.send(&a.out).is_err() {
         model.discard_images();
-        return false;
+        return (false, None);
     }
     let mut alive = true;
     a.out.clear();
@@ -4712,10 +5157,13 @@ fn stream_generation<M: Model>(
         .then(|| a.parser.think_budget_frame(prompt))
         .flatten();
     let think = think_frame.as_ref().map(|frame| (frame, cfg.think_budget));
-    let hint = model.system_prefix_len(turn, tokens);
+    let hint = match prefix_hint {
+        PrefixHint::Compute => model.system_prefix_len(turn, tokens),
+        PrefixHint::Inherit(inherited) => inherited,
+    };
     if sse.disconnected() {
         model.discard_images();
-        return false;
+        return (false, None);
     }
     model.set_system_prefix_hint(hint);
     let mut saw_token_flags = false;
@@ -4765,7 +5213,9 @@ fn stream_generation<M: Model>(
     );
     drop(lease);
     alive = alive && !sse.disconnected();
+    let mut completed_session: Option<CompletedSession> = None;
     if alive {
+        let called_in_stream = a.rs.called();
         if !a.rs.called() && a.failed.is_none() && !a.stopped {
             let mut tail = slipstone_text::tokenizer::flush_valid_utf8_prefix(&mut a.bytes);
             if !a.bytes.is_empty() {
@@ -4792,6 +5242,28 @@ fn stream_generation<M: Model>(
                     Finish::Completed
                 };
                 a.rs.finish(how, a.usage, &mut a.out);
+                // Store only turns that ended at a clean Inkling 2 frame
+                // boundary: either a tool call closed by its own `<|end_message|>`
+                // during the stream (never via a done-flush after truncation or
+                // missing `<|end_message|>`), or an EOS-terminated non-call reply.
+                let clean_boundary = called_in_stream || (g.ended && !a.rs.called());
+                if turn.store
+                    && cfg.max_sessions > 0
+                    && matches!(how, Finish::Completed)
+                    && !a.stopped
+                    && clean_boundary
+                    && let Some(resp_id) = a.rs.response_id()
+                    && let Some(gen_tokens) = model.last_generated_tokens()
+                    && gen_tokens.len() == emitted
+                {
+                    completed_session = Some(CompletedSession {
+                        id: resp_id.to_owned(),
+                        gen_tokens: gen_tokens.to_vec(),
+                        ended_eos: g.ended,
+                        system_prefix_len: hint,
+                        last_call: a.rs.last_call(),
+                    });
+                }
             }
         }
         match sse {
@@ -4842,7 +5314,7 @@ fn stream_generation<M: Model>(
             if alive { "" } else { " (client gone)" }
         ),
     }
-    alive
+    (alive, completed_session)
 }
 
 // ---- a client (the tests' and the live check's) ----

@@ -1217,6 +1217,7 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         api_key: o.api_key.clone(),
         max_queue: o.max_queue,
         queue_timeout: o.queue_timeout,
+        max_sessions: 0,
     };
 
     let listener = std::net::TcpListener::bind(o.listen)

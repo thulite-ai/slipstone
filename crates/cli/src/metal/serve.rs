@@ -177,6 +177,8 @@ struct Metal2<'a> {
     sampling: SamplingOptions,
     /// Requests that drew without a seed of their own (each takes a fresh one).
     unseeded: u64,
+    /// Exact generated token IDs emitted by the most recent generation.
+    last_tokens: Vec<u32>,
 }
 
 impl Metal2<'_> {
@@ -506,6 +508,9 @@ impl Metal2<'_> {
                         (p, s)
                     };
                     alive &= emit(&piece, Some(is_special));
+                    if !alive {
+                        break;
+                    }
                 }
                 alive
             };
@@ -606,6 +611,9 @@ impl Metal2<'_> {
                             (p, s)
                         };
                         alive &= emit(&piece, Some(is_special));
+                        if !alive {
+                            break;
+                        }
                     }
                     alive
                 };
@@ -689,7 +697,7 @@ impl Metal2<'_> {
         guide: &mut AnswerGuide,
         think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
         emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
-    ) -> Result<Generated, Refusal> {
+    ) -> Result<(Generated, Vec<u32>), Refusal> {
         let mut spec_guide = guide.clone();
         let (a, spec) = self.run(
             prompt,
@@ -709,7 +717,7 @@ impl Metal2<'_> {
             steps.len(),
             b.decode_ms
         );
-        Ok(b)
+        Ok((b, steps))
     }
 }
 
@@ -825,6 +833,7 @@ impl Model for Metal2<'_> {
         think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
         emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
     ) -> Result<Generated, String> {
+        self.last_tokens.clear();
         // The request's sampling over this server's greedy decoding: greedy
         // with no penalty keeps the zero-readback paths as they are.
         let req = self.sampling;
@@ -851,17 +860,50 @@ impl Model for Metal2<'_> {
             (Some(g), Guided::Check) if sampled.is_none() => {
                 self.checked(prompt, max, g, think, emit)
             }
-            (guide, way) => self
-                .run(prompt, max, (guide, way, sampled), think, emit)
-                .map(|r| r.0),
+            (guide, way) => self.run(prompt, max, (guide, way, sampled), think, emit),
         };
         self.system_prefix_hint = None;
-        if r.is_err() {
-            // The rows and checkpoints are unknown after a failure.
-            self.cache.forget();
-            self.cps.fill_with(|| None);
+        match r {
+            Ok((generated, tokens)) => {
+                self.last_tokens = tokens;
+                Ok(generated)
+            }
+            Err(e) => {
+                // The rows and checkpoints are unknown after a failure.
+                self.cache.forget();
+                self.cps.fill_with(|| None);
+                Err(e.to_string())
+            }
         }
-        r.map_err(|e| e.to_string())
+    }
+
+    fn supports_token_sessions(&self) -> bool {
+        true
+    }
+
+    fn last_generated_tokens(&self) -> Option<&[u32]> {
+        Some(&self.last_tokens)
+    }
+
+    fn tokenize_delta(
+        &self,
+        need_end_sampling: bool,
+        turn: &wire::Turn,
+    ) -> Result<(String, Vec<u32>), wire::HttpError> {
+        let (text, segments) = turn.render_delta_segments(need_end_sampling)?;
+        let t = &self.text.tokenizer;
+        let tokens = t
+            .encode_segments(&segments, false)
+            .into_iter()
+            .map(|id| {
+                u32::try_from(id).map_err(|_| wire::HttpError {
+                    status: 400,
+                    code: "tokenize",
+                    message: format!("token {id}"),
+                })
+            })
+            .collect::<Result<Vec<u32>, wire::HttpError>>()?;
+        Ok((text, tokens))
     }
 }
 
@@ -997,6 +1039,7 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
         encoded: (0, 0.0),
         sampling: SamplingOptions::default(),
         unseeded: 0,
+        last_tokens: Vec::new(),
     };
     // Warm-up: one short answer before the first request.
     let warm = Instant::now();
@@ -1021,6 +1064,7 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
         api_key: o.api_key.clone(),
         max_queue: o.max_queue,
         queue_timeout: o.queue_timeout,
+        max_sessions: 0,
     };
     let queue = Arc::new(wire::ServeQueue::new(cfg_s.max_queue));
     let public =

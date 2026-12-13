@@ -515,6 +515,51 @@ impl Inkling2Renderer {
         Ok(out.segments)
     }
 
+    /// Render only follow-up `user` and `tool` messages as control/text
+    /// segments to append directly onto a session's existing token-ID prefix
+    /// without re-rendering or re-tokenizing earlier turns.
+    ///
+    /// When `need_end_sampling` is `true` (e.g. the stored turn stopped right
+    /// after a tool-call `<|end_message|>` without emitting EOS
+    /// `<|content_model_end_sampling|>`), the closing sampling marker is
+    /// prepended before the follow-up messages so the token stream matches
+    /// [`Self::render_segments`] exactly.
+    ///
+    /// # Errors
+    /// If `messages` is empty, contains a role other than `"user"` or `"tool"`,
+    /// carries images, or a message fails content-segment rendering.
+    pub fn render_delta_segments(
+        &mut self,
+        messages: &[Message],
+        need_end_sampling: bool,
+    ) -> Result<Vec<PromptSegment>, Error> {
+        if messages.is_empty() {
+            return Err(Error("delta messages cannot be empty".to_owned()));
+        }
+        let mut out = PromptBuilder::default();
+        if need_end_sampling {
+            out.push_control("<|content_model_end_sampling|>");
+        }
+        for message in messages {
+            if !message.images.is_empty() {
+                return Err(Error(
+                    "delta token sessions do not support images".to_owned(),
+                ));
+            }
+            let (role_marker, role_name): (&str, &str) = match message.role.as_str() {
+                "user" => ("<|message_user|>", ""),
+                "tool" => ("<|message_tool|>", message.tool_name.as_str()),
+                other => {
+                    return Err(Error(format!(
+                        "delta messages must be user or tool, got {other:?}"
+                    )));
+                }
+            };
+            self.write_content_segments(&mut out, role_marker, role_name, message, 0)?;
+        }
+        Ok(out.segments)
+    }
+
     /// `Render`: messages, tools and the thinking setting to the exact prompt.
     ///
     /// # Errors
