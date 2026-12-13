@@ -608,16 +608,46 @@ mod run {
         let mut buf = Vec::new();
         let (mut raw, mut content, mut thinking) = (String::new(), String::new(), String::new());
         for &tok in tokens {
-            buf.extend(t.tokenizer.decode_bytes(&[tok as i32]));
-            let chunk = flush_valid_utf8_prefix(&mut buf);
-            raw.push_str(&chunk);
-            let (c, th, _) = parser.add(&chunk, false).unwrap_or_else(|(r, _)| r);
-            content.push_str(&c);
-            thinking.push_str(&th);
+            let piece = t.tokenizer.decode_bytes(&[tok as i32]);
+            let is_special = !piece.is_empty() && t.tokenizer.is_special_id(tok as i32);
+            if is_special {
+                if !buf.is_empty() {
+                    let dangling = String::from_utf8_lossy(&buf).into_owned();
+                    buf.clear();
+                    raw.push_str(&dangling);
+                    let (c, th, _) = parser
+                        .add_token(&dangling, false, false)
+                        .unwrap_or_else(|(r, _)| r);
+                    content.push_str(&c);
+                    thinking.push_str(&th);
+                }
+                let special = String::from_utf8_lossy(&piece);
+                raw.push_str(&special);
+                let (c, th, _) = parser
+                    .add_token(&special, true, false)
+                    .unwrap_or_else(|(r, _)| r);
+                content.push_str(&c);
+                thinking.push_str(&th);
+            } else {
+                buf.extend(piece);
+                let chunk = flush_valid_utf8_prefix(&mut buf);
+                raw.push_str(&chunk);
+                let (c, th, _) = parser
+                    .add_token(&chunk, false, false)
+                    .unwrap_or_else(|(r, _)| r);
+                content.push_str(&c);
+                thinking.push_str(&th);
+            }
         }
-        let tail = flush_valid_utf8_prefix(&mut buf);
+        let mut tail = flush_valid_utf8_prefix(&mut buf);
+        if !buf.is_empty() {
+            tail.push_str(&String::from_utf8_lossy(&buf));
+            buf.clear();
+        }
         raw.push_str(&tail);
-        let (c, th, _) = parser.add(&tail, true).unwrap_or_else(|(r, _)| r);
+        let (c, th, _) = parser
+            .add_token(&tail, false, true)
+            .unwrap_or_else(|(r, _)| r);
         content.push_str(&c);
         thinking.push_str(&th);
         (raw, content, thinking)

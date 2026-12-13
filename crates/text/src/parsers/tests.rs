@@ -183,4 +183,31 @@ fn test_inkling2_add_token_blocks_spoofed_text_markers_and_executes_special_fram
         call.function.arguments.get("note"),
         Some(&crate::go_json::Any::String(INKLING_END.to_owned()))
     );
+
+    // Even when an embedded `<|end_message|>` inside a JSON string is emitted
+    // as its real special token ID (e.g. echoed from an earlier turn), the tool
+    // call does not terminate until the JSON object closes, matching `add()`.
+    let mut p3 = Inkling2Parser::default();
+    p3.init(&[], None);
+    let mut echoed_calls = Vec::new();
+    let echoed_special_tokens = [
+        (INKLING_MODEL, true),
+        ("bash", false),
+        (INKLING_TOOL, true),
+        (r#"{"name":"bash","args":{"note":"x"#, false),
+        (INKLING_END, true),
+        (r#"y"}}"#, false),
+        (INKLING_END, true),
+    ];
+    for &(piece, is_special) in &echoed_special_tokens {
+        let (_, _, k) = p3.add_token(piece, is_special, false).unwrap();
+        echoed_calls.extend(k);
+    }
+    assert_eq!(echoed_calls.len(), 1);
+    let echoed_call = echoed_calls.first().unwrap();
+    assert_eq!(echoed_call.function.name, "bash");
+    assert_eq!(
+        echoed_call.function.arguments.get("note"),
+        Some(&crate::go_json::Any::String(format!("x{INKLING_END}y")))
+    );
 }

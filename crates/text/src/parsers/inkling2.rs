@@ -315,7 +315,11 @@ impl Inkling2Parser {
                     return false;
                 }
                 if self.mode == INKLING_TOOL {
-                    return token == INKLING_END || token == INKLING_END_SAMPLE;
+                    // Match `add()`: allow literal control tokens inside JSON
+                    // string values even when emitted as their special IDs, and
+                    // terminate only once the JSON object has closed.
+                    return (token == INKLING_END || token == INKLING_END_SAMPLE)
+                        && find_json_end(&self.buffer).is_some();
                 }
                 if (token == INKLING_TOOL_TEXT || token == INKLING_TOOL_ERROR)
                     && self.mode != INKLING_MODEL

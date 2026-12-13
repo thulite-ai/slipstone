@@ -3087,6 +3087,26 @@ pub trait Model {
         self.generate(prompt, max, guide, emit)
     }
 
+    /// Like [`Model::generate_with_think`], with an optional per-token
+    /// special-token flag (`Some(true)` for a vocabulary special/control
+    /// token, `Some(false)` for an ordinary text token, `None` when the
+    /// backend does not distinguish them). The default delegates to
+    /// [`Model::generate_with_think`] with `None`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Model::generate`].
+    fn generate_with_tokens(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        guide: Option<&mut AnswerGuide>,
+        think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
+    ) -> Result<Generated, String> {
+        self.generate_with_think(prompt, max, guide, think, &mut |piece| emit(piece, None))
+    }
+
     /// The prompt for the next [`Model::generate`], each of `images`'
     /// markers (one `<|unused_200054|>` token an image, in order) widened
     /// to that image's rows, the images made ready for it. Every request
@@ -4555,18 +4575,24 @@ impl Answer<'_> {
     /// (no call made, no stop sequence met, no failure). The answer text
     /// passes the stop sequences (the thinking does not): what may begin
     /// one is held until it cannot, or until the answer ends or calls.
-    fn add(&mut self, chunk: &str, done: bool) -> bool {
+    fn add(&mut self, chunk: &str, is_special: Option<bool>, done: bool) -> bool {
         if self.stopped {
             return false;
         }
         let (content, thinking, calls) = match &mut self.parser {
-            StreamParser::Inkling2(p) => match p.add(chunk, done) {
-                Ok(out) => out,
-                Err((out, e)) => {
-                    self.failed = Some(format!("the model's output: {}", e.0));
-                    out
+            StreamParser::Inkling2(p) => {
+                let res = match is_special {
+                    Some(flag) => p.add_token(chunk, flag, done),
+                    None => p.add(chunk, done),
+                };
+                match res {
+                    Ok(out) => out,
+                    Err((out, e)) => {
+                        self.failed = Some(format!("the model's output: {}", e.0));
+                        out
+                    }
                 }
-            },
+            }
             StreamParser::Qwen35(p) => p.add(chunk, done),
         };
         self.rs.thinking(&thinking, self.ids, &mut self.out);
@@ -4692,22 +4718,44 @@ fn stream_generation<M: Model>(
         return false;
     }
     model.set_system_prefix_hint(hint);
-    let result = model.generate_with_think(
+    let mut saw_token_flags = false;
+    let result = model.generate_with_tokens(
         tokens,
         turn.max_output_tokens,
         guide.as_mut(),
         think,
-        &mut |piece| {
+        &mut |piece, is_special| {
             alive = alive && !sse.disconnected();
             // After a stop sequence nothing more is counted or sent (a
             // model's closing bytes included).
             if !alive || a.stopped {
                 return false;
             }
+            if is_special.is_some() {
+                saw_token_flags = true;
+            }
             emitted += 1;
-            a.bytes.extend_from_slice(piece);
-            let chunk = slipstone_text::tokenizer::flush_valid_utf8_prefix(&mut a.bytes);
-            let go = a.add(&chunk, false);
+            let go = if is_special == Some(true) {
+                let mut cont = true;
+                if !a.bytes.is_empty() {
+                    let dangling = String::from_utf8_lossy(&a.bytes).into_owned();
+                    a.bytes.clear();
+                    cont = a.add(&dangling, Some(false), false);
+                    if !a.out.is_empty() {
+                        alive = alive && sse.send(&a.out).is_ok();
+                        a.out.clear();
+                    }
+                }
+                if cont && alive && !a.stopped {
+                    let special = String::from_utf8_lossy(piece);
+                    cont = a.add(&special, Some(true), false);
+                }
+                cont
+            } else {
+                a.bytes.extend_from_slice(piece);
+                let chunk = slipstone_text::tokenizer::flush_valid_utf8_prefix(&mut a.bytes);
+                a.add(&chunk, is_special, false)
+            };
             if !a.out.is_empty() {
                 alive = alive && sse.send(&a.out).is_ok();
                 a.out.clear();
@@ -4724,7 +4772,7 @@ fn stream_generation<M: Model>(
                 tail.push_str(&String::from_utf8_lossy(&a.bytes));
                 a.bytes.clear();
             }
-            a.add(&tail, true);
+            a.add(&tail, saw_token_flags.then_some(false), true);
         }
         a.usage.output_tokens = emitted;
         match (&result, &a.failed) {

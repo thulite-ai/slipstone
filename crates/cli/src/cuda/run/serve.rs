@@ -671,7 +671,7 @@ impl Cuda2<'_> {
         max: usize,
         (mut guide, mode, sampled): (Option<&mut AnswerGuide>, Structured, Option<Sampler>),
         think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
-        emit: &mut dyn FnMut(&[u8]) -> bool,
+        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
     ) -> Result<Ran, Refusal> {
         let t0 = Instant::now();
         // The images encoded for this prompt (none for any other).
@@ -737,12 +737,14 @@ impl Cuda2<'_> {
                     if let Some(b) = &mut budget {
                         b.observe(t as i32);
                     }
-                    let piece = if tokenizer.is_eos(t as i32) {
-                        Vec::new()
+                    let (piece, is_special) = if tokenizer.is_eos(t as i32) {
+                        (Vec::new(), false)
                     } else {
-                        tokenizer.decode_bytes(&[t as i32])
+                        let p = tokenizer.decode_bytes(&[t as i32]);
+                        let s = !p.is_empty() && tokenizer.is_special_id(t as i32);
+                        (p, s)
                     };
-                    alive &= emit(&piece);
+                    alive &= emit(&piece, Some(is_special));
                 }
                 alive
             };
@@ -801,7 +803,8 @@ impl Cuda2<'_> {
                         }
                         generated.push(tok);
                         let piece = tokenizer.decode_bytes(&[tok as i32]);
-                        alive &= emit(&piece);
+                        let is_special = !piece.is_empty() && tokenizer.is_special_id(tok as i32);
+                        alive &= emit(&piece, Some(is_special));
                         if !alive {
                             break;
                         }
@@ -832,12 +835,14 @@ impl Cuda2<'_> {
                 let mut each2 = |toks: &[u32]| -> bool {
                     for &t in toks {
                         generated.push(t);
-                        let piece = if tokenizer.is_eos(t as i32) {
-                            Vec::new()
+                        let (piece, is_special) = if tokenizer.is_eos(t as i32) {
+                            (Vec::new(), false)
                         } else {
-                            tokenizer.decode_bytes(&[t as i32])
+                            let p = tokenizer.decode_bytes(&[t as i32]);
+                            let s = !p.is_empty() && tokenizer.is_special_id(t as i32);
+                            (p, s)
                         };
-                        alive &= emit(&piece);
+                        alive &= emit(&piece, Some(is_special));
                     }
                     alive
                 };
@@ -888,7 +893,7 @@ impl Cuda2<'_> {
         max: usize,
         guide: &mut AnswerGuide,
         think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
-        emit: &mut dyn FnMut(&[u8]) -> bool,
+        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
     ) -> Result<Generated, Refusal> {
         let mut reference = guide.clone();
         self.pool.invalidate_live();
@@ -897,7 +902,7 @@ impl Cuda2<'_> {
             max,
             (Some(&mut reference), Structured::Reference, None),
             think,
-            &mut |_| true,
+            &mut |_, _| true,
         )?;
         self.pool.invalidate_live();
         let b = self.run(
@@ -1019,6 +1024,17 @@ impl Model for Cuda2<'_> {
         guide: Option<&mut AnswerGuide>,
         think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
         emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        self.generate_with_tokens(prompt, max, guide, think, &mut |piece, _| emit(piece))
+    }
+
+    fn generate_with_tokens(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        guide: Option<&mut AnswerGuide>,
+        think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
     ) -> Result<Generated, String> {
         // The request's sampling over this server's greedy decoding: greedy
         // with no penalty keeps the zero-readback paths as they are.
@@ -1312,7 +1328,7 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
         let ids = model
             .tokenize("<|message_user|><|content_text|>Say hello.<|end_message|>")
             .map_err(bad)?;
-        let mut sink = |_: &[u8]| true;
+        let mut sink = |_: &[u8], _: Option<bool>| true;
         model.run(&ids, 64, (None, Structured::Fast, None), None, &mut sink)?;
         // Every verification batch size's graph too: a structured round
         // verifies the drafts its guide allows, a batch of any size.
