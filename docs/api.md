@@ -7,7 +7,7 @@
 Three strict rules catch OpenAI SDK users on their first request:
 
 1. **Exact model name match:** `model` must match the server's `--alias` (`bonsai-2.5-27b` or `inkling-2-mini` by default). Any other string returns `404 model_not_found`. Query `GET /v1/models` to confirm the live alias.
-2. **`/v1/responses` is strict:** It accepts only the 20 top-level fields listed below, requires `"stream": true`, `"store": false`, and `"max_output_tokens"` (`1..=ceiling`), and rejects unknown fields (`instructions`, `metadata`, `user`, etc.) with `400 bad_request`.
+2. **`/v1/responses` is strict:** It accepts only the 21 top-level fields listed below, requires `"stream": true` and `"max_output_tokens"` (`1..=ceiling`), rejects `"store": true` / `"previous_response_id"` unless `--max-sessions <1..=256>` is enabled, and rejects unknown fields (`instructions`, `metadata`, `user`, etc.) with `400 bad_request`.
 3. **`/v1/chat/completions` is the lenient route:** It accepts both `"stream": true` and `"stream": false`, makes `max_tokens` / `max_completion_tokens` optional, and accepts non-sampling metadata fields while reporting them in the `X-Slipstone-Ignored` response header.
 
 ---
@@ -16,10 +16,11 @@ Three strict rules catch OpenAI SDK users on their first request:
 
 | Method & Path | Auth (`--api-key`) | Description |
 |---|---|---|
-| `GET /health` | Always open | Returns `{"status":"ok","model":"<alias>","ctx_size":...,"speculative":...}`. |
+| `GET /health` | Always open | Returns `{"status":"ok","model":"<alias>","ctx_size":...,"speculative":...,"busy":...,"queued":...,"max_queue":...}`. |
+| `GET /v1/stats` | Required if key set | Returns lock-free live telemetry: uptime, queue/request/session counters, prompt cache hit ratio, mean TTFT / decode tok/s, speculative acceptance stats, and process memory (`rss_bytes`; plus `phys_footprint_bytes` on macOS). |
 | `GET /v1/models` | Required if key set | Lists the active model alias (and optional `--fast-alias`). |
 | `POST /v1/chat/completions` | Required if key set | OpenAI Chat Completions (`stream: false` JSON or `stream: true` SSE). |
-| `POST /v1/responses` | Required if key set | OpenAI Responses API (`stream: true`, `store: false`, `max_output_tokens` required). |
+| `POST /v1/responses` | Required if key set | OpenAI Responses API (`stream: true`, `max_output_tokens` required; `store: true` / `previous_response_id` require `--max-sessions`). |
 
 When `--api-key` or `SLIPSTONE_API_KEY` is configured (`16` to `512` bytes of printable ASCII, no spaces), send `Authorization: Bearer <key>`. Auth is checked on the request head before reading the body.
 
@@ -58,19 +59,66 @@ When `--api-key` or `SLIPSTONE_API_KEY` is configured (`16` to `512` bytes of pr
 
 ## `POST /v1/responses`
 
-Strict 20-field top-level allowlist:
-`model`, `input`, `text`, `reasoning`, `max_output_tokens`, `store`, `stream`, `tools`, `tool_choice`, `parallel_tool_calls`, `include`, `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `frequency_penalty`, `presence_penalty`, `seed`, `stop`.
+Strict 21-field top-level allowlist:
+`model`, `input`, `text`, `reasoning`, `max_output_tokens`, `store`, `previous_response_id`, `stream`, `tools`, `tool_choice`, `parallel_tool_calls`, `include`, `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `frequency_penalty`, `presence_penalty`, `seed`, `stop`.
 
 Required fields on every `/v1/responses` call:
 - `"model": "<alias>"`
 - `"stream": true`
-- `"store": false`
+- `"store"`: `false` by default; `true` is accepted only when the server starts with `--max-sessions <1..=256>`
 - `"max_output_tokens": <1..=ceiling>`
 - `"input"`: non-empty JSON array of message / function-call / function-call-output items (bare string `"input"` is rejected; inline `input_image` `data:` URLs are accepted when `--mmproj` is loaded).
 
-Optional nested objects:
+Optional nested objects & session resume:
 - `"reasoning": {"effort": "none" | "minimal" | "low" | "medium" | "high" | "xhigh"}`
 - `"text": {"format": {"type": "text"}}` or `{"format": {"type": "json_schema", "name": "...", "strict": true, "schema": {...}}}`
+- `"previous_response_id"`: when `--max-sessions <1..=256>` is configured (default `0`, disabled), passing `"store": true` caches the exact emitted token IDs in a bounded in-memory LRU table; a subsequent request with `"previous_response_id": "<resp_...>"` and follow-up `user` / `function_call_output` items resumes directly from those cached token IDs without re-tokenizing the prior assistant turn (supported on both Inkling 2 Mini and Ternary-Bonsai-2.5-27B).
+
+Both `/v1/chat/completions` and `/v1/responses` use **token-ID control framing**: reasoning and tool-call boundaries are driven by real special token IDs emitted by the model rather than plain text substrings, so literal control strings inside user prompts or tool outputs cannot spoof tool calls or close thinking blocks prematurely.
+
+---
+
+## `GET /v1/stats`
+
+Returns a JSON operational snapshot without acquiring the generation lock (protected by `Authorization: Bearer <key>` whenever `--api-key` / `SLIPSTONE_API_KEY` is set):
+
+```json
+{
+  "version": "0.2.2",
+  "model": "bonsai-2.5-27b",
+  "ctx_size": 262144,
+  "speculative": true,
+  "uptime_s": 3600,
+  "queue": {
+    "busy": false,
+    "queued": 0,
+    "max_queue": 16,
+    "queued_total": 42,
+    "queue_full": 0,
+    "timed_out": 0,
+    "cancelled": 0
+  },
+  "requests": { "generations": 42, "refused": 0 },
+  "sessions": { "active": 0, "max": 0 },
+  "tokens": {
+    "prompt": 128000,
+    "cached_prompt": 96000,
+    "generated": 18400,
+    "cache_hit_ratio": 0.7500
+  },
+  "latency": { "mean_ttft_ms": 142.50, "decode_tok_s": 284.10 },
+  "speculative_stats": {
+    "drafted": 14000,
+    "accepted": 10500,
+    "rounds": 2000,
+    "accept_rate": 0.7500,
+    "tokens_per_round": 6.25
+  },
+  "memory": { "rss_bytes": 1245184000 }
+}
+```
+
+`speculative_stats` is omitted when no speculative drafting rounds have run. On macOS, `memory` also includes `phys_footprint_bytes` (from `proc_pid_rusage`).
 
 ---
 

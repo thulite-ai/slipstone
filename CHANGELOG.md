@@ -2,6 +2,20 @@
 
 All notable changes to **slipstone** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Live operational telemetry (`GET /v1/stats`):** Lock-free snapshot of server version, uptime, queue state and cumulative counters, active sessions, prompt/cached/generated token totals and cache-hit ratio, mean TTFT and decode tok/s, speculative acceptance stats across CUDA (Inkling 2 + Bonsai 2.5) and Metal 4, and live process memory (`rss_bytes` via `/proc/self/status` on Linux; `rss_bytes` + `phys_footprint_bytes` via `proc_pid_rusage` on macOS). Protected by `Authorization: Bearer` when `--api-key` / `SLIPSTONE_API_KEY` is set.
+- **Opt-in token-ID session resume (`--max-sessions <0..=256>`):** Bounded in-memory LRU session store on `/v1/responses` (`"store": true`, `"previous_response_id"`) across both Inkling 2 Mini and Ternary-Bonsai-2.5-27B, resuming follow-up turns directly from exact emitted token IDs with zero re-tokenization (default `0`, stateless).
+- **Token-ID control framing & parallel cut-point BPE (Inkling 2 & Bonsai 2.5):**
+  - Cut-point parallel Byte-Level BPE in `slipstone-text` (with static NFA soundness verifier) and `gdn::bonsai_tok`, matching sequential tokenization bit-for-bit while accelerating long-prompt encoding.
+  - Reasoning and tool-call frame transitions (`Inkling2Parser::add_token`, `Qwen35Parser::add_token`) driven strictly by real special token IDs (`is_special_id`) rather than plain substring scanning, preventing untrusted text from spoofing tool calls or closing thinking prematurely.
+- **Metal 4 GDN & Ternary-Bonsai kernel suite (`gdn::msl`, `gdn::metal`):** 11 exact-FP32 Metal 4 MSL kernels (`gdn_conv_silu`, `gdn_qk_l2norm`, `gdn_step`, `gdn_norm_gate`, `gated_q_split_norm_rope`, `moe_router_topk_softmax`, tiled 32-row/TG `ptq1_0_gemv`, `q4_0_gemv`, `fwht_1024_hadamard`, `bonsai_rmsnorm`, `bonsai_swiglu`) with safe `#![forbid(unsafe_code)]` Rust wrappers verified against `f64` oracles on Apple Silicon.
+
+### Changed
+- Removed the hardcoded version number from the hero and architecture README artwork so release bumps no longer leave stale header badges (measured benchmark cards retain their `0.2.1` provenance).
+- Skipped Metal GPU dispatch tests in `gdn::metal::tests::` on GPU-less macOS CI runners (while keeping host MSL source checks running).
+
 ## [0.2.2] - 2026-12-14
 
 ### Added

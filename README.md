@@ -2,7 +2,7 @@
 
 **slipstone** is a standalone GPU inference engine written in pure Rust for **NVIDIA CUDA** (Linux x86_64, `sm_80+`, driver CUDA 11.8+) and **Apple Silicon Metal 4** (macOS arm64). One `cargo build --release` produces a single binary with zero crates.io dependencies, zero `build.rs` scripts, no Python runtime, no C/C++ wrapper, and no CUDA toolkit or Xcode project.
 
-`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions` and `/v1/responses`) with per-request sampling, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, a bounded FIFO queue with immediate disconnect cancellation, independent-turn system-prompt KV prefix caching, and graceful `SIGINT`/`SIGTERM` shutdown.
+`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health`) with per-request sampling, token-ID control framing, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, a bounded FIFO queue with immediate disconnect cancellation, independent-turn system-prompt KV prefix caching, opt-in token-ID session resume (`--max-sessions`), and graceful `SIGINT`/`SIGTERM` shutdown.
 
 ## 1. Install and verify (no GPU required)
 
@@ -126,7 +126,7 @@ Runnable scripts for **streaming**, **`/v1/responses`**, **tool calling**, **JSO
 
 ## Architecture
 
-<p align="center"><img src="docs/assets/architecture-schematic-1600x1080.png" alt="slipstone 0.2.1 single-binary Rust architecture: safe Rust HTTP, text/sampling/KV, direct PTX and Metal 4 MSL engines, isolated ffi/ unsafe boundary, runtime GPU drivers, and offline slipstone trace channel" width="800"></p>
+<p align="center"><img src="docs/assets/architecture-schematic-1600x1080.png" alt="slipstone single-binary Rust architecture: safe Rust HTTP, text/sampling/KV, direct PTX and Metal 4 MSL engines, isolated ffi/ unsafe boundary, runtime GPU drivers, and offline slipstone trace channel" width="800"></p>
 
 | Property | How it is enforced |
 |---|---|
@@ -140,7 +140,7 @@ Runnable scripts for **streaming**, **`/v1/responses`**, **tool calling**, **JSO
 
 | Command | Purpose |
 |---|---|
-| `slipstone serve --model <path>` | Serve `/v1/chat/completions`, `/v1/responses`, `/v1/models`, and `/health` with bounded FIFO queueing, `--bind`, `--allow-remote`, and `--api-key` (`SLIPSTONE_API_KEY`). |
+| `slipstone serve --model <path>` | Serve `/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health` with bounded FIFO queueing, `--max-sessions`, `--bind`, `--allow-remote`, and `--api-key` (`SLIPSTONE_API_KEY`). |
 | `slipstone run --model <path> --prompt "..."` | Single-shot inference; answer to stdout, thinking and timings to stderr. |
 | `slipstone bench --model <path> [--out r.json]` | Built-in prefill, decode, speculative parity, and needle recall benchmark. |
 | `slipstone check --model <dir>` | End-to-end HTTP, streaming, tool-call, structured-output, and needle check against an unauthenticated local Inkling server. |
@@ -190,7 +190,8 @@ crates/
     loader.rs    hardened libcuda.so.1 opener (refuses 0o022 paths, records SHA-256)
     sampling.rs  f64-validated sampling, penalties, and guided draw
     trace.rs     streaming .sliptrace (SLIPTRC1) writer, reader, and CPU comparator
-    gdn/         Ternary-Bonsai-2.5-27B (GGUF/PTQ1_0, Gated DeltaNet, CUDA graphs, MTP)
+    gdn/         Ternary-Bonsai-2.5-27B (GGUF/PTQ1_0, Gated DeltaNet, CUDA graphs, MTP,
+                 parallel BPE, Metal 4 GDN + PTQ1_0/Q4_0/FWHT kernel suite)
     inkling2/    Inkling 2 Mini (CUDA + metal/ Metal 4, PNG/JPEG vision, dspark/DFlash2,
                  repacker, JSON-schema grammar guide, shared HTTP/FIFO/stop server)
     recurloop/   Synthetic-weight two-stream recurrent reference (CPU FP32, CUDA PTX, Metal 4 MSL)
