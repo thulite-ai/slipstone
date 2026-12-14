@@ -165,29 +165,57 @@ pub struct GdnMetalKernels {
 }
 
 impl GdnMetalKernels {
-    /// Compile [`msl::SOURCE`] at MSL 3.2 (fast-math disabled) and optionally
-    /// [`msl::MPP_SOURCE`] at MSL 4.0 when the device supports Metal 4 tensor
-    /// operations (Apple M5/M6 Neural Accelerators).
+    /// Compile [`msl::SOURCE`] + [`msl::MPP_SOURCE`] once at MSL 4.0 (safe math)
+    /// when the device supports Metal 4 tensor operations (Apple M5/M6 Neural
+    /// Accelerators), falling back to [`msl::SOURCE`] at MSL 3.2 otherwise.
     ///
     /// # Errors
     ///
     /// `Metal` if base compilation or pipeline creation fails.
     pub fn compile(device: &Device) -> Result<Self, Refusal> {
-        let lib = device.library(msl::SOURCE, (3, 2))?;
+        let mpp_src = [msl::SOURCE, msl::MPP_SOURCE].concat();
+        let (lib, mpp) = match device.library(&mpp_src, (4, 0)) {
+            Ok(ml) => {
+                let mpp = (|| {
+                    let p_mpp8 = ml.raw_pipeline("ptq1_0_gemm_mpp8").ok()?;
+                    let p_sg8 = ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp8").ok()?;
+                    let p_mpp32 = ml.raw_pipeline("ptq1_0_gemm_mpp32").ok()?;
+                    let p_sg32 = ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp32").ok()?;
+                    let p_q4 = ml.raw_pipeline("q4_0_gemm_mpp8").ok()?;
+                    if [&p_mpp8, &p_sg8, &p_mpp32, &p_sg32, &p_q4]
+                        .iter()
+                        .any(|p| p.execution_width != 32)
+                    {
+                        return None;
+                    }
+                    Some(MppPipelines {
+                        ptq1_gemm_mpp8: p_mpp8,
+                        ptq1_gemm_swiglu_mpp8: p_sg8,
+                        ptq1_gemm_mpp32: p_mpp32,
+                        ptq1_gemm_swiglu_mpp32: p_sg32,
+                        q4_gemm_mpp8: p_q4,
+                    })
+                })();
+                (ml, mpp)
+            }
+            Err(_) => (device.library(msl::SOURCE, (3, 2))?, None),
+        };
         let pipes = msl::ENTRIES
             .iter()
-            .map(|&name| lib.raw_pipeline(name))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mpp_src = [msl::SOURCE, msl::MPP_SOURCE].concat();
-        let mpp = device.library(&mpp_src, (4, 0)).ok().and_then(|ml| {
-            Some(MppPipelines {
-                ptq1_gemm_mpp8: ml.raw_pipeline("ptq1_0_gemm_mpp8").ok()?,
-                ptq1_gemm_swiglu_mpp8: ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp8").ok()?,
-                ptq1_gemm_mpp32: ml.raw_pipeline("ptq1_0_gemm_mpp32").ok()?,
-                ptq1_gemm_swiglu_mpp32: ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp32").ok()?,
-                q4_gemm_mpp8: ml.raw_pipeline("q4_0_gemm_mpp8").ok()?,
+            .map(|&name| {
+                let p = lib.raw_pipeline(name)?;
+                if p.execution_width != 32 {
+                    return Err(shape(
+                        "gdn_metal_compile",
+                        format!(
+                            "kernel {name} has threadExecutionWidth {}, expected 32",
+                            p.execution_width
+                        ),
+                    ));
+                }
+                Ok(p)
             })
-        });
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { pipes, mpp })
     }
 
@@ -3455,6 +3483,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "throughput microbenchmark; run explicitly with --ignored"]
     fn metal4_batched_ptq1_and_q4_throughput() {
         const REPS: usize = 32;
         let Some((dev, k)) = open_or_skip() else {
@@ -4367,6 +4396,11 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_sign_loss,
+        reason = "end-to-end top-k + 24-bit integer CDF GPU verification"
+    )]
     fn metal4_top_k_and_draft_sample_chain_match_cpu() {
         let Some((dev, k_ops)) = open_or_skip() else {
             return;
@@ -4466,8 +4500,27 @@ mod tests {
             .collect();
         let sum: f32 = exps.iter().sum();
         let ref_p: Vec<f32> = exps.iter().map(|&e| e / sum).collect();
-        assert!(max_abs_diff(qp_slice, &ref_p) < 1e-6);
+        // Exact 24-bit integer CDF masses sum to 1.0 identically in f64 and match softmax to <= 1/2^24.
+        let q_sum_f64: f64 = qp_slice.iter().map(|&x| f64::from(x)).sum();
+        assert_eq!(q_sum_f64, 1.0);
+        assert!(max_abs_diff(qp_slice, &ref_p) < 2e-6);
         assert_eq!(qi_slice[0], id_map[got_i[0] as usize]);
-        assert!(qi_slice.contains(&chosen));
+        // Reproduce exact SplitMix64 24-bit integer draw against the exported exact CDF masses.
+        let mut z = (seed ^ 0x1111_2222_3333_4444_u64)
+            ^ ((base_pos + slot) as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let u_int = (z >> 40) as u32;
+        let mut acc_b = 0_u32;
+        let mut expected_tok = qi_slice[topk - 1];
+        for j in 0..topk {
+            acc_b += (qp_slice[j] * 16_777_216.0_f32).round() as u32;
+            if u_int < acc_b {
+                expected_tok = qi_slice[j];
+                break;
+            }
+        }
+        assert_eq!(chosen, expected_tok);
     }
 }

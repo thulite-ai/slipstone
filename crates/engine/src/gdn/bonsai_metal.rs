@@ -46,7 +46,9 @@ use crate::Refusal;
 use crate::ffi::metal::{Buffer, CommandBatch, Device};
 use crate::inkling2::schema::{AnswerGuide, Constraint as _};
 use crate::inkling2::schema_fast::Advance as _;
-use crate::inkling2::serve::{Generated, HttpError, Model, PromptDialect, SpeculativeStats, Turn};
+use crate::inkling2::serve::{
+    Generated, HttpError, Model, PromptDialect, SpeculativeStats, StreamSinkEvent, Turn,
+};
 use crate::inkling2::shape;
 use crate::sampling::{History, PenalizedLogits, Sampler, SamplingOptions, sample_guided_scores};
 
@@ -237,15 +239,19 @@ struct MtpState {
     head: MetalDraftHead,
 }
 
-/// Adaptive MTP draft-length policy calibrated to Apple Silicon Metal 4 timings.
+/// Adaptive MTP draft-length policy calibrated to Apple Silicon timings.
 ///
-/// Compares plain `B = 1` decode against Metal 4 MPP `B = 1 + k` verify rounds
-/// so high-acceptance regions run full `k = 5..=7` chains while low-acceptance
-/// regions drop cleanly back to `B = 1` (with periodic probing to recover).
+/// Compares plain `B = 1` decode against batched `B = 1 + k` verify rounds
+/// (using Metal 4 MPP timings when `has_mpp` is true and more conservative
+/// MSL 3.2 `simdgroup_half8x8` timings on pre-M5 GPUs) so high-acceptance
+/// regions run deep chains while low-acceptance regions drop cleanly back to
+/// `B = 1` (with periodic probing to recover).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MetalDraftPolicy {
     accept: [f32; MAX_METAL_DRAFT_LEN],
     plain_streak: u32,
+    verify_base_ms: f32,
+    draft_step_ms: f32,
 }
 
 impl MetalDraftPolicy {
@@ -254,13 +260,37 @@ impl MetalDraftPolicy {
     /// Plain `B = 1` decode baseline (ms on Apple M6).
     const PLAIN_MS: f32 = 61.0;
     /// Metal 4 MPP `B = 2..=8` trunk verify base time (ms on Apple M6).
-    const VERIFY_BASE_MS: f32 = 74.0;
-    /// Marginal cost of one `blk.64` `Q4_0` draft + `B = 1 + k` verify step (ms).
-    const DRAFT_STEP_MS: f32 = 7.8;
+    const VERIFY_BASE_MS_MPP: f32 = 74.0;
+    /// Marginal cost of one `blk.64` `Q4_0` draft + `B = 1 + k` MPP verify step (ms).
+    const DRAFT_STEP_MS_MPP: f32 = 7.8;
+    /// Conservative MSL 3.2 `simdgroup_half8x8` fallback verify base time (ms).
+    const VERIFY_BASE_MS_SGH: f32 = 160.0;
+    /// Marginal cost of one `blk.64` draft + `B = 1 + k` fallback verify step (ms).
+    const DRAFT_STEP_MS_SGH: f32 = 10.0;
     /// Expected ping-pong GDN rollback + MTP KV refresh cost on partial accept (ms).
     const ROLLBACK_MS: f32 = 2.5;
     /// Re-probe speculation after this many consecutive plain steps.
     const PROBE_EVERY: u32 = 16;
+
+    /// Construct a policy calibrated for Metal 4 MPP (`has_mpp = true`) or the
+    /// MSL 3.2 `simdgroup_half8x8` fallback (`has_mpp = false`).
+    #[must_use]
+    pub const fn for_backend(has_mpp: bool) -> Self {
+        Self {
+            accept: [Self::PRIOR; MAX_METAL_DRAFT_LEN],
+            plain_streak: 0,
+            verify_base_ms: if has_mpp {
+                Self::VERIFY_BASE_MS_MPP
+            } else {
+                Self::VERIFY_BASE_MS_SGH
+            },
+            draft_step_ms: if has_mpp {
+                Self::DRAFT_STEP_MS_MPP
+            } else {
+                Self::DRAFT_STEP_MS_SGH
+            },
+        }
+    }
 
     /// Pick the draft count in `0..=max` maximizing expected tokens per ms.
     #[must_use]
@@ -277,8 +307,8 @@ impl MetalDraftPolicy {
             let k = i + 1;
             chain *= q;
             tokens += chain;
-            let time = Self::VERIFY_BASE_MS
-                + Self::DRAFT_STEP_MS * k as f32
+            let time = self.verify_base_ms
+                + self.draft_step_ms * k as f32
                 + Self::ROLLBACK_MS * (1.0 - chain);
             let rate = tokens / time;
             if rate > best_rate {
@@ -313,10 +343,7 @@ impl MetalDraftPolicy {
 
 impl Default for MetalDraftPolicy {
     fn default() -> Self {
-        Self {
-            accept: [Self::PRIOR; MAX_METAL_DRAFT_LEN],
-            plain_streak: 0,
-        }
+        Self::for_backend(true)
     }
 }
 
@@ -398,6 +425,9 @@ struct Scratch {
 #[derive(Debug)]
 pub struct BonsaiMetalSnapshot {
     pos: usize,
+    hidden: usize,
+    num_kv_heads: usize,
+    has_mtp: bool,
     gdn_conv: Vec<Vec<u8>>,
     gdn_ssm: Vec<Vec<u8>>,
     kv_k: Vec<Vec<u8>>,
@@ -456,6 +486,7 @@ pub struct BonsaiMetalEngine {
     sampler: Option<(SampleParams, u64)>,
     sampled_draft: bool,
     last_row: usize,
+    valid_logits_rows: usize,
     last_round: Option<(usize, usize)>,
     gpu_bytes: usize,
 }
@@ -472,12 +503,29 @@ impl core::fmt::Debug for BonsaiMetalEngine {
 
 impl BonsaiMetalEngine {
     /// Load `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` directly onto Metal 4 with
-    /// a `Q4_0` KV cache sized for `max_seq` tokens (up to `262,144`).
+    /// a `Q4_0` KV cache sized for `max_seq` tokens (up to `262,144`), loading
+    /// the native `blk.64` MTP head whenever present.
     ///
     /// # Errors
     ///
     /// Returns [`Refusal`] on GGUF validation error, OOM, or Metal load failure.
     pub fn load(device: Device, gguf_path: &Path, max_seq: usize) -> Result<Self, Refusal> {
+        Self::load_with_options(device, gguf_path, max_seq, true)
+    }
+
+    /// Load `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` directly onto Metal 4 with
+    /// optional `blk.64` MTP loading (`enable_mtp = false` skips `blk.64` weights,
+    /// MTP KV cache, and the 32K-row draft head to save GPU memory).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on GGUF validation error, OOM, or Metal load failure.
+    pub fn load_with_options(
+        device: Device,
+        gguf_path: &Path,
+        max_seq: usize,
+        enable_mtp: bool,
+    ) -> Result<Self, Refusal> {
         let gguf = BonsaiGguf::open(gguf_path)?;
         let cfg = gguf.cfg.clone();
         if max_seq == 0 || max_seq > cfg.context_length {
@@ -869,7 +917,8 @@ impl BonsaiMetalEngine {
 
         // Load optional native blk.64 Q4_0 MTP head + compact 32K DraftHead.
         let mp = format!("blk.{}", cfg.trunk_layers);
-        let mtp = if cfg.mtp_layers > 0
+        let mtp = if enable_mtp
+            && cfg.mtp_layers > 0
             && gguf
                 .tensors
                 .contains_key(&format!("{mp}.nextn.eh_proj.weight"))
@@ -1133,6 +1182,7 @@ impl BonsaiMetalEngine {
             logits_raw: RefCell::new(vec![0_u8; vocab * 4]),
         };
 
+        let has_mpp = kernels.has_mpp();
         Ok(Self {
             device,
             kernels,
@@ -1153,10 +1203,11 @@ impl BonsaiMetalEngine {
             mtp,
             scratch,
             mtp_stats: MtpStats::default(),
-            draft_policy: MetalDraftPolicy::default(),
+            draft_policy: MetalDraftPolicy::for_backend(has_mpp),
             sampler: None,
             sampled_draft: false,
             last_row: 0,
+            valid_logits_rows: 0,
             last_round: None,
             gpu_bytes,
         })
@@ -1196,17 +1247,25 @@ impl BonsaiMetalEngine {
         Ok(())
     }
 
-    /// Enable or disable lossless Leviathan/Chen sampled MTP drafting (`0.80 * temp`
-    /// open-support proposal `Q` with exact rejection/residual verification) whenever
+    /// Enable or disable Leviathan/Chen sampled MTP drafting (`0.80 * temp`
+    /// open-support proposal `Q` with exact rejection/residual verification
+    /// preserving the batched verifier's target distribution) whenever
     /// a device sampler is active.
     pub const fn set_sampled_draft(&mut self, enabled: bool) {
         self.sampled_draft = enabled;
     }
 
-    /// Cumulative speculative decoding counters since load or last [`Self::reset`].
+    /// Cumulative speculative decoding counters since engine load (preserved
+    /// across [`Self::reset`] so server telemetry stays strictly monotonic;
+    /// call [`Self::reset_mtp_stats`] to zero explicitly).
     #[must_use]
     pub const fn mtp_stats(&self) -> MtpStats {
         self.mtp_stats
+    }
+
+    /// Zero the cumulative speculative decoding counters.
+    pub fn reset_mtp_stats(&mut self) {
+        self.mtp_stats = MtpStats::default();
     }
 
     /// Row index in `scratch.logits` produced for the most recently returned token.
@@ -1275,6 +1334,7 @@ impl BonsaiMetalEngine {
         self.pos = 0;
         self.dirty = false;
         self.last_row = 0;
+        self.valid_logits_rows = 0;
         self.last_round = None;
         Ok(())
     }
@@ -2740,6 +2800,7 @@ impl BonsaiMetalEngine {
         }
         self.note_tokens(tokens)?;
         self.last_round = None;
+        self.valid_logits_rows = 0;
 
         self.dirty = true;
         let body_len = tokens.len() - 1;
@@ -2776,6 +2837,7 @@ impl BonsaiMetalEngine {
                 batch.finish()?;
                 self.pos += tokens.len();
                 self.last_row = 0;
+                self.valid_logits_rows = 1;
                 self.dirty = false;
                 let next = self.read_chosen(self.pos)?;
                 self.note_tokens(&[next])?;
@@ -2792,6 +2854,7 @@ impl BonsaiMetalEngine {
         batch.finish()?;
         self.pos += tokens.len();
         self.last_row = 0;
+        self.valid_logits_rows = 1;
         self.dirty = false;
         let next = self.read_chosen(self.pos)?;
         self.note_tokens(&[next])?;
@@ -2824,6 +2887,7 @@ impl BonsaiMetalEngine {
         }
         self.note_tokens(tokens)?;
         self.last_round = None;
+        self.valid_logits_rows = 0;
 
         self.dirty = true;
         let mut offset = 0_usize;
@@ -2871,19 +2935,22 @@ impl BonsaiMetalEngine {
             return Err(shape("bonsai_metal_step", "context length exceeded"));
         }
         self.last_round = None;
+        self.valid_logits_rows = 0;
         self.dirty = true;
         let mut batch = self.device.batch()?;
         self.encode_token(&mut batch, tok, self.pos, true)?;
         batch.finish()?;
         self.pos += 1;
         self.last_row = 0;
+        self.valid_logits_rows = 1;
         self.dirty = false;
         let next = self.read_chosen(self.pos)?;
         self.note_tokens(&[next])?;
         Ok(next)
     }
 
-    /// Lossless native `blk.64` `Q4_0` MTP speculative decode step (`n_draft` in `0..=7`).
+    /// Native `blk.64` `Q4_0` MTP speculative decode step (`n_draft` in `0..=7`),
+    /// preserving the batched verifier's target distribution.
     ///
     /// # Errors
     ///
@@ -2915,10 +2982,10 @@ impl BonsaiMetalEngine {
         Ok(out)
     }
 
-    /// Lossless native `blk.64` `Q4_0` MTP speculative decode step that halts
-    /// acceptance immediately if `stop_tok` (e.g. `</think>`) is emitted so the
-    /// caller can transition cleanly to schema-guided decoding with exact KV/GDN
-    /// alignment.
+    /// Native `blk.64` `Q4_0` MTP speculative decode step (preserving the
+    /// batched verifier's target distribution) that halts acceptance immediately
+    /// if `stop_tok` (e.g. `</think>`) is emitted so the caller can transition
+    /// cleanly to schema-guided decoding with exact KV/GDN alignment.
     ///
     /// # Errors
     ///
@@ -2953,6 +3020,7 @@ impl BonsaiMetalEngine {
         let n_rows = 1 + k_draft;
         let bank = self.gdn_bank;
 
+        self.valid_logits_rows = 0;
         self.dirty = true;
         self.scratch.tok_ids_buf.upload_at(0, &tok.to_le_bytes())?;
 
@@ -3111,6 +3179,7 @@ impl BonsaiMetalEngine {
         self.mtp_stats.accepted += n_accept;
         self.mtp_stats.emitted += emitted.len();
         self.last_row = emitted.len().saturating_sub(1);
+        self.valid_logits_rows = emitted.len();
         self.last_round = Some((base_pos, n_accept));
         Ok(emitted)
     }
@@ -3136,6 +3205,7 @@ impl BonsaiMetalEngine {
         if keep < kept {
             let src_bank = self.gdn_bank ^ 1;
             let hid = self.cfg.hidden;
+            self.valid_logits_rows = 0;
             self.dirty = true;
             let mut batch = self.device.batch()?;
             self.encode_rollback_gdn_and_replay(&mut batch, keep, src_bank)?;
@@ -3155,6 +3225,7 @@ impl BonsaiMetalEngine {
             self.dirty = false;
         }
         self.last_row = keep;
+        self.valid_logits_rows = keep + 1;
         Ok(())
     }
 
@@ -3168,15 +3239,20 @@ impl BonsaiMetalEngine {
         self.read_logits_row(self.last_row, out)
     }
 
-    /// Copy vocabulary logits for row `row` (`0..MAX_VERIFY_BATCH`) of the last
-    /// trunk pass from unified GPU memory into `out`.
+    /// Copy vocabulary logits for row `row` (`0..self.valid_logits_rows`) of
+    /// the last trunk pass from unified GPU memory into `out`.
     ///
     /// # Errors
     ///
-    /// `Shape` if `row >= MAX_VERIFY_BATCH` or `out.len() != vocab_size`; `Metal` on readback error.
+    /// `Shape` if the engine is dirty, no valid logits exist for `row`, or
+    /// `out.len() != vocab_size`; `Metal` on readback error.
     pub fn read_logits_row(&self, row: usize, out: &mut [f32]) -> Result<(), Refusal> {
-        if row >= MAX_VERIFY_BATCH {
-            return Err(shape("bonsai_metal_logits", "row >= MAX_VERIFY_BATCH"));
+        self.ensure_clean("bonsai_metal_logits")?;
+        if row >= self.valid_logits_rows || row >= MAX_VERIFY_BATCH {
+            return Err(shape(
+                "bonsai_metal_logits",
+                "logits row unavailable for current engine state",
+            ));
         }
         if out.len() != self.cfg.vocab_size {
             return Err(shape("bonsai_metal_logits", "output slice length mismatch"));
@@ -3195,8 +3271,9 @@ impl BonsaiMetalEngine {
     ///
     /// # Errors
     ///
-    /// Returns [`Refusal`] if a command buffer is in flight.
+    /// `Shape` if the engine is dirty; `Metal` on readback error.
     pub fn snapshot_prefix(&self) -> Result<BonsaiMetalSnapshot, Refusal> {
+        self.ensure_clean("bonsai_metal_snapshot")?;
         let bank = self.gdn_bank;
         let mut gdn_conv = Vec::with_capacity(self.gdn_states.len());
         let mut gdn_ssm = Vec::with_capacity(self.gdn_states.len());
@@ -3221,12 +3298,10 @@ impl BonsaiMetalEngine {
             for h in 0..nkv {
                 if row_bytes > 0 {
                     let dst = h * row_bytes..(h + 1) * row_bytes;
-                    if let Some(slice) = kb.get_mut(dst.clone()) {
-                        kv.k.download_at(h * head_stride, slice)?;
-                    }
-                    if let Some(slice) = vb.get_mut(dst) {
-                        kv.v.download_at(h * head_stride, slice)?;
-                    }
+                    let ks = kb.get_mut(dst.clone()).ok_or(Refusal::Size)?;
+                    kv.k.download_at(h * head_stride, ks)?;
+                    let vs = vb.get_mut(dst).ok_or(Refusal::Size)?;
+                    kv.v.download_at(h * head_stride, vs)?;
                 }
             }
             kv_k.push(kb);
@@ -3240,12 +3315,10 @@ impl BonsaiMetalEngine {
             for h in 0..nkv {
                 if row_bytes > 0 {
                     let dst = h * row_bytes..(h + 1) * row_bytes;
-                    if let Some(slice) = mk.get_mut(dst.clone()) {
-                        mtp.kv.k.download_at(h * head_stride, slice)?;
-                    }
-                    if let Some(slice) = mv.get_mut(dst) {
-                        mtp.kv.v.download_at(h * head_stride, slice)?;
-                    }
+                    let ks = mk.get_mut(dst.clone()).ok_or(Refusal::Size)?;
+                    mtp.kv.k.download_at(h * head_stride, ks)?;
+                    let vs = mv.get_mut(dst).ok_or(Refusal::Size)?;
+                    mtp.kv.v.download_at(h * head_stride, vs)?;
                 }
             }
             (ph, mk, mv)
@@ -3254,6 +3327,9 @@ impl BonsaiMetalEngine {
         };
         Ok(BonsaiMetalSnapshot {
             pos: self.pos,
+            hidden: self.cfg.hidden,
+            num_kv_heads: self.cfg.num_kv_heads,
+            has_mtp: self.mtp.is_some(),
             gdn_conv,
             gdn_ssm,
             kv_k,
@@ -3266,57 +3342,105 @@ impl BonsaiMetalEngine {
 
     /// Restore a prefix snapshot taken by [`Self::snapshot_prefix`].
     ///
+    /// Validates every shape, inner payload byte length, and MTP compatibility
+    /// before mutating GPU buffers, and keeps the engine marked dirty if any
+    /// upload fails mid-restore.
+    ///
     /// # Errors
     ///
     /// `Shape` on snapshot mismatch; `Metal` on upload failure.
     pub fn restore_prefix(&mut self, snap: &BonsaiMetalSnapshot) -> Result<(), Refusal> {
+        let row_bytes = snap
+            .pos
+            .checked_mul(BONSAI_KV_Q4_ROW_BYTES)
+            .ok_or(Refusal::Size)?;
+        let nkv = self.cfg.num_kv_heads;
+        let expected_kv_bytes = nkv.checked_mul(row_bytes).ok_or(Refusal::Size)?;
         if snap.pos > self.max_seq
+            || snap.hidden != self.cfg.hidden
+            || snap.num_kv_heads != nkv
+            || snap.has_mtp != self.mtp.is_some()
             || snap.gdn_conv.len() != self.gdn_states.len()
+            || snap.gdn_ssm.len() != self.gdn_states.len()
             || snap.kv_k.len() != self.attn_kv.len()
+            || snap.kv_v.len() != self.attn_kv.len()
         {
             return Err(shape("bonsai_metal_restore", "snapshot incompatible"));
         }
         for (i, st) in self.gdn_states.iter().enumerate() {
             let c = snap.gdn_conv.get(i).ok_or(Refusal::Size)?;
             let s = snap.gdn_ssm.get(i).ok_or(Refusal::Size)?;
+            if c.len() != st.conv_hist[0].bytes() || s.len() != st.ssm_state[0].bytes() {
+                return Err(shape(
+                    "bonsai_metal_restore",
+                    "snapshot GDN state byte length mismatch",
+                ));
+            }
+        }
+        for i in 0..self.attn_kv.len() {
+            let kb = snap.kv_k.get(i).ok_or(Refusal::Size)?;
+            let vb = snap.kv_v.get(i).ok_or(Refusal::Size)?;
+            if kb.len() != expected_kv_bytes || vb.len() != expected_kv_bytes {
+                return Err(shape(
+                    "bonsai_metal_restore",
+                    "snapshot KV cache byte length mismatch",
+                ));
+            }
+        }
+        if self.mtp.is_some() {
+            if snap.pending_h.len() != self.scratch.pending_h.bytes()
+                || snap.mtp_kv_k.len() != expected_kv_bytes
+                || snap.mtp_kv_v.len() != expected_kv_bytes
+            {
+                return Err(shape(
+                    "bonsai_metal_restore",
+                    "snapshot MTP payload byte length mismatch",
+                ));
+            }
+        } else if !snap.pending_h.is_empty()
+            || !snap.mtp_kv_k.is_empty()
+            || !snap.mtp_kv_v.is_empty()
+        {
+            return Err(shape(
+                "bonsai_metal_restore",
+                "unexpected MTP payload in non-MTP snapshot",
+            ));
+        }
+
+        // Keep engine dirty until every GPU upload completes cleanly.
+        self.dirty = true;
+        self.valid_logits_rows = 0;
+        self.last_round = None;
+
+        for (i, st) in self.gdn_states.iter().enumerate() {
+            let c = snap.gdn_conv.get(i).ok_or(Refusal::Size)?;
+            let s = snap.gdn_ssm.get(i).ok_or(Refusal::Size)?;
             st.conv_hist[0].upload(c)?;
             st.ssm_state[0].upload(s)?;
         }
-        let row_bytes = snap.pos * BONSAI_KV_Q4_ROW_BYTES;
         let head_stride = self.max_seq * BONSAI_KV_Q4_ROW_BYTES;
-        let nkv = self.cfg.num_kv_heads;
         for (i, kv) in self.attn_kv.iter().enumerate() {
             let kb = snap.kv_k.get(i).ok_or(Refusal::Size)?;
             let vb = snap.kv_v.get(i).ok_or(Refusal::Size)?;
             for h in 0..nkv {
                 if row_bytes > 0 {
                     let src = h * row_bytes..(h + 1) * row_bytes;
-                    if let Some(slice) = kb.get(src.clone()) {
-                        kv.k.upload_at(h * head_stride, slice)?;
-                    }
-                    if let Some(slice) = vb.get(src) {
-                        kv.v.upload_at(h * head_stride, slice)?;
-                    }
+                    let ks = kb.get(src.clone()).ok_or(Refusal::Size)?;
+                    kv.k.upload_at(h * head_stride, ks)?;
+                    let vs = vb.get(src).ok_or(Refusal::Size)?;
+                    kv.v.upload_at(h * head_stride, vs)?;
                 }
             }
         }
         if let Some(mtp) = &self.mtp {
-            if snap.pending_h.len() == self.scratch.pending_h.bytes() {
-                self.scratch.pending_h.upload(&snap.pending_h)?;
-            } else {
-                self.scratch.pending_h.zero()?;
-            }
-            if snap.mtp_kv_k.len() == nkv * row_bytes && snap.mtp_kv_v.len() == nkv * row_bytes {
-                for h in 0..nkv {
-                    if row_bytes > 0 {
-                        let src = h * row_bytes..(h + 1) * row_bytes;
-                        if let Some(slice) = snap.mtp_kv_k.get(src.clone()) {
-                            mtp.kv.k.upload_at(h * head_stride, slice)?;
-                        }
-                        if let Some(slice) = snap.mtp_kv_v.get(src) {
-                            mtp.kv.v.upload_at(h * head_stride, slice)?;
-                        }
-                    }
+            self.scratch.pending_h.upload(&snap.pending_h)?;
+            for h in 0..nkv {
+                if row_bytes > 0 {
+                    let src = h * row_bytes..(h + 1) * row_bytes;
+                    let ks = snap.mtp_kv_k.get(src.clone()).ok_or(Refusal::Size)?;
+                    mtp.kv.k.upload_at(h * head_stride, ks)?;
+                    let vs = snap.mtp_kv_v.get(src).ok_or(Refusal::Size)?;
+                    mtp.kv.v.upload_at(h * head_stride, vs)?;
                 }
             }
         }
@@ -3324,6 +3448,7 @@ impl BonsaiMetalEngine {
         self.pos = snap.pos;
         self.dirty = false;
         self.last_row = 0;
+        self.valid_logits_rows = 0;
         self.last_round = None;
         Ok(())
     }
@@ -3382,7 +3507,7 @@ where
             let own = vocab_pieces
                 .get(raw_greedy as usize)
                 .map_or(&[][..], Vec::as_slice);
-            if !is_eos(raw_greedy) && g.can_advance_bytes(own) {
+            if !is_eos(raw_greedy) && !own.is_empty() && g.can_advance_bytes(own) {
                 let _ = g.advance(own);
                 return Ok((raw_greedy, false));
             }
@@ -3426,6 +3551,9 @@ pub struct BonsaiMetalServeModel {
     engine: BonsaiMetalEngine,
     tok: BonsaiTokenizer,
     vocab_pieces: Vec<Vec<u8>>,
+    /// Per-token bytes visible to JSON Schema guidance: empty for every special/control
+    /// token so non-EOS control IDs (e.g. `</think>`) can never be selected as JSON bytes.
+    guided_pieces: Vec<Vec<u8>>,
     white_toks: Vec<u32>,
     turn_open: Vec<u32>,
     opts: BonsaiServeOpts,
@@ -3458,6 +3586,17 @@ impl BonsaiMetalServeModel {
         let vocab_pieces: Vec<Vec<u8>> = (0..vocab_size)
             .map(|id| tok.decode_bytes(&[id as u32]))
             .collect();
+        let guided_pieces: Vec<Vec<u8>> = vocab_pieces
+            .iter()
+            .enumerate()
+            .map(|(id, piece)| {
+                if tok.is_special_id(id as u32) {
+                    Vec::new()
+                } else {
+                    piece.clone()
+                }
+            })
+            .collect();
         let white_toks = vocab_pieces
             .iter()
             .enumerate()
@@ -3470,6 +3609,7 @@ impl BonsaiMetalServeModel {
             engine,
             tok,
             vocab_pieces,
+            guided_pieces,
             white_toks,
             turn_open,
             opts,
@@ -3542,7 +3682,7 @@ impl BonsaiMetalServeModel {
                     .map_err(|e| format!("read_logits: {e}"))?;
                 Ok(logits_buf.clone())
             },
-            &self.vocab_pieces,
+            &self.guided_pieces,
             &self.white_toks,
             is_eos,
             sp.tool_call_open,
@@ -3676,8 +3816,22 @@ impl Model for BonsaiMetalServeModel {
         prompt: &[u32],
         max: usize,
         guide: Option<&mut AnswerGuide>,
-        _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
         emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
+    ) -> Result<Generated, String> {
+        self.generate_cancellable(prompt, max, guide, think, &mut |ev| match ev {
+            StreamSinkEvent::Poll => true,
+            StreamSinkEvent::Token(bytes, is_special) => emit(bytes, is_special),
+        })
+    }
+
+    fn generate_cancellable(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        guide: Option<&mut AnswerGuide>,
+        _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
     ) -> Result<Generated, String> {
         self.last_tokens.clear();
         let system_prefix = self.system_prefix_hint.take();
@@ -3746,7 +3900,7 @@ impl Model for BonsaiMetalServeModel {
         let mut from = cached_tokens;
         let mut cancelled = false;
         let mut check_cancel = || -> bool {
-            if !cancelled && !emit(&[], None) {
+            if !cancelled && !sink(StreamSinkEvent::Poll) {
                 cancelled = true;
             }
             cancelled
@@ -3896,9 +4050,12 @@ impl Model for BonsaiMetalServeModel {
                         w.finish(&mut wrapped);
                         wrap = None;
                     }
-                    emit(&wrapped, Some(false))
+                    sink(StreamSinkEvent::Token(&wrapped, Some(false)))
                 }
-                _ => emit(&piece, Some(self.tok.is_special_id(cur_tok))),
+                _ => sink(StreamSinkEvent::Token(
+                    &piece,
+                    Some(self.tok.is_special_id(cur_tok)),
+                )),
             };
             if !alive {
                 break;
@@ -3917,7 +4074,10 @@ impl Model for BonsaiMetalServeModel {
                     emitted += 1;
                     self.last_tokens.push(cid);
                     history.push(cid);
-                    if !emit(&cp, Some(self.tok.is_special_id(cid))) {
+                    if !sink(StreamSinkEvent::Token(
+                        &cp,
+                        Some(self.tok.is_special_id(cid)),
+                    )) {
                         if used_wrap {
                             self.last_tokens.clear();
                         }
@@ -3988,6 +4148,7 @@ impl Model for BonsaiMetalServeModel {
                 };
                 let n_accept = chunk.len().saturating_sub(1);
                 let mut early_stop = false;
+                let mut mode_switch = false;
                 for (i, &tok_i) in chunk.iter().take(n_accept).enumerate() {
                     if is_eos(tok_i) {
                         self.engine
@@ -4002,15 +4163,24 @@ impl Model for BonsaiMetalServeModel {
                         break;
                     }
                     let answering_i = wrap.as_ref().is_some_and(SlotWrap::started);
-                    let closed_i = !answering_i && tok_i == sp.think_close;
-                    if !answering_i {
-                        if tok_i == sp.think_open {
-                            in_think = true;
-                        } else if closed_i {
-                            in_think = false;
-                        } else if in_think {
-                            think_toks += 1;
+                    let flips_think = !answering_i
+                        && ((tok_i == sp.think_open && !in_think)
+                            || (tok_i == sp.think_close && in_think));
+                    if flips_think {
+                        self.engine
+                            .rewind_round(i)
+                            .map_err(|e| format!("rewind_round: {e}"))?;
+                        self.device_tokens.push(cur_tok);
+                        if let Some(kept) = chunk.get(..i) {
+                            self.device_tokens.extend_from_slice(kept);
                         }
+                        cur_tok = tok_i;
+                        mode_switch = true;
+                        break;
+                    }
+                    let closed_i = !answering_i && tok_i == sp.think_close;
+                    if !answering_i && in_think && tok_i != sp.think_open {
+                        think_toks += 1;
                     }
                     let piece_i = self.piece(tok_i).to_vec();
                     emitted += 1;
@@ -4024,9 +4194,12 @@ impl Model for BonsaiMetalServeModel {
                                 w.finish(&mut wrapped);
                                 wrap = None;
                             }
-                            emit(&wrapped, Some(false))
+                            sink(StreamSinkEvent::Token(&wrapped, Some(false)))
                         }
-                        _ => emit(&piece_i, Some(self.tok.is_special_id(tok_i))),
+                        _ => sink(StreamSinkEvent::Token(
+                            &piece_i,
+                            Some(self.tok.is_special_id(tok_i)),
+                        )),
                     };
                     if !alive_i {
                         self.engine
@@ -4042,6 +4215,9 @@ impl Model for BonsaiMetalServeModel {
                 }
                 if early_stop {
                     break;
+                }
+                if mode_switch {
+                    continue;
                 }
                 self.device_tokens.push(cur_tok);
                 if let Some(accepted) = chunk.get(..n_accept) {
@@ -4081,7 +4257,7 @@ impl Model for BonsaiMetalServeModel {
             wrapped.clear();
             w.finish(&mut wrapped);
             if !wrapped.is_empty() {
-                let _ = emit(&wrapped, Some(false));
+                let _ = sink(StreamSinkEvent::Token(&wrapped, Some(false)));
             }
         }
         if used_wrap {
@@ -4195,6 +4371,111 @@ mod tests {
     }
 
     #[test]
+    fn guided_selection_blocks_non_eos_special_control_tokens() {
+        // Token 3 is masked (`guided_pieces[3] = []`) just like `</think>` in
+        // `BonsaiMetalServeModel::new`, so schema guidance must never pick it
+        // as JSON string bytes even when it holds the highest logit.
+        let guided_pieces: Vec<Vec<u8>> = vec![
+            b"{\"a\":\"".to_vec(),
+            b"ok".to_vec(),
+            b"\"}".to_vec(),
+            Vec::new(), // masked special control token e.g. `</think>`
+            Vec::new(), // EOS (`<|im_end|>`)
+        ];
+        let is_eos = |id: u32| id == 4;
+        let schema_json = slipstone_text::go_json::parse(
+            r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}"#,
+        )
+        .unwrap();
+        let schema = Arc::new(CompiledSchema::compile(&schema_json).unwrap());
+        let mut guide = AnswerGuide::new(&schema, &[], false, "").unwrap();
+        let greedy = SamplingOptions::default().resolve(None, 0);
+        let history = History::new(&[], &[]);
+
+        // Open `{"a":"` first.
+        let (t0, _) = select_next_token(
+            0,
+            || Ok(vec![10.0, 0.0, 0.0, 0.0, 0.0]),
+            &guided_pieces,
+            &[],
+            is_eos,
+            99,
+            false,
+            false,
+            0,
+            &greedy,
+            &history,
+            Some(&mut guide),
+            true,
+        )
+        .unwrap();
+        assert_eq!(t0, 0);
+
+        // Inside the JSON string, special token 3 has the largest logit (50.0),
+        // yet must be skipped in favor of real text token 1 (`"ok"`).
+        let (t1, _) = select_next_token(
+            3,
+            || Ok(vec![-5.0, 4.0, 1.0, 50.0, -5.0]),
+            &guided_pieces,
+            &[],
+            is_eos,
+            99,
+            false,
+            true,
+            1,
+            &greedy,
+            &history,
+            Some(&mut guide),
+            true,
+        )
+        .unwrap();
+        assert_eq!(t1, 1);
+
+        // Same check under non-greedy sampling.
+        let sampled = SamplingOptions {
+            temperature: Some(0.8),
+            ..SamplingOptions::default()
+        }
+        .resolve(None, 7);
+        let (t2, _) = select_next_token(
+            3,
+            || Ok(vec![-50.0, -50.0, 10.0, 100.0, -50.0]),
+            &guided_pieces,
+            &[],
+            is_eos,
+            99,
+            false,
+            true,
+            2,
+            &sampled,
+            &history,
+            Some(&mut guide),
+            false,
+        )
+        .unwrap();
+        assert_eq!(t2, 2);
+
+        // Once the JSON object is complete, EOS token 4 is permitted even though its guided piece is empty.
+        let (t3, _) = select_next_token(
+            4,
+            || Ok(vec![0.0, 0.0, 0.0, 100.0, 5.0]),
+            &guided_pieces,
+            &[],
+            is_eos,
+            99,
+            false,
+            true,
+            3,
+            &greedy,
+            &history,
+            Some(&mut guide),
+            true,
+        )
+        .unwrap();
+        assert_eq!(t3, 4);
+    }
+
+    #[test]
     fn metal_draft_policy_adapts_and_probes() {
         let mut pol = MetalDraftPolicy::default();
         assert_eq!(pol.pick(0), 0);
@@ -4219,6 +4500,96 @@ mod tests {
             pol.observe(0, 0);
         }
         assert!(pol.pick(7) > 0);
+
+        // Non-MPP fallback policy drops back to plain decode sooner on mediocre acceptance.
+        let mut pol_mpp = MetalDraftPolicy::for_backend(true);
+        let mut pol_sgh = MetalDraftPolicy::for_backend(false);
+        for _ in 0..32 {
+            pol_mpp.observe(4, 1);
+            pol_sgh.observe(4, 1);
+        }
+        assert!(pol_sgh.pick(7) <= pol_mpp.pick(7));
+        assert_eq!(pol_sgh.pick(7), 0);
+    }
+
+    #[test]
+    #[ignore = "needs Apple Silicon Metal 4 GPU and SLIPSTONE_TEST_BONSAI_GGUF"]
+    fn metal4_bonsai25_mtp_rewind_and_snapshot_roundtrip() {
+        let Some(path) = std::env::var_os("SLIPSTONE_TEST_BONSAI_GGUF") else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        let dev = Device::open().unwrap();
+        let mut engine = BonsaiMetalEngine::load(dev, &path, 2048).unwrap();
+        assert!(engine.has_mtp());
+        let tok = BonsaiTokenizer::from_gguf(&path).unwrap();
+        let prompt = tok.encode(
+            "<|im_start|>user\nWrite a concise Rust function is_prime(n: u64) -> bool.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        );
+
+        // 1. Fresh load rejects read_logits before any logits-producing pass.
+        let mut logits_a = vec![0.0_f32; engine.config().vocab_size];
+        let mut logits_b = vec![0.0_f32; engine.config().vocab_size];
+        assert!(engine.read_logits(&mut logits_a).is_err());
+
+        // 2. Prefill prompt, step to a multi-token accepted MTP round, snapshot right before
+        //    that round, rewind `keep = 1`, run a sampled MTP round, then restore the snapshot
+        //    and verify a fresh `step_plain` replay matches the rewound logits & next token.
+        let mut cur_tok = engine.prefill(&prompt).unwrap();
+        assert!(engine.read_logits_row(1, &mut logits_a).is_err());
+
+        let mut snap = engine.snapshot_prefix().unwrap();
+        let mut pre_round_tok = cur_tok;
+        let mut chunk = Vec::new();
+        for _ in 0..8 {
+            snap = engine.snapshot_prefix().unwrap();
+            pre_round_tok = cur_tok;
+            chunk = engine.step_mtp_until(cur_tok, 7, None).unwrap();
+            if chunk.len() >= 3 {
+                break;
+            }
+            cur_tok = *chunk.last().unwrap();
+        }
+        assert!(
+            chunk.len() >= 3,
+            "expected an MTP round with >= 2 accepted drafts within 8 rounds, got len {}",
+            chunk.len()
+        );
+        let keep = 1_usize;
+        engine.rewind_round(keep).unwrap();
+        assert_eq!(engine.pos(), snap.pos() + 1 + keep);
+        engine.read_logits(&mut logits_a).unwrap();
+        assert!(engine.read_logits_row(keep + 1, &mut logits_b).is_err());
+
+        // Sampled MTP round exercises GPU top-k + 24-bit integer CDF + Leviathan/Chen verify.
+        engine.set_sampler(Some((SampleParams::MODEL, 77))).unwrap();
+        engine.set_sampled_draft(true);
+        let s_tok = *chunk.get(keep).unwrap();
+        let s_chunk = engine.step_mtp(s_tok, 5).unwrap();
+        assert_ne!(s_chunk.len(), 0);
+        engine.set_sampler(None).unwrap();
+        engine.set_sampled_draft(false);
+
+        // Restore prefix snapshot and replay pre_round_tok + chunk[..keep] via step_plain.
+        engine.restore_prefix(&snap).unwrap();
+        assert_eq!(engine.pos(), snap.pos());
+        assert!(engine.read_logits(&mut logits_b).is_err());
+        let mut cur = engine.step_plain(pre_round_tok).unwrap();
+        for &t in chunk.iter().take(keep) {
+            assert_eq!(cur, t);
+            cur = engine.step_plain(t).unwrap();
+        }
+        engine.read_logits(&mut logits_b).unwrap();
+        let max_diff = logits_a
+            .iter()
+            .zip(&logits_b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 0.05,
+            "rewind_round logits drifted too far from fresh plain replay: max_diff={max_diff}"
+        );
+        assert_eq!(cur, *chunk.get(keep).unwrap());
     }
 
     #[test]

@@ -3150,6 +3150,15 @@ pub struct SpeculativeStats {
     pub rounds: u64,
 }
 
+/// Events delivered to the HTTP streaming sink by [`Model::generate_cancellable`].
+#[derive(Clone, Copy, Debug)]
+pub enum StreamSinkEvent<'a> {
+    /// Liveness / client-disconnect poll during prefill (not counted as a token).
+    Poll,
+    /// One generated token's bytes plus optional vocabulary special-token flag.
+    Token(&'a [u8], Option<bool>),
+}
+
 /// A model the server runs.
 pub trait Model {
     /// Which prompt/output dialect this model speaks (default: [`PromptDialect::Inkling2`]).
@@ -3250,6 +3259,26 @@ pub trait Model {
         emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
     ) -> Result<Generated, String> {
         self.generate_with_think(prompt, max, guide, think, &mut |piece| emit(piece, None))
+    }
+
+    /// Like [`Model::generate_with_tokens`], receiving [`StreamSinkEvent`] so
+    /// long prefills can poll client disconnect ([`StreamSinkEvent::Poll`])
+    /// without counting as emitted output tokens or disturbing session storage.
+    ///
+    /// # Errors
+    ///
+    /// As [`Model::generate`].
+    fn generate_cancellable(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        guide: Option<&mut AnswerGuide>,
+        think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+    ) -> Result<Generated, String> {
+        self.generate_with_tokens(prompt, max, guide, think, &mut |piece, is_special| {
+            sink(StreamSinkEvent::Token(piece, is_special))
+        })
     }
 
     /// The prompt for the next [`Model::generate`], each of `images`'
@@ -5582,18 +5611,22 @@ fn stream_generation<M: Model>(
     }
     model.set_system_prefix_hint(hint);
     let mut saw_token_flags = false;
-    let result = model.generate_with_tokens(
+    let result = model.generate_cancellable(
         tokens,
         turn.max_output_tokens,
         guide.as_mut(),
         think,
-        &mut |piece, is_special| {
+        &mut |event| {
             alive = alive && !sse.disconnected();
             // After a stop sequence nothing more is counted or sent (a
             // model's closing bytes included).
             if !alive || a.stopped {
                 return false;
             }
+            let (piece, is_special) = match event {
+                StreamSinkEvent::Poll => return true,
+                StreamSinkEvent::Token(piece, is_special) => (piece, is_special),
+            };
             if is_special.is_some() {
                 saw_token_flags = true;
             }

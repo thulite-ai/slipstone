@@ -59,6 +59,11 @@ stderr.
   --think LEVEL     none, low, medium, high or xhigh
   --ctx-size N      context window (default 32768 Bonsai, 131072 Inkling CUDA,
                     262144 Inkling Metal)
+  --draft-len N     Bonsai: speculative MTP draft length (0..=7, default 7)
+  --no-draft-adapt  Bonsai: keep fixed --draft-len instead of adapting
+  --no-mtp          Bonsai (Metal): skip loading blk.64 MTP weights and KV cache
+  --sample          Bonsai: enable model-recommended sampling
+  --sampled-draft   Bonsai: Leviathan/Chen sampled MTP verification
   --out <json>      Inkling: also write the result as JSON
 ";
 
@@ -93,7 +98,9 @@ bounded FIFO for waiting requests:
   --mmproj <gguf>       Inkling: the vision tower GGUF, for image inputs
   --draft-len N         speculative draft length (Bonsai default 7, 0 disables;
                         Inkling 1..=7 or `auto` on Metal)
-  --draft-adapt         Bonsai: adapt MTP draft length (on by default)
+  --draft-adapt         Bonsai: adapt MTP draft length (on by default;
+                        --no-draft-adapt keeps a fixed draft length)
+  --no-mtp              Bonsai (Metal): skip loading blk.64 MTP weights and KV
   --sample              Bonsai: default to the model's recommended
                         sampling when a request omits sampling fields
                         (per-request sampling fields apply either way)
@@ -106,8 +113,11 @@ bounded FIFO for waiting requests:
 
 Reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`) is set per request
 in the HTTP JSON body (`reasoning_effort` on chat, `reasoning.effort` on
-responses). A drafter changes speed, not output. Passing an unrecognized flag
-prints the backend's full usage line, tuning flags included.
+responses). Speculative drafters preserve the verifier's target distribution
+(with `--sampled-draft`, the realized sequence for a fixed seed depends on draft
+acceptance; on Metal, batched FP16-staged verify can differ from plain FP32 at
+near-ties). Passing an unrecognized flag prints the backend's full usage line,
+tuning flags included.
 
 The server speaks plain HTTP. Put it behind TLS before you let anything off
 your own machine reach it (see docs/deploy.md).

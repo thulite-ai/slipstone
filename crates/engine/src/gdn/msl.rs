@@ -2476,8 +2476,13 @@ kernel void bonsai_top_k_stage1(
         const uint idx = chunk_base + r * 256u + tid;
         if (idx < p.vocab) {
             const float v = logits[row_base + idx];
-            lv[r] = metal::isnan(v) ? -INFINITY : v;
-            li[r] = idx;
+            if (metal::isnan(v)) {
+                lv[r] = -INFINITY;
+                li[r] = 0xFFFFFFFFu;
+            } else {
+                lv[r] = v;
+                li[r] = idx;
+            }
         } else {
             lv[r] = -INFINITY;
             li[r] = 0xFFFFFFFFu;
@@ -2727,6 +2732,12 @@ kernel void bonsai_draft_topk_sample_chain(
                 w[j] = ej;
                 sum_w += ej;
             }
+        } else if (metal::isinf(top0) && top0 > 0.0f) {
+            for (uint j = 0u; j < p.k; ++j) {
+                const float ej = (metal::isinf(top_v[j]) && top_v[j] > 0.0f) ? 1.0f : 0.0f;
+                w[j] = ej;
+                sum_w += ej;
+            }
         }
         if (sum_w <= 0.0f || !metal::isfinite(sum_w)) {
             const float inv = 1.0f / float(p.k);
@@ -2735,10 +2746,24 @@ kernel void bonsai_draft_topk_sample_chain(
             }
             sum_w = 1.0f;
         }
+        // Build an exact 24-bit integer CDF over 2^24 uniform buckets and export
+        // each bucket's exact mass `(cur - prev) * 2^-24` (bit-exact in both f32
+        // and f64, summing to 1.0 identically) so Leviathan/Chen verification
+        // preserves the verifier distribution P with zero quantization bias.
         const float inv_s = 1.0f / sum_w;
+        uint cdf[64];
+        uint prev = 0u;
+        float run = 0.0f;
         for (uint j = 0u; j < p.k; ++j) {
-            out_prob[base + j] = w[j] * inv_s;
+            run += w[j];
+            uint cur = (j + 1u == p.k)
+                ? 16777216u
+                : min(16777216u, uint(metal::rint((run * inv_s) * 16777216.0f)));
+            if (cur < prev) cur = prev;
+            cdf[j] = cur;
+            out_prob[base + j] = float(cur - prev) * (1.0f / 16777216.0f);
             out_id[base + j] = top_i[j];
+            prev = cur;
         }
         const ulong seed = ulong(p.seed_lo) | (ulong(p.seed_hi) << 32ul);
         ulong z = (seed ^ 0x1111222233334444ul)
@@ -2746,13 +2771,10 @@ kernel void bonsai_draft_topk_sample_chain(
         z = (z ^ (z >> 30ul)) * 0xbf58476d1ce4e5b9ul;
         z = (z ^ (z >> 27ul)) * 0x94d049bb133111ebul;
         z ^= z >> 31ul;
-        const float u = float(uint(z >> 40ul)) * (1.0f / 16777216.0f);
-        const float aim = u * sum_w;
-        float run = 0.0f;
+        const uint u_int = uint(z >> 40ul);
         uint chosen = p.k - 1u;
         for (uint j = 0u; j < p.k; ++j) {
-            run += w[j];
-            if (aim < run) {
+            if (u_int < cdf[j]) {
                 chosen = j;
                 break;
             }

@@ -5134,3 +5134,99 @@ fn stats_speculative_counters_stay_monotonic_across_engine_reset_and_report_vram
     stop.send(Control::Shutdown).unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn prefill_poll_events_do_not_inflate_usage_or_break_stored_sessions() {
+    struct PollingSessionModel {
+        last: Vec<u32>,
+    }
+    impl Model for PollingSessionModel {
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+        fn supports_token_sessions(&self) -> bool {
+            true
+        }
+        fn last_generated_tokens(&self) -> Option<&[u32]> {
+            Some(&self.last)
+        }
+        fn tokenize_delta(
+            &self,
+            _need_end_sampling: bool,
+            turn: &Turn,
+        ) -> Result<(String, Vec<u32>), HttpError> {
+            let text = self.render_turn(turn)?;
+            let toks = text.bytes().map(u32::from).collect();
+            Ok((text, toks))
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!("wire calls generate_cancellable")
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            // Two prefill disconnect polls must NOT count as output tokens.
+            assert!(sink(StreamSinkEvent::Poll));
+            assert!(sink(StreamSinkEvent::Poll));
+            self.last = vec![42];
+            assert!(sink(StreamSinkEvent::Token(b"ok", Some(false))));
+            Ok(Generated {
+                tokens: 1,
+                ended: true,
+                ..Generated::default()
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let mut cfg = config();
+    cfg.max_sessions = 4;
+    let server = thread::spawn(move || {
+        let mut m = PollingSessionModel { last: Vec::new() };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    let stored = |extra: &str| body(extra, USER).replace("\"store\":false", "\"store\":true");
+    let r1 = fetch(addr, "POST", "/v1/responses", Some(&stored(""))).unwrap();
+    assert_eq!(r1.status, 200, "{}", r1.head);
+    let resp1 = response_completed_json(&r1.body);
+    assert_eq!(
+        at(&resp1, &["usage", "output_tokens"]).and_then(|v| match v {
+            Json::Number(s) => s.parse::<u64>().ok(),
+            _ => None,
+        }),
+        Some(1),
+        "prefill Poll events must not inflate output_tokens"
+    );
+    let resp_id = at_str(&resp1, &["id"]).expect("response id").to_owned();
+
+    let r2 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&stored(&format!(r#","previous_response_id":"{resp_id}""#))),
+    )
+    .unwrap();
+    assert_eq!(
+        r2.status, 200,
+        "session must be stored after clean EOS with prefill Poll events: {}",
+        r2.head
+    );
+
+    stop.send(Control::Shutdown).unwrap();
+    server.join().unwrap();
+}

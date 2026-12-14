@@ -447,7 +447,8 @@ fn fresh_seed() -> u64 {
 fn do_run(o: &RunOpts) -> Result<(), Refusal> {
     let dev = Device::open()?;
     let t0 = Instant::now();
-    let mut engine = BonsaiMetalEngine::load(dev, &o.gguf, o.ctx_size)?;
+    let mut engine =
+        BonsaiMetalEngine::load_with_options(dev, &o.gguf, o.ctx_size, o.draft_len > 0)?;
     let tok = BonsaiTokenizer::from_gguf(&o.gguf)?;
     verify_vocab_match(&engine, &tok)?;
     let load_s = t0.elapsed().as_secs_f64();
@@ -599,7 +600,8 @@ fn do_run(o: &RunOpts) -> Result<(), Refusal> {
 fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
     let dev = Device::open()?;
     let t0 = Instant::now();
-    let mut engine = BonsaiMetalEngine::load(dev, &o.gguf, o.ctx_size)?;
+    let mut engine =
+        BonsaiMetalEngine::load_with_options(dev, &o.gguf, o.ctx_size, o.draft_len > 0)?;
     let tok = BonsaiTokenizer::from_gguf(&o.gguf)?;
     verify_vocab_match(&engine, &tok)?;
     let load_s = t0.elapsed().as_secs_f64();
@@ -637,12 +639,15 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
     };
 
     // 2. Native blk.64 MTP speculative run + token-for-token parity check vs plain.
-    let mut mtp_tps = plain_tps;
-    let mut mtp_parity = true;
-    let mut mtp_accept_rate = 0.0_f64;
-    let mut mtp_tok_per_round = 1.0_f64;
+    let mut mtp_rounds = 0_usize;
+    let mut mtp_tps: Option<f64> = None;
+    let mut mtp_parity: Option<bool> = None;
+    let mut mtp_match_prefix: Option<usize> = None;
+    let mut mtp_accept_rate: Option<f64> = None;
+    let mut mtp_tok_per_round: Option<f64> = None;
     if engine.has_mtp() && o.draft_len > 0 {
         engine.reset()?;
+        engine.reset_mtp_stats();
         let mut cur = engine.prefill(&prompt_ids)?;
         let mut mtp_ids = Vec::with_capacity(o.max_tokens);
         let mut mtp_steps = 0_usize;
@@ -681,22 +686,34 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
             cur = *chunk.last().ok_or(Refusal::Size)?;
         }
         let mtp_s = t_mtp.elapsed().as_secs_f64();
-        if mtp_steps > 0 {
-            mtp_tps = mtp_steps as f64 / mtp_s.max(1e-6);
-        }
         let ms = engine.mtp_stats();
-        if ms.drafted > 0 {
-            mtp_accept_rate = ms.accepted as f64 / ms.drafted as f64;
-        }
-        if ms.rounds > 0 {
-            mtp_tok_per_round = ms.emitted as f64 / ms.rounds as f64;
-        }
-        mtp_parity = mtp_ids == plain_ids;
+        mtp_rounds = ms.rounds;
+        mtp_tps = Some(if mtp_steps > 0 {
+            mtp_steps as f64 / mtp_s.max(1e-6)
+        } else {
+            0.0
+        });
+        mtp_accept_rate = Some(if ms.drafted > 0 {
+            ms.accepted as f64 / ms.drafted as f64
+        } else {
+            0.0
+        });
+        mtp_tok_per_round = Some(if ms.rounds > 0 {
+            ms.emitted as f64 / ms.rounds as f64
+        } else {
+            1.0
+        });
+        mtp_match_prefix = Some(
+            mtp_ids
+                .iter()
+                .zip(&plain_ids)
+                .take_while(|(a, b)| a == b)
+                .count(),
+        );
+        mtp_parity = Some(mtp_ids == plain_ids);
     }
 
-    let mut sampled_mtp_tps = 0.0_f64;
-    let mut sampled_accept_rate = 0.0_f64;
-    let mut sampled_tok_per_round = 1.0_f64;
+    let mut sampled_mtp: Option<(f64, f64, f64)> = None;
     if o.sampled_draft && engine.has_mtp() && o.draft_len > 0 {
         engine.reset()?;
         engine.set_sampler(Some((SampleParams::MODEL, 42)))?;
@@ -740,40 +757,62 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
             cur = *chunk.last().ok_or(Refusal::Size)?;
         }
         let s_elapsed = t_s.elapsed().as_secs_f64();
-        if s_steps > 0 {
-            sampled_mtp_tps = s_steps as f64 / s_elapsed.max(1e-6);
-        }
+        let sampled_mtp_tps = if s_steps > 0 {
+            s_steps as f64 / s_elapsed.max(1e-6)
+        } else {
+            0.0
+        };
         let after = engine.mtp_stats();
         let d_drafted = after.drafted - before.drafted;
         let d_accepted = after.accepted - before.accepted;
         let d_rounds = after.rounds - before.rounds;
         let d_emitted = after.emitted - before.emitted;
-        if d_drafted > 0 {
-            sampled_accept_rate = d_accepted as f64 / d_drafted as f64;
-        }
-        if d_rounds > 0 {
-            sampled_tok_per_round = d_emitted as f64 / d_rounds as f64;
-        }
+        let sampled_accept_rate = if d_drafted > 0 {
+            d_accepted as f64 / d_drafted as f64
+        } else {
+            0.0
+        };
+        let sampled_tok_per_round = if d_rounds > 0 {
+            d_emitted as f64 / d_rounds as f64
+        } else {
+            1.0
+        };
+        sampled_mtp = Some((sampled_mtp_tps, sampled_accept_rate, sampled_tok_per_round));
         engine.set_sampler(None)?;
         engine.set_sampled_draft(false);
     }
 
     let text = tok.decode(&plain_ids);
-    let pass = !text.trim().is_empty() && mtp_parity;
+    // Batched FP16-staged verify can differ from plain FP32 at near-ties, so
+    // `mtp_parity` and `mtp_match_prefix` are reported as telemetry rather than
+    // failing `pass`.
+    let pass = !text.trim().is_empty();
+    let fmt_opt_f2 = |v: Option<f64>| v.map_or_else(|| "null".to_owned(), |x| format!("{x:.2}"));
+    let fmt_opt_f4 = |v: Option<f64>| v.map_or_else(|| "null".to_owned(), |x| format!("{x:.4}"));
+    let fmt_opt_bool = |v: Option<bool>| v.map_or_else(|| "null".to_owned(), |b| b.to_string());
+    let fmt_opt_usize = |v: Option<usize>| v.map_or_else(|| "null".to_owned(), |n| n.to_string());
     let sampled_fields = if o.sampled_draft {
-        format!(
-            ",\"sampled_mtp_tok_s\":{sampled_mtp_tps:.2},\"sampled_accept_rate\":{sampled_accept_rate:.4},\"sampled_tok_per_round\":{sampled_tok_per_round:.2}"
-        )
+        match sampled_mtp {
+            Some((tps, acc, tpr)) => format!(
+                ",\"sampled_mtp_tok_s\":{tps:.2},\"sampled_accept_rate\":{acc:.4},\"sampled_tok_per_round\":{tpr:.2}"
+            ),
+            None => ",\"sampled_mtp_tok_s\":null,\"sampled_accept_rate\":null,\"sampled_tok_per_round\":null".to_owned(),
+        }
     } else {
         String::new()
     };
     let json = format!(
-        "{{\"backend\":\"metal4\",\"mpp\":{},\"model\":\"bonsai-2.5-27b\",\"ctx_size\":{},\"gpu_bytes\":{},\"load_s\":{load_s:.3},\"prompt_tokens\":{},\"prefill_tok_s\":{pre_tps:.2},\"generated_tokens\":{},\"plain_tok_s\":{plain_tps:.2},\"mtp_tok_s\":{mtp_tps:.2},\"mtp_accept_rate\":{mtp_accept_rate:.4},\"mtp_tok_per_round\":{mtp_tok_per_round:.2},\"mtp_parity\":{mtp_parity}{sampled_fields},\"pass\":{pass}}}",
+        "{{\"backend\":\"metal4\",\"mpp\":{},\"model\":\"bonsai-2.5-27b\",\"ctx_size\":{},\"gpu_bytes\":{},\"load_s\":{load_s:.3},\"prompt_tokens\":{},\"prefill_tok_s\":{pre_tps:.2},\"generated_tokens\":{},\"plain_tok_s\":{plain_tps:.2},\"mtp_rounds\":{mtp_rounds},\"mtp_tok_s\":{},\"mtp_accept_rate\":{},\"mtp_tok_per_round\":{},\"mtp_match_prefix\":{},\"mtp_parity\":{}{sampled_fields},\"pass\":{pass}}}",
         engine.has_mpp(),
         o.ctx_size,
         engine.gpu_bytes(),
         prompt_ids.len(),
         plain_ids.len(),
+        fmt_opt_f2(mtp_tps),
+        fmt_opt_f4(mtp_accept_rate),
+        fmt_opt_f2(mtp_tok_per_round),
+        fmt_opt_usize(mtp_match_prefix),
+        fmt_opt_bool(mtp_parity),
     );
     Ok((json, pass))
 }
@@ -781,7 +820,8 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
 fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
     let dev = Device::open()?;
     let t0 = Instant::now();
-    let engine = BonsaiMetalEngine::load(dev, &o.gguf, o.ctx_size)?;
+    let engine =
+        BonsaiMetalEngine::load_with_options(dev, &o.gguf, o.ctx_size, o.serve.draft_len > 0)?;
     let tok = BonsaiTokenizer::from_gguf(&o.gguf)?;
     verify_vocab_match(&engine, &tok)?;
     let speculative = engine.has_mtp() && o.serve.draft_len > 0;

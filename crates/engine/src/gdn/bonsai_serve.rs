@@ -791,6 +791,9 @@ pub struct BonsaiServeModel<'a> {
     stream: &'a Stream,
     tok: BonsaiTokenizer,
     vocab_pieces: Vec<Vec<u8>>,
+    /// Per-token bytes visible to JSON Schema guidance: empty for every special/control
+    /// token so non-EOS control IDs (e.g. `</think>`) can never be selected as JSON bytes.
+    guided_pieces: Vec<Vec<u8>>,
     /// The tokens that are JSON white space and nothing else ([`is_white`]).
     white_toks: Vec<u32>,
     opts: BonsaiServeOpts,
@@ -851,6 +854,18 @@ impl<'a> BonsaiServeModel<'a> {
                 tok.decode_bytes(&[id as u32])
             })
             .collect();
+        let guided_pieces: Vec<Vec<u8>> = vocab_pieces
+            .iter()
+            .enumerate()
+            .map(|(id, piece)| {
+                #[allow(clippy::cast_possible_truncation, reason = "vocab_size <= 248320")]
+                if tok.is_special_id(id as u32) {
+                    Vec::new()
+                } else {
+                    piece.clone()
+                }
+            })
+            .collect();
         let white_toks = vocab_pieces
             .iter()
             .enumerate()
@@ -863,6 +878,7 @@ impl<'a> BonsaiServeModel<'a> {
             stream,
             tok,
             vocab_pieces,
+            guided_pieces,
             white_toks,
             opts,
             prefix_cache: VecDeque::new(),
@@ -1172,7 +1188,7 @@ impl BonsaiServeModel<'_> {
         let Some((g, _)) = guide else {
             return Ok(sampler.pick_scores(&scores, pos));
         };
-        sample_guided_scores(g, &scores, &self.vocab_pieces, is_eos, sampler, pos)
+        sample_guided_scores(g, &scores, &self.guided_pieces, is_eos, sampler, pos)
             .ok_or_else(|| "schema guide allowed no token".to_owned())
     }
 
@@ -1391,7 +1407,10 @@ impl BonsaiServeModel<'_> {
                         break;
                     }
                     let own = self.piece(cur);
-                    let fits = !is_eos(cur) && g.can_advance_bytes(&own);
+                    let fits = !is_eos(cur)
+                        && !self.tok.is_special_id(cur)
+                        && !own.is_empty()
+                        && g.can_advance_bytes(&own);
                     let chosen = if fits {
                         let _ = g.advance(&own);
                         cur
@@ -1411,7 +1430,7 @@ impl BonsaiServeModel<'_> {
                             }
                         }
                         self.trace_picks += 1;
-                        g.pick(&logits, &self.vocab_pieces, is_eos)
+                        g.pick(&logits, &self.guided_pieces, is_eos)
                             .ok_or_else(|| "schema guide allowed no token".to_owned())?
                     };
                     if is_eos(chosen) {

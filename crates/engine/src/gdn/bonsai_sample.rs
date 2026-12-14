@@ -8,10 +8,12 @@
 //! least `min_p` times as likely as the first, then divide by the temperature
 //! and draw.
 //!
-//! The number a draw uses comes from the request's seed and the token's
-//! absolute position alone ([`uniform`]). So what a request writes does not
-//! depend on how many drafts a round proposed or accepted: a draft is taken
-//! exactly when it is the token this position's draw picks.
+//! The number a plain/greedy-drafted draw uses comes from the request's seed
+//! and the token's absolute position alone ([`uniform`]), so greedy-drafted
+//! verification matches plain sampling for the same `(seed, pos)`. Under
+//! Leviathan/Chen sampled verification ([`verify_speculative_step`]), each
+//! position preserves the exact marginal target distribution `P` (while the
+//! concrete realization for a fixed seed depends on the proposal stream `Q`).
 #![forbid(unsafe_code)]
 
 /// The most candidates a draw may weigh (the device lists this many a row at most).
@@ -75,10 +77,39 @@ pub fn probs(params: &SampleParams, vals: &[f32]) -> Vec<f64> {
     let Some(&top) = vals.first() else {
         return Vec::new();
     };
+    if top.is_infinite() && top.is_sign_positive() {
+        let pos_inf: Vec<f64> = vals
+            .iter()
+            .take(kept)
+            .map(|&v| {
+                if v.is_infinite() && v.is_sign_positive() {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let sum: f64 = pos_inf.iter().sum();
+        return pos_inf.into_iter().map(|x| x / sum).collect();
+    }
+    if !top.is_finite() {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "kept <= MAX_TOP_K (64), exact in f64"
+        )]
+        let inv = 1.0 / (kept as f64);
+        return vec![inv; kept];
+    }
     let weights = |n: usize, heat: f64| -> Vec<f64> {
         vals.iter()
             .take(n)
-            .map(|&v| (f64::from(v - top) / heat).exp())
+            .map(|&v| {
+                if v.is_finite() {
+                    (f64::from(v - top) / heat).exp()
+                } else {
+                    0.0
+                }
+            })
             .collect()
     };
     if params.top_p < 1.0 {
@@ -783,5 +814,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn non_finite_rows_produce_normalized_probabilities() {
+        let p_inf = super::probs(
+            &SampleParams::MODEL,
+            &[f32::INFINITY, f32::INFINITY, 5.0, -1.0],
+        );
+        assert_eq!(p_inf, vec![0.5, 0.5, 0.0, 0.0]);
+
+        let p_neg = super::probs(&SampleParams::MODEL, &[f32::NEG_INFINITY; 4]);
+        assert_eq!(p_neg, vec![0.25, 0.25, 0.25, 0.25]);
     }
 }
