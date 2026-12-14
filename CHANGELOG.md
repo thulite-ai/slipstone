@@ -2,7 +2,7 @@
 
 All notable changes to **slipstone** are documented in this file.
 
-## [Unreleased]
+## [0.2.3] - 2026-12-14
 
 ### Added
 - **Live operational telemetry (`GET /v1/stats`):** Lock-free snapshot of server version, uptime, queue state and cumulative counters, active sessions, prompt/cached/generated token totals and cache-hit ratio, mean TTFT and decode tok/s, speculative acceptance stats across CUDA (Inkling 2 + Bonsai 2.5) and Metal 4, and live process memory (`rss_bytes` via `/proc/self/status` on Linux; `rss_bytes` + `phys_footprint_bytes` via `proc_pid_rusage` on macOS). Protected by `Authorization: Bearer` when `--api-key` / `SLIPSTONE_API_KEY` is set.
