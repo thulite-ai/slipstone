@@ -54,12 +54,12 @@ slipstone serve \
 
 (`--draft-len 7` and `--draft-adapt` are already on by default for Bonsai on both CUDA and Metal 4.)
 
-Or on Apple Silicon (Metal):
+Or on Apple Silicon (Metal 4, with native `blk.64` MTP speculation):
 
 ```sh
 slipstone serve \
   --model models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
-  --sample --prefix-slots 4
+  --sample --sampled-draft --prefix-slots 4
 ```
 
 ---

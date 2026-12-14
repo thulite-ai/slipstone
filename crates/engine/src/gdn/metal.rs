@@ -31,6 +31,9 @@ pub const BONSAI_KV_Q4_ROW_BYTES: usize = 144;
 /// Number of Stage-1 reduction blocks for `bonsai_argmax_stage1`.
 pub const ARGMAX_STAGE1_BLOCKS: usize = 256;
 
+/// Logit elements scanned per Stage-1 threadgroup in `bonsai_top_k_stage1`.
+pub const TOPK_STAGE1_ELEMS: usize = 4096;
+
 const CONV_SILU: usize = 0;
 const QK_L2NORM: usize = 1;
 const GDN_STEP: usize = 2;
@@ -69,6 +72,9 @@ const Q4_GEMM_SGH: usize = 34;
 const ARGMAX_MAP_CHAIN: usize = 35;
 const EMBED_PTQ1_FWHT_INV_DEV: usize = 36;
 const COPY_F32: usize = 37;
+const TOP_K_STAGE1: usize = 38;
+const TOP_K_STAGE2: usize = 39;
+const DRAFT_TOPK_SAMPLE_CHAIN: usize = 40;
 
 /// Maximum batch width supported by batched Bonsai kernels (prefill up to 32).
 pub const MAX_METAL_BATCH: usize = 32;
@@ -142,8 +148,8 @@ fn pack_u32s(words: &[u32]) -> Vec<u8> {
 
 #[derive(Debug)]
 struct MppPipelines {
-    ptq1_gemm_mpp16: Pipeline,
-    ptq1_gemm_swiglu_mpp16: Pipeline,
+    ptq1_gemm_mpp8: Pipeline,
+    ptq1_gemm_swiglu_mpp8: Pipeline,
     ptq1_gemm_mpp32: Pipeline,
     ptq1_gemm_swiglu_mpp32: Pipeline,
     q4_gemm_mpp8: Pipeline,
@@ -175,8 +181,8 @@ impl GdnMetalKernels {
         let mpp_src = [msl::SOURCE, msl::MPP_SOURCE].concat();
         let mpp = device.library(&mpp_src, (4, 0)).ok().and_then(|ml| {
             Some(MppPipelines {
-                ptq1_gemm_mpp16: ml.raw_pipeline("ptq1_0_gemm_mpp16").ok()?,
-                ptq1_gemm_swiglu_mpp16: ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp16").ok()?,
+                ptq1_gemm_mpp8: ml.raw_pipeline("ptq1_0_gemm_mpp8").ok()?,
+                ptq1_gemm_swiglu_mpp8: ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp8").ok()?,
                 ptq1_gemm_mpp32: ml.raw_pipeline("ptq1_0_gemm_mpp32").ok()?,
                 ptq1_gemm_swiglu_mpp32: ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp32").ok()?,
                 q4_gemm_mpp8: ml.raw_pipeline("q4_0_gemm_mpp8").ok()?,
@@ -1999,6 +2005,188 @@ impl GdnMetalKernels {
         })
     }
 
+    /// Encode exact 2-stage batched top-`k` (`k` in `1..=64`) over `batch_size` rows of
+    /// `vocab` logits, writing sorted `(out_val, out_idx)` and row argmaxes `am_out`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on invalid dimensions or undersized buffers; `Metal` on encode failure.
+    pub fn encode_top_k_b(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        logits: &Buffer,
+        cand_val: &Buffer,
+        cand_idx: &Buffer,
+        out_val: &Buffer,
+        out_idx: &Buffer,
+        am_out: &Buffer,
+        vocab: usize,
+        batch_size: usize,
+        k: usize,
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_top_k";
+        if vocab == 0
+            || batch_size == 0
+            || batch_size > MAX_METAL_BATCH
+            || k == 0
+            || k > 64
+            || k > vocab
+        {
+            return Err(shape(kn, "invalid vocab, batch_size, or k (1..=64)"));
+        }
+        let n_blocks = vocab.div_ceil(TOPK_STAGE1_ELEMS);
+        let n_cand = n_blocks.checked_mul(k).ok_or(Refusal::Size)?;
+        if n_cand > 4096 {
+            return Err(shape(kn, "stage-2 candidate count exceeds 4096"));
+        }
+        check_bytes(
+            kn,
+            "logits",
+            batch_size.checked_mul(vocab).and_then(f32_bytes),
+            logits.bytes(),
+        )?;
+        let cand_need = batch_size.checked_mul(n_cand).and_then(f32_bytes);
+        check_bytes(kn, "cand_val", cand_need, cand_val.bytes())?;
+        check_bytes(kn, "cand_idx", cand_need, cand_idx.bytes())?;
+        let out_need = batch_size.checked_mul(k).and_then(f32_bytes);
+        check_bytes(kn, "out_val", out_need, out_val.bytes())?;
+        check_bytes(kn, "out_idx", out_need, out_idx.bytes())?;
+        check_bytes(kn, "am_out", f32_bytes(batch_size), am_out.bytes())?;
+
+        let p1 = pack_u32s(&[
+            u32_of(vocab)?,
+            u32_of(batch_size)?,
+            u32_of(k)?,
+            u32_of(n_blocks)?,
+        ]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(TOP_K_STAGE1)?,
+            grid: [u32_of(n_blocks)?, u32_of(batch_size)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(logits),
+                Arg::Buffer(cand_val),
+                Arg::Buffer(cand_idx),
+                Arg::Bytes(&p1),
+            ],
+            threadgroup_mem: &[],
+        })?;
+
+        let p2 = pack_u32s(&[u32_of(n_cand)?, u32_of(batch_size)?, u32_of(k)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(TOP_K_STAGE2)?,
+            grid: [1, u32_of(batch_size)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(cand_val),
+                Arg::Buffer(cand_idx),
+                Arg::Buffer(out_val),
+                Arg::Buffer(out_idx),
+                Arg::Buffer(am_out),
+                Arg::Bytes(&p2),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode Stage-1 + Stage-2 draft top-`k` open-support proposal `Q` softmax,
+    /// 64-bit SplitMix64 draw, `DraftHead` row-to-vocab map, and zero-sync chain write
+    /// into `tok_ids[slot]` for lossless Leviathan/Chen sampled MTP.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on invalid dimensions, temperature, or undersized buffers; `Metal` on encode failure.
+    pub fn encode_draft_topk_sample_chain(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        logits: &Buffer,
+        cand_val: &Buffer,
+        cand_idx: &Buffer,
+        id_map: &Buffer,
+        out_prob: &Buffer,
+        out_id: &Buffer,
+        tok_ids: &Buffer,
+        vocab: usize,
+        k: usize,
+        slot: usize,
+        base_pos: usize,
+        seed: u64,
+        q_temp: f32,
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_draft_topk_sample_chain";
+        if vocab == 0
+            || k == 0
+            || k > 64
+            || k > vocab
+            || slot == 0
+            || !q_temp.is_finite()
+            || q_temp <= 0.0
+        {
+            return Err(shape(
+                kn,
+                "invalid vocab, k (1..=64), slot (>=1), or q_temp",
+            ));
+        }
+        let n_blocks = vocab.div_ceil(TOPK_STAGE1_ELEMS);
+        let n_cand = n_blocks.checked_mul(k).ok_or(Refusal::Size)?;
+        if n_cand > 4096 {
+            return Err(shape(kn, "stage-2 candidate count exceeds 4096"));
+        }
+        check_bytes(kn, "logits", f32_bytes(vocab), logits.bytes())?;
+        check_bytes(kn, "cand_val", f32_bytes(n_cand), cand_val.bytes())?;
+        check_bytes(kn, "cand_idx", f32_bytes(n_cand), cand_idx.bytes())?;
+        check_bytes(kn, "id_map", f32_bytes(vocab), id_map.bytes())?;
+        let out_need = slot.checked_mul(k).and_then(f32_bytes);
+        check_bytes(kn, "out_prob", out_need, out_prob.bytes())?;
+        check_bytes(kn, "out_id", out_need, out_id.bytes())?;
+        check_bytes(
+            kn,
+            "tok_ids",
+            slot.checked_add(1).and_then(f32_bytes),
+            tok_ids.bytes(),
+        )?;
+
+        let p1 = pack_u32s(&[u32_of(vocab)?, 1, u32_of(k)?, u32_of(n_blocks)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(TOP_K_STAGE1)?,
+            grid: [u32_of(n_blocks)?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(logits),
+                Arg::Buffer(cand_val),
+                Arg::Buffer(cand_idx),
+                Arg::Bytes(&p1),
+            ],
+            threadgroup_mem: &[],
+        })?;
+
+        let p2 = pack_u32s(&[
+            u32_of(n_cand)?,
+            u32_of(k)?,
+            u32_of(slot)?,
+            u32_of(base_pos)?,
+            seed as u32,
+            (seed >> 32) as u32,
+            q_temp.to_bits(),
+            u32_of(vocab)?,
+        ]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(DRAFT_TOPK_SAMPLE_CHAIN)?,
+            grid: [1, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(cand_val),
+                Arg::Buffer(cand_idx),
+                Arg::Buffer(id_map),
+                Arg::Buffer(out_prob),
+                Arg::Buffer(out_id),
+                Arg::Buffer(tok_ids),
+                Arg::Bytes(&p2),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
     /// Encode fused FFN `gate` + `up` `PTQ1_0` GEMV + `SwiGLU` for `B = 1`.
     ///
     /// # Errors
@@ -2096,7 +2284,7 @@ impl GdnMetalKernels {
             u32_of(batch_size)?,
         ]);
         let (pipeline, grid_x, block): (&Pipeline, usize, u32) = match &self.mpp {
-            Some(mpp) if batch_size <= 16 => (&mpp.ptq1_gemm_mpp16, rows.div_ceil(32), 128),
+            Some(mpp) if batch_size <= 8 => (&mpp.ptq1_gemm_mpp8, rows.div_ceil(64), 256),
             Some(mpp) => (&mpp.ptq1_gemm_mpp32, rows.div_ceil(64), 256),
             None => (self.pipe(PTQ1_GEMM_SGH)?, rows.div_ceil(64), 128),
         };
@@ -2168,7 +2356,7 @@ impl GdnMetalKernels {
             u32_of(batch_size)?,
         ]);
         let (pipeline, grid_x, block): (&Pipeline, usize, u32) = match &self.mpp {
-            Some(mpp) if batch_size <= 16 => (&mpp.ptq1_gemm_swiglu_mpp16, rows.div_ceil(16), 128),
+            Some(mpp) if batch_size <= 8 => (&mpp.ptq1_gemm_swiglu_mpp8, rows.div_ceil(32), 256),
             Some(mpp) => (&mpp.ptq1_gemm_swiglu_mpp32, rows.div_ceil(32), 256),
             None => (self.pipe(PTQ1_GEMM_SWIGLU_SGH)?, rows.div_ceil(32), 128),
         };
@@ -4176,5 +4364,110 @@ mod tests {
             let ref_row = download_f32(&b_c1, 2 * hdim);
             assert!(max_abs_diff(&got_cat[bi * 2 * hdim..(bi + 1) * 2 * hdim], &ref_row) < 1e-6);
         }
+    }
+
+    #[test]
+    fn metal4_top_k_and_draft_sample_chain_match_cpu() {
+        let Some((dev, k_ops)) = open_or_skip() else {
+            return;
+        };
+        let (bs, vocab, topk) = (4_usize, 10_000_usize, 20_usize);
+        let mut logits = det_vec(bs * vocab, 955);
+        // Inject ties and a NaN to test exact tie-breaking & NaN safety.
+        logits[42] = 5.0;
+        logits[8192] = 5.0;
+        logits[100] = f32::NAN;
+        let b_logits = upload_f32(&dev, &logits);
+        let n_cand = vocab.div_ceil(TOPK_STAGE1_ELEMS) * topk;
+        let b_cv = dev.buffer(bs * n_cand * 4).unwrap();
+        let b_ci = dev.buffer(bs * n_cand * 4).unwrap();
+        let b_ov = dev.buffer(bs * topk * 4).unwrap();
+        let b_oi = dev.buffer(bs * topk * 4).unwrap();
+        let b_am = dev.buffer(bs * 4).unwrap();
+
+        let mut batch = dev.batch().unwrap();
+        k_ops
+            .encode_top_k_b(
+                &mut batch, &b_logits, &b_cv, &b_ci, &b_ov, &b_oi, &b_am, vocab, bs, topk,
+            )
+            .unwrap();
+        batch.finish().unwrap();
+
+        let got_v = download_f32(&b_ov, bs * topk);
+        let mut raw_i = vec![0_u8; bs * topk * 4];
+        b_oi.download(&mut raw_i).unwrap();
+        let got_i: Vec<u32> = raw_i
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let mut raw_am = vec![0_u8; bs * 4];
+        b_am.download(&mut raw_am).unwrap();
+        let got_am: Vec<u32> = raw_am
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+
+        for bi in 0..bs {
+            let mut pairs: Vec<(f32, u32)> = logits[bi * vocab..(bi + 1) * vocab]
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (if v.is_nan() { f32::NEG_INFINITY } else { v }, i as u32))
+                .collect();
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for j in 0..topk {
+                assert_eq!(got_i[bi * topk + j], pairs[j].1);
+                assert_eq!(got_v[bi * topk + j].to_bits(), pairs[j].0.to_bits());
+            }
+            assert_eq!(got_am[bi], pairs[0].1);
+        }
+
+        // Verify draft_topk_sample_chain softmax + id_map + SplitMix64 chain write.
+        let id_map: Vec<u32> = (0..vocab as u32).map(|i| 50_000 + i).collect();
+        let b_map = dev.buffer(vocab * 4).unwrap();
+        b_map.upload(&pack_u32s(&id_map)).unwrap();
+        let b_qp = dev.buffer(3 * topk * 4).unwrap();
+        let b_qi = dev.buffer(3 * topk * 4).unwrap();
+        let b_tok = dev.buffer(4 * 4).unwrap();
+        let (seed, base_pos, slot, q_temp) =
+            (0x1234_5678_9ABC_DEF0_u64, 77_usize, 2_usize, 0.8_f32);
+        let mut batch = dev.batch().unwrap();
+        k_ops
+            .encode_draft_topk_sample_chain(
+                &mut batch, &b_logits, &b_cv, &b_ci, &b_map, &b_qp, &b_qi, &b_tok, vocab, topk,
+                slot, base_pos, seed, q_temp,
+            )
+            .unwrap();
+        batch.finish().unwrap();
+
+        let got_qp = download_f32(&b_qp, 3 * topk);
+        let qp_slice = &got_qp[(slot - 1) * topk..slot * topk];
+        let mut raw_qi = vec![0_u8; 3 * topk * 4];
+        b_qi.download(&mut raw_qi).unwrap();
+        let qi_slice: Vec<u32> = raw_qi
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .skip((slot - 1) * topk)
+            .take(topk)
+            .collect();
+        let mut raw_tok = vec![0_u8; 4 * 4];
+        b_tok.download(&mut raw_tok).unwrap();
+        let chosen = u32::from_le_bytes([raw_tok[8], raw_tok[9], raw_tok[10], raw_tok[11]]);
+
+        let top0 = got_v[0];
+        let exps: Vec<f32> = got_v[..topk]
+            .iter()
+            .map(|&v| ((v - top0) / q_temp).exp())
+            .collect();
+        let sum: f32 = exps.iter().sum();
+        let ref_p: Vec<f32> = exps.iter().map(|&e| e / sum).collect();
+        assert!(max_abs_diff(qp_slice, &ref_p) < 1e-6);
+        assert_eq!(qi_slice[0], id_map[got_i[0] as usize]);
+        assert!(qi_slice.contains(&chosen));
     }
 }

@@ -97,7 +97,7 @@ bounded FIFO for waiting requests:
   --sample              Bonsai: default to the model's recommended
                         sampling when a request omits sampling fields
                         (per-request sampling fields apply either way)
-  --sampled-draft       Bonsai (CUDA): Leviathan/Chen sampled MTP verification
+  --sampled-draft       Bonsai: Leviathan/Chen sampled MTP verification
   --prefix-slots N      Bonsai: host-pinned / unified KV prefix cache slots
   --max-queue N         waiting requests allowed (0 to 32, default 8)
   --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)

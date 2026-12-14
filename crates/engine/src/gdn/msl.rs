@@ -45,12 +45,15 @@ pub const ENTRIES: &[&str] = &[
     "bonsai_argmax_map_chain",
     "bonsai_embed_ptq1_fwht_inv_dev",
     "bonsai_copy_f32",
+    "bonsai_top_k_stage1",
+    "bonsai_top_k_stage2",
+    "bonsai_draft_topk_sample_chain",
 ];
 
 /// Declared Metal 4 matrix-unit kernel entry points in [`MPP_SOURCE`].
 pub const MPP_ENTRIES: &[&str] = &[
-    "ptq1_0_gemm_mpp16",
-    "ptq1_0_gemm_swiglu_mpp16",
+    "ptq1_0_gemm_mpp8",
+    "ptq1_0_gemm_swiglu_mpp8",
     "ptq1_0_gemm_mpp32",
     "ptq1_0_gemm_swiglu_mpp32",
     "q4_0_gemm_mpp8",
@@ -289,6 +292,30 @@ struct CopyF32Params {
     uint dst_off;
     uint src_off;
     uint count;
+};
+
+struct TopkS1Params {
+    uint vocab;
+    uint batch;
+    uint k;
+    uint n_blocks;
+};
+
+struct TopkS2Params {
+    uint n_cand;
+    uint batch;
+    uint k;
+};
+
+struct DraftTopkSampleParams {
+    uint n_cand;
+    uint k;
+    uint slot;
+    uint base_pos;
+    uint seed_lo;
+    uint seed_hi;
+    float q_temp;
+    uint id_map_len;
 };
 
 inline float gdn_silu(float x) {
@@ -2423,6 +2450,316 @@ kernel void bonsai_copy_f32(
     if (tid >= p.count) return;
     dst[ulong(p.dst_off) + tid] = src[ulong(p.src_off) + tid];
 }
+
+// Stage-1 exact top-k over 4096-element chunks per row (k <= 64, non-mutating, exact tie-break).
+// Double-buffered sm_v[2][8] gives 1 barrier per k step with zero cross-step race.
+// Grid: (ceil(vocab / 4096), batch, 1), Block: (256, 1, 1).
+kernel void bonsai_top_k_stage1(
+    device const float* logits [[buffer(0)]],
+    device float* cand_val [[buffer(1)]],
+    device uint* cand_idx [[buffer(2)]],
+    constant TopkS1Params& p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint blk = tg.x;
+    const uint bi = tg.y;
+    if (blk >= p.n_blocks || bi >= p.batch || p.k == 0u || p.k > 64u) return;
+
+    float lv[16];
+    uint li[16];
+    const ulong row_base = ulong(bi) * ulong(p.vocab);
+    const uint chunk_base = blk * 4096u;
+    for (uint r = 0u; r < 16u; ++r) {
+        const uint idx = chunk_base + r * 256u + tid;
+        if (idx < p.vocab) {
+            const float v = logits[row_base + idx];
+            lv[r] = metal::isnan(v) ? -INFINITY : v;
+            li[r] = idx;
+        } else {
+            lv[r] = -INFINITY;
+            li[r] = 0xFFFFFFFFu;
+        }
+    }
+
+    threadgroup float sm_v[2][8];
+    threadgroup uint sm_i[2][8];
+    const ulong out_base = (ulong(bi) * ulong(p.n_blocks) + ulong(blk)) * ulong(p.k);
+
+    for (uint j = 0u; j < p.k; ++j) {
+        const uint par = j & 1u;
+        float bv = -INFINITY;
+        uint bi_loc = 0xFFFFFFFFu;
+        uint b_slot = 16u;
+        for (uint r = 0u; r < 16u; ++r) {
+            const float v = lv[r];
+            const uint idx = li[r];
+            if (idx != 0xFFFFFFFFu && (v > bv || (v == bv && idx < bi_loc))) {
+                bv = v;
+                bi_loc = idx;
+                b_slot = r;
+            }
+        }
+        float rv = bv;
+        uint ri = bi_loc;
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float ov = simd_shuffle_down(rv, off);
+            const uint oi = simd_shuffle_down(ri, off);
+            if (oi != 0xFFFFFFFFu && (ri == 0xFFFFFFFFu || ov > rv || (ov == rv && oi < ri))) {
+                rv = ov;
+                ri = oi;
+            }
+        }
+        if (lane == 0u) {
+            sm_v[par][sg] = rv;
+            sm_i[par][sg] = ri;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float win_v = sm_v[par][0];
+        uint win_i = sm_i[par][0];
+        for (uint w = 1u; w < 8u; ++w) {
+            const float ov = sm_v[par][w];
+            const uint oi = sm_i[par][w];
+            if (oi != 0xFFFFFFFFu && (win_i == 0xFFFFFFFFu || ov > win_v || (ov == win_v && oi < win_i))) {
+                win_v = ov;
+                win_i = oi;
+            }
+        }
+        if (tid == 0u) {
+            cand_val[out_base + j] = win_v;
+            cand_idx[out_base + j] = win_i;
+        }
+        if (b_slot < 16u && bi_loc == win_i) {
+            lv[b_slot] = -INFINITY;
+            li[b_slot] = 0xFFFFFFFFu;
+        }
+    }
+}
+
+// Stage-2 exact top-k merge across Stage-1 candidates (`n_cand <= 4096`, `k <= 64`).
+// Also writes argmax token index `out_idx[bi * k]` to `am_out[bi]`.
+// Grid: (1, batch, 1), Block: (256, 1, 1).
+kernel void bonsai_top_k_stage2(
+    device const float* cand_val [[buffer(0)]],
+    device const uint* cand_idx [[buffer(1)]],
+    device float* out_val [[buffer(2)]],
+    device uint* out_idx [[buffer(3)]],
+    device uint* am_out [[buffer(4)]],
+    constant TopkS2Params& p [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint bi = tg.y;
+    if (bi >= p.batch || p.k == 0u || p.k > 64u || p.n_cand > 4096u) return;
+
+    float lv[16];
+    uint li[16];
+    const ulong in_base = ulong(bi) * ulong(p.n_cand);
+    for (uint r = 0u; r < 16u; ++r) {
+        const uint pos = r * 256u + tid;
+        if (pos < p.n_cand) {
+            lv[r] = cand_val[in_base + pos];
+            li[r] = cand_idx[in_base + pos];
+        } else {
+            lv[r] = -INFINITY;
+            li[r] = 0xFFFFFFFFu;
+        }
+    }
+
+    threadgroup float sm_v[2][8];
+    threadgroup uint sm_i[2][8];
+    const ulong out_base = ulong(bi) * ulong(p.k);
+
+    for (uint j = 0u; j < p.k; ++j) {
+        const uint par = j & 1u;
+        float bv = -INFINITY;
+        uint bi_loc = 0xFFFFFFFFu;
+        uint b_slot = 16u;
+        for (uint r = 0u; r < 16u; ++r) {
+            const float v = lv[r];
+            const uint idx = li[r];
+            if (idx != 0xFFFFFFFFu && (v > bv || (v == bv && idx < bi_loc))) {
+                bv = v;
+                bi_loc = idx;
+                b_slot = r;
+            }
+        }
+        float rv = bv;
+        uint ri = bi_loc;
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float ov = simd_shuffle_down(rv, off);
+            const uint oi = simd_shuffle_down(ri, off);
+            if (oi != 0xFFFFFFFFu && (ri == 0xFFFFFFFFu || ov > rv || (ov == rv && oi < ri))) {
+                rv = ov;
+                ri = oi;
+            }
+        }
+        if (lane == 0u) {
+            sm_v[par][sg] = rv;
+            sm_i[par][sg] = ri;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float win_v = sm_v[par][0];
+        uint win_i = sm_i[par][0];
+        for (uint w = 1u; w < 8u; ++w) {
+            const float ov = sm_v[par][w];
+            const uint oi = sm_i[par][w];
+            if (oi != 0xFFFFFFFFu && (win_i == 0xFFFFFFFFu || ov > win_v || (ov == win_v && oi < win_i))) {
+                win_v = ov;
+                win_i = oi;
+            }
+        }
+        if (tid == 0u) {
+            out_val[out_base + j] = win_v;
+            out_idx[out_base + j] = win_i;
+            if (j == 0u) {
+                am_out[bi] = win_i;
+            }
+        }
+        if (b_slot < 16u && bi_loc == win_i) {
+            lv[b_slot] = -INFINITY;
+            li[b_slot] = 0xFFFFFFFFu;
+        }
+    }
+}
+
+// Stage-2 draft top-k merge + calibrated open-support Q softmax + SplitMix64 draw +
+// DraftHead row->vocab map + zero-sync chain write into tok_ids[slot] for sampled MTP.
+// Grid: (1, 1, 1), Block: (256, 1, 1).
+kernel void bonsai_draft_topk_sample_chain(
+    device const float* cand_val [[buffer(0)]],
+    device const uint* cand_idx [[buffer(1)]],
+    device const uint* id_map [[buffer(2)]],
+    device float* out_prob [[buffer(3)]],
+    device uint* out_id [[buffer(4)]],
+    device uint* tok_ids [[buffer(5)]],
+    constant DraftTopkSampleParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (p.k == 0u || p.k > 64u || p.n_cand > 4096u || p.slot == 0u) return;
+
+    float lv[16];
+    uint li[16];
+    for (uint r = 0u; r < 16u; ++r) {
+        const uint pos = r * 256u + tid;
+        if (pos < p.n_cand) {
+            lv[r] = cand_val[pos];
+            li[r] = cand_idx[pos];
+        } else {
+            lv[r] = -INFINITY;
+            li[r] = 0xFFFFFFFFu;
+        }
+    }
+
+    threadgroup float sm_v[2][8];
+    threadgroup uint sm_i[2][8];
+    threadgroup float top_v[64];
+    threadgroup uint top_i[64];
+
+    for (uint j = 0u; j < p.k; ++j) {
+        const uint par = j & 1u;
+        float bv = -INFINITY;
+        uint bi_loc = 0xFFFFFFFFu;
+        uint b_slot = 16u;
+        for (uint r = 0u; r < 16u; ++r) {
+            const float v = lv[r];
+            const uint idx = li[r];
+            if (idx != 0xFFFFFFFFu && (v > bv || (v == bv && idx < bi_loc))) {
+                bv = v;
+                bi_loc = idx;
+                b_slot = r;
+            }
+        }
+        float rv = bv;
+        uint ri = bi_loc;
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float ov = simd_shuffle_down(rv, off);
+            const uint oi = simd_shuffle_down(ri, off);
+            if (oi != 0xFFFFFFFFu && (ri == 0xFFFFFFFFu || ov > rv || (ov == rv && oi < ri))) {
+                rv = ov;
+                ri = oi;
+            }
+        }
+        if (lane == 0u) {
+            sm_v[par][sg] = rv;
+            sm_i[par][sg] = ri;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float win_v = sm_v[par][0];
+        uint win_i = sm_i[par][0];
+        for (uint w = 1u; w < 8u; ++w) {
+            const float ov = sm_v[par][w];
+            const uint oi = sm_i[par][w];
+            if (oi != 0xFFFFFFFFu && (win_i == 0xFFFFFFFFu || ov > win_v || (ov == win_v && oi < win_i))) {
+                win_v = ov;
+                win_i = oi;
+            }
+        }
+        if (tid == 0u) {
+            top_v[j] = win_v;
+            top_i[j] = (win_i < p.id_map_len) ? id_map[win_i] : 0u;
+        }
+        if (b_slot < 16u && bi_loc == win_i) {
+            lv[b_slot] = -INFINITY;
+            li[b_slot] = 0xFFFFFFFFu;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        const ulong base = ulong(p.slot - 1u) * ulong(p.k);
+        const float top0 = top_v[0];
+        float w[64];
+        float sum_w = 0.0f;
+        if (metal::isfinite(top0)) {
+            for (uint j = 0u; j < p.k; ++j) {
+                const float diff = (top_v[j] - top0) / p.q_temp;
+                const float ej = (diff > -88.0f) ? metal::exp(diff) : 0.0f;
+                w[j] = ej;
+                sum_w += ej;
+            }
+        }
+        if (sum_w <= 0.0f || !metal::isfinite(sum_w)) {
+            const float inv = 1.0f / float(p.k);
+            for (uint j = 0u; j < p.k; ++j) {
+                w[j] = inv;
+            }
+            sum_w = 1.0f;
+        }
+        const float inv_s = 1.0f / sum_w;
+        for (uint j = 0u; j < p.k; ++j) {
+            out_prob[base + j] = w[j] * inv_s;
+            out_id[base + j] = top_i[j];
+        }
+        const ulong seed = ulong(p.seed_lo) | (ulong(p.seed_hi) << 32ul);
+        ulong z = (seed ^ 0x1111222233334444ul)
+            ^ (ulong(p.base_pos) + ulong(p.slot) + 1ul) * 0x9e3779b97f4a7c15ul;
+        z = (z ^ (z >> 30ul)) * 0xbf58476d1ce4e5b9ul;
+        z = (z ^ (z >> 27ul)) * 0x94d049bb133111ebul;
+        z ^= z >> 31ul;
+        const float u = float(uint(z >> 40ul)) * (1.0f / 16777216.0f);
+        const float aim = u * sum_w;
+        float run = 0.0f;
+        uint chosen = p.k - 1u;
+        for (uint j = 0u; j < p.k; ++j) {
+            run += w[j];
+            if (aim < run) {
+                chosen = j;
+                break;
+            }
+        }
+        tok_ids[p.slot] = top_i[chosen];
+    }
+}
 ";
 
 /// Metal 4 matrix-unit (`mpp::tensor_ops::matmul2d`) PTQ1_0 and Q4_0 GEMM kernels
@@ -2443,11 +2780,11 @@ constexpr constant auto ptq1_mpp_shape8 = mpp::tensor_ops::matmul2d_descriptor(
 constexpr constant auto ptq1_mpp_shape32 = mpp::tensor_ops::matmul2d_descriptor(
     16, 32, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
 
-// High-occupancy zero-divergence Metal 4 MPP PTQ1_0 GEMM for B = 2..=16 (MTP verify & prefill).
-// BM=16, BN=32, BK=128 (12.75 KiB SRAM -> 2+ TGs resident per GPU core!), 128 threads (4 SGs).
-// Simdgroup-split unpack (`q_id = sg`, `r_loc = lane`): ZERO intra-simdgroup warp divergence!
-// Grid: (ceil(rows / 32), 1, 1), Block: (128, 1, 1).
-kernel void ptq1_0_gemm_mpp16(
+// High-throughput zero-divergence Metal 4 MPP PTQ1_0 GEMM for B = 2..=8 (MTP verify).
+// BM=8, BN=64, BK=128 (19.1 KiB SRAM), 256 threads (8 SGs unpack 64 rows; SGs 0..3 run 8x16 MPP).
+// Reuses xs across 64 rows with a single coalesced float4 load per thread and zero epilogue SRAM!
+// Grid: (ceil(rows / 64), 1, 1), Block: (256, 1, 1).
+kernel void ptq1_0_gemm_mpp8(
     device const uchar* w [[buffer(0)]],
     device const float* x [[buffer(1)]],
     device float* y [[buffer(2)]],
@@ -2458,48 +2795,39 @@ kernel void ptq1_0_gemm_mpp16(
     uint lane [[thread_index_in_simdgroup]])
 {
     constexpr uint STRIDE = 136u;
-    threadgroup half xs[16 * STRIDE];
-    threadgroup half wsm[32 * STRIDE];
-    const uint n0 = tg * 32u;
+    threadgroup half xs[8 * STRIDE];
+    threadgroup half wsm[64 * STRIDE];
+    const uint n0 = tg * 64u;
     if (n0 >= p.rows || p.batch == 0u) return;
-    const uint r_loc = lane; // 0..31
-    const uint q_id = sg;    // 0..3 (constant across every simdgroup -> zero divergence!)
+    const uint r_loc = (sg & 1u) * 32u + lane; // 0..63
+    const uint q_id = sg >> 1;                 // 0..3 (zero divergence)
     const uint r = n0 + r_loc;
     const bool valid_r = r < p.rows;
     const ulong rb_u32 = ulong(p.row_bytes >> 2u);
     device const uint* wrow = reinterpret_cast<device const uint*>(w) + ulong(valid_r ? r : n0) * rb_u32;
-    const uint sm = (sg >> 1) * 8u;       // 0 or 8
-    const uint sn_loc = (sg & 1u) * 16u;  // 0 or 16
+    const uint sn_loc = sg * 16u;
     const uint sn = n0 + sn_loc;
+    const bool active_sg = (sg < 4u) && (sn < p.rows);
     mpp::tensor_ops::matmul2d<ptq1_mpp_shape8, execution_simdgroup> product;
 
-    for (uint b0 = 0u; b0 < p.batch; b0 += 16u) {
-        const uint m_cur = min(16u, p.batch - b0);
-        const bool active_sg = (sm < m_cur) && (sn < p.rows);
+    for (uint b0 = 0u; b0 < p.batch; b0 += 8u) {
+        const uint m_cur = min(8u, p.batch - b0);
         auto acc = product.template get_destination_cooperative_tensor<ptq1_mpp_tile, ptq1_mpp_tile, float>();
         if (active_sg) {
             #pragma unroll
             for (uint16_t i = 0; i < acc.get_capacity(); ++i) { acc[i] = 0.0f; }
         }
 
-        const uint xs_vecs = m_cur * 32u;
         for (uint blk = 0u; blk < p.nb; ++blk) {
             const uint k0 = blk * 128u;
-            for (uint i = tid; i < xs_vecs; i += 128u) {
-                const uint m = i >> 5;
-                const uint c4 = i & 31u;
+            {
+                const uint m = tid >> 5;
+                const uint c4 = tid & 31u;
                 const uint kk = k0 + c4 * 4u;
-                const float4 xv = (kk < p.k)
+                const float4 xv = (m < m_cur && kk < p.k)
                     ? *reinterpret_cast<device const float4*>(x + ulong(b0 + m) * ulong(p.k) + kk)
                     : float4(0.0f);
                 *reinterpret_cast<threadgroup half4*>(xs + m * STRIDE + c4 * 4u) = half4(xv);
-            }
-            // Zero padded trailing rows of the 8-row MPP tile only when m_cur < 16.
-            const uint pad_end = (m_cur <= 8u) ? (8u * 32u) : (16u * 32u);
-            for (uint i = xs_vecs + tid; i < pad_end; i += 128u) {
-                const uint m = i >> 5;
-                const uint c4 = i & 31u;
-                *reinterpret_cast<threadgroup half4*>(xs + m * STRIDE + c4 * 4u) = half4(0.0h);
             }
             threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(wsm + r_loc * STRIDE);
             if (valid_r) {
@@ -2513,10 +2841,10 @@ kernel void ptq1_0_gemm_mpp16(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (active_sg) {
-                ptq1_mpp_tile lhs0(xs + sm * STRIDE, ptq1_mpp_dims(64, 8), ptq1_mpp_strides{1, int(STRIDE)});
+                ptq1_mpp_tile lhs0(xs, ptq1_mpp_dims(64, 8), ptq1_mpp_strides{1, int(STRIDE)});
                 ptq1_mpp_tile rhs0(wsm + sn_loc * STRIDE, ptq1_mpp_dims(64, 16), ptq1_mpp_strides{1, int(STRIDE)});
                 product.run(lhs0, rhs0, acc);
-                ptq1_mpp_tile lhs1(xs + sm * STRIDE + 64u, ptq1_mpp_dims(64, 8), ptq1_mpp_strides{1, int(STRIDE)});
+                ptq1_mpp_tile lhs1(xs + 64u, ptq1_mpp_dims(64, 8), ptq1_mpp_strides{1, int(STRIDE)});
                 ptq1_mpp_tile rhs1(wsm + sn_loc * STRIDE + 64u, ptq1_mpp_dims(64, 16), ptq1_mpp_strides{1, int(STRIDE)});
                 product.run(lhs1, rhs1, acc);
             }
@@ -2525,18 +2853,18 @@ kernel void ptq1_0_gemm_mpp16(
 
         if (active_sg) {
             ptq1_mpp_dev_out out_t(
-                y + ulong(b0 + sm) * ulong(p.rows) + ulong(sn),
-                ptq1_mpp_dims(int(min(16u, p.rows - sn)), int(min(8u, m_cur - sm))),
+                y + ulong(b0) * ulong(p.rows) + ulong(sn),
+                ptq1_mpp_dims(int(min(16u, p.rows - sn)), int(m_cur)),
                 ptq1_mpp_strides{1, int(p.rows)});
             acc.store(out_t);
         }
     }
 }
 
-// High-occupancy zero-divergence Metal 4 MPP fused FFN Gate+Up+SwiGLU for B = 2..=16.
-// BM=16, BN=16 output rows/TG (wsm[0..16]=gate, wsm[16..32]=up, 12.75 KiB SRAM), 128 threads.
-// Grid: (ceil(rows / 16), 1, 1), Block: (128, 1, 1).
-kernel void ptq1_0_gemm_swiglu_mpp16(
+// High-throughput zero-divergence Metal 4 MPP fused FFN Gate+Up+SwiGLU for B = 2..=8.
+// BM=8, BN=32 output rows/TG (wsm[0..32]=gate, wsm[32..64]=up, 19.1 KiB SRAM), 256 threads.
+// Grid: (ceil(rows / 32), 1, 1), Block: (256, 1, 1).
+kernel void ptq1_0_gemm_swiglu_mpp8(
     device const uchar* w_gate [[buffer(0)]],
     device const uchar* w_up [[buffer(1)]],
     device const float* x [[buffer(2)]],
@@ -2548,50 +2876,42 @@ kernel void ptq1_0_gemm_swiglu_mpp16(
     uint lane [[thread_index_in_simdgroup]])
 {
     constexpr uint STRIDE = 136u;
-    threadgroup half tgm[16 * STRIDE + 32 * STRIDE]; // 12.75 KiB
+    threadgroup half tgm[8 * STRIDE + 64 * STRIDE]; // 19.1 KiB
     threadgroup half* xs = tgm;
-    threadgroup half* wsm = tgm + 16 * STRIDE;
+    threadgroup half* wsm = tgm + 8 * STRIDE;
     threadgroup float* cs = reinterpret_cast<threadgroup float*>(tgm);
-    const uint r0 = tg * 16u;
+    const uint r0 = tg * 32u;
     if (r0 >= p.rows || p.batch == 0u) return;
-    const uint r_loc = lane; // 0..15 = gate, 16..31 = up
-    const uint q_id = sg;    // 0..3 (zero divergence!)
-    const bool is_up = r_loc >= 16u;
-    const uint r = r0 + (is_up ? (r_loc - 16u) : r_loc);
+    const uint r_loc = (sg & 1u) * 32u + lane; // 0..31 = gate, 32..63 = up
+    const uint q_id = sg >> 1;                 // 0..3
+    const bool is_up = r_loc >= 32u;
+    const uint r = r0 + (is_up ? (r_loc - 32u) : r_loc);
     const bool valid_r = r < p.rows;
     const ulong rb_u32 = ulong(p.row_bytes >> 2u);
     device const uchar* wsrc = is_up ? w_up : w_gate;
     device const uint* wrow = reinterpret_cast<device const uint*>(wsrc) + ulong(valid_r ? r : r0) * rb_u32;
-    const uint sm = (sg >> 1) * 8u;
-    const uint sn_loc = (sg & 1u) * 16u; // 0 = gate, 16 = up
+    const uint sn_loc = sg * 16u; // 0,16 = gate; 32,48 = up
+    const bool active_sg = sg < 4u;
     mpp::tensor_ops::matmul2d<ptq1_mpp_shape8, execution_simdgroup> product;
 
-    for (uint b0 = 0u; b0 < p.batch; b0 += 16u) {
-        const uint m_cur = min(16u, p.batch - b0);
-        const bool active_sg = sm < m_cur;
+    for (uint b0 = 0u; b0 < p.batch; b0 += 8u) {
+        const uint m_cur = min(8u, p.batch - b0);
         auto acc = product.template get_destination_cooperative_tensor<ptq1_mpp_tile, ptq1_mpp_tile, float>();
         if (active_sg) {
             #pragma unroll
             for (uint16_t i = 0; i < acc.get_capacity(); ++i) { acc[i] = 0.0f; }
         }
 
-        const uint xs_vecs = m_cur * 32u;
         for (uint blk = 0u; blk < p.nb; ++blk) {
             const uint k0 = blk * 128u;
-            for (uint i = tid; i < xs_vecs; i += 128u) {
-                const uint m = i >> 5;
-                const uint c4 = i & 31u;
+            {
+                const uint m = tid >> 5;
+                const uint c4 = tid & 31u;
                 const uint kk = k0 + c4 * 4u;
-                const float4 xv = (kk < p.k)
+                const float4 xv = (m < m_cur && kk < p.k)
                     ? *reinterpret_cast<device const float4*>(x + ulong(b0 + m) * ulong(p.k) + kk)
                     : float4(0.0f);
                 *reinterpret_cast<threadgroup half4*>(xs + m * STRIDE + c4 * 4u) = half4(xv);
-            }
-            const uint pad_end = (m_cur <= 8u) ? (8u * 32u) : (16u * 32u);
-            for (uint i = xs_vecs + tid; i < pad_end; i += 128u) {
-                const uint m = i >> 5;
-                const uint c4 = i & 31u;
-                *reinterpret_cast<threadgroup half4*>(xs + m * STRIDE + c4 * 4u) = half4(0.0h);
             }
             threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(wsm + r_loc * STRIDE);
             if (valid_r) {
@@ -2605,10 +2925,10 @@ kernel void ptq1_0_gemm_swiglu_mpp16(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (active_sg) {
-                ptq1_mpp_tile lhs0(xs + sm * STRIDE, ptq1_mpp_dims(64, 8), ptq1_mpp_strides{1, int(STRIDE)});
+                ptq1_mpp_tile lhs0(xs, ptq1_mpp_dims(64, 8), ptq1_mpp_strides{1, int(STRIDE)});
                 ptq1_mpp_tile rhs0(wsm + sn_loc * STRIDE, ptq1_mpp_dims(64, 16), ptq1_mpp_strides{1, int(STRIDE)});
                 product.run(lhs0, rhs0, acc);
-                ptq1_mpp_tile lhs1(xs + sm * STRIDE + 64u, ptq1_mpp_dims(64, 8), ptq1_mpp_strides{1, int(STRIDE)});
+                ptq1_mpp_tile lhs1(xs + 64u, ptq1_mpp_dims(64, 8), ptq1_mpp_strides{1, int(STRIDE)});
                 ptq1_mpp_tile rhs1(wsm + sn_loc * STRIDE + 64u, ptq1_mpp_dims(64, 16), ptq1_mpp_strides{1, int(STRIDE)});
                 product.run(lhs1, rhs1, acc);
             }
@@ -2616,15 +2936,15 @@ kernel void ptq1_0_gemm_swiglu_mpp16(
         }
 
         if (active_sg) {
-            acc.store(ptq1_mpp_tg_out(cs + sm * 32u + sn_loc, ptq1_mpp_dims(16, 8), ptq1_mpp_strides{1, 32}));
+            acc.store(ptq1_mpp_tg_out(cs + sn_loc, ptq1_mpp_dims(16, 8), ptq1_mpp_strides{1, 64}));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < m_cur * 16u; i += 128u) {
-            const uint rm = i >> 4;
-            const uint rn = i & 15u;
-            if (r0 + rn < p.rows) {
-                const float gv = cs[rm * 32u + rn];
-                const float uv = cs[rm * 32u + 16u + rn];
+        {
+            const uint rm = tid >> 5;
+            const uint rn = tid & 31u;
+            if (rm < m_cur && r0 + rn < p.rows) {
+                const float gv = cs[rm * 64u + rn];
+                const float uv = cs[rm * 64u + 32u + rn];
                 out[ulong(b0 + rm) * ulong(p.rows) + ulong(r0 + rn)] = gdn_silu(gv) * uv;
             }
         }
@@ -2632,7 +2952,7 @@ kernel void ptq1_0_gemm_swiglu_mpp16(
     }
 }
 
-// Wide Metal 4 MPP PTQ1_0 GEMM for prefill (BM=32, BN=64, BK=128, 25.5 KiB SRAM, 256 threads).
+// Wide Metal 4 MPP PTQ1_0 GEMM for prefill (B = 9..=32, BM=32, BN=64, BK=128, 25.5 KiB SRAM, 256 threads).
 // Zero-divergence simdgroup-split unpack (`q_id = sg >> 1`, `r_loc = (sg & 1)*32 + lane`).
 // Grid: (ceil(rows / 64), 1, 1), Block: (256, 1, 1).
 kernel void ptq1_0_gemm_mpp32(
@@ -2651,21 +2971,18 @@ kernel void ptq1_0_gemm_mpp32(
     const uint n0 = tg * 64u;
     if (n0 >= p.rows || p.batch == 0u) return;
     const uint r_loc = (sg & 1u) * 32u + lane; // 0..63
-    const uint q_id = sg >> 1;                 // 0..3 (zero divergence!)
+    const uint q_id = sg >> 1;                 // 0..3 (zero divergence)
     const uint r = n0 + r_loc;
     const bool valid_r = r < p.rows;
     const ulong rb_u32 = ulong(p.row_bytes >> 2u);
     device const uint* wrow = reinterpret_cast<device const uint*>(w) + ulong(valid_r ? r : n0) * rb_u32;
-    const uint sm = (sg >> 1) * 8u;       // 0, 8, 16, 24 (4 M bands)
-    const uint sn_loc = (sg & 1u) * 32u;  // 0 or 32
+    const uint m_sg = (sg >> 1) * 16u;
+    const uint sn_loc = (sg & 1u) * 32u;
     const uint sn = n0 + sn_loc;
     mpp::tensor_ops::matmul2d<ptq1_mpp_shape32, execution_simdgroup> product;
 
     for (uint b0 = 0u; b0 < p.batch; b0 += 32u) {
         const uint m_cur = min(32u, p.batch - b0);
-        // SGs 0..3 do m=0..16, n=0..32/32..64; SGs 4..7? Wait: shape32 is (16, 32, 64),
-        // so 4 SGs (sg < 4) cover full 32x64! Use sg0..3 for 32x64 MPP while all 8 SGs unpack 2x faster!
-        const uint m_sg = (sg >> 1) * 16u;
         const bool active_sg = (sg < 4u) && (m_sg < m_cur) && (sn < p.rows);
         auto acc = product.template get_destination_cooperative_tensor<ptq1_mpp_tile, ptq1_mpp_tile, float>();
         if (active_sg) {
@@ -2714,7 +3031,6 @@ kernel void ptq1_0_gemm_mpp32(
             acc.store(out_t);
         }
     }
-    (void)sm;
 }
 
 // Wide Metal 4 MPP fused FFN Gate+Up+SwiGLU for prefill (BM=32, BN=32, 25.5 KiB SRAM, 256 threads).
@@ -2738,7 +3054,7 @@ kernel void ptq1_0_gemm_swiglu_mpp32(
     const uint r0 = tg * 32u;
     if (r0 >= p.rows || p.batch == 0u) return;
     const uint r_loc = (sg & 1u) * 32u + lane; // 0..31 = gate, 32..63 = up
-    const uint q_id = sg >> 1;                 // 0..3 (zero divergence!)
+    const uint q_id = sg >> 1;                 // 0..3
     const bool is_up = r_loc >= 32u;
     const uint r = r0 + (is_up ? (r_loc - 32u) : r_loc);
     const bool valid_r = r < p.rows;

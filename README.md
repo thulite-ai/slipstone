@@ -47,7 +47,7 @@ Exits `0` when a supported NVIDIA (`sm_80+`) or Apple Metal 4 GPU is usable, or 
 
 | Model | Backends | Download | Disk | Recommended `--ctx-size` | Measured memory |
 |---|---|---:|---:|---:|---:|
-| **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.8 GiB` GGUF | `5.8 GiB` | `262144` CUDA / `65536` Metal | `13.46 GiB` CUDA (262K) / `5.76 GiB` Metal (2K) |
+| **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.8 GiB` GGUF | `5.8 GiB` | `262144` CUDA / `65536` Metal | `13.46 GiB` CUDA (262K) / `6.24 GiB` Metal (4K, MTP) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | NVIDIA CUDA (`sm_80+`) | `18.8 GiB` raw | `~12 GiB` repacked | `196608` on 16 GB GPU | `15.02 GiB` peak VRAM (with `dspark`) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | Apple Silicon Metal 4 | `18.8 GiB` raw | `~12 GiB` repacked | `262144` default / `1048576` on 32 GiB | `~21 GiB` GPU buffers, no swap growth |
 
@@ -68,10 +68,10 @@ hf download prism-ml/Ternary-Bonsai-2.5-27B-GGUF \
   --model models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
   --sample --sampled-draft --prefix-slots 4
 
-# Apple Silicon Metal 4 (native PTQ1_0 + Gated DeltaNet + Q4_0 KV, 64K default)
+# Apple Silicon Metal 4 (native PTQ1_0 + Metal 4 MPP + blk.64 MTP d=7, 64K default)
 ./target/release/slipstone serve \
   --model models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
-  --sample --prefix-slots 4
+  --sample --sampled-draft --prefix-slots 4
 ```
 
 ### Inkling 2 Mini (Apple Metal 4 or Linux CUDA)
