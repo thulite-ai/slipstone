@@ -30,6 +30,8 @@ pub mod config;
 pub mod cuda;
 pub mod cuda_bonsai_attn;
 pub mod cuda_ptq1;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod metal;
 pub mod msl;
 pub mod ptq1;
 pub mod ptx;
@@ -39,6 +41,8 @@ pub mod reference;
 
 pub use config::{ConfigError, HybridMoEConfig};
 pub use cuda::{GDN_ENTRIES, GDN_PTX, GdnCudaKernels};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use metal::GdnMetalKernels;
 pub use reference::{
     GdnState, gated_q_split_norm_rope, gdn_conv_silu_step, gdn_decay_gate, gdn_norm_gate,
     gdn_qk_l2norm, gdn_recurrence_step, moe_route_topk_softmax, mtp_concat_norm, rmsnorm_row,
