@@ -27,11 +27,11 @@ use slipstone_engine::inkling2::serve::{self as wire, Control, ServeConfig};
 use slipstone_engine::sampling::{History, SamplingOptions};
 use slipstone_text::renderers::PromptSegment;
 
-const USAGE_RUN: &str = "slipstone run --model <gguf> --prompt \"...\" [--system \"...\"] [--think none|low|medium|high|xhigh] [--max-tokens 8192] [--ctx-size 32768] [--sample] [--seed N]";
-const USAGE_BENCH: &str =
-    "slipstone bench --model <gguf> [--ctx-size 32768] [--max-tokens 64] [--out <json>]";
-const USAGE_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 65536] [--max-output-tokens 24576] [--thinking-cap 14336] [--sample] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--stdin-shutdown]";
+const USAGE_RUN: &str = "slipstone run --model <gguf> --prompt \"...\" [--system \"...\"] [--think none|low|medium|high|xhigh] [--max-tokens 8192] [--ctx-size 32768] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--seed N]";
+const USAGE_BENCH: &str = "slipstone bench --model <gguf> [--ctx-size 32768] [--max-tokens 64] [--draft-len 7] [--no-mtp] [--out <json>]";
+const USAGE_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 65536] [--max-output-tokens 24576] [--thinking-cap 14336] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--stdin-shutdown]";
 
+#[derive(Debug)]
 struct RunOpts {
     gguf: PathBuf,
     prompt: String,
@@ -39,14 +39,18 @@ struct RunOpts {
     think: String,
     max_tokens: usize,
     ctx_size: usize,
+    draft_len: usize,
+    draft_adapt: bool,
     sample: Option<SampleParams>,
     seed: Option<u64>,
 }
 
+#[derive(Debug)]
 struct BenchOpts {
     gguf: PathBuf,
     ctx_size: usize,
     max_tokens: usize,
+    draft_len: usize,
     out: Option<String>,
 }
 
@@ -72,6 +76,8 @@ fn parse_run(args: &[String]) -> Result<RunOpts, String> {
     let mut think = "medium".to_owned();
     let mut max_tokens = 8_192_usize;
     let mut ctx_size = 32_768_usize;
+    let mut draft_len = 7_usize;
+    let mut draft_adapt = true;
     let mut sample: Option<SampleParams> = None;
     let mut seed: Option<u64> = None;
     let mut i = 0_usize;
@@ -111,6 +117,27 @@ fn parse_run(args: &[String]) -> Result<RunOpts, String> {
                     .map_err(|_| "--ctx-size: integer".to_owned())?;
                 i += 2;
             }
+            "--draft-len" => {
+                draft_len = next()?
+                    .parse()
+                    .map_err(|_| "--draft-len: integer".to_owned())?;
+                if draft_len > 7 {
+                    return Err("--draft-len: must be 0..=7".to_owned());
+                }
+                i += 2;
+            }
+            "--draft-adapt" => {
+                draft_adapt = true;
+                i += 1;
+            }
+            "--no-draft-adapt" => {
+                draft_adapt = false;
+                i += 1;
+            }
+            "--no-mtp" => {
+                draft_len = 0;
+                i += 1;
+            }
             "--sample" => {
                 sample.get_or_insert(SampleParams::MODEL);
                 i += 1;
@@ -129,6 +156,8 @@ fn parse_run(args: &[String]) -> Result<RunOpts, String> {
         think,
         max_tokens,
         ctx_size,
+        draft_len,
+        draft_adapt,
         sample,
         seed,
     })
@@ -138,6 +167,7 @@ fn parse_bench(args: &[String]) -> Result<BenchOpts, String> {
     let mut gguf: Option<PathBuf> = None;
     let mut ctx_size = 32_768_usize;
     let mut max_tokens = 64_usize;
+    let mut draft_len = 7_usize;
     let mut out: Option<String> = None;
     let mut i = 0_usize;
     while i < args.len() {
@@ -164,6 +194,19 @@ fn parse_bench(args: &[String]) -> Result<BenchOpts, String> {
                     .map_err(|_| "--max-tokens: integer".to_owned())?;
                 i += 2;
             }
+            "--draft-len" => {
+                draft_len = next()?
+                    .parse()
+                    .map_err(|_| "--draft-len: integer".to_owned())?;
+                if draft_len > 7 {
+                    return Err("--draft-len: must be 0..=7".to_owned());
+                }
+                i += 2;
+            }
+            "--no-mtp" => {
+                draft_len = 0;
+                i += 1;
+            }
             "--out" => {
                 out = Some(next()?.to_owned());
                 i += 2;
@@ -175,6 +218,7 @@ fn parse_bench(args: &[String]) -> Result<BenchOpts, String> {
         gguf: gguf.ok_or_else(|| "missing --model <gguf>".to_owned())?,
         ctx_size,
         max_tokens,
+        draft_len,
         out,
     })
 }
@@ -258,6 +302,28 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
             }
             "--plain-reply" => {
                 serve.plain_reply = true;
+                i += 1;
+            }
+            "--draft-len" => {
+                let v: usize = next()?
+                    .parse()
+                    .map_err(|_| "--draft-len: integer".to_owned())?;
+                if v > 7 {
+                    return Err("--draft-len: must be 0..=7".to_owned());
+                }
+                serve.draft_len = v;
+                i += 2;
+            }
+            "--draft-adapt" => {
+                serve.draft_adapt = true;
+                i += 1;
+            }
+            "--no-draft-adapt" => {
+                serve.draft_adapt = false;
+                i += 1;
+            }
+            "--no-mtp" => {
+                serve.draft_len = 0;
                 i += 1;
             }
             "--sample" => {
@@ -423,23 +489,66 @@ fn do_run(o: &RunOpts) -> Result<(), Refusal> {
     let mut stderr = io::stderr().lock();
     let t_dec = Instant::now();
 
+    let use_mtp = sampler.is_none() && engine.has_mtp() && o.draft_len > 0;
+    let mut emit_tok = |tok_id: u32| -> bool {
+        let bytes = tok.decode_bytes(&[tok_id]);
+        if tok_id == sp.think_close {
+            in_think = false;
+            true
+        } else if in_think {
+            let _ = stderr.write_all(&bytes);
+            let _ = stderr.flush();
+            true
+        } else {
+            stdout.write_all(&bytes).is_ok() && stdout.flush().is_ok()
+        }
+    };
+
     while emitted < o.max_tokens {
         if next == sp.im_end || next == sp.endoftext {
             break;
         }
-        let bytes = tok.decode_bytes(&[next]);
-        if next == sp.think_close {
-            in_think = false;
-        } else if in_think {
-            let _ = stderr.write_all(&bytes);
-            let _ = stderr.flush();
-        } else if stdout.write_all(&bytes).is_err() || stdout.flush().is_err() {
+        if !emit_tok(next) {
             break;
         }
         emitted += 1;
         history.push(next);
         if emitted >= o.max_tokens || engine.pos() + 1 >= engine.max_seq() {
             break;
+        }
+        if use_mtp {
+            let max_k = o
+                .draft_len
+                .min(o.max_tokens.saturating_sub(emitted).saturating_sub(1))
+                .min(engine.max_seq().saturating_sub(engine.pos() + 2));
+            if max_k > 0 {
+                let chunk = if o.draft_adapt {
+                    engine.step_mtp_auto(next, max_k, None)?
+                } else {
+                    engine.step_mtp(next, max_k)?
+                };
+                let n_accept = chunk.len().saturating_sub(1);
+                let mut stopped = false;
+                for &tok_i in chunk.iter().take(n_accept) {
+                    decode_steps += 1;
+                    if tok_i == sp.im_end || tok_i == sp.endoftext {
+                        stopped = true;
+                        break;
+                    }
+                    if !emit_tok(tok_i) {
+                        stopped = true;
+                        break;
+                    }
+                    emitted += 1;
+                    history.push(tok_i);
+                }
+                if stopped {
+                    break;
+                }
+                decode_steps += 1;
+                next = *chunk.last().ok_or(Refusal::Size)?;
+                continue;
+            }
         }
         next = engine.step_plain(next)?;
         decode_steps += 1;
@@ -456,16 +565,31 @@ fn do_run(o: &RunOpts) -> Result<(), Refusal> {
     } else {
         0.0
     };
-    eprintln!(
-        "bonsai-metal: prefill {} tok in {:.2}s ({:.1} tok/s) | decode {} steps ({} tok) in {:.2}s ({:.2} tok/s)",
-        prompt_ids.len(),
-        pre_s,
-        prompt_ids.len() as f64 / pre_s.max(1e-6),
-        decode_steps,
-        emitted,
-        dec_s,
-        dec_tps,
-    );
+    let ms = engine.mtp_stats();
+    if ms.rounds > 0 {
+        let acc_pct = 100.0 * ms.accepted as f64 / ms.drafted.max(1) as f64;
+        let tok_rd = ms.emitted as f64 / ms.rounds as f64;
+        eprintln!(
+            "bonsai-metal: prefill {} tok in {:.2}s ({:.1} tok/s) | decode {} tok in {:.2}s ({:.2} tok/s, MTP {tok_rd:.2} tok/rd, {acc_pct:.1}% accept)",
+            prompt_ids.len(),
+            pre_s,
+            prompt_ids.len() as f64 / pre_s.max(1e-6),
+            emitted,
+            dec_s,
+            dec_tps,
+        );
+    } else {
+        eprintln!(
+            "bonsai-metal: prefill {} tok in {:.2}s ({:.1} tok/s) | decode {} steps ({} tok) in {:.2}s ({:.2} tok/s)",
+            prompt_ids.len(),
+            pre_s,
+            prompt_ids.len() as f64 / pre_s.max(1e-6),
+            decode_steps,
+            emitted,
+            dec_s,
+            dec_tps,
+        );
+    }
     Ok(())
 }
 
@@ -480,40 +604,102 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
     let prompt_ids = tok.encode(
         "<|im_start|>user\nWrite a concise Rust function is_prime(n: u64) -> bool.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
     );
+    let sp = tok.special;
+
+    // 1. Plain B = 1 reference run.
     let t_pre = Instant::now();
     let mut next = engine.prefill(&prompt_ids)?;
     let pre_s = t_pre.elapsed().as_secs_f64();
 
-    let sp = tok.special;
-    let mut out_ids = Vec::with_capacity(o.max_tokens);
-    let mut decode_steps = 0_usize;
+    let mut plain_ids = Vec::with_capacity(o.max_tokens);
+    let mut plain_steps = 0_usize;
     let t_dec = Instant::now();
-    while out_ids.len() < o.max_tokens {
+    while plain_ids.len() < o.max_tokens {
         if next == sp.im_end || next == sp.endoftext {
             break;
         }
-        out_ids.push(next);
-        if out_ids.len() >= o.max_tokens || engine.pos() + 1 >= engine.max_seq() {
+        plain_ids.push(next);
+        if plain_ids.len() >= o.max_tokens || engine.pos() + 1 >= engine.max_seq() {
             break;
         }
         next = engine.step_plain(next)?;
-        decode_steps += 1;
+        plain_steps += 1;
     }
-    let dec_s = t_dec.elapsed().as_secs_f64();
+    let plain_s = t_dec.elapsed().as_secs_f64();
     let pre_tps = prompt_ids.len() as f64 / pre_s.max(1e-6);
-    let dec_tps = if decode_steps > 0 {
-        decode_steps as f64 / dec_s.max(1e-6)
+    let plain_tps = if plain_steps > 0 {
+        plain_steps as f64 / plain_s.max(1e-6)
     } else {
         0.0
     };
-    let text = tok.decode(&out_ids);
-    let pass = !text.trim().is_empty();
+
+    // 2. Native blk.64 MTP speculative run + token-for-token parity check vs plain.
+    let mut mtp_tps = plain_tps;
+    let mut mtp_parity = true;
+    let mut mtp_accept_rate = 0.0_f64;
+    let mut mtp_tok_per_round = 1.0_f64;
+    if engine.has_mtp() && o.draft_len > 0 {
+        engine.reset()?;
+        let mut cur = engine.prefill(&prompt_ids)?;
+        let mut mtp_ids = Vec::with_capacity(o.max_tokens);
+        let mut mtp_steps = 0_usize;
+        let t_mtp = Instant::now();
+        while mtp_ids.len() < o.max_tokens {
+            if cur == sp.im_end || cur == sp.endoftext {
+                break;
+            }
+            mtp_ids.push(cur);
+            if mtp_ids.len() >= o.max_tokens || engine.pos() + 1 >= engine.max_seq() {
+                break;
+            }
+            let max_k = o
+                .draft_len
+                .min(o.max_tokens.saturating_sub(mtp_ids.len()).saturating_sub(1))
+                .min(engine.max_seq().saturating_sub(engine.pos() + 2));
+            let chunk = if max_k > 0 {
+                engine.step_mtp(cur, max_k)?
+            } else {
+                vec![engine.step_plain(cur)?]
+            };
+            let n_accept = chunk.len().saturating_sub(1);
+            let mut hit_eos = false;
+            for &tok_i in chunk.iter().take(n_accept) {
+                mtp_steps += 1;
+                if tok_i == sp.im_end || tok_i == sp.endoftext {
+                    hit_eos = true;
+                    break;
+                }
+                mtp_ids.push(tok_i);
+            }
+            if hit_eos {
+                break;
+            }
+            mtp_steps += 1;
+            cur = *chunk.last().ok_or(Refusal::Size)?;
+        }
+        let mtp_s = t_mtp.elapsed().as_secs_f64();
+        if mtp_steps > 0 {
+            mtp_tps = mtp_steps as f64 / mtp_s.max(1e-6);
+        }
+        let ms = engine.mtp_stats();
+        if ms.drafted > 0 {
+            mtp_accept_rate = ms.accepted as f64 / ms.drafted as f64;
+        }
+        if ms.rounds > 0 {
+            mtp_tok_per_round = ms.emitted as f64 / ms.rounds as f64;
+        }
+        mtp_parity = mtp_ids == plain_ids;
+    }
+
+    let text = tok.decode(&plain_ids);
+    let pass = !text.trim().is_empty() && mtp_parity;
     let json = format!(
-        "{{\"backend\":\"metal4\",\"model\":\"bonsai-2.5-27b\",\"ctx_size\":{},\"gpu_bytes\":{},\"load_s\":{load_s:.3},\"prompt_tokens\":{},\"prefill_tok_s\":{pre_tps:.2},\"generated_tokens\":{},\"decode_steps\":{decode_steps},\"decode_tok_s\":{dec_tps:.2},\"pass\":{pass}}}",
+        "{{\"backend\":\"metal4\",\"mpp\":{},\"model\":\"bonsai-2.5-27b\",\"ctx_size\":{},\"gpu_bytes\":{},\"load_s\":{load_s:.3},\"prompt_tokens\":{},\"prefill_tok_s\":{pre_tps:.2},\"generated_tokens\":{},\"plain_tok_s\":{plain_tps:.2},\"mtp_tok_s\":{mtp_tps:.2},\"mtp_accept_rate\":{mtp_accept_rate:.4},\"mtp_tok_per_round\":{mtp_tok_per_round:.2},\"mtp_parity\":{mtp_parity},\"pass\":{pass}}}",
+        engine.has_mpp(),
         o.ctx_size,
         engine.gpu_bytes(),
         prompt_ids.len(),
-        out_ids.len(),
+        plain_ids.len(),
     );
     Ok((json, pass))
 }
@@ -524,12 +710,15 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
     let engine = BonsaiMetalEngine::load(dev, &o.gguf, o.ctx_size)?;
     let tok = BonsaiTokenizer::from_gguf(&o.gguf)?;
     verify_vocab_match(&engine, &tok)?;
+    let speculative = engine.has_mtp() && o.serve.draft_len > 0;
     eprintln!(
-        "bonsai-metal serve: loaded {} @ {} ctx in {:.2}s ({:.2} GiB GPU)",
+        "bonsai-metal serve: loaded {} @ {} ctx in {:.2}s ({:.2} GiB GPU, mpp={}, mtp={})",
         o.alias,
         o.ctx_size,
         t0.elapsed().as_secs_f64(),
         engine.gpu_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        engine.has_mpp(),
+        speculative,
     );
     let mut model = BonsaiMetalServeModel::new(engine, tok, o.serve.clone());
     let cfg = ServeConfig {
@@ -537,7 +726,7 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
         fast_alias: None,
         ctx_size: o.ctx_size,
         max_output_tokens: o.max_output_tokens,
-        speculative: false,
+        speculative,
         vision: false,
         max_queue: o.max_queue,
         queue_timeout: o.queue_timeout,
@@ -663,5 +852,62 @@ mod tests {
             .unwrap_err()
             .contains("--max-sessions")
         );
+
+        let o_mtp = parse_serve(
+            &strings(&["--gguf", "m.gguf", "--draft-len", "5", "--no-draft-adapt"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(o_mtp.serve.draft_len, 5);
+        assert!(!o_mtp.serve.draft_adapt);
+
+        let o_no_mtp = parse_serve(&strings(&["--gguf", "m.gguf", "--no-mtp"]), None).unwrap();
+        assert_eq!(o_no_mtp.serve.draft_len, 0);
+
+        assert!(
+            parse_serve(&strings(&["--gguf", "m.gguf", "--draft-len", "8"]), None)
+                .unwrap_err()
+                .contains("--draft-len")
+        );
+    }
+
+    #[test]
+    fn metal_bonsai_run_and_bench_parsers_validate_mtp_flags() {
+        let r = parse_run(&strings(&[
+            "--gguf",
+            "m.gguf",
+            "--prompt",
+            "hi",
+            "--draft-len",
+            "4",
+            "--no-draft-adapt",
+        ]))
+        .unwrap();
+        assert_eq!(r.draft_len, 4);
+        assert!(!r.draft_adapt);
+
+        let r_off = parse_run(&strings(&[
+            "--gguf", "m.gguf", "--prompt", "hi", "--no-mtp",
+        ]))
+        .unwrap();
+        assert_eq!(r_off.draft_len, 0);
+
+        assert!(
+            parse_run(&strings(&[
+                "--gguf",
+                "m.gguf",
+                "--prompt",
+                "hi",
+                "--draft-len",
+                "9"
+            ]))
+            .unwrap_err()
+            .contains("--draft-len")
+        );
+
+        let b = parse_bench(&strings(&["--gguf", "m.gguf", "--draft-len", "6"])).unwrap();
+        assert_eq!(b.draft_len, 6);
+        let b_off = parse_bench(&strings(&["--gguf", "m.gguf", "--no-mtp"])).unwrap();
+        assert_eq!(b_off.draft_len, 0);
     }
 }

@@ -52,7 +52,7 @@ slipstone serve \
   --sample --sampled-draft --prefix-slots 4
 ```
 
-(`--draft-len 7` and `--draft-adapt` are already on by default for Bonsai on CUDA.)
+(`--draft-len 7` and `--draft-adapt` are already on by default for Bonsai on both CUDA and Metal 4.)
 
 Or on Apple Silicon (Metal):
 

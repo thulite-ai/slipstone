@@ -53,20 +53,25 @@ const ARGMAX_STAGE1: usize = 18;
 const ARGMAX_STAGE2: usize = 19;
 const MTP_CONCAT_NORM: usize = 20;
 const PTQ1_GEMV_SWIGLU: usize = 21;
-const PTQ1_GEMM_B: usize = 22;
-const PTQ1_GEMM_SWIGLU_B: usize = 23;
-const RESIDUAL_RMSNORM: usize = 24;
-const EMBED_PTQ1_FWHT_INV_B: usize = 25;
-const CONV_SILU_B: usize = 26;
-const QK_L2NORM_PAIR_B: usize = 27;
-const GDN_STEP_B: usize = 28;
-const BONSAI_Q_SPLIT_NORM_ROPE_B: usize = 29;
-const KV_NORM_ROPE_Q4_WRITE_B: usize = 30;
-const GQA_Q4_SPLITK_B: usize = 31;
-const GQA_COMBINE_GATE_B: usize = 32;
+const RESIDUAL_RMSNORM: usize = 22;
+const EMBED_PTQ1_FWHT_INV_B: usize = 23;
+const CONV_SILU_B: usize = 24;
+const QK_L2NORM_PAIR_B: usize = 25;
+const GDN_STEP_B: usize = 26;
+const BONSAI_Q_SPLIT_NORM_ROPE_B: usize = 27;
+const KV_NORM_ROPE_Q4_WRITE_B: usize = 28;
+const GQA_Q4_SPLITK_B: usize = 29;
+const GQA_COMBINE_GATE_B: usize = 30;
+const Q4_GEMV_SWIGLU: usize = 31;
+const PTQ1_GEMM_SGH: usize = 32;
+const PTQ1_GEMM_SWIGLU_SGH: usize = 33;
+const Q4_GEMM_SGH: usize = 34;
+const ARGMAX_MAP_CHAIN: usize = 35;
+const EMBED_PTQ1_FWHT_INV_DEV: usize = 36;
+const COPY_F32: usize = 37;
 
-/// Maximum batch width supported by `ptq1_0_gemm_b` and batched Bonsai kernels.
-pub const MAX_METAL_BATCH: usize = 8;
+/// Maximum batch width supported by batched Bonsai kernels (prefill up to 32).
+pub const MAX_METAL_BATCH: usize = 32;
 
 /// Compute exact IEEE-754 `f64` NeoX RoPE `(cos, sin)` pairs for position `pos`
 /// packed as little-endian `float2` bytes (`rope_dim / 2 * 8` bytes).
@@ -135,27 +140,55 @@ fn pack_u32s(words: &[u32]) -> Vec<u8> {
     out
 }
 
-/// Compiled Metal 4 compute pipelines for all 11 GDN + Bonsai 2.5 ternary
-/// kernels in [`msl::SOURCE`].
+#[derive(Debug)]
+struct MppPipelines {
+    ptq1_gemm_mpp16: Pipeline,
+    ptq1_gemm_swiglu_mpp16: Pipeline,
+    ptq1_gemm_mpp32: Pipeline,
+    ptq1_gemm_swiglu_mpp32: Pipeline,
+    q4_gemm_mpp8: Pipeline,
+}
+
+/// Compiled Metal compute pipelines for all GDN + Bonsai 2.5 ternary
+/// kernels in [`msl::SOURCE`], plus optional Metal 4 matrix-unit
+/// (`mpp::tensor_ops::matmul2d`) pipelines from [`msl::MPP_SOURCE`].
 #[derive(Debug)]
 pub struct GdnMetalKernels {
     pipes: Vec<Pipeline>,
+    mpp: Option<MppPipelines>,
 }
 
 impl GdnMetalKernels {
-    /// Compile [`msl::SOURCE`] at MSL 4.0 (fast-math disabled) and build every
-    /// pipeline in [`msl::ENTRIES`].
+    /// Compile [`msl::SOURCE`] at MSL 3.2 (fast-math disabled) and optionally
+    /// [`msl::MPP_SOURCE`] at MSL 4.0 when the device supports Metal 4 tensor
+    /// operations (Apple M5/M6 Neural Accelerators).
     ///
     /// # Errors
     ///
-    /// `Metal` if compilation or pipeline creation fails.
+    /// `Metal` if base compilation or pipeline creation fails.
     pub fn compile(device: &Device) -> Result<Self, Refusal> {
-        let lib = device.library(msl::SOURCE, (4, 0))?;
+        let lib = device.library(msl::SOURCE, (3, 2))?;
         let pipes = msl::ENTRIES
             .iter()
             .map(|&name| lib.raw_pipeline(name))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { pipes })
+        let mpp_src = [msl::SOURCE, msl::MPP_SOURCE].concat();
+        let mpp = device.library(&mpp_src, (4, 0)).ok().and_then(|ml| {
+            Some(MppPipelines {
+                ptq1_gemm_mpp16: ml.raw_pipeline("ptq1_0_gemm_mpp16").ok()?,
+                ptq1_gemm_swiglu_mpp16: ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp16").ok()?,
+                ptq1_gemm_mpp32: ml.raw_pipeline("ptq1_0_gemm_mpp32").ok()?,
+                ptq1_gemm_swiglu_mpp32: ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp32").ok()?,
+                q4_gemm_mpp8: ml.raw_pipeline("q4_0_gemm_mpp8").ok()?,
+            })
+        });
+        Ok(Self { pipes, mpp })
+    }
+
+    /// Whether Metal 4 matrix-unit (`mpp::tensor_ops::matmul2d`) pipelines compiled.
+    #[must_use]
+    pub const fn has_mpp(&self) -> bool {
+        self.mpp.is_some()
     }
 
     fn pipe(&self, idx: usize) -> Result<&Pipeline, Refusal> {
@@ -536,11 +569,11 @@ impl GdnMetalKernels {
         check_bytes(kn, "y", f32_bytes(rows), y.bytes())?;
 
         let params = pack_u32s(&[u32_of(rows)?, u32_of(k)?, u32_of(row_bytes)?, u32_of(nb)?]);
-        let groups = u32_of(rows.div_ceil(4))?;
+        let groups = u32_of(rows.div_ceil(32))?;
         device.run_batch(&[RawDispatch {
             pipeline: self.pipe(Q4_GEMV)?,
             grid: [groups, 1, 1],
-            block: [128, 1, 1],
+            block: [256, 1, 1],
             args: &[
                 Arg::Buffer(w),
                 Arg::Buffer(x),
@@ -985,7 +1018,118 @@ impl GdnMetalKernels {
         let params = pack_u32s(&[u32_of(rows)?, u32_of(k)?, u32_of(row_bytes)?, u32_of(nb)?]);
         batch.dispatch(&RawDispatch {
             pipeline: self.pipe(Q4_GEMV)?,
-            grid: [u32_of(rows.div_ceil(4))?, 1, 1],
+            grid: [u32_of(rows.div_ceil(32))?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(w),
+                Arg::Buffer(x),
+                Arg::Buffer(y),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode fused `Q4_0` FFN `gate` + `up` GEMV + `SwiGLU` for `B = 1`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on dimension/buffer mismatch; `Metal` on encode failure.
+    pub fn encode_q4_0_gemv_swiglu(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        w_gate: &Buffer,
+        w_up: &Buffer,
+        x: &Buffer,
+        out: &Buffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<(), Refusal> {
+        let kn = "q4_0_gemv_swiglu";
+        if rows == 0 || k == 0 || !k.is_multiple_of(QK4_0) {
+            return Err(shape(
+                kn,
+                "rows > 0 and k must be a positive multiple of 32",
+            ));
+        }
+        let nb = k / QK4_0;
+        let row_bytes = nb.checked_mul(Q4_0_BLOCK_BYTES).ok_or(Refusal::Size)?;
+        let w_need = rows.checked_mul(row_bytes);
+        check_bytes(kn, "w_gate", w_need, w_gate.bytes())?;
+        check_bytes(kn, "w_up", w_need, w_up.bytes())?;
+        check_bytes(kn, "x", f32_bytes(k), x.bytes())?;
+        check_bytes(kn, "out", f32_bytes(rows), out.bytes())?;
+        let params = pack_u32s(&[u32_of(rows)?, u32_of(k)?, u32_of(row_bytes)?, u32_of(nb)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(Q4_GEMV_SWIGLU)?,
+            grid: [u32_of(rows.div_ceil(32))?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(w_gate),
+                Arg::Buffer(w_up),
+                Arg::Buffer(x),
+                Arg::Buffer(out),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode batched `Q4_0` GEMM for `batch_size >= 1` tokens using Metal 4 MPP
+    /// when available, otherwise MSL 3.2 `simdgroup_half8x8 -> float8x8`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on dimension/buffer mismatch; `Metal` on encode failure.
+    pub fn encode_q4_0_gemm_b(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        w: &Buffer,
+        x: &Buffer,
+        y: &Buffer,
+        rows: usize,
+        k: usize,
+        batch_size: usize,
+    ) -> Result<(), Refusal> {
+        if batch_size == 1 {
+            return self.encode_q4_0_gemv(batch, w, x, y, rows, k);
+        }
+        let kn = "q4_0_gemm_b";
+        if rows == 0 || k == 0 || !k.is_multiple_of(QK4_0) || batch_size == 0 {
+            return Err(shape(
+                kn,
+                "rows > 0, k positive multiple of 32, and batch > 0 required",
+            ));
+        }
+        let nb = k / QK4_0;
+        let row_bytes = nb.checked_mul(Q4_0_BLOCK_BYTES).ok_or(Refusal::Size)?;
+        check_bytes(kn, "w", rows.checked_mul(row_bytes), w.bytes())?;
+        check_bytes(
+            kn,
+            "x",
+            batch_size.checked_mul(k).and_then(f32_bytes),
+            x.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "y",
+            batch_size.checked_mul(rows).and_then(f32_bytes),
+            y.bytes(),
+        )?;
+        let params = pack_u32s(&[
+            u32_of(rows)?,
+            u32_of(k)?,
+            u32_of(row_bytes)?,
+            u32_of(nb)?,
+            u32_of(batch_size)?,
+        ]);
+        let pipeline = match &self.mpp {
+            Some(mpp) => &mpp.q4_gemm_mpp8,
+            None => self.pipe(Q4_GEMM_SGH)?,
+        };
+        batch.dispatch(&RawDispatch {
+            pipeline,
+            grid: [u32_of(rows.div_ceil(64))?, 1, 1],
             block: [128, 1, 1],
             args: &[
                 Arg::Buffer(w),
@@ -1533,7 +1677,88 @@ impl GdnMetalKernels {
         out_id: &Buffer,
         n: usize,
     ) -> Result<(), Refusal> {
+        self.encode_argmax_b(batch, logits, am_val, am_idx, out_id, n, 1)
+    }
+
+    /// Encode batched two-stage deterministic `argmax` over `[batch_size, n]` logits
+    /// into `out_id[0..batch_size]` (ties break to lowest index).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on buffer mismatch; `Metal` on encode failure.
+    pub fn encode_argmax_b(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        logits: &Buffer,
+        am_val: &Buffer,
+        am_idx: &Buffer,
+        out_id: &Buffer,
+        n: usize,
+        batch_size: usize,
+    ) -> Result<(), Refusal> {
         let kn = "bonsai_argmax";
+        if n == 0 || batch_size == 0 || batch_size > MAX_METAL_BATCH {
+            return Err(shape(kn, "n > 0 and batch in 1..=MAX_METAL_BATCH required"));
+        }
+        check_bytes(
+            kn,
+            "logits",
+            batch_size.checked_mul(n).and_then(f32_bytes),
+            logits.bytes(),
+        )?;
+        let stage_need = batch_size
+            .checked_mul(ARGMAX_STAGE1_BLOCKS)
+            .and_then(f32_bytes);
+        check_bytes(kn, "am_val", stage_need, am_val.bytes())?;
+        check_bytes(kn, "am_idx", stage_need, am_idx.bytes())?;
+        check_bytes(kn, "out_id", f32_bytes(batch_size), out_id.bytes())?;
+        let p1 = pack_u32s(&[u32_of(n)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(ARGMAX_STAGE1)?,
+            grid: [u32_of(ARGMAX_STAGE1_BLOCKS)?, u32_of(batch_size)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(logits),
+                Arg::Buffer(am_val),
+                Arg::Buffer(am_idx),
+                Arg::Bytes(&p1),
+            ],
+            threadgroup_mem: &[],
+        })?;
+        let p2 = pack_u32s(&[u32_of(ARGMAX_STAGE1_BLOCKS)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(ARGMAX_STAGE2)?,
+            grid: [1, u32_of(batch_size)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(am_val),
+                Arg::Buffer(am_idx),
+                Arg::Buffer(out_id),
+                Arg::Bytes(&p2),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode two-stage `argmax` over a `DraftHead` row table (`n` rows), map the
+    /// winning row through `id_map`, and store the resulting token ID into
+    /// `tok_ids[slot]` on GPU (zero host sync between MTP drafts).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on buffer mismatch; `Metal` on encode failure.
+    pub fn encode_argmax_map_chain(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        logits: &Buffer,
+        am_val: &Buffer,
+        am_idx: &Buffer,
+        id_map: &Buffer,
+        tok_ids: &Buffer,
+        n: usize,
+        slot: usize,
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_argmax_map_chain";
         if n == 0 {
             return Err(shape(kn, "n must be non-zero"));
         }
@@ -1550,7 +1775,13 @@ impl GdnMetalKernels {
             f32_bytes(ARGMAX_STAGE1_BLOCKS),
             am_idx.bytes(),
         )?;
-        check_bytes(kn, "out_id", Some(4), out_id.bytes())?;
+        check_bytes(kn, "id_map", f32_bytes(n), id_map.bytes())?;
+        check_bytes(
+            kn,
+            "tok_ids",
+            slot.checked_add(1).and_then(f32_bytes),
+            tok_ids.bytes(),
+        )?;
         let p1 = pack_u32s(&[u32_of(n)?]);
         batch.dispatch(&RawDispatch {
             pipeline: self.pipe(ARGMAX_STAGE1)?,
@@ -1564,15 +1795,16 @@ impl GdnMetalKernels {
             ],
             threadgroup_mem: &[],
         })?;
-        let p2 = pack_u32s(&[u32_of(ARGMAX_STAGE1_BLOCKS)?]);
+        let p2 = pack_u32s(&[u32_of(ARGMAX_STAGE1_BLOCKS)?, u32_of(slot)?]);
         batch.dispatch(&RawDispatch {
-            pipeline: self.pipe(ARGMAX_STAGE2)?,
+            pipeline: self.pipe(ARGMAX_MAP_CHAIN)?,
             grid: [1, 1, 1],
             block: [256, 1, 1],
             args: &[
                 Arg::Buffer(am_val),
                 Arg::Buffer(am_idx),
-                Arg::Buffer(out_id),
+                Arg::Buffer(id_map),
+                Arg::Buffer(tok_ids),
                 Arg::Bytes(&p2),
             ],
             threadgroup_mem: &[],
@@ -1595,26 +1827,56 @@ impl GdnMetalKernels {
         hidden: usize,
         eps: f32,
     ) -> Result<(), Refusal> {
+        self.encode_mtp_concat_norm_b(batch, embd, h_prev, enorm, hnorm, out, hidden, 1, eps)
+    }
+
+    /// Encode batched MTP `[RMSNorm(embd, enorm), RMSNorm(h_prev, hnorm)]` concatenation
+    /// for `batch_size` rows into `[batch_size, 2 * hidden]`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on buffer mismatch; `Metal` on encode failure.
+    pub fn encode_mtp_concat_norm_b(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        embd: &Buffer,
+        h_prev: &Buffer,
+        enorm: &Buffer,
+        hnorm: &Buffer,
+        out: &Buffer,
+        hidden: usize,
+        batch_size: usize,
+        eps: f32,
+    ) -> Result<(), Refusal> {
         let kn = "bonsai_mtp_concat_norm";
-        if hidden == 0 || !eps.is_finite() || eps <= 0.0 {
-            return Err(shape(kn, "invalid hidden or eps"));
+        if hidden == 0
+            || batch_size == 0
+            || batch_size > MAX_METAL_BATCH
+            || !eps.is_finite()
+            || eps <= 0.0
+        {
+            return Err(shape(kn, "invalid hidden, batch_size, or eps"));
         }
+        let in_need = batch_size.checked_mul(hidden).and_then(f32_bytes);
         let h_need = f32_bytes(hidden);
-        check_bytes(kn, "embd", h_need, embd.bytes())?;
-        check_bytes(kn, "h_prev", h_need, h_prev.bytes())?;
+        check_bytes(kn, "embd", in_need, embd.bytes())?;
+        check_bytes(kn, "h_prev", in_need, h_prev.bytes())?;
         check_bytes(kn, "enorm", h_need, enorm.bytes())?;
         check_bytes(kn, "hnorm", h_need, hnorm.bytes())?;
         check_bytes(
             kn,
             "out",
-            hidden.checked_mul(2).and_then(f32_bytes),
+            batch_size
+                .checked_mul(2)
+                .and_then(|x| x.checked_mul(hidden))
+                .and_then(f32_bytes),
             out.bytes(),
         )?;
         let params = pack_u32s(&[u32_of(hidden)?, eps.to_bits()]);
         batch.dispatch(&RawDispatch {
             pipeline: self.pipe(MTP_CONCAT_NORM)?,
-            grid: [2, 1, 1],
-            block: [32, 1, 1],
+            grid: [2, u32_of(batch_size)?, 1],
+            block: [256, 1, 1],
             args: &[
                 Arg::Buffer(embd),
                 Arg::Buffer(h_prev),
@@ -1623,6 +1885,116 @@ impl GdnMetalKernels {
                 Arg::Buffer(out),
                 Arg::Bytes(&params),
             ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode device-buffered `PTQ1_0` token embedding unpack + inverse `FWHT_1024` + signs
+    /// reading `tok_ids[tok_off..tok_off + batch_size]` directly from GPU memory.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on dimension/buffer mismatch; `Metal` on encode failure.
+    pub fn encode_embed_ptq1_fwht_inv_dev(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        token_embd: &Buffer,
+        signs: &Buffer,
+        out: &Buffer,
+        tok_ids: &Buffer,
+        vocab: usize,
+        hidden: usize,
+        tok_off: usize,
+        batch_size: usize,
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_embed_ptq1_fwht_inv_dev";
+        if batch_size == 0
+            || batch_size > MAX_METAL_BATCH
+            || vocab == 0
+            || hidden == 0
+            || !hidden.is_multiple_of(FWHT_BLOCK)
+        {
+            return Err(shape(kn, "invalid device-buffered embed parameters"));
+        }
+        let nb = hidden / QK_PTQ1_0;
+        let row_bytes = nb.checked_mul(PTQ1_0_BLOCK_BYTES).ok_or(Refusal::Size)?;
+        check_bytes(
+            kn,
+            "token_embd",
+            vocab.checked_mul(row_bytes),
+            token_embd.bytes(),
+        )?;
+        check_bytes(kn, "signs", f32_bytes(hidden), signs.bytes())?;
+        check_bytes(
+            kn,
+            "out",
+            batch_size.checked_mul(hidden).and_then(f32_bytes),
+            out.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "tok_ids",
+            tok_off.checked_add(batch_size).and_then(f32_bytes),
+            tok_ids.bytes(),
+        )?;
+        let params = pack_u32s(&[
+            u32_of(hidden)?,
+            u32_of(row_bytes)?,
+            u32_of(vocab)?,
+            u32_of(tok_off)?,
+            u32_of(batch_size)?,
+        ]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(EMBED_PTQ1_FWHT_INV_DEV)?,
+            grid: [u32_of(hidden / FWHT_BLOCK)?, u32_of(batch_size)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(token_embd),
+                Arg::Buffer(signs),
+                Arg::Buffer(out),
+                Arg::Buffer(tok_ids),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode a device-to-device `f32` slice copy (`dst[dst_off..+count] = src[src_off..+count]`).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on out-of-bounds offset/count; `Metal` on encode failure.
+    pub fn encode_copy_f32(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        dst: &Buffer,
+        src: &Buffer,
+        dst_off: usize,
+        src_off: usize,
+        count: usize,
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_copy_f32";
+        if count == 0 {
+            return Ok(());
+        }
+        check_bytes(
+            kn,
+            "dst",
+            dst_off.checked_add(count).and_then(f32_bytes),
+            dst.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "src",
+            src_off.checked_add(count).and_then(f32_bytes),
+            src.bytes(),
+        )?;
+        let params = pack_u32s(&[u32_of(dst_off)?, u32_of(src_off)?, u32_of(count)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(COPY_F32)?,
+            grid: [u32_of(count.div_ceil(256))?, 1, 1],
+            block: [256, 1, 1],
+            args: &[Arg::Buffer(dst), Arg::Buffer(src), Arg::Bytes(&params)],
             threadgroup_mem: &[],
         })
     }
@@ -1672,7 +2044,11 @@ impl GdnMetalKernels {
         })
     }
 
-    /// Encode batched `PTQ1_0` GEMM for `1 <= batch_size <= 8` tokens.
+    /// Encode batched `PTQ1_0` GEMM for `batch_size >= 1` tokens.
+    ///
+    /// Dispatches exact FP32 `ptq1_0_gemv` for `B = 1`, Metal 4 matrix-unit
+    /// `ptq1_0_gemm_mpp8` (`B <= 8`) / `ptq1_0_gemm_mpp32` (`B > 8`) on M5/M6,
+    /// and MSL 3.2 `ptq1_0_gemm_sgh` (`simdgroup_half8x8 -> float8x8`) otherwise.
     ///
     /// # Errors
     ///
@@ -1687,16 +2063,14 @@ impl GdnMetalKernels {
         k: usize,
         batch_size: usize,
     ) -> Result<(), Refusal> {
+        if batch_size == 1 {
+            return self.encode_ptq1_0_gemv(batch, w, x, y, rows, k);
+        }
         let kn = "ptq1_0_gemm_b";
-        if rows == 0
-            || k == 0
-            || !k.is_multiple_of(QK_PTQ1_0)
-            || batch_size == 0
-            || batch_size > MAX_METAL_BATCH
-        {
+        if rows == 0 || k == 0 || !k.is_multiple_of(QK_PTQ1_0) || batch_size == 0 {
             return Err(shape(
                 kn,
-                "rows > 0, k multiple of 128, and batch in 1..=8 required",
+                "rows > 0, k positive multiple of 128, and batch > 0 required",
             ));
         }
         let nb = k / QK_PTQ1_0;
@@ -1721,10 +2095,15 @@ impl GdnMetalKernels {
             u32_of(nb)?,
             u32_of(batch_size)?,
         ]);
+        let (pipeline, grid_x, block): (&Pipeline, usize, u32) = match &self.mpp {
+            Some(mpp) if batch_size <= 16 => (&mpp.ptq1_gemm_mpp16, rows.div_ceil(32), 128),
+            Some(mpp) => (&mpp.ptq1_gemm_mpp32, rows.div_ceil(64), 256),
+            None => (self.pipe(PTQ1_GEMM_SGH)?, rows.div_ceil(64), 128),
+        };
         batch.dispatch(&RawDispatch {
-            pipeline: self.pipe(PTQ1_GEMM_B)?,
-            grid: [u32_of(rows.div_ceil(64))?, 1, 1],
-            block: [256, 1, 1],
+            pipeline,
+            grid: [u32_of(grid_x)?, 1, 1],
+            block: [block, 1, 1],
             args: &[
                 Arg::Buffer(w),
                 Arg::Buffer(x),
@@ -1735,7 +2114,10 @@ impl GdnMetalKernels {
         })
     }
 
-    /// Encode batched fused FFN `gate` + `up` `PTQ1_0` GEMM + `SwiGLU` for `1..=8` tokens.
+    /// Encode batched fused FFN `gate` + `up` `PTQ1_0` GEMM + `SwiGLU` for `batch_size >= 1`.
+    ///
+    /// Dispatches exact FP32 `ptq1_0_gemv_swiglu` for `B = 1`, Metal 4 MPP
+    /// (`mpp8` / `mpp32`) when available, and MSL 3.2 `ptq1_0_gemm_swiglu_sgh` otherwise.
     ///
     /// # Errors
     ///
@@ -1751,16 +2133,14 @@ impl GdnMetalKernels {
         k: usize,
         batch_size: usize,
     ) -> Result<(), Refusal> {
+        if batch_size == 1 {
+            return self.encode_ptq1_0_gemv_swiglu(batch, w_gate, w_up, x, out, rows, k);
+        }
         let kn = "ptq1_0_gemm_swiglu_b";
-        if rows == 0
-            || k == 0
-            || !k.is_multiple_of(QK_PTQ1_0)
-            || batch_size == 0
-            || batch_size > MAX_METAL_BATCH
-        {
+        if rows == 0 || k == 0 || !k.is_multiple_of(QK_PTQ1_0) || batch_size == 0 {
             return Err(shape(
                 kn,
-                "rows > 0, k multiple of 128, and batch in 1..=8 required",
+                "rows > 0, k positive multiple of 128, and batch > 0 required",
             ));
         }
         let nb = k / QK_PTQ1_0;
@@ -1787,10 +2167,15 @@ impl GdnMetalKernels {
             u32_of(nb)?,
             u32_of(batch_size)?,
         ]);
+        let (pipeline, grid_x, block): (&Pipeline, usize, u32) = match &self.mpp {
+            Some(mpp) if batch_size <= 16 => (&mpp.ptq1_gemm_swiglu_mpp16, rows.div_ceil(16), 128),
+            Some(mpp) => (&mpp.ptq1_gemm_swiglu_mpp32, rows.div_ceil(32), 256),
+            None => (self.pipe(PTQ1_GEMM_SWIGLU_SGH)?, rows.div_ceil(32), 128),
+        };
         batch.dispatch(&RawDispatch {
-            pipeline: self.pipe(PTQ1_GEMM_SWIGLU_B)?,
-            grid: [u32_of(rows.div_ceil(64))?, 1, 1],
-            block: [256, 1, 1],
+            pipeline,
+            grid: [u32_of(grid_x)?, 1, 1],
+            block: [block, 1, 1],
             args: &[
                 Arg::Buffer(w_gate),
                 Arg::Buffer(w_up),
@@ -2139,6 +2524,7 @@ impl GdnMetalKernels {
             || !eps.is_finite()
             || eps <= 0.0
             || rope_cs.len() != batch_size * (rope_dim / 2) * 8
+            || rope_cs.len() > 4096
         {
             return Err(shape(kn, "invalid batched Q split/norm/RoPE parameters"));
         }
@@ -2168,6 +2554,74 @@ impl GdnMetalKernels {
                 Arg::Buffer(q_out),
                 Arg::Buffer(gate_out),
                 Arg::Bytes(rope_cs),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode batched Q/gate split + Q RMSNorm + partial NeoX RoPE reading
+    /// `f64`-precomputed `(cos, sin)` pairs from GPU buffer `rope_cs` (`batch <= 32`).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on buffer/dimension mismatch; `Metal` on encode failure.
+    pub fn encode_bonsai_q_split_norm_rope_buf(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        q_full: &Buffer,
+        q_norm: &Buffer,
+        q_out: &Buffer,
+        gate_out: &Buffer,
+        rope_cs: &Buffer,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        batch_size: usize,
+        eps: f32,
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_q_split_norm_rope_b";
+        if n_heads == 0
+            || head_dim == 0
+            || rope_dim > head_dim
+            || !rope_dim.is_multiple_of(2)
+            || batch_size == 0
+            || batch_size > MAX_METAL_BATCH
+            || !eps.is_finite()
+            || eps <= 0.0
+        {
+            return Err(shape(kn, "invalid batched Q split/norm/RoPE parameters"));
+        }
+        let half_need = batch_size
+            .checked_mul(n_heads)
+            .and_then(|n| n.checked_mul(head_dim))
+            .and_then(f32_bytes);
+        let full_need = half_need.and_then(|b| b.checked_mul(2));
+        let cs_need = batch_size
+            .checked_mul(rope_dim / 2)
+            .and_then(|n| n.checked_mul(8));
+        check_bytes(kn, "q_full", full_need, q_full.bytes())?;
+        check_bytes(kn, "q_norm", f32_bytes(head_dim), q_norm.bytes())?;
+        check_bytes(kn, "q_out", half_need, q_out.bytes())?;
+        check_bytes(kn, "gate_out", half_need, gate_out.bytes())?;
+        check_bytes(kn, "rope_cs", cs_need, rope_cs.bytes())?;
+        let params = pack_u32s(&[
+            u32_of(n_heads)?,
+            u32_of(head_dim)?,
+            u32_of(rope_dim)?,
+            u32_of(batch_size)?,
+            eps.to_bits(),
+        ]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(BONSAI_Q_SPLIT_NORM_ROPE_B)?,
+            grid: [u32_of(n_heads)?, u32_of(batch_size)?, 1],
+            block: [32, 1, 1],
+            args: &[
+                Arg::Buffer(q_full),
+                Arg::Buffer(q_norm),
+                Arg::Buffer(q_out),
+                Arg::Buffer(gate_out),
+                Arg::Buffer(rope_cs),
                 Arg::Bytes(&params),
             ],
             threadgroup_mem: &[],
@@ -2208,6 +2662,7 @@ impl GdnMetalKernels {
             || !eps.is_finite()
             || eps <= 0.0
             || rope_cs.len() != batch_size * (rope_dim / 2) * 8
+            || rope_cs.len() > 4096
         {
             return Err(shape(kn, "invalid batched KV Q4 write parameters"));
         }
@@ -2249,7 +2704,86 @@ impl GdnMetalKernels {
         })
     }
 
-    /// Encode batched causal split-K `Q4_0` GQA + gated combine (`1 <= batch_size <= 8`).
+    /// Encode batched K RMSNorm + partial NeoX RoPE + bit-exact `Q4_0` KV cache write
+    /// reading `(cos, sin)` pairs from GPU buffer `rope_cs` (`batch <= 32`).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on buffer/dimension mismatch; `Metal` on encode failure.
+    pub fn encode_kv_norm_rope_q4_write_buf(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        k_in: &Buffer,
+        v_in: &Buffer,
+        k_norm: &Buffer,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        rope_cs: &Buffer,
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos0: usize,
+        max_seq: usize,
+        batch_size: usize,
+        eps: f32,
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_kv_norm_rope_q4_write_b";
+        let end_pos = pos0.checked_add(batch_size).ok_or(Refusal::Size)?;
+        if n_kv_heads == 0
+            || head_dim != 256
+            || rope_dim > head_dim
+            || !rope_dim.is_multiple_of(2)
+            || batch_size == 0
+            || batch_size > MAX_METAL_BATCH
+            || end_pos > max_seq
+            || !eps.is_finite()
+            || eps <= 0.0
+        {
+            return Err(shape(kn, "invalid batched KV Q4 write parameters"));
+        }
+        let kv_need = batch_size
+            .checked_mul(n_kv_heads)
+            .and_then(|n| n.checked_mul(head_dim))
+            .and_then(f32_bytes);
+        let cs_need = batch_size
+            .checked_mul(rope_dim / 2)
+            .and_then(|n| n.checked_mul(8));
+        check_bytes(kn, "k_in", kv_need, k_in.bytes())?;
+        check_bytes(kn, "v_in", kv_need, v_in.bytes())?;
+        check_bytes(kn, "k_norm", f32_bytes(head_dim), k_norm.bytes())?;
+        let cache_need = n_kv_heads
+            .checked_mul(max_seq)
+            .and_then(|n| n.checked_mul(BONSAI_KV_Q4_ROW_BYTES));
+        check_bytes(kn, "k_cache", cache_need, k_cache.bytes())?;
+        check_bytes(kn, "v_cache", cache_need, v_cache.bytes())?;
+        check_bytes(kn, "rope_cs", cs_need, rope_cs.bytes())?;
+        let params = pack_u32s(&[
+            u32_of(n_kv_heads)?,
+            u32_of(head_dim)?,
+            u32_of(rope_dim)?,
+            u32_of(pos0)?,
+            u32_of(max_seq)?,
+            u32_of(batch_size)?,
+            eps.to_bits(),
+        ]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(KV_NORM_ROPE_Q4_WRITE_B)?,
+            grid: [u32_of(n_kv_heads)?, u32_of(batch_size)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(k_in),
+                Arg::Buffer(v_in),
+                Arg::Buffer(k_norm),
+                Arg::Buffer(k_cache),
+                Arg::Buffer(v_cache),
+                Arg::Buffer(rope_cs),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode batched causal split-K `Q4_0` GQA + gated combine (`1 <= batch_size <= MAX_METAL_BATCH`).
     ///
     /// # Errors
     ///
@@ -2733,6 +3267,112 @@ mod tests {
     }
 
     #[test]
+    fn metal4_batched_ptq1_and_q4_throughput() {
+        const REPS: usize = 32;
+        let Some((dev, k)) = open_or_skip() else {
+            return;
+        };
+        let (rows, dim) = (17408_usize, 5120_usize);
+        let total_bytes = rows * (dim / QK_PTQ1_0) * PTQ1_0_BLOCK_BYTES;
+        let mut raw_w = vec![0_u8; total_bytes];
+        let mut st = 0x51A7_1234_u32;
+        for blk in raw_w.as_chunks_mut::<PTQ1_0_BLOCK_BYTES>().0 {
+            for byte in &mut blk[..26] {
+                st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = (st >> 24) as u8;
+            }
+            blk[26] = 0x00;
+            blk[27] = 0x3C;
+        }
+        let (b_wg, b_wu) = (
+            dev.buffer(total_bytes).unwrap(),
+            dev.buffer(total_bytes).unwrap(),
+        );
+        b_wg.upload(&raw_w).unwrap();
+        b_wu.upload(&raw_w).unwrap();
+        let b_x32 = upload_f32(&dev, &vec![0.01_f32; 32 * dim]);
+        let b_y32 = dev.buffer(32 * rows * 4).unwrap();
+        for _ in 0..4 {
+            let mut batch = dev.batch().unwrap();
+            for _ in 0..8 {
+                k.encode_ptq1_0_gemm_b(&mut batch, &b_wg, &b_x32, &b_y32, rows, dim, 8)
+                    .unwrap();
+            }
+            batch.finish().unwrap();
+        }
+        eprintln!("Metal 4 MPP active: {}", k.has_mpp());
+        for bs in [1_usize, 4, 6, 8, 16, 32] {
+            let mut best_ms = f64::INFINITY;
+            let mut best_sg_ms = f64::INFINITY;
+            for _ in 0..3 {
+                let t0 = std::time::Instant::now();
+                let mut batch = dev.batch().unwrap();
+                for _ in 0..REPS {
+                    k.encode_ptq1_0_gemm_b(&mut batch, &b_wg, &b_x32, &b_y32, rows, dim, bs)
+                        .unwrap();
+                }
+                batch.finish().unwrap();
+                best_ms = best_ms.min(t0.elapsed().as_secs_f64() * 1e3 / REPS as f64);
+
+                let t1 = std::time::Instant::now();
+                let mut batch = dev.batch().unwrap();
+                for _ in 0..REPS {
+                    k.encode_ptq1_0_gemm_swiglu_b(
+                        &mut batch, &b_wg, &b_wu, &b_x32, &b_y32, rows, dim, bs,
+                    )
+                    .unwrap();
+                }
+                batch.finish().unwrap();
+                best_sg_ms = best_sg_ms.min(t1.elapsed().as_secs_f64() * 1e3 / REPS as f64);
+            }
+            eprintln!(
+                "Metal PTQ1_0 [{rows}x{dim}] B={bs:2}: gemm {best_ms:.3} ms ({:.1} GB/s), swiglu {best_sg_ms:.3} ms ({:.1} GB/s)",
+                (total_bytes as f64 / 1e9) / (best_ms / 1e3),
+                (2.0 * total_bytes as f64 / 1e9) / (best_sg_ms / 1e3),
+            );
+        }
+
+        let q4_bytes = rows * (dim / QK4_0) * Q4_0_BLOCK_BYTES;
+        let mut raw_q4 = vec![0_u8; q4_bytes];
+        for blk in raw_q4.as_chunks_mut::<Q4_0_BLOCK_BYTES>().0 {
+            blk[0] = 0x00;
+            blk[1] = 0x3C;
+            for byte in &mut blk[2..] {
+                st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = (st >> 24) as u8;
+            }
+        }
+        let (b_q4g, b_q4u) = (dev.buffer(q4_bytes).unwrap(), dev.buffer(q4_bytes).unwrap());
+        b_q4g.upload(&raw_q4).unwrap();
+        b_q4u.upload(&raw_q4).unwrap();
+        let (mut best_q4, mut best_q4_sg) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            let mut batch = dev.batch().unwrap();
+            for _ in 0..REPS {
+                k.encode_q4_0_gemv(&mut batch, &b_q4g, &b_x32, &b_y32, rows, dim)
+                    .unwrap();
+            }
+            batch.finish().unwrap();
+            best_q4 = best_q4.min(t0.elapsed().as_secs_f64() * 1e3 / REPS as f64);
+
+            let t1 = std::time::Instant::now();
+            let mut batch = dev.batch().unwrap();
+            for _ in 0..REPS {
+                k.encode_q4_0_gemv_swiglu(&mut batch, &b_q4g, &b_q4u, &b_x32, &b_y32, rows, dim)
+                    .unwrap();
+            }
+            batch.finish().unwrap();
+            best_q4_sg = best_q4_sg.min(t1.elapsed().as_secs_f64() * 1e3 / REPS as f64);
+        }
+        eprintln!(
+            "Metal Q4_0   [{rows}x{dim}] B= 1: gemv {best_q4:.3} ms ({:.1} GB/s), swiglu {best_q4_sg:.3} ms ({:.1} GB/s)",
+            (q4_bytes as f64 / 1e9) / (best_q4 / 1e3),
+            (2.0 * q4_bytes as f64 / 1e9) / (best_q4_sg / 1e3),
+        );
+    }
+
+    #[test]
     #[allow(
         clippy::too_many_lines,
         reason = "oracle verification across all 10 Bonsai 2.5 full-layer Metal 4 kernels"
@@ -3115,7 +3755,8 @@ mod tests {
             return;
         };
 
-        // 1. ptq1_0_gemv_swiglu + ptq1_0_gemm_b + ptq1_0_gemm_swiglu_b across B = 1, 2, 4, 7, 8
+        // 1. PTQ1_0 GEMM + fused SwiGLU across B = 1, 2, 4, 7, 8, 13, 16, 32 (MPP + SGH fallback)
+        //    plus Q4_0 GEMV, fused SwiGLU, and batched Q4_0 GEMM.
         let (rows, dim) = (131_usize, 640_usize); // non-multiple of 64 rows, 5 blocks (not multiple of 4!)
         let nb = dim / QK_PTQ1_0;
         let mut raw_wg = Vec::with_capacity(rows * nb * PTQ1_0_BLOCK_BYTES);
@@ -3131,41 +3772,149 @@ mod tests {
         let b_wu = dev.buffer(raw_wu.len()).unwrap();
         b_wu.upload(&raw_wu).unwrap();
 
-        for bs in [1_usize, 2, 4, 7, 8] {
+        let q4_nb = dim / QK4_0;
+        let gen_q4 = |seed: u64| -> Vec<u8> {
+            let mut out = Vec::with_capacity(rows * q4_nb * Q4_0_BLOCK_BYTES);
+            let mut rng = seed;
+            for _ in 0..(rows * q4_nb) {
+                rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let scale = 0.02 + (((rng >> 48) as f32) / 65536.0) * 0.1;
+                out.extend_from_slice(&f32_to_f16(scale).to_le_bytes());
+                for _ in 0..16 {
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    out.push((rng >> 56) as u8);
+                }
+            }
+            out
+        };
+        let raw_q4g = gen_q4(803);
+        let raw_q4u = gen_q4(804);
+        let b_q4g = dev.buffer(raw_q4g.len()).unwrap();
+        b_q4g.upload(&raw_q4g).unwrap();
+        let b_q4u = dev.buffer(raw_q4u.len()).unwrap();
+        b_q4u.upload(&raw_q4u).unwrap();
+
+        let mut k_sgh = GdnMetalKernels::compile(&dev).unwrap();
+        k_sgh.mpp = None;
+
+        for bs in [1_usize, 2, 4, 7, 8, 13, 16, 32] {
             let x = det_vec(bs * dim, 810 + bs as u64);
+            let x_f16: Vec<f32> = x
+                .iter()
+                .map(|&v| crate::gdn::ptq1::f16_to_f32(f32_to_f16(v)))
+                .collect();
             let mut y_ref = Vec::with_capacity(bs * rows);
             let mut sg_ref = Vec::with_capacity(bs * rows);
+            let mut y_f16_ref = Vec::with_capacity(bs * rows);
+            let mut sg_f16_ref = Vec::with_capacity(bs * rows);
+            let mut q4_ref = Vec::with_capacity(bs * rows);
+            let mut q4_f16_ref = Vec::with_capacity(bs * rows);
+            let mut q4_sg_ref = Vec::with_capacity(rows);
             for bi in 0..bs {
                 let xi = &x[bi * dim..(bi + 1) * dim];
+                let xi16 = &x_f16[bi * dim..(bi + 1) * dim];
                 let g = ptq1_0_gemv_ref(&raw_wg, rows, dim, xi).unwrap();
                 let u = ptq1_0_gemv_ref(&raw_wu, rows, dim, xi).unwrap();
                 y_ref.extend_from_slice(&g);
                 for (&gv, &uv) in g.iter().zip(&u) {
                     sg_ref.push((silu_f64(f64::from(gv)) * f64::from(uv)) as f32);
                 }
+                let g16 = ptq1_0_gemv_ref(&raw_wg, rows, dim, xi16).unwrap();
+                let u16 = ptq1_0_gemv_ref(&raw_wu, rows, dim, xi16).unwrap();
+                y_f16_ref.extend_from_slice(&g16);
+                for (&gv, &uv) in g16.iter().zip(&u16) {
+                    sg_f16_ref.push((silu_f64(f64::from(gv)) * f64::from(uv)) as f32);
+                }
+                let qg = q4_0_gemv_ref(&raw_q4g, rows, dim, xi).unwrap();
+                q4_ref.extend_from_slice(&qg);
+                q4_f16_ref.extend_from_slice(&q4_0_gemv_ref(&raw_q4g, rows, dim, xi16).unwrap());
+                if bs == 1 {
+                    let qu = q4_0_gemv_ref(&raw_q4u, rows, dim, xi).unwrap();
+                    for (&gv, &uv) in qg.iter().zip(&qu) {
+                        q4_sg_ref.push((silu_f64(f64::from(gv)) * f64::from(uv)) as f32);
+                    }
+                }
             }
             let b_x = upload_f32(&dev, &x);
             let b_y = dev.buffer(bs * rows * 4).unwrap();
             let b_sg = dev.buffer(bs * rows * 4).unwrap();
+            let b_q4y = dev.buffer(bs * rows * 4).unwrap();
+            let b_q4sg = dev.buffer(rows * 4).unwrap();
             let mut batch = dev.batch().unwrap();
             k.encode_ptq1_0_gemm_b(&mut batch, &b_wg, &b_x, &b_y, rows, dim, bs)
                 .unwrap();
+            k.encode_ptq1_0_gemm_swiglu_b(&mut batch, &b_wg, &b_wu, &b_x, &b_sg, rows, dim, bs)
+                .unwrap();
+            k.encode_q4_0_gemm_b(&mut batch, &b_q4g, &b_x, &b_q4y, rows, dim, bs)
+                .unwrap();
             if bs == 1 {
-                k.encode_ptq1_0_gemv_swiglu(&mut batch, &b_wg, &b_wu, &b_x, &b_sg, rows, dim)
-                    .unwrap();
-            } else {
-                k.encode_ptq1_0_gemm_swiglu_b(&mut batch, &b_wg, &b_wu, &b_x, &b_sg, rows, dim, bs)
+                k.encode_q4_0_gemv_swiglu(&mut batch, &b_q4g, &b_q4u, &b_x, &b_q4sg, rows, dim)
                     .unwrap();
             }
             batch.finish().unwrap();
+            // B == 1 uses exact FP32; B >= 2 stages FP16 activations and accumulates in FP32
+            // (PTQ1_0 ternary weights {-d,0,+d} are exact in FP16 -> < 5e-4 vs FP16-input oracle;
+            // Q4_0 weights (-8..7)*d round to FP16 -> < 5e-3 vs FP16-input oracle).
+            let got_y = download_f32(&b_y, bs * rows);
+            let got_sg = download_f32(&b_sg, bs * rows);
+            let got_q4 = download_f32(&b_q4y, bs * rows);
+            let y_oracle = if bs == 1 { &y_ref } else { &y_f16_ref };
+            let sg_oracle = if bs == 1 { &sg_ref } else { &sg_f16_ref };
+            let q4_oracle = if bs == 1 { &q4_ref } else { &q4_f16_ref };
+            let q4_tol = if bs == 1 { 5e-4 } else { 8e-3 };
             assert!(
-                max_abs_diff(&download_f32(&b_y, bs * rows), &y_ref) < 1e-4,
-                "ptq1_0_gemm_b mismatch at B={bs}"
+                max_abs_diff(&got_y, y_oracle) < 5e-4,
+                "ptq1_0_gemm_b mismatch at B={bs}: {}",
+                max_abs_diff(&got_y, y_oracle)
             );
             assert!(
-                max_abs_diff(&download_f32(&b_sg, bs * rows), &sg_ref) < 2e-4,
-                "ptq1_0_gemm_swiglu mismatch at B={bs}"
+                max_abs_diff(&got_sg, sg_oracle) < 5e-3,
+                "ptq1_0_gemm_swiglu mismatch at B={bs}: {}",
+                max_abs_diff(&got_sg, sg_oracle)
             );
+            assert!(
+                max_abs_diff(&got_q4, q4_oracle) < q4_tol,
+                "q4_0_gemm_b mismatch at B={bs}: {}",
+                max_abs_diff(&got_q4, q4_oracle)
+            );
+            if bs == 1 {
+                let got_q4sg = download_f32(&b_q4sg, rows);
+                assert!(
+                    max_abs_diff(&got_q4sg, &q4_sg_ref) < 2e-4,
+                    "q4_0_gemv_swiglu mismatch: {}",
+                    max_abs_diff(&got_q4sg, &q4_sg_ref)
+                );
+            } else {
+                // Also verify the MSL 3.2 simdgroup_half8x8 fallback directly.
+                let b_ys = dev.buffer(bs * rows * 4).unwrap();
+                let b_sgs = dev.buffer(bs * rows * 4).unwrap();
+                let b_q4s = dev.buffer(bs * rows * 4).unwrap();
+                let mut batch = dev.batch().unwrap();
+                k_sgh
+                    .encode_ptq1_0_gemm_b(&mut batch, &b_wg, &b_x, &b_ys, rows, dim, bs)
+                    .unwrap();
+                k_sgh
+                    .encode_ptq1_0_gemm_swiglu_b(
+                        &mut batch, &b_wg, &b_wu, &b_x, &b_sgs, rows, dim, bs,
+                    )
+                    .unwrap();
+                k_sgh
+                    .encode_q4_0_gemm_b(&mut batch, &b_q4g, &b_x, &b_q4s, rows, dim, bs)
+                    .unwrap();
+                batch.finish().unwrap();
+                assert!(
+                    max_abs_diff(&download_f32(&b_ys, bs * rows), &y_f16_ref) < 5e-4,
+                    "ptq1_0_gemm_sgh mismatch at B={bs}"
+                );
+                assert!(
+                    max_abs_diff(&download_f32(&b_sgs, bs * rows), &sg_f16_ref) < 5e-3,
+                    "ptq1_0_gemm_swiglu_sgh mismatch at B={bs}"
+                );
+                assert!(
+                    max_abs_diff(&download_f32(&b_q4s, bs * rows), &q4_f16_ref) < q4_tol,
+                    "q4_0_gemm_sgh mismatch at B={bs}"
+                );
+            }
         }
 
         // 2. bonsai_residual_rmsnorm (B = 4)
@@ -3298,5 +4047,134 @@ mod tests {
         assert!(max_abs_diff(&download_f32(&b_hout, hist_ref.len()), &hist_ref) < 1e-6);
         assert!(max_abs_diff(&download_f32(&b_sout, st_ref.len()), &st_ref) < 1e-4);
         assert!(max_abs_diff(&download_f32(&b_y, y_ref.len()), &y_ref) < 1e-4);
+    }
+
+    #[test]
+    fn metal4_mtp_chain_and_batched_helpers_match_cpu() {
+        let Some((dev, k)) = open_or_skip() else {
+            return;
+        };
+        // 1. Batched argmax (B=5) + device-side map_chain + copy_f32.
+        let (bs, vocab) = (5_usize, 1024_usize);
+        let mut logits = vec![-1.0_f32; bs * vocab];
+        let expected_idx: [u32; 5] = [17, 511, 0, 1023, 600];
+        for (bi, &idx) in expected_idx.iter().enumerate() {
+            logits[bi * vocab + idx as usize] = 4.25;
+        }
+        let b_logits = upload_f32(&dev, &logits);
+        let b_pv = dev.buffer(bs * ARGMAX_STAGE1_BLOCKS * 4).unwrap();
+        let b_pi = dev.buffer(bs * ARGMAX_STAGE1_BLOCKS * 4).unwrap();
+        let b_out = dev.buffer(bs * 4).unwrap();
+        let tok_map: Vec<u32> = (0..vocab as u32).map(|i| 10_000 + i * 3).collect();
+        let mut map_bytes = Vec::with_capacity(tok_map.len() * 4);
+        for v in &tok_map {
+            map_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let b_map = dev.buffer(map_bytes.len()).unwrap();
+        b_map.upload(&map_bytes).unwrap();
+        let b_chain = dev.buffer(bs * 4).unwrap();
+        let mut batch = dev.batch().unwrap();
+        k.encode_argmax_b(&mut batch, &b_logits, &b_pv, &b_pi, &b_out, vocab, bs)
+            .unwrap();
+        k.encode_argmax_map_chain(
+            &mut batch, &b_logits, &b_pv, &b_pi, &b_map, &b_chain, vocab, 2,
+        )
+        .unwrap();
+        batch.finish().unwrap();
+        let mut raw_out = vec![0_u8; bs * 4];
+        b_out.download(&mut raw_out).unwrap();
+        let got: Vec<u32> = raw_out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(got, expected_idx);
+        let mut raw_chain = vec![0_u8; bs * 4];
+        b_chain.download(&mut raw_chain).unwrap();
+        let slot2 = u32::from_le_bytes([raw_chain[8], raw_chain[9], raw_chain[10], raw_chain[11]]);
+        assert_eq!(slot2, tok_map[expected_idx[0] as usize]);
+    }
+
+    #[test]
+    fn metal4_dev_embed_copy_and_batched_mtp_concat_match_cpu() {
+        let Some((dev, k)) = open_or_skip() else {
+            return;
+        };
+        // 1. Device-indexed PTQ1_0 embedding lookup + inverse FWHT + copy_f32.
+        let (rows, dim) = (16_usize, 1024_usize);
+        let nb = dim / QK_PTQ1_0;
+        let row_bytes = nb * PTQ1_0_BLOCK_BYTES;
+        let mut raw_emb = vec![0_u8; rows * row_bytes];
+        let mut st = 0x1234_5678_u32;
+        for blk in raw_emb.as_chunks_mut::<PTQ1_0_BLOCK_BYTES>().0 {
+            for byte in &mut blk[..26] {
+                st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = (st >> 24) as u8;
+            }
+            blk[26] = 0x00;
+            blk[27] = 0x3C;
+        }
+        let b_emb = dev.buffer(raw_emb.len()).unwrap();
+        b_emb.upload(&raw_emb).unwrap();
+        let signs: Vec<f32> = (0..dim)
+            .map(|i| if i % 3 == 0 { -1.0 } else { 1.0 })
+            .collect();
+        let b_signs = upload_f32(&dev, &signs);
+        let tok_ids: [u32; 3] = [1, 7, 13];
+        let mut id_bytes = Vec::new();
+        for id in tok_ids {
+            id_bytes.extend_from_slice(&id.to_le_bytes());
+        }
+        let b_ids = dev.buffer(id_bytes.len()).unwrap();
+        b_ids.upload(&id_bytes).unwrap();
+        let b_e_ref = dev.buffer(dim * 4).unwrap();
+        let b_e_dev = dev.buffer(dim * 4).unwrap();
+        let b_copy = dev.buffer(dim * 4).unwrap();
+        let mut batch = dev.batch().unwrap();
+        k.encode_embed_ptq1_fwht_inv(
+            &mut batch, &b_emb, &b_signs, &b_e_ref, tok_ids[1], rows, dim,
+        )
+        .unwrap();
+        k.encode_embed_ptq1_fwht_inv_dev(
+            &mut batch, &b_emb, &b_signs, &b_e_dev, &b_ids, rows, dim, 1, 1,
+        )
+        .unwrap();
+        k.encode_copy_f32(&mut batch, &b_copy, &b_e_dev, 0, 0, dim)
+            .unwrap();
+        batch.finish().unwrap();
+        let ref_e = download_f32(&b_e_ref, dim);
+        assert!(max_abs_diff(&download_f32(&b_e_dev, dim), &ref_e) < 1e-6);
+        assert!(max_abs_diff(&download_f32(&b_copy, dim), &ref_e) < 1e-7);
+
+        // 3. Batched MTP concat-norm (B=4) matches B=1 reference row-for-row.
+        let (m_bs, hdim, eps) = (4_usize, 512_usize, 1e-6_f32);
+        let e = det_vec(m_bs * hdim, 901);
+        let h = det_vec(m_bs * hdim, 902);
+        let we = det_vec(hdim, 903);
+        let wh = det_vec(hdim, 904);
+        let b_e = upload_f32(&dev, &e);
+        let b_h = upload_f32(&dev, &h);
+        let b_we = upload_f32(&dev, &we);
+        let b_wh = upload_f32(&dev, &wh);
+        let b_cat = dev.buffer(m_bs * 2 * hdim * 4).unwrap();
+        let mut batch = dev.batch().unwrap();
+        k.encode_mtp_concat_norm_b(
+            &mut batch, &b_e, &b_h, &b_we, &b_wh, &b_cat, hdim, m_bs, eps,
+        )
+        .unwrap();
+        batch.finish().unwrap();
+        let got_cat = download_f32(&b_cat, m_bs * 2 * hdim);
+        for bi in 0..m_bs {
+            let b_e1 = upload_f32(&dev, &e[bi * hdim..(bi + 1) * hdim]);
+            let b_h1 = upload_f32(&dev, &h[bi * hdim..(bi + 1) * hdim]);
+            let b_c1 = dev.buffer(2 * hdim * 4).unwrap();
+            let mut b1 = dev.batch().unwrap();
+            k.encode_mtp_concat_norm(&mut b1, &b_e1, &b_h1, &b_we, &b_wh, &b_c1, hdim, eps)
+                .unwrap();
+            b1.finish().unwrap();
+            let ref_row = download_f32(&b_c1, 2 * hdim);
+            assert!(max_abs_diff(&got_cat[bi * 2 * hdim..(bi + 1) * 2 * hdim], &ref_row) < 1e-6);
+        }
     }
 }

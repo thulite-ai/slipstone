@@ -57,8 +57,8 @@ stderr.
   --prompt \"...\"    the user message
   --max-tokens N    longest answer, in tokens
   --think LEVEL     none, low, medium, high or xhigh
-  --ctx-size N      context window (default 32768 Bonsai CUDA, 65536 Bonsai Metal,
-                    131072 Inkling CUDA, 262144 Inkling Metal)
+  --ctx-size N      context window (default 32768 Bonsai, 131072 Inkling CUDA,
+                    262144 Inkling Metal)
   --out <json>      Inkling: also write the result as JSON
 ";
 
@@ -93,12 +93,12 @@ bounded FIFO for waiting requests:
   --mmproj <gguf>       Inkling: the vision tower GGUF, for image inputs
   --draft-len N         speculative draft length (Bonsai default 7, 0 disables;
                         Inkling 1..=7 or `auto` on Metal)
-  --draft-adapt         Bonsai (CUDA): adapt MTP draft length (on by default)
-  --sample              Bonsai (CUDA): default to the model's recommended
+  --draft-adapt         Bonsai: adapt MTP draft length (on by default)
+  --sample              Bonsai: default to the model's recommended
                         sampling when a request omits sampling fields
                         (per-request sampling fields apply either way)
   --sampled-draft       Bonsai (CUDA): Leviathan/Chen sampled MTP verification
-  --prefix-slots N      Bonsai (CUDA): host-pinned KV prefix cache slots
+  --prefix-slots N      Bonsai: host-pinned / unified KV prefix cache slots
   --max-queue N         waiting requests allowed (0 to 32, default 8)
   --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)
   --max-sessions N      stored /v1/responses token-ID sessions (0 to 256, default 0)
@@ -121,7 +121,7 @@ the timings and checks. `--out` writes the full JSON. Exit 0 when every
 check passed, 1 when one failed, 2 when the run was refused.
 
   Bonsai (CUDA/Metal): prefill and decode speed, parity checks, and
-    (CUDA) speculative acceptance.
+    speculative MTP acceptance.
   Inkling (CUDA): the three-prompt suite; --speculative-suite with
     --draft-gguf for the drafter.
   Inkling (Metal): prompts, long-prompt prefill and needle recall; --profile

@@ -462,18 +462,18 @@ const DRAFT_HEAD_ROWS: usize = 32_768;
 /// lately. It starts as the first [`DRAFT_HEAD_ROWS`] of the vocabulary and takes
 /// each token it lacks in place of the one unused longest.
 #[derive(Debug)]
-struct DraftRows {
+pub(crate) struct DraftRows {
     /// Token to row, `u32::MAX` when it has none.
-    row_of: Vec<u32>,
+    pub(crate) row_of: Vec<u32>,
     /// Row to token.
-    tok_of: Vec<u32>,
+    pub(crate) tok_of: Vec<u32>,
     /// Row to the clock of its last use, 0 when never.
     used: Vec<u64>,
     clock: u64,
 }
 
 impl DraftRows {
-    fn new(vocab: usize, rows: usize) -> Self {
+    pub(crate) fn new(vocab: usize, rows: usize) -> Self {
         let rows = rows.min(vocab);
         let mut row_of = vec![u32::MAX; vocab];
         let mut tok_of = Vec::with_capacity(rows);
@@ -492,7 +492,7 @@ impl DraftRows {
 
     /// Mark `tok` used. When it had no row, it takes the row unused longest (the
     /// last of them when several tie) and that row is returned for a rewrite.
-    fn touch(&mut self, tok: u32) -> Option<usize> {
+    pub(crate) fn touch(&mut self, tok: u32) -> Option<usize> {
         let slot = self.row_of.get_mut(usize::try_from(tok).ok()?)?;
         self.clock += 1;
         if let Some(used) = usize::try_from(*slot)
