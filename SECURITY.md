@@ -20,7 +20,8 @@ Only the latest release gets fixes.
   `SLIPSTONE_API_KEY` that is set but empty, shorter than 16 bytes, not
   Unicode or not printable ASCII stops the server from starting; it is never
   read as unset. There is no TLS. If anything off your own machine can reach
-  the port, put a TLS proxy in front of it.
+  the port, put a TLS proxy in front of it (see [docs/deploy.md](docs/deploy.md)
+  and [contrib/Caddyfile](contrib/Caddyfile)).
 - **Requests are authenticated before their bodies are read.** Each
   connection gets its own thread, at most 64 at once globally and at most 8
   pre-head connections per non-loopback peer IP (IPv6 peers are bucketed by

@@ -1,0 +1,83 @@
+# Benchmarks (`0.2.1`)
+
+All numbers below were measured on the exact `0.2.1` release binaries using the stdlib-only runner in [benchmarks/run_public_bench.py](../benchmarks/run_public_bench.py) and [benchmarks/public_prompts.json](../benchmarks/public_prompts.json). Every primary metric (`decode_tps`, `prefill_tps`, `wall_tps`, `ttft_ms`) uses the **identical client wall clock** across every server. Server-internal `timings`, when present, are stored separately and never mixed into comparisons. Raw sanitized reports are checked into [benchmarks/results/](../benchmarks/results/).
+
+See [benchmarks/README.md](../benchmarks/README.md) for the exact paired server and client commands to reproduce each run.
+
+---
+
+## Inkling 2 Mini on Apple M6 (32 GiB), Metal 4, 1M-token window
+
+Measured on the `3,016,816`-byte (`2.88 MiB`) macOS arm64 release binary (`q3` experts / `q8` attention, `--ctx-size 1048576`, default `--max-rows 128`, `--dflash2-dir ... --dflash2-softcap 30.0 --draft-len auto`). Full reports: [slipstone-inkling-m6-dflash2.json](../benchmarks/results/slipstone-inkling-m6-dflash2.json), [slipstone-inkling-m6-plain.json](../benchmarks/results/slipstone-inkling-m6-plain.json).
+
+<p align="center"><img src="assets/bench-inkling-metal-1600x900.png" alt="slipstone 0.2.1 Inkling 2 Mini on Apple M6 Metal 4: 56.1 tok/s median DFlash2 vs 34.6 plain (1.62x), 12/12 exact SHA-256 greedy parity, 53.5x KV prefix cache speedup, 3/3 needles up to 67K" width="760"></p>
+
+| Measurement (`0.2.1`, client wall clock) | DFlash2 speculative | Plain greedy | Notes |
+|---|---|---|---|
+| Median decode (12 public prompts) | **56.11 tok/s** | 34.60 tok/s | **1.62x** speedup; wall `80.9 s` vs `121.8 s` (`4,106` tok each) |
+| Mean / peak decode | **56.32 / 68.75 tok/s** | 34.79 / 36.08 tok/s | Up to **1.99x** (`algo_binary_search`); **12/12 identical `output_sha256`** |
+| Needles tested (`4,152` / `16,753` / `67,216` tok) | **436.3 / 435.4 / 382.0 tok/s** prefill | — | Decode `42.6 / 44.7 / 39.8 tok/s`; **3/3 needles found** (1M window allocated, tested to 67K) |
+| Shared system-prompt KV prefix cache (`5,613` tok) | `13,581.4 ms` → **`253.9 ms`** | — | **53.49x TTFT speedup** (`5,587 / 5,613` tokens reused) |
+| Serving, swap & checks | **All pass** | — | `12/12` visible answers, schema-valid JSON, clean `stop`, `seed` deterministic & diverges, `3/3` FIFO `200 OK`, **no swap growth** (`566.62 MiB` before & after) |
+
+---
+
+## Ternary-Bonsai-2.5-27B on NVIDIA RTX 5070 Ti 16 GB, CUDA, 262K ctx (`q4_0` KV)
+
+Measured on the `8,909,832`-byte (`8.50 MiB`) Linux x86_64 release binary (driver `620.85.02`, `--ctx-size 262144 --prefill-batch 256 --sample --prefix-slots 4`, both with MTP `--draft-len 7 --draft-adapt --sampled-draft` and plain `--draft-len 0`) against Prism ML's `llama-server` (`prism-b12232`, `-c 262144 -ngl 99 -fa on -ctk q4_0 -ctv q4_0 -np 1 --reasoning off --reasoning-budget 0`) on the exact same `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` and sampled suite (`temp=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.05`, `seed=42`, `reasoning_effort=none` so all 12 prompts emit visible answers and schema-valid JSON). Peak VRAM is sampled continuously every `0.5 s` via `nvidia-smi`. Full reports: [slipstone-bonsai-mtp-sampled.json](../benchmarks/results/slipstone-bonsai-mtp-sampled.json), [slipstone-bonsai-plain-sampled.json](../benchmarks/results/slipstone-bonsai-plain-sampled.json), [llama-bonsai-sampled.json](../benchmarks/results/llama-bonsai-sampled.json).
+
+<p align="center"><img src="assets/bench-bonsai-5070ti-1600x900.png" alt="slipstone 0.2.1 Bonsai-2.5-27B on RTX 5070 Ti CUDA (equal client wall clock): 298.3 tok/s MTP median vs 103.2 plain vs 99.1 llama.cpp, 3,081 tok/s 4K prefill, 793 MiB less peak VRAM" width="760"></p>
+
+| Measurement (`0.2.1`, equal client wall clock) | slipstone MTP (`d=7`) | slipstone plain (`d=0`) | `llama-server` (`prism-b12232`) |
+|---|---|---|---|
+| Median decode (12 prompts, `>=16` tok) | **298.27 tok/s** (`3.01x`) | **103.19 tok/s** (`1.04x`) | 99.11 tok/s |
+| Aggregate end-to-end wall (`tok / total_s`) | **229.98 tok/s** (`3,433` tok / `14.93 s`) | **97.66 tok/s** (`3,407` tok / `34.89 s`) | 93.66 tok/s (`3,455` tok / `36.89 s`) |
+| Range (`min - max` decode across `>=16` tok) | `34.27 - 365.63 tok/s` | `39.62 - 105.67 tok/s` | `86.76 - 100.75 tok/s` |
+| Median TTFT (short prompts) | **95.4 ms** | 127.4 ms | 161.2 ms |
+| Prefill & needle @ `4,073` tok | **3,080.8 tok/s** (`1.32 s`, found) | 2,964.9 tok/s (`1.37 s`, found) | 2,057.7 tok/s (`1.98 s`, found) |
+| Prefill & needle @ `16,499` tok | **2,933.2 tok/s** (`5.62 s`, found) | 2,926.1 tok/s (`5.64 s`, found) | 1,999.3 tok/s (`8.25 s`, found) |
+| Prefill & needle @ `66,243` tok | **2,213.8 tok/s** (`29.92 s`, found) | 2,198.3 tok/s (`30.13 s`, found) | 1,589.2 tok/s (`41.68 s`, found) |
+| System-prompt KV prefix cache (`5,869` tok) | `1,955.9 ms` → **`136.9 ms`** (`14.29x`) | `1,969.3 ms` → `192.8 ms` (`10.21x`) | `3,242.8 ms` → **`122.1 ms`** (`26.56x`) |
+| Observed peak GPU VRAM (`0.5 s` poll) | **`13,783 MiB`** (`13.46 GiB`) | `13,855 MiB` (`13.53 GiB`) | `14,576 MiB` (`14.23 GiB`) |
+| Checks (`12/12` visible, JSON schema, `stop`, `3/3` needles) | **All pass** | **All pass** | **All pass** |
+
+Notes on the Bonsai comparison:
+- Stock `llama.cpp` does not yet load `PTQ1_0`, so the comparison uses Prism ML's fork (`prism-b12232`), which does not draft with Bonsai's `blk.64` MTP head. The **slipstone plain (`--draft-len 0`)** column isolates non-speculative engine speed (`103.2` vs `99.1 tok/s` decode, `1.39x-1.46x` faster prefill).
+- `json_schema_extract` (`57` tokens) is the slowest prompt on slipstone Bonsai (`34.3` MTP / `39.6` plain vs `86.8 tok/s` on `llama-server`) because grammar-guided JSON masking evaluates the vocabulary mask on CPU per token.
+- Under `--draft-len 0`, `seed` is strictly deterministic across repeated requests (`seed42_deterministic: true`). Under `--draft-adapt --sampled-draft`, adaptive draft-length updates persist across requests and shift per-step rejection-sampling RNG draws, so repeat requests preserve the exact target distribution without guaranteeing identical token sequences across requests.
+- Sampled MTP preserves the exact target distribution (1,000-seed audit on the real model: chi-squared = 5.73, df = 4, p approx 0.22).
+
+---
+
+## Inkling 2 Mini on NVIDIA RTX 5070 Ti 16 GB, CUDA, 196K ctx (`dspark Q8_0`)
+
+Measured on the exact `0.2.1` Linux binary (`--ctx-size 196608 --draft-gguf dspark-Inkling-2-Mini-Q8_0.gguf`, greedy, `--reasoning-effort low`). Full report: [slipstone-inkling-cuda.json](../benchmarks/results/slipstone-inkling-cuda.json).
+
+| Measurement (`0.2.1`, client wall clock) | Result | Notes |
+|---|---|---|
+| Median / mean / peak decode (12 prompts) | **165.41 / 164.00 / 194.60 tok/s** | Range `123.5 - 194.6 tok/s`; wall `26.77 s` (`4,062` tok); median TTFT `123.5 ms` |
+| Needles (`4,152` / `16,753` / `67,216` tok) | **2,206.9 / 2,230.9 / 1,970.7 tok/s** prefill | Decode `141.5 / 140.1 / 110.4 tok/s`; **3/3 needles found** |
+| System-prompt KV prefix cache (`5,613` tok) | `2,605.3 ms` → **`108.2 ms`** (**24.07x**) | `5,587 / 5,613` tokens reused across independent turns |
+| Peak GPU VRAM & checks | **`15,376 MiB`** (`15.02 GiB`) | `12/12` visible answers, schema-valid JSON (`185.8 tok/s`), clean `stop`, `seed` deterministic & diverges, `3/3` FIFO `200 OK` |
+
+---
+
+## Cross-backend numerical parity (`slipstone trace`)
+
+Measured on exact `0.2.1` release binaries (`--abs 1e-4 --rel 1e-3 --min-cosine 0.999999`, **792/792 checkpoints PASS**, `0` failed, `0` NaN/Inf, `min_cosine = 1.000000` across all 9 pairs):
+
+<p align="center"><img src="assets/bench-trace-parity-1600x900.png" alt="slipstone trace 0.2.1 3-way parity: 792/792 synthetic Recurloop checkpoints pass across Linux x86_64 CPU, RTX 5070 Ti CUDA PTX, and Apple M6 Metal 4 MSL, plus exact 1-ULP cross-ISA localization demo" width="760"></p>
+
+| Pair | Mode / Precision | Checkpoints | Failed | Worst `max_abs` (`final_hidden`) | Min cosine |
+|---|---|---:|---:|---:|---:|
+| x86_64 CPU <-> Apple M6 Metal 4 | `bf16` | 102 | **0** | `7.153e-7` | `1.000000` |
+| x86_64 CPU <-> RTX 5070 Ti CUDA | `bf16` | 102 | **0** | `1.192e-6` | `1.000000` |
+| RTX 5070 Ti CUDA <-> Apple M6 Metal 4 | `bf16` | 102 | **0** | `1.013e-6` | `1.000000` |
+| x86_64 CPU <-> Apple M6 Metal 4 | `q8_0` | 102 | **0** | `7.655e-7` | `1.000000` |
+| x86_64 CPU <-> RTX 5070 Ti CUDA | `q8_0` | 102 | **0** | `8.345e-7` | `1.000000` |
+| RTX 5070 Ti CUDA <-> Apple M6 Metal 4 | `q8_0` | 102 | **0** | `1.073e-6` | `1.000000` |
+| x86_64 CPU <-> RTX 5070 Ti CUDA | `0.2.1` LoopCD + Prompt-Split (`bf16`) | 60 | **0** | `1.073e-6` | `1.000000` |
+| x86_64 CPU <-> Apple M6 Metal 4 | `0.2.1` LoopCD + Prompt-Split (`bf16`) | 60 | **0** | `6.557e-7` | `1.000000` |
+| RTX 5070 Ti CUDA <-> Apple M6 Metal 4 | `0.2.1` LoopCD + Prompt-Split (`bf16`) | 60 | **0** | `1.192e-6` | `1.000000` |
+
+With deliberate zero tolerance (`--abs 0 --rel 0`) comparing Linux `x86_64` CPU against Apple `arm64` CPU, `slipstone trace compare` exits `1` and pinpoints the exact first 1-ULP rounding difference (`token_pos 1`, `stage "core_drive_s0"`, `coords [18]`, `abs_err = 1.86e-9`).

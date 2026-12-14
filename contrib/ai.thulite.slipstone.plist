@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ai.thulite.slipstone</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/slipstone</string>
+    <string>serve</string>
+    <string>--model</string>
+    <string>/opt/slipstone/models/inkling</string>
+    <string>--bind</string>
+    <string>127.0.0.1:8080</string>
+    <string>--ctx-size</string>
+    <string>262144</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- Optional for loopback; required if --allow-remote is passed. -->
+    <!-- <key>SLIPSTONE_API_KEY</key><string>replace-with-16-to-512-byte-key</string> -->
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/var/log/slipstone.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/slipstone.log</string>
+</dict>
+</plist>

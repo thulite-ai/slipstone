@@ -1,0 +1,8 @@
+# Example Caddy reverse proxy in front of loopback `slipstone serve`.
+# Keep slipstone bound to 127.0.0.1:8080 with SLIPSTONE_API_KEY set.
+llm.example.com {
+    reverse_proxy 127.0.0.1:8080 {
+        # Forward SSE chunks immediately without response buffering.
+        flush_interval -1
+    }
+}

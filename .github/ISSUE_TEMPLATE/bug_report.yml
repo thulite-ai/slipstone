@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a bug in slipstone (do not report security vulnerabilities here)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check [docs/troubleshooting.md](https://github.com/thulite-ai/slipstone/blob/main/docs/troubleshooting.md) first.
+        **Never paste `SLIPSTONE_API_KEY`, private prompts, or credentials in an issue.**
+        For security vulnerabilities, see [SECURITY.md](https://github.com/thulite-ai/slipstone/blob/main/SECURITY.md).
+
+  - type: input
+    id: version
+    attributes:
+      label: slipstone version or commit
+      placeholder: "v0.2.1 or git rev-parse --short HEAD"
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: OS, GPU, and driver
+      placeholder: "e.g. Ubuntu 24.04 x86_64, RTX 5070 Ti 16 GB, driver 620.85.02 / macOS arm64 Apple M6 32 GiB"
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command run
+      description: Redact any API key or private paths.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `slipstone doctor`
+      description: Paste the Markdown table from `slipstone doctor` (or `slipstone doctor --out doctor.json`).
+      render: text
+
+  - type: textarea
+    id: details
+    attributes:
+      label: What happened vs what you expected
+    validations:
+      required: true

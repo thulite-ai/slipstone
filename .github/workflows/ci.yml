@@ -16,7 +16,7 @@ jobs:
     name: Linux x86_64
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # rustup reads rust-toolchain.toml and installs the pinned toolchain.
       - run: rustup show active-toolchain
       - run: cargo fmt --all --check
@@ -30,29 +30,20 @@ jobs:
       # The binary that ships: built with local paths mapped out, then its
       # strings scanned for any absolute home path.
       - run: sh scripts/build-release.sh
-      - run: ./target/release/slipstone --help
-      - run: |
-          ./target/release/slipstone trace record --model recurloop-synthetic --backend cpu --precision bf16 --out /tmp/ci-a.sliptrace
-          ./target/release/slipstone trace record --model recurloop-synthetic --backend cpu --precision bf16 --out /tmp/ci-b.sliptrace
-          ./target/release/slipstone trace inspect /tmp/ci-a.sliptrace --json >/dev/null
-          ./target/release/slipstone trace compare /tmp/ci-a.sliptrace /tmp/ci-b.sliptrace --abs 0 --rel 0
-          rm -f /tmp/ci-a.sliptrace /tmp/ci-b.sliptrace
+      - run: sh scripts/smoke.sh ./target/release/slipstone
 
   macos:
     name: macOS arm64
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup show active-toolchain
+      - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: sh scripts/check-zero-deps.sh
+      - run: sh scripts/leak-scan.sh
       - run: sh scripts/build-release.sh
-      - run: ./target/release/slipstone --help
-      - run: |
-          ./target/release/slipstone trace record --model recurloop-synthetic --backend cpu --precision bf16 --out /tmp/ci-a.sliptrace
-          ./target/release/slipstone trace record --model recurloop-synthetic --backend cpu --precision bf16 --out /tmp/ci-b.sliptrace
-          ./target/release/slipstone trace inspect /tmp/ci-a.sliptrace --json >/dev/null
-          ./target/release/slipstone trace compare /tmp/ci-a.sliptrace /tmp/ci-b.sliptrace --abs 0 --rel 0
-          rm -f /tmp/ci-a.sliptrace /tmp/ci-b.sliptrace
+      - run: sh scripts/smoke.sh ./target/release/slipstone
       # Hosted runners do not offer a Metal 4 GPU, so only the tests that
       # dispatch Metal kernels are skipped (they are left to a real Apple
       # Silicon machine, see CONTRIBUTING.md). The Metal sources' text and

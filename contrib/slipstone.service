@@ -1,0 +1,29 @@
+[Unit]
+Description=slipstone GPU inference server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=slipstone
+Group=slipstone
+# Store SLIPSTONE_API_KEY=... here (chmod 600, 16-512 printable ASCII bytes).
+EnvironmentFile=/etc/slipstone/env
+# Unset dynamic-linker override variables refused by the hardened CUDA loader.
+UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
+ExecStart=/usr/local/bin/slipstone serve \
+  --model /var/lib/slipstone/models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
+  --bind 127.0.0.1:8080 \
+  --sample --sampled-draft --prefix-slots 4
+Restart=on-failure
+RestartSec=5
+# Allow an in-flight generation to drain cleanly on SIGTERM.
+TimeoutStopSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/var/lib/slipstone/models
+
+[Install]
+WantedBy=multi-user.target

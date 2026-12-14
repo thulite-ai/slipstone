@@ -2,6 +2,20 @@
 
 All notable changes to **slipstone** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Tag-triggered GitHub Release workflow (`.github/workflows/release.yml`) packaging Linux x86_64 (`ubuntu-22.04` glibc 2.35+) and macOS arm64 archives with required `NOTICE` licenses and `SHA256SUMS`.
+- Self-cleaning CPU smoke script (`scripts/smoke.sh`), runnable zero-dependency API examples (`examples/`), deployment templates (`contrib/` + `docs/deploy.md`), newcomer documentation (`docs/models.md`, `docs/hardware.md`, `docs/api.md`, `docs/troubleshooting.md`, `docs/benchmarks.md`, `benchmarks/README.md`), and GitHub bug-report and PR templates.
+- Parser regression tests covering documented `slipstone serve` command lines and CLI help accuracy.
+
+### Changed
+- Reorganized `README.md` into a newcomer path (install, GPU-free smoke test, hardware sizing, model quickstart, API examples, and doc map).
+- Fixed `slipstone help serve` to remove the non-existent `--reasoning-effort` CLI flag, document Metal flags (`--dflash2-softcap`, `--draft`, `--max-rows`), document the 16-to-512-byte `--api-key` rule, and clarify `--sample`; added `SLIPSTONE_CUDA_DRIVER` to `slipstone help doctor` and usage output to Metal `serve` parse errors.
+- Added troubleshooting pointers to `slipstone doctor` failure rows and `not ready` output.
+- Hardened `.github/workflows/ci.yml` with commit-SHA-pinned `actions/checkout` and `cargo fmt` + `leak-scan` checks on macOS.
+- From PR `#1`: toolchain and doctor docs notes, clearer `inkling2` file map, `--queue-timeout-s` full range (`1 to 3600`) in help, quiet exit `0` on `slipstone trace inspect | head` broken pipe, and rustdoc link fixes.
+
 ## [0.2.1] - 2026-12-09
 
 First public release of **slipstone**: a standalone, zero-dependency, pure-Rust GPU inference engine for NVIDIA CUDA (Linux x86_64, `sm_80+`) and Apple Silicon Metal 4 (macOS arm64).

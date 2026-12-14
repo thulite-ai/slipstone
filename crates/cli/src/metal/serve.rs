@@ -1698,6 +1698,8 @@ fn addr(v: &str) -> Result<SocketAddr, String> {
     }
 }
 
+const USAGE_SERVE: &str = "slipstone serve --model <dir> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias inkling-2-mini] [--ctx-size 262144] [--max-output-tokens 16384] [--max-rows 128] [--dflash2-dir <dir> [--dflash2-softcap 30.0]] [--draft-gguf <gguf>] [--draft dflash2|dspark|lookup|none] [--draft-len 1..7|auto] [--mmproj <gguf>] [--cache-slots N] [--think-max-fraction F] [--think-reserve-tokens N] [--max-queue 8] [--queue-timeout-s 60] [--stdin-shutdown]";
+
 /// `serve`: the runner's own flags (`--checkpoint`, `--ctx-size`,
 /// `--max-rows`, `--exact-prefill`, `--out`) and the server's.
 pub(crate) fn serve_main(args: &[String]) -> ExitCode {
@@ -1846,7 +1848,7 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
     let a = match parsed {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("{e}");
+            eprintln!("slipstone serve: {e}\nusage: {USAGE_SERVE}");
             return ExitCode::from(2);
         }
     };

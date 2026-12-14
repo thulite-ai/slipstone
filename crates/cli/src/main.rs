@@ -56,8 +56,9 @@ stderr.
   --model <path>    Bonsai .gguf (CUDA) or Inkling checkpoint directory
   --prompt \"...\"    the user message
   --max-tokens N    longest answer, in tokens
-  --think LEVEL     Inkling: none, low, medium or high
-  --ctx-size N      context window to reserve
+  --think LEVEL     none, low, medium, high or xhigh
+  --ctx-size N      context window (default 32768 Bonsai, 131072 Inkling CUDA,
+                    262144 Inkling Metal)
   --out <json>      Inkling: also write the result as JSON
 ";
 
@@ -69,39 +70,45 @@ bounded FIFO for waiting requests:
 
   GET  /health                 open, even with a key
   GET  /v1/models
-  POST /v1/responses           streaming (stream: true, store: false)
+  POST /v1/responses           streaming only (stream: true, store: false)
   POST /v1/chat/completions    streaming SSE or one JSON reply
 
   --model <path>        Bonsai .gguf (CUDA) or Inkling checkpoint directory
   --bind <addr:port>    where to listen (default 127.0.0.1:8080)
-  --allow-remote        allow an address other than loopback (it then needs
-                        an API key)
-  --api-key <key>       require `Authorization: Bearer <key>`; SLIPSTONE_API_KEY
-                        sets it without putting it on the command line (a set
-                        but empty value is refused)
-  --alias <name>        the model name clients send (default bonsai-2.5-27b
-                        or inkling-2-mini)
-  --ctx-size N          context window (default 262144)
+  --allow-remote        allow an address other than loopback (requires a key)
+  --api-key <key>       require `Authorization: Bearer <key>` (16 to 512 bytes
+                        of printable ASCII, no spaces); SLIPSTONE_API_KEY sets
+                        it without putting it on the command line
+  --alias <name>        model name clients send (default bonsai-2.5-27b or
+                        inkling-2-mini; requests with another name get 404)
+  --ctx-size N          context window (default 262144; use 196608 for Inkling
+                        on a 16 GB CUDA GPU)
   --max-output-tokens N longest reply
-  --reasoning-effort L  Inkling: none, low, medium or high
-  --draft-gguf <gguf>   Inkling (CUDA): the dspark speculative drafter
-  --dflash2-dir <dir>   Inkling (Metal): the DFlash2 speculative drafter
-  --mmproj <gguf>       Inkling: the vision tower, for image inputs
-  --draft-len N         Bonsai (CUDA): MTP speculative draft length (0 disables)
-  --draft-adapt         Bonsai (CUDA): adapt MTP draft length per request
-  --sample              Bonsai (CUDA): enable non-greedy sampling chain
+  --draft-gguf <gguf>   Inkling: the dspark speculative drafter GGUF
+  --dflash2-dir <dir>   Inkling (Metal): the DFlash2 speculative drafter folder
+  --dflash2-softcap F   Inkling (Metal): DFlash2 softcap (30.0 for public build)
+  --draft <mode>        Inkling (Metal): dflash2, dspark, lookup or none
+  --max-rows N          Inkling (Metal): prefill chunk rows (default 128)
+  --mmproj <gguf>       Inkling: the vision tower GGUF, for image inputs
+  --draft-len N         speculative draft length (Bonsai default 7, 0 disables;
+                        Inkling 1..=7 or `auto` on Metal)
+  --draft-adapt         Bonsai (CUDA): adapt MTP draft length (on by default)
+  --sample              Bonsai (CUDA): default to the model's recommended
+                        sampling when a request omits sampling fields
+                        (per-request sampling fields apply either way)
   --sampled-draft       Bonsai (CUDA): Leviathan/Chen sampled MTP verification
   --prefix-slots N      Bonsai (CUDA): host-pinned KV prefix cache slots
   --max-queue N         waiting requests allowed (0 to 32, default 8)
   --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)
   --stdin-shutdown      exit when stdin closes
 
-A drafter changes speed, not output. These are the main flags: the CUDA
-backend prints its full usage, tuning flags included, when it refuses a
-command line.
+Reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`) is set per request
+in the HTTP JSON body (`reasoning_effort` on chat, `reasoning.effort` on
+responses). A drafter changes speed, not output. Passing an unrecognized flag
+prints the backend's full usage line, tuning flags included.
 
 The server speaks plain HTTP. Put it behind TLS before you let anything off
-your own machine reach it.
+your own machine reach it (see docs/deploy.md).
 ";
 
 const HELP_BENCH: &str = "\
@@ -148,10 +155,13 @@ Inputs must be regular files: symbolic links are refused (`hf download
 const HELP_DOCTOR: &str = "\
 slipstone doctor [--cuda-driver <path>] [--out <json>]
 
-Reports what slipstone would run on: the CUDA driver it would open (path,
-size, SHA-256, version), each GPU's name, compute capability and memory, and
-whether a tiny kernel compiles and runs. On a Mac: the Metal device, its
-GPU family and working-set size. Exit 0 when a backend is usable.
+Reports what slipstone would run on: on Linux, the CUDA driver it would open
+(path, size, SHA-256, version; set SLIPSTONE_CUDA_DRIVER or pass --cuda-driver
+to override the search list), each GPU's name, compute capability and memory,
+and whether a tiny smoke kernel compiles and runs. On Apple Silicon: the Metal
+device, GPU family (Metal 4 required), unified memory, working-set size and
+kernel math mode. Exit 0 when a GPU backend is usable (CPU-only `slipstone
+trace` still runs when doctor exits 1).
 ";
 
 fn help(topic: Option<&str>) -> ExitCode {
@@ -507,5 +517,13 @@ mod tests {
         let e = rewrite("run", &strings(&["--model", &ck, "--model", &ck])).unwrap_err();
         assert!(e.contains("once"), "{e}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn help_text_matches_supported_flags() {
+        assert!(!super::HELP_SERVE.contains("--reasoning-effort"));
+        assert!(super::HELP_SERVE.contains("16 to 512 bytes"));
+        assert!(super::HELP_SERVE.contains("--dflash2-softcap"));
+        assert!(super::HELP_DOCTOR.contains("SLIPSTONE_CUDA_DRIVER"));
     }
 }

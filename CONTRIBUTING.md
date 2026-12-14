@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for looking. A few rules keep this codebase the way it is.
+Thanks for looking. Before starting a large change or a new model architecture, open an issue first so we can agree on scope. A few rules keep this codebase the way it is.
 
 ## The rules
 
@@ -25,11 +25,12 @@ Thanks for looking. A few rules keep this codebase the way it is.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 sh scripts/check-zero-deps.sh
 sh scripts/leak-scan.sh
 sh scripts/build-release.sh
+sh scripts/smoke.sh ./target/release/slipstone
 ```
 
 `scripts/build-release.sh` builds the release binary with local paths

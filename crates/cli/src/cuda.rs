@@ -2778,4 +2778,60 @@ mod tests {
             assert_eq!(r, Ok(("127.0.0.1:9000".to_owned(), None)));
         }
     }
+
+    #[test]
+    fn documented_serve_commands_parse() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_owned()).collect() };
+        // Documented Inkling CUDA 16 GB quickstart (with optional drafter + mmproj).
+        assert!(
+            super::parse_serve(
+                &s(&[
+                    "--checkpoint",
+                    "/tmp/inkling",
+                    "--alias",
+                    "inkling-2-mini",
+                    "--ctx-size",
+                    "196608",
+                    "--draft-gguf",
+                    "/tmp/dspark.gguf",
+                    "--mmproj",
+                    "/tmp/mmproj.gguf",
+                ]),
+                None,
+            )
+            .is_ok()
+        );
+        // Documented Bonsai CUDA 16 GB quickstart (with sampled MTP + prefix cache).
+        assert!(
+            super::run::bonsai::parse_serve(
+                &s(&[
+                    "--gguf",
+                    "/tmp/bonsai.gguf",
+                    "--alias",
+                    "bonsai-2.5-27b",
+                    "--sample",
+                    "--sampled-draft",
+                    "--prefix-slots",
+                    "4",
+                ]),
+                None,
+            )
+            .is_ok()
+        );
+        // --reasoning-effort is an HTTP request field, not a serve CLI flag.
+        assert!(
+            super::parse_serve(
+                &s(&[
+                    "--checkpoint",
+                    "/tmp/inkling",
+                    "--alias",
+                    "inkling-2-mini",
+                    "--reasoning-effort",
+                    "low",
+                ]),
+                None,
+            )
+            .is_err()
+        );
+    }
 }

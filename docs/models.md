@@ -1,0 +1,141 @@
+# Models, Drafters, and Vision Weights
+
+slipstone does not bundle model weights. This page lists the exact upstream files, disk requirements, and download commands for every supported model and optional add-on.
+
+## Getting the Hugging Face CLI (`hf`)
+
+Most commands below use the `hf` CLI (`huggingface_hub`):
+
+```sh
+# Using uv (fast, isolated)
+uv tool install huggingface_hub
+
+# Or pipx / pip
+pipx install huggingface_hub
+```
+
+If you prefer not to install Python tooling, single-file GGUF downloads work with plain `curl`:
+
+```sh
+curl -fL --retry 3 -o models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
+  https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf
+```
+
+## Summary of download and disk sizes
+
+| Artifact | Upstream repo | Filename / folder | Download | Disk after repack | Required? |
+|---|---|---|---:|---:|---|
+| **Ternary-Bonsai-2.5-27B** (MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` | `5.8 GiB` | `5.8 GiB` (direct) | CUDA Bonsai |
+| **Ternary-Bonsai-2.5-27B** (no MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` | `5.6 GiB` | `5.6 GiB` (direct) | Optional |
+| **Inkling 2 Mini** (raw HF) | `thinkingmachines/Inkling-2-Mini` | Full repo (15 files) | `18.8 GiB` | `~12 GiB` (`~31 GiB` peak) | Metal 4 / CUDA Inkling |
+| **dspark** drafter (CUDA) | `unsloth/Inkling-2-Mini-GGUF` | `dspark-Inkling-2-Mini-Q8_0.gguf` | `481 MiB` | `481 MiB` | Optional (Inkling CUDA) |
+| **DFlash2** drafter (Metal 4) | `grant-ai/Inkling-2-Mini-EXL3` | `dflash2/*` (3 files) | `~284 MiB` | `~284 MiB` | Optional (Inkling Metal) |
+| **Vision tower** (`mmproj`) | `unsloth/Inkling-2-Mini-GGUF` | `mmproj-BF16.gguf` | `612 MiB` | `612 MiB` | Optional (Inkling vision) |
+
+---
+
+## 1. Ternary-Bonsai-2.5-27B (NVIDIA CUDA)
+
+Loads directly from GGUF (`PTQ1_0`, no repack step). Use the `-mtp` build if you want speculative MTP decoding:
+
+```sh
+hf download prism-ml/Ternary-Bonsai-2.5-27B-GGUF \
+  Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
+  --local-dir models
+```
+
+Then serve it:
+
+```sh
+slipstone serve \
+  --model models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
+  --sample --sampled-draft --prefix-slots 4
+```
+
+(`--draft-len 7` and `--draft-adapt` are already on by default for Bonsai.)
+
+---
+
+## 2. Inkling 2 Mini (Apple Metal 4 and NVIDIA CUDA)
+
+Inkling 2 Mini requires a one-time CPU repack (`slipstone repack`) that converts the published NVFP4/MXFP8 safetensors into slipstone's checkpoint layout (`q3` experts and `q8` attention by default, which works on both Metal 4 and CUDA).
+
+> **Important:** `slipstone repack` refuses symbolic links. Always pass `--local-dir` to `hf download` (which writes regular files rather than symlinks into the HF cache). Plan for **~31 GiB free disk space** during repack (`18.8 GiB` download + `~12 GiB` repacked output); you can delete `models/inkling-hf` after repack finishes.
+
+```sh
+hf download thinkingmachines/Inkling-2-Mini --local-dir models/inkling-hf
+slipstone repack --hf models/inkling-hf --out models/inkling
+```
+
+A finished `models/inkling` checkpoint directory contains:
+- `globals.safetensors` (~1.4 GiB)
+- `layer-00.safetensors` through `layer-23.safetensors` (~423–428 MiB each)
+- `config.json`, `generation_config.json`, `tokenizer.json`, `blackwell_manifest.json`
+
+Optional repack flags:
+- `--attn-quant bf16` keeps BF16 attention projections (CUDA only; Metal 4 requires the default `q8`).
+- `--src <ollama-manifest-or-blob>` repacks from an existing local Ollama store of the NVFP4 release instead of `--hf`.
+- `--upgrade-from <old-dir>` reuses unchanged files when upgrading an older checkpoint.
+- `--out` must not already exist; repack stages into a hidden sibling directory and renames atomically only on success.
+
+---
+
+## 3. Optional speculative drafters and vision tower (Inkling 2 Mini)
+
+Drafters preserve exact greedy output while increasing decode speed. Vision (`--mmproj`) enables inline PNG and JPEG `data:` URLs on `/v1/chat/completions` and `/v1/responses`.
+
+### CUDA drafter (`dspark`)
+
+```sh
+hf download unsloth/Inkling-2-Mini-GGUF \
+  dspark-Inkling-2-Mini-Q8_0.gguf \
+  --local-dir models
+```
+
+Serve on a 16 GB CUDA GPU:
+
+```sh
+slipstone serve \
+  --model models/inkling \
+  --ctx-size 196608 \
+  --draft-gguf models/dspark-Inkling-2-Mini-Q8_0.gguf
+```
+
+slipstone expects the mainline `dspark` layout (containing `markov_w2.weight`) and fails closed with the missing tensor name if given a different format.
+
+### Apple Metal 4 drafter (`DFlash2`)
+
+```sh
+hf download grant-ai/Inkling-2-Mini-EXL3 \
+  --include "dflash2/*" \
+  --local-dir models/inkling-dflash2
+```
+
+Verify the folder contains `config.json`, `model.safetensors`, and `df2-vocab-32k.u32`, then serve:
+
+```sh
+slipstone serve \
+  --model models/inkling \
+  --ctx-size 1048576 \
+  --dflash2-dir models/inkling-dflash2/dflash2 \
+  --dflash2-softcap 30.0 \
+  --draft-len auto
+```
+
+(`--ctx-size 1048576` is verified on 32 GiB unified memory; omit it to use the `262144` default on smaller machines.)
+
+### Vision tower (`--mmproj`, CUDA and Metal 4)
+
+```sh
+hf download unsloth/Inkling-2-Mini-GGUF \
+  mmproj-BF16.gguf \
+  --local-dir models
+```
+
+Pass `--mmproj models/mmproj-BF16.gguf` alongside `slipstone serve --model models/inkling ...`. On CUDA, the vision tower weights stay in host RAM and stream on demand so they do not crowd VRAM.
+
+---
+
+## Model licenses
+
+Model weights carry their own upstream licenses (Apache-2.0 for Bonsai-2.5-27B, Inkling 2 Mini with Thinking Machines' Model Acceptable Use Policy, and Apache-2.0 for dspark and DFlash2). See [NOTICE](../NOTICE) for full attributions.

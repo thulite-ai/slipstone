@@ -61,7 +61,7 @@ fn finish(backend: &str, checks: &[Check], out: Option<&str>) -> ExitCode {
         if ok {
             "ready"
         } else {
-            "not ready (see the rows marked no)"
+            "not ready (see the rows marked no; docs/troubleshooting.md lists common fixes, and CPU-only `slipstone trace` works without a GPU)"
         }
     );
     if let Some(path) = out {
@@ -167,7 +167,10 @@ fn cuda(driver: Option<&str>, checks: &mut Vec<Check>) {
         Err(e) => {
             checks.push(check(
                 "driver library",
-                format!("{} ({source}): {e}", path.display()),
+                format!(
+                    "{} ({source}): {e} (override with --cuda-driver or {DRIVER_ENV})",
+                    path.display()
+                ),
                 false,
             ));
             return;
