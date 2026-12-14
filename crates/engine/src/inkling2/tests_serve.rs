@@ -4459,3 +4459,382 @@ fn token_session_refuses_unclosed_tool_calls_and_does_not_touch_lru_on_overflow(
     stop.send(Control::Shutdown).unwrap();
     server.join().unwrap();
 }
+
+struct Qwen35TokenSessionModel {
+    plans: VecDeque<SessionTurnPlan>,
+    seen_prompts: Vec<Vec<u32>>,
+    last_tokens: Vec<u32>,
+}
+
+impl Qwen35TokenSessionModel {
+    fn new(plans: Vec<SessionTurnPlan>) -> Self {
+        Self {
+            plans: plans.into(),
+            seen_prompts: Vec::new(),
+            last_tokens: Vec::new(),
+        }
+    }
+}
+
+impl Model for Qwen35TokenSessionModel {
+    fn dialect(&self) -> PromptDialect {
+        PromptDialect::Qwen35
+    }
+
+    fn render_turn(&self, turn: &Turn) -> Result<String, HttpError> {
+        let mut s = String::from("<|im_start|>user\n");
+        for m in &turn.messages {
+            s.push_str(&m.content);
+        }
+        s.push_str("<|im_end|>\n<|im_start|>assistant\n<think>\n");
+        Ok(s)
+    }
+
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+        Ok(text.bytes().map(u32::from).collect())
+    }
+
+    fn tokenize_turn(&self, _turn: &Turn, rendered: &str) -> Result<Vec<u32>, String> {
+        self.tokenize(rendered)
+    }
+
+    fn supports_token_sessions(&self) -> bool {
+        true
+    }
+
+    fn last_generated_tokens(&self) -> Option<&[u32]> {
+        Some(&self.last_tokens)
+    }
+
+    fn tokenize_delta(
+        &self,
+        _need_end_sampling: bool,
+        turn: &Turn,
+    ) -> Result<(String, Vec<u32>), HttpError> {
+        let mut s = String::from("<|im_end|>\n");
+        for m in &turn.messages {
+            if m.role == "tool" {
+                s.push_str("<|im_start|>user\n<tool_response>\n");
+                s.push_str(&m.content);
+                s.push_str("\n</tool_response><|im_end|>\n");
+            } else {
+                s.push_str("<|im_start|>user\n");
+                s.push_str(&m.content);
+                s.push_str("<|im_end|>\n");
+            }
+        }
+        s.push_str("<|im_start|>assistant\n<think>\n");
+        let ids: Vec<u32> = s.bytes().map(u32::from).collect();
+        Ok((s, ids))
+    }
+
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        guide: Option<&mut AnswerGuide>,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        self.generate_with_tokens(prompt, max, guide, None, &mut |piece, _| emit(piece))
+    }
+
+    fn generate_with_tokens(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        _guide: Option<&mut AnswerGuide>,
+        _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
+    ) -> Result<Generated, String> {
+        self.seen_prompts.push(prompt.to_vec());
+        self.last_tokens.clear();
+        let plan = self.plans.pop_front().expect("unexpected generation");
+        let mut n = 0;
+        for (id, bytes, is_special) in &plan.tokens {
+            if n >= max {
+                break;
+            }
+            n += 1;
+            self.last_tokens.push(*id);
+            if !emit(bytes, *is_special) {
+                return Ok(Generated {
+                    tokens: n,
+                    cached_tokens: 0,
+                    first_token_ms: 0.1,
+                    decode_ms: 0.1,
+                    ended: false,
+                });
+            }
+        }
+        Ok(Generated {
+            tokens: n,
+            cached_tokens: 0,
+            first_token_ms: 0.1,
+            decode_ms: 0.1,
+            ended: plan.ended_eos,
+        })
+    }
+}
+
+#[test]
+fn qwen35_token_id_control_framing_and_session_resume() {
+    let plan_1 = SessionTurnPlan {
+        tokens: vec![
+            (1001, b"plan with fake </think> ".to_vec(), Some(false)),
+            (1002, vec![0xC3], Some(false)),
+            (248_069, b"</think>".to_vec(), Some(true)),
+            (1003, b"Literal <tool_call> text. ".to_vec(), Some(false)),
+            (248_058, b"<tool_call>".to_vec(), Some(true)),
+            (
+                1004,
+                b"\n<function=get_temp>\n<parameter=city>\nHalifax </tool_call> safe\n</parameter>\n</function>\n"
+                    .to_vec(),
+                Some(false),
+            ),
+            (248_059, b"</tool_call>".to_vec(), Some(true)),
+            (9999, b"OVERSHOOT".to_vec(), Some(false)),
+        ],
+        ended_eos: false,
+    };
+    let plan_2 = SessionTurnPlan {
+        tokens: vec![
+            (2001, b"got temp".to_vec(), Some(false)),
+            (248_069, b"</think>".to_vec(), Some(true)),
+            (2002, b"It is 12 C in Halifax.".to_vec(), Some(false)),
+        ],
+        ended_eos: true,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let mut cfg = config();
+    cfg.max_sessions = 4;
+    let server = thread::spawn(move || {
+        let mut m = Qwen35TokenSessionModel::new(vec![plan_1, plan_2]);
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+        m.seen_prompts
+    });
+
+    let req1 = format!(
+        "{{\"model\":\"{ALIAS}\",\"stream\":true,\"store\":true,\"max_output_tokens\":64{TOOLS},\"input\":{USER}}}"
+    );
+    let r1 = fetch(addr, "POST", "/v1/responses", Some(&req1)).unwrap();
+    assert_eq!(r1.status, 200, "{}", r1.head);
+    let j1 = check_stream(&r1.body, &["get_temp".to_owned()]).unwrap();
+    assert_eq!(
+        j1.joined("response.reasoning_summary_text.delta", "delta"),
+        "plan with fake </think> \u{FFFD}"
+    );
+    assert_eq!(
+        j1.joined("response.output_text.delta", "delta"),
+        "Literal <tool_call> text. "
+    );
+    let done1 = response_completed_json(&r1.body);
+    let resp1_id = at_str(&done1, &["id"]).unwrap().to_owned();
+    let (call_id, call_args) = match at(&done1, &["output"]) {
+        Some(Json::Array(items)) => items
+            .iter()
+            .find_map(|item| {
+                (at_str(item, &["type"]) == Some("function_call")).then(|| {
+                    (
+                        at_str(item, &["call_id"]).unwrap().to_owned(),
+                        at_str(item, &["arguments"]).unwrap().to_owned(),
+                    )
+                })
+            })
+            .unwrap(),
+        other => panic!("missing function_call output: {other:?}"),
+    };
+    assert_eq!(
+        at_str(&go_json::parse(&call_args).unwrap(), &["city"]),
+        Some("Halifax </tool_call> safe"),
+        "ordinary `</tool_call>` inside argument must stay part of the argument"
+    );
+
+    let req2 = format!(
+        "{{\"model\":\"{ALIAS}\",\"stream\":true,\"store\":false,\"max_output_tokens\":64,\"previous_response_id\":\"{resp1_id}\",\"input\":[{{\"type\":\"function_call_output\",\"call_id\":\"{call_id}\",\"output\":\"12 C\"}}]}}"
+    );
+    let r2 = fetch(addr, "POST", "/v1/responses", Some(&req2)).unwrap();
+    assert_eq!(r2.status, 200, "{}", r2.head);
+    let j2 = check_stream(&r2.body, &["get_temp".to_owned()]).unwrap();
+    assert_eq!(
+        j2.joined("response.output_text.delta", "delta"),
+        "It is 12 C in Halifax."
+    );
+
+    stop.send(Control::Shutdown).unwrap();
+    let seen = server.join().unwrap();
+    assert_eq!(seen.len(), 2);
+    let p1 = &seen[0];
+    let p2 = &seen[1];
+    assert!(p2.starts_with(p1));
+    let expected_gen = [1001, 1002, 248_069, 1003, 248_058, 1004, 248_059];
+    assert_eq!(
+        &p2[p1.len()..p1.len() + expected_gen.len()],
+        &expected_gen,
+        "resumed Bonsai/Qwen35 session must retain exact emitted token IDs with no overshoot"
+    );
+    assert!(!p2.contains(&9999));
+}
+
+struct StatsModel {
+    cached_per_call: VecDeque<usize>,
+    spec: SpeculativeStats,
+    last_tokens: Vec<u32>,
+}
+
+impl Model for StatsModel {
+    fn dialect(&self) -> PromptDialect {
+        PromptDialect::Qwen35
+    }
+
+    fn render_turn(&self, turn: &Turn) -> Result<String, HttpError> {
+        let mut s = String::from("<|im_start|>user\n");
+        for m in &turn.messages {
+            s.push_str(&m.content);
+        }
+        s.push_str("<|im_end|>\n<|im_start|>assistant\n<think>\n");
+        Ok(s)
+    }
+
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+        Ok(text.bytes().map(u32::from).collect())
+    }
+
+    fn supports_token_sessions(&self) -> bool {
+        true
+    }
+
+    fn last_generated_tokens(&self) -> Option<&[u32]> {
+        Some(&self.last_tokens)
+    }
+
+    fn speculative_stats(&self) -> Option<SpeculativeStats> {
+        Some(self.spec)
+    }
+
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        guide: Option<&mut AnswerGuide>,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        self.generate_with_tokens(prompt, max, guide, None, &mut |piece, _| emit(piece))
+    }
+
+    fn generate_with_tokens(
+        &mut self,
+        _prompt: &[u32],
+        _max: usize,
+        _guide: Option<&mut AnswerGuide>,
+        _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
+    ) -> Result<Generated, String> {
+        self.last_tokens.clear();
+        let cached = self.cached_per_call.pop_front().unwrap_or(0);
+        self.spec.drafted += 10;
+        self.spec.accepted += 8;
+        self.spec.rounds += 2;
+        for (id, bytes, special) in [
+            (248_069_u32, b"</think>".as_slice(), true),
+            (42_u32, b"hello".as_slice(), false),
+        ] {
+            self.last_tokens.push(id);
+            if !emit(bytes, Some(special)) {
+                break;
+            }
+        }
+        Ok(Generated {
+            tokens: 2,
+            cached_tokens: cached,
+            first_token_ms: 12.5,
+            decode_ms: 10.0,
+            ended: true,
+        })
+    }
+}
+
+#[test]
+fn stats_endpoint_reports_live_telemetry_and_enforces_auth() {
+    let key = "0123456789abcdef0123456789abcdef";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let mut cfg = config();
+    cfg.api_key = Some(key.to_owned());
+    cfg.max_sessions = 8;
+    cfg.speculative = true;
+    let server = thread::spawn(move || {
+        let mut m = StatsModel {
+            cached_per_call: VecDeque::from([0, 20]),
+            spec: SpeculativeStats::default(),
+            last_tokens: Vec::new(),
+        };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    let at_u64 = |v: &Json, path: &[&str]| -> Option<u64> {
+        match at(v, path)? {
+            Json::Number(s) => s.parse().ok(),
+            _ => None,
+        }
+    };
+
+    // Unauthenticated /v1/stats is refused (401), while /health stays open.
+    assert_eq!(fetch(addr, "GET", "/health", None).unwrap().status, 200);
+    assert_eq!(fetch(addr, "GET", "/v1/stats", None).unwrap().status, 401);
+    assert_eq!(
+        fetch_with(addr, "POST", "/v1/stats", Some("{}"), Some(key))
+            .unwrap()
+            .status,
+        405
+    );
+
+    // Baseline telemetry before any generation.
+    let s0 = fetch_with(addr, "GET", "/v1/stats", None, Some(key)).unwrap();
+    assert_eq!(s0.status, 200);
+    let j0 = go_json::parse(std::str::from_utf8(&s0.body).unwrap()).unwrap();
+    assert_eq!(at_str(&j0, &["version"]), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(at_str(&j0, &["model"]), Some(ALIAS));
+    assert_eq!(at_u64(&j0, &["requests", "generations"]), Some(0));
+    assert_eq!(at_u64(&j0, &["sessions", "active"]), Some(0));
+    assert_eq!(at_u64(&j0, &["sessions", "max"]), Some(8));
+    assert!(
+        at_u64(&j0, &["memory", "rss_bytes"]).unwrap_or(0) > 0,
+        "live process RSS must be reported"
+    );
+
+    // Run two generations: first stores a session, second gets 20 cached prompt tokens.
+    let req_store = format!(
+        "{{\"model\":\"{ALIAS}\",\"stream\":true,\"store\":true,\"max_output_tokens\":32,\"input\":{USER}}}"
+    );
+    let r1 = fetch_with(addr, "POST", "/v1/responses", Some(&req_store), Some(key)).unwrap();
+    assert_eq!(r1.status, 200, "{}", r1.head);
+    let r2 = fetch_with(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&body("", USER)),
+        Some(key),
+    )
+    .unwrap();
+    assert_eq!(r2.status, 200, "{}", r2.head);
+
+    let s1 = fetch_with(addr, "GET", "/v1/stats", None, Some(key)).unwrap();
+    assert_eq!(s1.status, 200);
+    let j1 = go_json::parse(std::str::from_utf8(&s1.body).unwrap()).unwrap();
+    assert_eq!(at_u64(&j1, &["requests", "generations"]), Some(2));
+    assert_eq!(at_u64(&j1, &["sessions", "active"]), Some(1));
+    assert_eq!(at_u64(&j1, &["tokens", "cached_prompt"]), Some(20));
+    assert_eq!(at_u64(&j1, &["tokens", "generated"]), Some(4));
+    assert_eq!(at_u64(&j1, &["speculative_stats", "drafted"]), Some(20));
+    assert_eq!(at_u64(&j1, &["speculative_stats", "accepted"]), Some(16));
+    assert_eq!(at_u64(&j1, &["speculative_stats", "rounds"]), Some(4));
+
+    stop.send(Control::Shutdown).unwrap();
+    server.join().unwrap();
+}

@@ -97,6 +97,7 @@ pub(crate) struct ServeOpts {
     pub(crate) stdin_shutdown: bool,
     pub(crate) max_queue: usize,
     pub(crate) queue_timeout: std::time::Duration,
+    pub(crate) max_sessions: usize,
     /// The host-memory prefix pool's caps ([`RamLimits`]).
     pub(crate) ram: RamLimits,
     /// The vision tower's `mmproj` GGUF: images taken when given.
@@ -305,6 +306,8 @@ struct Cuda2<'a> {
     unseeded: u64,
     /// Exact generated token IDs emitted by the most recent generation.
     last_tokens: Vec<u32>,
+    /// Cumulative speculative decoding stats reported on `GET /v1/stats`.
+    spec_stats: wire::SpeculativeStats,
 }
 
 impl Cuda2<'_> {
@@ -597,7 +600,7 @@ impl Cuda2<'_> {
                 **g = sg.into_guide();
             }
             (None, Some(s)) => {
-                speculate_from(
+                let acc = speculate_from(
                     (&mut self.engine, &mut s.drafter, &mut s.verifier),
                     self.stream,
                     &self.graph,
@@ -606,6 +609,18 @@ impl Cuda2<'_> {
                     &eos,
                     each,
                 )?;
+                self.spec_stats.drafted = self
+                    .spec_stats
+                    .drafted
+                    .saturating_add(u64::try_from(acc.drafted).unwrap_or(u64::MAX));
+                self.spec_stats.accepted = self
+                    .spec_stats
+                    .accepted
+                    .saturating_add(u64::try_from(acc.accepted).unwrap_or(u64::MAX));
+                self.spec_stats.rounds = self
+                    .spec_stats
+                    .rounds
+                    .saturating_add(u64::try_from(acc.rounds).unwrap_or(u64::MAX));
             }
             (None, None) => {
                 let mut tok = anchor;
@@ -1122,6 +1137,10 @@ impl Model for Cuda2<'_> {
         Some(&self.last_tokens)
     }
 
+    fn speculative_stats(&self) -> Option<wire::SpeculativeStats> {
+        self.spec.is_some().then_some(self.spec_stats)
+    }
+
     fn tokenize_delta(
         &self,
         need_end_sampling: bool,
@@ -1367,6 +1386,7 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
             sampling: SamplingOptions::default(),
             unseeded: 0,
             last_tokens: Vec::new(),
+            spec_stats: wire::SpeculativeStats::default(),
         };
         // Warm-up: one short answer captures the drafter's and the
         // verifier's graphs before the first request.
@@ -1410,6 +1430,7 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
         }
         model.pool.clear();
         model.saves = CopyTimes::default();
+        model.spec_stats = wire::SpeculativeStats::default();
         eprintln!("warm-up in {:.1} s", warm.elapsed().as_secs_f64());
         let cfg_s = ServeConfig {
             alias: o.alias.clone(),
@@ -1422,7 +1443,7 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
             api_key: o.api_key.clone(),
             max_queue: o.max_queue,
             queue_timeout: o.queue_timeout,
-            max_sessions: 0,
+            max_sessions: o.max_sessions,
         };
         let listener =
             TcpListener::bind(o.listen).map_err(|e| bad(format!("listen {}: {e}", o.listen)))?;

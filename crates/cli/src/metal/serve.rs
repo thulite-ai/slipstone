@@ -179,6 +179,8 @@ struct Metal2<'a> {
     unseeded: u64,
     /// Exact generated token IDs emitted by the most recent generation.
     last_tokens: Vec<u32>,
+    /// Cumulative speculative decoding stats reported on `GET /v1/stats`.
+    spec_stats: wire::SpeculativeStats,
 }
 
 impl Metal2<'_> {
@@ -309,10 +311,22 @@ impl Metal2<'_> {
                     )?
                     .1
                 };
+                self.spec_stats.drafted = self
+                    .spec_stats
+                    .drafted
+                    .saturating_add(u64::try_from(st.drafted).unwrap_or(u64::MAX));
+                self.spec_stats.accepted = self
+                    .spec_stats
+                    .accepted
+                    .saturating_add(u64::try_from(st.accepted).unwrap_or(u64::MAX));
+                self.spec_stats.rounds = self
+                    .spec_stats
+                    .rounds
+                    .saturating_add(u64::try_from(st.rounds).unwrap_or(u64::MAX));
                 Ok(Some((st, count)))
             }
             (None, Decode::DFlash2(len), _, Some(df)) => {
-                speculate_dflash2(
+                let (_, st) = speculate_dflash2(
                     (&mut self.engine, df),
                     first,
                     (limit, len),
@@ -320,10 +334,22 @@ impl Metal2<'_> {
                     &eos,
                     &mut give,
                 )?;
+                self.spec_stats.drafted = self
+                    .spec_stats
+                    .drafted
+                    .saturating_add(u64::try_from(st.drafted).unwrap_or(u64::MAX));
+                self.spec_stats.accepted = self
+                    .spec_stats
+                    .accepted
+                    .saturating_add(u64::try_from(st.accepted).unwrap_or(u64::MAX));
+                self.spec_stats.rounds = self
+                    .spec_stats
+                    .rounds
+                    .saturating_add(u64::try_from(st.rounds).unwrap_or(u64::MAX));
                 Ok(None)
             }
             (None, Decode::Dspark(len), Some(d), _) => {
-                speculate(
+                let (_, st) = speculate(
                     (&mut self.engine, d),
                     first,
                     (limit, len),
@@ -331,6 +357,18 @@ impl Metal2<'_> {
                     &eos,
                     &mut give,
                 )?;
+                self.spec_stats.drafted = self
+                    .spec_stats
+                    .drafted
+                    .saturating_add(u64::try_from(st.drafted).unwrap_or(u64::MAX));
+                self.spec_stats.accepted = self
+                    .spec_stats
+                    .accepted
+                    .saturating_add(u64::try_from(st.accepted).unwrap_or(u64::MAX));
+                self.spec_stats.rounds = self
+                    .spec_stats
+                    .rounds
+                    .saturating_add(u64::try_from(st.rounds).unwrap_or(u64::MAX));
                 Ok(None)
             }
             (None, decode, _, _) => {
@@ -885,6 +923,10 @@ impl Model for Metal2<'_> {
         Some(&self.last_tokens)
     }
 
+    fn speculative_stats(&self) -> Option<wire::SpeculativeStats> {
+        (self.decode != Decode::Plain).then_some(self.spec_stats)
+    }
+
     fn tokenize_delta(
         &self,
         need_end_sampling: bool,
@@ -920,6 +962,7 @@ struct ServeOpts {
     stdin_shutdown: bool,
     max_queue: usize,
     queue_timeout: std::time::Duration,
+    max_sessions: usize,
     decode: Decode,
     /// The vision tower's `mmproj` GGUF.
     mmproj: Option<PathBuf>,
@@ -1040,6 +1083,7 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
         sampling: SamplingOptions::default(),
         unseeded: 0,
         last_tokens: Vec::new(),
+        spec_stats: wire::SpeculativeStats::default(),
     };
     // Warm-up: one short answer before the first request.
     let warm = Instant::now();
@@ -1050,6 +1094,7 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
     model.run(&ids, 16, (None, Guided::Speculative, None), None, &mut sink)?;
     model.cache.forget();
     model.cps.fill_with(|| None);
+    model.spec_stats = wire::SpeculativeStats::default();
     eprintln!("warm-up in {:.1} s", warm.elapsed().as_secs_f64());
     let speculative = o.decode != Decode::Plain;
     let cfg_s = ServeConfig {
@@ -1064,7 +1109,7 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
         api_key: o.api_key.clone(),
         max_queue: o.max_queue,
         queue_timeout: o.queue_timeout,
-        max_sessions: 0,
+        max_sessions: o.max_sessions,
     };
     let queue = Arc::new(wire::ServeQueue::new(cfg_s.max_queue));
     let public =
@@ -1759,7 +1804,7 @@ fn addr(v: &str) -> Result<SocketAddr, String> {
     }
 }
 
-const USAGE_SERVE: &str = "slipstone serve --model <dir> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias inkling-2-mini] [--ctx-size 262144] [--max-output-tokens 16384] [--max-rows 128] [--dflash2-dir <dir> [--dflash2-softcap 30.0]] [--draft-gguf <gguf>] [--draft dflash2|dspark|lookup|none] [--draft-len 1..7|auto] [--mmproj <gguf>] [--cache-slots N] [--think-max-fraction F] [--think-reserve-tokens N] [--max-queue 8] [--queue-timeout-s 60] [--stdin-shutdown]";
+const USAGE_SERVE: &str = "slipstone serve --model <dir> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias inkling-2-mini] [--ctx-size 262144] [--max-output-tokens 16384] [--max-rows 128] [--dflash2-dir <dir> [--dflash2-softcap 30.0]] [--draft-gguf <gguf>] [--draft dflash2|dspark|lookup|none] [--draft-len 1..7|auto] [--mmproj <gguf>] [--cache-slots N] [--think-max-fraction F] [--think-reserve-tokens N] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--stdin-shutdown]";
 
 /// `serve`: the runner's own flags (`--checkpoint`, `--ctx-size`,
 /// `--max-rows`, `--exact-prefill`, `--out`) and the server's.
@@ -1774,6 +1819,7 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
         stdin_shutdown: false,
         max_queue: wire::DEFAULT_MAX_QUEUE,
         queue_timeout: wire::DEFAULT_QUEUE_TIMEOUT,
+        max_sessions: 0,
         decode: Decode::Plain,
         mmproj: None,
         image_rows: IMAGE_ROWS,
@@ -1838,6 +1884,9 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
             "--queue-timeout-s" => value()
                 .and_then(|v| wire::parse_queue_timeout(&v))
                 .map(|d| o.queue_timeout = d),
+            "--max-sessions" => value()
+                .and_then(|v| wire::parse_max_sessions(&v))
+                .map(|n| o.max_sessions = n),
             "--stdin-shutdown" => {
                 o.stdin_shutdown = true;
                 Ok(())

@@ -3141,6 +3141,17 @@ pub enum PromptDialect {
     Qwen35,
 }
 
+/// Cumulative speculative decoding counters reported by a serving engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpeculativeStats {
+    /// Total draft tokens proposed across speculative rounds.
+    pub drafted: u64,
+    /// Total draft tokens accepted losslessly by the target model.
+    pub accepted: u64,
+    /// Total speculative verification rounds executed.
+    pub rounds: u64,
+}
+
 /// A model the server runs.
 pub trait Model {
     /// Which prompt/output dialect this model speaks (default: [`PromptDialect::Inkling2`]).
@@ -3313,6 +3324,11 @@ pub trait Model {
             "token-ID session resumption is not supported by this model",
         ))
     }
+
+    /// Optional cumulative speculative decoding counters for `GET /v1/stats`.
+    fn speculative_stats(&self) -> Option<SpeculativeStats> {
+        None
+    }
 }
 
 /// Waiting requests allowed by default.
@@ -3342,6 +3358,23 @@ pub fn parse_max_queue(value: &str) -> Result<usize, String> {
 
 /// Maximum queue wait timeout accepted on the command line (one hour).
 pub const MAX_QUEUE_TIMEOUT_SECS: u64 = 3_600;
+
+/// Maximum stored token-ID sessions accepted on the command line.
+pub const MAX_SESSIONS_LIMIT: usize = 256;
+
+/// Parse the CLI's maximum stored token-ID session count (`0` keeps the server
+/// strictly stateless).
+///
+/// # Errors
+///
+/// The value is outside `0..=MAX_SESSIONS_LIMIT`.
+pub fn parse_max_sessions(value: &str) -> Result<usize, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|&n| n <= MAX_SESSIONS_LIMIT)
+        .ok_or_else(|| format!("--max-sessions: expected 0..={MAX_SESSIONS_LIMIT}"))
+}
 
 /// Parse the CLI's queue timeout in whole seconds.
 ///
@@ -3490,6 +3523,10 @@ impl SessionStore {
         self.clock
     }
 
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     fn get(&self, id: &str) -> Option<&SessionEntry> {
         self.entries.iter().find(|e| e.id == id)
     }
@@ -3521,6 +3558,22 @@ impl SessionStore {
         }
         self.entries.push(entry);
     }
+}
+
+/// Per-generation telemetry returned by [`stream_generation`].
+struct GenMetrics {
+    cached_tokens: usize,
+    emitted: usize,
+    first_token_ms: f64,
+    decode_ms: f64,
+}
+
+/// Output of [`stream_generation`]: liveness, optional completed session, and
+/// telemetry counters.
+struct StreamOutcome {
+    alive: bool,
+    completed_session: Option<CompletedSession>,
+    metrics: Option<GenMetrics>,
 }
 
 struct CompletedSession {
@@ -3799,6 +3852,92 @@ pub fn models_json(cfg: &ServeConfig) -> String {
     }
 }
 
+/// `/v1/stats`' lock-free operational telemetry snapshot: uptime, queue depth,
+/// cumulative request and token counters, prefix-cache hit ratio, mean TTFT /
+/// decode throughput, speculative acceptance counters, active sessions, and
+/// live process memory.
+fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String {
+    let state = queue.lock();
+    let (busy, queued, max_queue) = (state.running, state.waiting.len(), state.max_queue);
+    drop(state);
+
+    let uptime_s = counts.started.elapsed().as_secs();
+    let generations = counts.generations.load(Ordering::Relaxed);
+    let refused = counts.refused.load(Ordering::Relaxed);
+    let queue_full = counts.busy.load(Ordering::Relaxed);
+    let queued_total = counts.queued.load(Ordering::Relaxed);
+    let timed_out = counts.timed_out.load(Ordering::Relaxed);
+    let cancelled = counts.cancelled.load(Ordering::Relaxed);
+    let active_sessions = counts.active_sessions.load(Ordering::Relaxed);
+
+    let prompt_tokens = counts.prompt_tokens.load(Ordering::Relaxed);
+    let cached_prompt_tokens = counts.cached_prompt_tokens.load(Ordering::Relaxed);
+    let generated_tokens = counts.generated_tokens.load(Ordering::Relaxed);
+    #[allow(clippy::cast_precision_loss, reason = "telemetry ratio display")]
+    let cache_hit_ratio = if prompt_tokens > 0 {
+        cached_prompt_tokens as f64 / prompt_tokens as f64
+    } else {
+        0.0
+    };
+
+    let ttft_us = counts.ttft_us_total.load(Ordering::Relaxed);
+    let decode_us = counts.decode_us_total.load(Ordering::Relaxed);
+    #[allow(clippy::cast_precision_loss, reason = "telemetry latency display")]
+    let mean_ttft_ms = if generations > 0 {
+        (ttft_us as f64 / generations as f64) / 1_000.0
+    } else {
+        0.0
+    };
+    #[allow(clippy::cast_precision_loss, reason = "telemetry throughput display")]
+    let decode_tok_s = if decode_us > 0 {
+        generated_tokens as f64 / (decode_us as f64 / 1_000_000.0)
+    } else {
+        0.0
+    };
+
+    let spec_drafted = counts.spec_drafted.load(Ordering::Relaxed);
+    let spec_accepted = counts.spec_accepted.load(Ordering::Relaxed);
+    let spec_rounds = counts.spec_rounds.load(Ordering::Relaxed);
+    let spec_field = if spec_rounds > 0 {
+        #[allow(clippy::cast_precision_loss, reason = "telemetry acceptance ratio")]
+        let accept_rate = if spec_drafted > 0 {
+            spec_accepted as f64 / spec_drafted as f64
+        } else {
+            0.0
+        };
+        #[allow(clippy::cast_precision_loss, reason = "telemetry tokens per round")]
+        let tokens_per_round = (spec_accepted + spec_rounds) as f64 / spec_rounds as f64;
+        format!(
+            ",\"speculative_stats\":{{\"drafted\":{spec_drafted},\"accepted\":{spec_accepted},\"rounds\":{spec_rounds},\"accept_rate\":{accept_rate:.4},\"tokens_per_round\":{tokens_per_round:.2}}}"
+        )
+    } else {
+        String::new()
+    };
+
+    let mem = sys::process_memory();
+    let mut mem_parts = Vec::with_capacity(2);
+    if let Some(rss) = mem.rss_bytes {
+        mem_parts.push(format!("\"rss_bytes\":{rss}"));
+    }
+    if let Some(phys) = mem.phys_footprint_bytes {
+        mem_parts.push(format!("\"phys_footprint_bytes\":{phys}"));
+    }
+    let fast_field = cfg
+        .fast_alias
+        .as_deref()
+        .map_or_else(String::new, |fa| format!(",\"fast_model\":{}", q(fa)));
+
+    format!(
+        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field},\"memory\":{{{}}}}}",
+        q(env!("CARGO_PKG_VERSION")),
+        q(&cfg.alias),
+        cfg.ctx_size,
+        cfg.speculative,
+        cfg.max_sessions,
+        mem_parts.join(",")
+    )
+}
+
 /// Answer a refusal on `stream` ([`error_json`] with its status) and close
 /// it, draining for a moment what the client still sends so it sees the
 /// answer (a refusal may come before its body was read).
@@ -3839,10 +3978,9 @@ pub fn is_generation(method: &str, path: &str) -> bool {
 #[must_use]
 pub fn route_refusal(method: &str, path: &str) -> Option<HttpError> {
     match (method, path) {
-        ("GET", "/health" | "/v1/models") | ("POST", "/v1/responses" | "/v1/chat/completions") => {
-            None
-        }
-        (_, "/health" | "/v1/models" | "/v1/responses" | "/v1/chat/completions") => {
+        ("GET", "/health" | "/v1/models" | "/v1/stats")
+        | ("POST", "/v1/responses" | "/v1/chat/completions") => None,
+        (_, "/health" | "/v1/models" | "/v1/stats" | "/v1/responses" | "/v1/chat/completions") => {
             Some(http_err(405, "method", "method not allowed"))
         }
         _ => Some(http_err(404, "not_found", "no such path")),
@@ -3899,6 +4037,9 @@ fn accept_one(
         }
         "/v1/models" => {
             let _ = write_json(&mut stream, 200, &models_json(cfg));
+        }
+        "/v1/stats" => {
+            let _ = write_json(&mut stream, 200, &stats_json(cfg, queue, counts));
         }
         _ => return submit_job(stream, slot, parse_gate, head, cfg, queue, tx, counts),
     }
@@ -4024,13 +4165,92 @@ fn bearer_matches(sent: Option<&str>, key: &str) -> bool {
     diff == 0
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Counts {
+    started: Instant,
+    generations: AtomicU64,
     refused: AtomicUsize,
     busy: AtomicUsize,
     queued: AtomicUsize,
     timed_out: AtomicUsize,
     cancelled: AtomicUsize,
+    active_sessions: AtomicUsize,
+    prompt_tokens: AtomicU64,
+    cached_prompt_tokens: AtomicU64,
+    generated_tokens: AtomicU64,
+    ttft_us_total: AtomicU64,
+    decode_us_total: AtomicU64,
+    spec_drafted: AtomicU64,
+    spec_accepted: AtomicU64,
+    spec_rounds: AtomicU64,
+}
+
+impl Counts {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            generations: AtomicU64::new(0),
+            refused: AtomicUsize::new(0),
+            busy: AtomicUsize::new(0),
+            queued: AtomicUsize::new(0),
+            timed_out: AtomicUsize::new(0),
+            cancelled: AtomicUsize::new(0),
+            active_sessions: AtomicUsize::new(0),
+            prompt_tokens: AtomicU64::new(0),
+            cached_prompt_tokens: AtomicU64::new(0),
+            generated_tokens: AtomicU64::new(0),
+            ttft_us_total: AtomicU64::new(0),
+            decode_us_total: AtomicU64::new(0),
+            spec_drafted: AtomicU64::new(0),
+            spec_accepted: AtomicU64::new(0),
+            spec_rounds: AtomicU64::new(0),
+        }
+    }
+
+    fn record_generation(
+        &self,
+        prompt_tokens: usize,
+        cached_prompt_tokens: usize,
+        generated_tokens: usize,
+        first_token_ms: f64,
+        decode_ms: f64,
+        spec: Option<SpeculativeStats>,
+    ) {
+        self.generations.fetch_add(1, Ordering::Relaxed);
+        self.prompt_tokens.fetch_add(
+            u64::try_from(prompt_tokens).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.cached_prompt_tokens.fetch_add(
+            u64::try_from(cached_prompt_tokens).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.generated_tokens.fetch_add(
+            u64::try_from(generated_tokens).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "non-negative clamped microsecond duration"
+        )]
+        let to_us = |ms: f64| -> u64 {
+            if ms.is_finite() && ms > 0.0 {
+                (ms * 1_000.0).min(1e15) as u64
+            } else {
+                0
+            }
+        };
+        self.ttft_us_total
+            .fetch_add(to_us(first_token_ms), Ordering::Relaxed);
+        self.decode_us_total
+            .fetch_add(to_us(decode_ms), Ordering::Relaxed);
+        if let Some(s) = spec {
+            self.spec_drafted.store(s.drafted, Ordering::Relaxed);
+            self.spec_accepted.store(s.accepted, Ordering::Relaxed);
+            self.spec_rounds.store(s.rounds, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Forward process signals to the server, joining the watcher on drop.
@@ -4123,7 +4343,7 @@ pub fn serve_shared<M: Model>(
     queue: &Arc<ServeQueue>,
 ) -> io::Result<ServeStats> {
     listener.set_nonblocking(true)?;
-    let counts = Counts::default();
+    let counts = Counts::new();
     thread::scope(|scope| {
         let (jobs, ready) = mpsc::channel();
         let counts = &counts;
@@ -4165,7 +4385,7 @@ pub fn serve_shared<M: Model>(
                 refuse_job(*job, counts);
                 continue;
             }
-            match run_job(*job, cfg, model, &ids, &mut sessions) {
+            match run_job(*job, cfg, model, &ids, &mut sessions, counts) {
                 JobOutcome::Generated => generations += 1,
                 JobOutcome::Refused => {
                     counts.refused.fetch_add(1, Ordering::Relaxed);
@@ -4174,6 +4394,9 @@ pub fn serve_shared<M: Model>(
                     counts.cancelled.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            counts
+                .active_sessions
+                .store(sessions.len(), Ordering::Relaxed);
         }
         dispatch
             .join()
@@ -4306,6 +4529,7 @@ fn run_job<M: Model>(
     model: &mut M,
     ids: &Ids,
     sessions: &mut SessionStore,
+    counts: &Counts,
 ) -> JobOutcome {
     // `_slot` binds first, so it drops last: the connection's place is
     // given back only after its socket is closed.
@@ -4473,7 +4697,11 @@ fn run_job<M: Model>(
     };
     model.set_fast_mode(turn.fast_mode);
     model.set_sampling(&turn.sampling);
-    let (alive, completed_session) = stream_generation(
+    let StreamOutcome {
+        alive,
+        completed_session,
+        metrics,
+    } = stream_generation(
         out,
         StreamInput {
             turn: &turn,
@@ -4488,6 +4716,16 @@ fn run_job<M: Model>(
         ids,
         t0,
     );
+    if let Some(m) = metrics {
+        counts.record_generation(
+            tokens.len(),
+            m.cached_tokens,
+            m.emitted,
+            m.first_token_ms,
+            m.decode_ms,
+            model.speculative_stats(),
+        );
+    }
     if alive
         && turn.store
         && cfg.max_sessions > 0
@@ -4727,6 +4965,96 @@ impl Qwen35Parser {
             }
             break;
         }
+        (content, thinking, calls)
+    }
+
+    /// Token-ID-gated streaming parse for Bonsai 2.5 / Qwen 3.5: frame
+    /// transitions (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`)
+    /// occur ONLY when `is_special` is `true` (a real GGUF control/user-defined
+    /// token ID). Ordinary text tokens (`is_special == false`) never forge a
+    /// tool call, close thinking prematurely, or suffer lookback buffering delay.
+    fn add_token(
+        &mut self,
+        piece: &str,
+        is_special: bool,
+        done: bool,
+    ) -> (String, String, Vec<ToolCall>) {
+        let mut content = String::new();
+        let mut thinking = String::new();
+        let mut calls = Vec::new();
+
+        if is_special {
+            // Flush any lingering text buffer (defensive if mixed with `add`).
+            if !self.buf.is_empty() {
+                if self.in_tool {
+                    self.tool_buf.push_str(&self.buf);
+                } else if self.in_think {
+                    thinking.push_str(&self.buf);
+                } else {
+                    content.push_str(&self.buf);
+                }
+                self.buf.clear();
+            }
+            match piece {
+                "</tool_call>" if self.in_tool => {
+                    self.in_tool = false;
+                    let call = self.parse_tool_call(&self.tool_buf);
+                    self.tool_buf.clear();
+                    if let Some(tc) = call {
+                        calls.push(tc);
+                    }
+                }
+                "</think>" if self.in_think => {
+                    self.in_think = false;
+                }
+                "<think>" if !self.in_think && !self.in_tool => {
+                    self.in_think = true;
+                }
+                "<tool_call>" if !self.in_think && !self.in_tool => {
+                    self.in_tool = true;
+                }
+                _ if self.in_tool => {
+                    self.tool_buf.push_str(piece);
+                }
+                // Ignore redundant or out-of-state framing control tokens.
+                "<think>" | "</think>" | "<tool_call>" | "</tool_call>" => {}
+                _ if self.in_think => {
+                    thinking.push_str(piece);
+                }
+                _ => {
+                    content.push_str(piece);
+                }
+            }
+        } else if !piece.is_empty() {
+            if self.in_tool {
+                self.tool_buf.push_str(piece);
+            } else if self.in_think {
+                thinking.push_str(piece);
+            } else {
+                content.push_str(piece);
+            }
+        }
+
+        if done {
+            if !self.buf.is_empty() {
+                if self.in_tool {
+                    self.tool_buf.push_str(&self.buf);
+                } else if self.in_think {
+                    thinking.push_str(&self.buf);
+                } else {
+                    content.push_str(&self.buf);
+                }
+                self.buf.clear();
+            }
+            if self.in_tool {
+                self.in_tool = false;
+                if let Some(tc) = self.parse_tool_call(&self.tool_buf) {
+                    calls.push(tc);
+                }
+                self.tool_buf.clear();
+            }
+        }
+
         (content, thinking, calls)
     }
 }
@@ -5012,7 +5340,10 @@ impl Answer<'_> {
                     }
                 }
             }
-            StreamParser::Qwen35(p) => p.add(chunk, done),
+            StreamParser::Qwen35(p) => match is_special {
+                Some(flag) => p.add_token(chunk, flag, done),
+                None => p.add(chunk, done),
+            },
         };
         self.rs.thinking(&thinking, self.ids, &mut self.out);
         // The text is all from before any call: the Qwen 3.5 parser stops at
@@ -5097,7 +5428,7 @@ fn stream_generation<M: Model>(
     (model, lease): (&mut M, Lease),
     ids: &Ids,
     t0: Instant,
-) -> (bool, Option<CompletedSession>) {
+) -> StreamOutcome {
     let parser = match model.dialect() {
         PromptDialect::Inkling2 => {
             let mut p = Inkling2Parser::default();
@@ -5146,7 +5477,11 @@ fn stream_generation<M: Model>(
     a.rs.start(&mut a.out);
     if sse.disconnected() || sse.send(&a.out).is_err() {
         model.discard_images();
-        return (false, None);
+        return StreamOutcome {
+            alive: false,
+            completed_session: None,
+            metrics: None,
+        };
     }
     let mut alive = true;
     a.out.clear();
@@ -5163,7 +5498,11 @@ fn stream_generation<M: Model>(
     };
     if sse.disconnected() {
         model.discard_images();
-        return (false, None);
+        return StreamOutcome {
+            alive: false,
+            completed_session: None,
+            metrics: None,
+        };
     }
     model.set_system_prefix_hint(hint);
     let mut saw_token_flags = false;
@@ -5298,23 +5637,38 @@ fn stream_generation<M: Model>(
             }
         }
     }
-    match result {
-        Ok(g) => eprintln!(
-            "served {} prompt tokens ({} cached): first token {:.1} ms, {} tokens, {:.1} ms decoding, {:.1} ms in all{}",
-            tokens.len(),
-            g.cached_tokens,
-            g.first_token_ms,
-            emitted,
-            g.decode_ms,
-            t0.elapsed().as_secs_f64() * 1000.0,
-            if alive { "" } else { " (client gone)" }
-        ),
-        Err(e) => eprintln!(
-            "generation failed{}: {e}",
-            if alive { "" } else { " (client gone)" }
-        ),
+    let metrics = match result {
+        Ok(g) => {
+            eprintln!(
+                "served {} prompt tokens ({} cached): first token {:.1} ms, {} tokens, {:.1} ms decoding, {:.1} ms in all{}",
+                tokens.len(),
+                g.cached_tokens,
+                g.first_token_ms,
+                emitted,
+                g.decode_ms,
+                t0.elapsed().as_secs_f64() * 1000.0,
+                if alive { "" } else { " (client gone)" }
+            );
+            Some(GenMetrics {
+                cached_tokens: g.cached_tokens,
+                emitted,
+                first_token_ms: g.first_token_ms,
+                decode_ms: g.decode_ms,
+            })
+        }
+        Err(e) => {
+            eprintln!(
+                "generation failed{}: {e}",
+                if alive { "" } else { " (client gone)" }
+            );
+            None
+        }
+    };
+    StreamOutcome {
+        alive,
+        completed_session,
+        metrics,
     }
-    (alive, completed_session)
 }
 
 // ---- a client (the tests' and the live check's) ----

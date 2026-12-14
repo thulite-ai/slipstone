@@ -80,6 +80,7 @@ pub(crate) struct BonsaiServerOpts {
     pub(crate) stdin_shutdown: bool,
     pub(crate) max_queue: usize,
     pub(crate) queue_timeout: std::time::Duration,
+    pub(crate) max_sessions: usize,
     pub(crate) serve: BonsaiServeOpts,
     /// The bearer key every route but `/health` requires, when set.
     pub(crate) api_key: Option<String>,
@@ -251,6 +252,7 @@ pub(crate) fn parse_serve(
     let mut stdin_shutdown = false;
     let mut max_queue = wire::DEFAULT_MAX_QUEUE;
     let mut queue_timeout = wire::DEFAULT_QUEUE_TIMEOUT;
+    let mut max_sessions = 0_usize;
     let mut serve = BonsaiServeOpts::default();
     let mut i = 0_usize;
     while i < args.len() {
@@ -396,6 +398,10 @@ pub(crate) fn parse_serve(
                 queue_timeout = wire::parse_queue_timeout(next()?)?;
                 i += 2;
             }
+            "--max-sessions" => {
+                max_sessions = wire::parse_max_sessions(next()?)?;
+                i += 2;
+            }
             "--stdin-shutdown" => {
                 stdin_shutdown = true;
                 i += 1;
@@ -423,6 +429,7 @@ pub(crate) fn parse_serve(
         stdin_shutdown,
         max_queue,
         queue_timeout,
+        max_sessions,
         serve,
         api_key,
     })
@@ -1217,7 +1224,7 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         api_key: o.api_key.clone(),
         max_queue: o.max_queue,
         queue_timeout: o.queue_timeout,
-        max_sessions: 0,
+        max_sessions: o.max_sessions,
     };
 
     let listener = std::net::TcpListener::bind(o.listen)

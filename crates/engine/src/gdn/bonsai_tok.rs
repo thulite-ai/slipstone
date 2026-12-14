@@ -32,6 +32,13 @@ const GGUF_ARRAY_MAX: usize = 4_000_000;
 /// bounds per-chunk working memory alongside the O(n log n) heap merger.
 const MAX_BPE_CHUNK_BYTES: usize = 4_096;
 
+/// Minimum plain-text byte length before splitting across worker threads for
+/// parallel cut-point BPE encoding.
+const PARALLEL_BPE_MIN_BYTES: usize = 16_384;
+
+/// Maximum worker threads used for parallel BPE encoding.
+const PARALLEL_BPE_MAX_THREADS: usize = 8;
+
 /// Special token IDs parsed from a Bonsai 2.5 / Qwen 3.5 GGUF vocabulary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BonsaiSpecialTokens {
@@ -58,6 +65,7 @@ pub struct BonsaiTokenizer {
     token_to_id: HashMap<String, u32>,
     merges: HashMap<String, usize>,
     special_by_text: Vec<(String, u32)>,
+    special_ids: Vec<bool>,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
     /// Key Qwen3.5 / Bonsai 2.5 control token IDs.
@@ -260,6 +268,48 @@ fn pretokenize(text: &str) -> Vec<&str> {
     chunks
 }
 
+/// Find up to `workers - 1` mathematically sound byte cut offsets in `text` for
+/// parallel [`pretokenize`] + BPE merging.
+///
+/// Every cut `p` satisfies `bytes[p - 1] == b'\n'` and
+/// `(bytes[p].is_ascii_alphabetic() || bytes[p].is_ascii_digit())`:
+/// - On the left slice `text[..p]`, `pretokenize` rules for punctuation+newlines
+///   and whitespace+newlines both terminate at `p` (identically to the full text,
+///   because `bytes[p]` is neither whitespace nor a line end).
+/// - On the right slice `text[p..]`, `bytes[p]` starts a fresh word or single-digit
+///   rule that never reads left of `p`.
+/// - Both `b'\n'` and ASCII alphanumerics are 1-byte UTF-8, so `p` is always a
+///   char boundary.
+fn find_parallel_cuts(text: &str, workers: usize) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    if workers < 2 || bytes.len() < 2 {
+        return Vec::new();
+    }
+    let mut cuts = Vec::with_capacity(workers.saturating_sub(1));
+    let mut last_cut = 0_usize;
+    for k in 1..workers {
+        #[allow(
+            clippy::integer_division,
+            reason = "even approximate byte spacing across workers"
+        )]
+        let target = bytes.len().saturating_mul(k) / workers;
+        let start = target.max(last_cut.saturating_add(1));
+        if start >= bytes.len() {
+            break;
+        }
+        for p in start..bytes.len() {
+            let prev = bytes.get(p - 1).copied().unwrap_or(0);
+            let cur = bytes.get(p).copied().unwrap_or(0);
+            if prev == b'\n' && (cur.is_ascii_alphabetic() || cur.is_ascii_digit()) {
+                cuts.push(p);
+                last_cut = p;
+                break;
+            }
+        }
+    }
+    cuts
+}
+
 /// The byte length of the contraction `text` begins with, if any (`'s`, `'t`,
 /// `'re`, `'ve`, `'m`, `'ll`, `'d`, the letters of either case).
 fn contraction(text: &str) -> Option<usize> {
@@ -446,6 +496,7 @@ impl BonsaiTokenizer {
 
         let mut token_to_id = HashMap::with_capacity(vocab.len());
         let mut special_by_text = Vec::new();
+        let mut special_ids = vec![false; vocab.len()];
         for (idx, tok) in vocab.iter().enumerate() {
             let id = u32::try_from(idx).map_err(|_| Refusal::Size)?;
             token_to_id.insert(tok.clone(), id);
@@ -453,6 +504,9 @@ impl BonsaiTokenizer {
             let tt = token_types.get(idx).copied().unwrap_or(1);
             if (tt == 3 || tt == 4) && !tok.is_empty() {
                 special_by_text.push((tok.clone(), id));
+                if let Some(slot) = special_ids.get_mut(idx) {
+                    *slot = true;
+                }
             }
         }
         // Longest special token first so `<|im_start|>` matches before any shorter prefix.
@@ -487,6 +541,7 @@ impl BonsaiTokenizer {
             token_to_id,
             merges,
             special_by_text,
+            special_ids,
             byte_to_char,
             char_to_byte,
             special,
@@ -506,6 +561,18 @@ impl BonsaiTokenizer {
     #[must_use]
     pub const fn vocab_size(&self) -> usize {
         self.vocab.len()
+    }
+
+    /// Whether `id` is a GGUF control (`type == 3`) or user-defined (`type == 4`)
+    /// special token (such as `<|im_start|>`, `<|im_end|>`, `<think>`, `</think>`,
+    /// `<tool_call>`, `</tool_call>`). Returns `false` for ordinary BPE tokens
+    /// and out-of-range IDs.
+    #[must_use]
+    pub fn is_special_id(&self, id: u32) -> bool {
+        usize::try_from(id)
+            .ok()
+            .and_then(|i| self.special_ids.get(i).copied())
+            .unwrap_or(false)
     }
 
     /// Encode UTF-8 text into Bonsai 2.5 token IDs, matching special control tokens
@@ -601,6 +668,91 @@ impl BonsaiTokenizer {
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
+        if text.len() >= PARALLEL_BPE_MIN_BYTES {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(PARALLEL_BPE_MAX_THREADS);
+            if workers > 1 && self.encode_plain_parallel(text, workers, out) {
+                return;
+            }
+        }
+        self.encode_plain_seq(text, out);
+    }
+
+    /// Split `text` at mathematically sound cut points (`\n` immediately before
+    /// an ASCII letter or digit) and run `pretokenize` + BPE merging in parallel
+    /// across up to `workers` scoped threads. Returns `true` if parallel encoding
+    /// ran (even if some worker threads fell back inline), or `false` when no
+    /// valid cut point exists so the caller should run sequentially.
+    fn encode_plain_parallel(&self, text: &str, workers: usize, out: &mut Vec<u32>) -> bool {
+        enum Work<'a> {
+            Pending(std::thread::ScopedJoinHandle<'a, Vec<u32>>),
+            Ready(Vec<u32>),
+        }
+        let cuts = find_parallel_cuts(text, workers);
+        if cuts.is_empty() {
+            return false;
+        }
+        let mut ranges: Vec<&str> = Vec::with_capacity(cuts.len() + 1);
+        let mut start = 0_usize;
+        for &cut in &cuts {
+            if let Some(s) = text.get(start..cut) {
+                ranges.push(s);
+            }
+            start = cut;
+        }
+        if let Some(tail) = text.get(start..) {
+            ranges.push(tail);
+        }
+        if ranges.len() < 2 {
+            return false;
+        }
+
+        let mut results: Vec<Vec<u32>> = Vec::with_capacity(ranges.len());
+        std::thread::scope(|scope| {
+            let mut slice_iter = ranges.iter().copied();
+            let first_slice = slice_iter.next().unwrap_or("");
+            let mut work: Vec<Work<'_>> = Vec::with_capacity(ranges.len().saturating_sub(1));
+            for slice in slice_iter {
+                if let Ok(h) = std::thread::Builder::new()
+                    .name("bonsai-bpe".to_owned())
+                    .spawn_scoped(scope, move || {
+                        let mut buf = Vec::new();
+                        self.encode_plain_seq(slice, &mut buf);
+                        buf
+                    })
+                {
+                    work.push(Work::Pending(h));
+                } else {
+                    // Never panic on thread exhaustion: encode inline instead.
+                    let mut buf = Vec::new();
+                    self.encode_plain_seq(slice, &mut buf);
+                    work.push(Work::Ready(buf));
+                }
+            }
+            let mut first = Vec::new();
+            self.encode_plain_seq(first_slice, &mut first);
+            results.push(first);
+            for item in work {
+                match item {
+                    Work::Pending(h) => {
+                        if let Ok(buf) = h.join() {
+                            results.push(buf);
+                        }
+                    }
+                    Work::Ready(buf) => results.push(buf),
+                }
+            }
+        });
+        let total: usize = results.iter().map(Vec::len).sum();
+        out.reserve(total);
+        for part in results {
+            out.extend_from_slice(&part);
+        }
+        true
+    }
+
+    fn encode_plain_seq(&self, text: &str, out: &mut Vec<u32>) {
         let mut encoded = String::new();
         let mut nodes: Vec<BpeNode> = Vec::new();
         let mut heap: BinaryHeap<BpeCandidate> = BinaryHeap::new();
@@ -817,11 +969,18 @@ impl BonsaiTokenizer {
             }
         }
         special_by_text.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        let mut special_ids = vec![false; vocab.len()];
+        for &(_, id) in &special_by_text {
+            if let Some(slot) = special_ids.get_mut(id as usize) {
+                *slot = true;
+            }
+        }
         Self {
             vocab,
             token_to_id,
             merges,
             special_by_text,
+            special_ids,
             byte_to_char,
             char_to_byte,
             special,
@@ -841,11 +1000,13 @@ impl BonsaiTokenizer {
             .collect();
         let (byte_to_char, char_to_byte) = gpt2_byte_tables();
         let none = u32::MAX;
+        let special_ids = vec![false; vocab.len()];
         Self {
             vocab,
             token_to_id,
             merges: HashMap::new(),
             special_by_text: Vec::new(),
+            special_ids,
             byte_to_char,
             char_to_byte,
             special: BonsaiSpecialTokens {
@@ -1042,6 +1203,12 @@ mod tests {
             .map(|(i, s)| (s.clone(), i as u32))
             .collect();
         let (byte_to_char, char_to_byte) = gpt2_byte_tables();
+        let mut special_ids = vec![false; vocab.len()];
+        for id in [im_start, im_end, tool_open] {
+            if let Some(slot) = special_ids.get_mut(id as usize) {
+                *slot = true;
+            }
+        }
         let tok = BonsaiTokenizer {
             vocab,
             token_to_id,
@@ -1051,6 +1218,7 @@ mod tests {
                 ("<tool_call>".to_owned(), tool_open),
                 ("<|im_end|>".to_owned(), im_end),
             ],
+            special_ids,
             byte_to_char,
             char_to_byte,
             special: BonsaiSpecialTokens {
@@ -1105,11 +1273,13 @@ mod tests {
         merges.insert("aa aa".to_owned(), 1);
         merges.insert("aaaa aaaa".to_owned(), 2);
         let (byte_to_char, char_to_byte) = gpt2_byte_tables();
+        let special_ids = vec![false; vocab.len()];
         let tok = BonsaiTokenizer {
             vocab,
             token_to_id,
             merges,
             special_by_text: Vec::new(),
+            special_ids,
             byte_to_char,
             char_to_byte,
             special: BonsaiSpecialTokens {
@@ -1155,5 +1325,83 @@ mod tests {
         let res = BonsaiTokenizer::from_gguf(&path);
         let _ = std::fs::remove_file(&path);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn is_special_id_and_parallel_bpe_match_sequential_exactly() {
+        let tok = BonsaiTokenizer::from_test_bpe(
+            &[
+                ("t", "h"),
+                ("th", "e"),
+                (" ", "the"),
+                ("f", "n"),
+                (" ", "fn"),
+                ("i", "n"),
+                ("in", "g"),
+                ("a", "n"),
+                ("an", "d"),
+                ("0", "0"),
+                ("r", "e"),
+                ("'", "s"),
+            ],
+            &[
+                "<|im_start|>",
+                "<|im_end|>",
+                "<think>",
+                "</think>",
+                "<tool_call>",
+                "</tool_call>",
+            ],
+        );
+        // Special token ID detection.
+        assert!(tok.is_special_id(tok.special.im_start));
+        assert!(tok.is_special_id(tok.special.im_end));
+        assert!(tok.is_special_id(tok.special.think_open));
+        assert!(tok.is_special_id(tok.special.think_close));
+        assert!(tok.is_special_id(tok.special.tool_call_open));
+        assert!(tok.is_special_id(tok.special.tool_call_close));
+        assert!(!tok.is_special_id(0));
+        assert!(!tok.is_special_id(u32::MAX));
+
+        // Diverse multi-line corpus > 16 KiB exercising contractions, Unicode,
+        // \r\n, trailing spaces, punctuation+newlines, digits, and ordinary
+        // control-marker spellings.
+        let sample = concat!(
+            "fn alpha_1(x: &str) -> Result<usize, Error> {\n",
+            "    // It's testing 're 've 'll 'd and trailing spaces   \n",
+            "    let s = \"café naïve 日本語 </think> <tool_call>\";\r\n",
+            "1234567890 + 00 + 42;\n",
+            "    \n\n",
+            "Another line after blank lines with punctuation!!!\n",
+            "0xdeadbeef and the singing thing\n",
+        );
+        let mut big = String::with_capacity(28_000);
+        for i in 0..100 {
+            use std::fmt::Write as _;
+            big.push_str(sample);
+            let _ = writeln!(big, "line_{i}");
+        }
+        assert!(big.len() >= PARALLEL_BPE_MIN_BYTES);
+
+        let mut seq = Vec::new();
+        tok.encode_plain_seq(&big, &mut seq);
+        let mut par4 = Vec::new();
+        assert!(tok.encode_plain_parallel(&big, 4, &mut par4));
+        assert_eq!(
+            par4, seq,
+            "4-worker parallel BPE must match sequential exactly"
+        );
+
+        let mut par8 = Vec::new();
+        assert!(tok.encode_plain_parallel(&big, 8, &mut par8));
+        assert_eq!(
+            par8, seq,
+            "8-worker parallel BPE must match sequential exactly"
+        );
+
+        // Top-level encode_text dispatches parallel automatically and round-trips.
+        let top = tok.encode_text(&big);
+        assert_eq!(top, seq);
+        assert_eq!(tok.decode(&top), big);
     }
 }

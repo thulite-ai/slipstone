@@ -100,6 +100,7 @@ bounded FIFO for waiting requests:
   --prefix-slots N      Bonsai (CUDA): host-pinned KV prefix cache slots
   --max-queue N         waiting requests allowed (0 to 32, default 8)
   --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)
+  --max-sessions N      stored /v1/responses token-ID sessions (0 to 256, default 0)
   --stdin-shutdown      exit when stdin closes
 
 Reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`) is set per request
@@ -524,6 +525,7 @@ mod tests {
         assert!(!super::HELP_SERVE.contains("--reasoning-effort"));
         assert!(super::HELP_SERVE.contains("16 to 512 bytes"));
         assert!(super::HELP_SERVE.contains("--dflash2-softcap"));
+        assert!(super::HELP_SERVE.contains("--max-sessions"));
         assert!(super::HELP_DOCTOR.contains("SLIPSTONE_CUDA_DRIVER"));
     }
 }

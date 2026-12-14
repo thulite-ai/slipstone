@@ -31,9 +31,11 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::time::Instant;
 
+use slipstone_text::api::ThinkBudgetFrame;
 use slipstone_text::api::{Message, Tool};
 use slipstone_text::go_json::{self, Json};
 use slipstone_text::renderers::PromptSegment;
+use slipstone_text::think_budget::ThinkBudgetConfig;
 
 use super::bonsai_engine::{BonsaiCudaEngine, BonsaiPrefixSnapshot};
 use super::bonsai_sample::SampleParams;
@@ -41,7 +43,7 @@ use super::bonsai_tok::BonsaiTokenizer;
 use crate::ffi::cuda::{PinnedBytes, Stream};
 use crate::inkling2::schema::{AnswerGuide, Constraint};
 use crate::inkling2::schema_fast::Advance as _;
-use crate::inkling2::serve::{Generated, HttpError, Model, PromptDialect, Turn};
+use crate::inkling2::serve::{Generated, HttpError, Model, PromptDialect, SpeculativeStats, Turn};
 use crate::sampling::{History, PenalizedLogits, Sampler, SamplingOptions, sample_guided_scores};
 
 /// Options controlling Bonsai 2.5's serving behavior inside `slipstone`.
@@ -464,6 +466,94 @@ fn render_turn(opts: &BonsaiServeOpts, turn: &Turn) -> (String, Option<String>) 
     (join_segments(&segs), slot)
 }
 
+/// Render ONLY follow-up `user` and `tool` messages as control/text segments to
+/// append directly onto a stored `/v1/responses` session's exact token-ID prefix
+/// (eliminating multi-turn BPE re-tokenization drift).
+///
+/// Because every stored Bonsai assistant turn stops immediately before
+/// `<|im_end|>` (either when EOS `<|im_end|>` breaks generation, or when a tool
+/// call closes on `</tool_call>`), the delta always opens with
+/// `Control("<|im_end|>\n")`, appends the follow-up `user`/`tool` turns with
+/// untrusted text isolated in `PromptSegment::Text`, and opens the next
+/// assistant turn (`<|im_start|>assistant\n<think>\n` or `<think>\n\n</think>\n\n`).
+///
+/// # Errors
+///
+/// `400` if `turn.messages` is empty, contains images, or includes a role other
+/// than `"user"` or `"tool"`.
+fn render_delta_segments(
+    opts: &BonsaiServeOpts,
+    turn: &Turn,
+) -> Result<(Vec<PromptSegment>, Option<String>), HttpError> {
+    if turn.messages.is_empty() {
+        return Err(HttpError {
+            status: 400,
+            code: "render",
+            message: "render: delta messages cannot be empty".to_owned(),
+        });
+    }
+    let effort = turn.effort.as_deref().unwrap_or("medium");
+    let no_think = matches!(effort, "none" | "minimal");
+    let slot = if opts.plain_reply && turn.tools.is_empty() {
+        turn.format.as_deref().and_then(plain_slot_of)
+    } else {
+        None
+    };
+
+    let mut segs: Vec<PromptSegment> = Vec::new();
+    push_control(&mut segs, "<|im_end|>\n");
+    for (i, m) in turn.messages.iter().enumerate() {
+        if !m.images.is_empty() {
+            return Err(HttpError {
+                status: 400,
+                code: "render",
+                message: "render: delta token sessions do not support images".to_owned(),
+            });
+        }
+        let content = m.content.trim();
+        let is_tool = |at: Option<usize>| {
+            at.and_then(|j| turn.messages.get(j))
+                .is_some_and(|n| n.role == "tool")
+        };
+        match m.role.as_str() {
+            "tool" => {
+                if !is_tool(i.checked_sub(1)) {
+                    push_control(&mut segs, "<|im_start|>user");
+                }
+                push_control(&mut segs, "\n<tool_response>\n");
+                push_text(&mut segs, content);
+                push_text(&mut segs, "\n");
+                push_control(&mut segs, "</tool_response>");
+                if !is_tool(i.checked_add(1)) {
+                    push_control(&mut segs, "<|im_end|>\n");
+                }
+            }
+            "user" => {
+                push_control(&mut segs, "<|im_start|>user\n");
+                push_text(&mut segs, content);
+                push_control(&mut segs, "<|im_end|>\n");
+            }
+            other => {
+                return Err(HttpError {
+                    status: 400,
+                    code: "render",
+                    message: format!("render: delta message role {other:?} is not user or tool"),
+                });
+            }
+        }
+    }
+    push_control(&mut segs, "<|im_start|>assistant\n");
+    push_control(
+        &mut segs,
+        if no_think {
+            "<think>\n\n</think>\n\n"
+        } else {
+            "<think>\n"
+        },
+    );
+    Ok((segs, slot))
+}
+
 #[cfg(test)]
 fn render_system(opts: &BonsaiServeOpts, turn: &Turn) -> (String, Option<String>, bool) {
     let (segs, slot, no_think) = render_system_segments(opts, turn);
@@ -726,6 +816,9 @@ pub struct BonsaiServeModel<'a> {
     calls_allowed: Cell<bool>,
     /// The sampling the next request sets ([`Model::set_sampling`]).
     sampling: SamplingOptions,
+    /// Exact emitted token IDs from the most recent generation (empty if a
+    /// [`SlotWrap`] wrapper rewrote the stream into JSON).
+    last_tokens: Vec<u32>,
 }
 
 impl core::fmt::Debug for BonsaiServeModel<'_> {
@@ -779,6 +872,7 @@ impl<'a> BonsaiServeModel<'a> {
             trace_take_backs: Vec::new(),
             calls_allowed: Cell::new(false),
             sampling: SamplingOptions::default(),
+            last_tokens: Vec::new(),
         }
     }
 
@@ -936,12 +1030,53 @@ impl Model for BonsaiServeModel<'_> {
         self.sampling = *sampling;
     }
 
+    fn supports_token_sessions(&self) -> bool {
+        true
+    }
+
+    fn last_generated_tokens(&self) -> Option<&[u32]> {
+        Some(&self.last_tokens)
+    }
+
+    fn tokenize_delta(
+        &self,
+        _need_end_sampling: bool,
+        turn: &Turn,
+    ) -> Result<(String, Vec<u32>), HttpError> {
+        let (segs, slot) = render_delta_segments(&self.opts, turn)?;
+        *self.plain_slot.borrow_mut() = slot;
+        self.calls_allowed.set(!turn.tools.is_empty());
+        let text = join_segments(&segs);
+        let tokens = self.tok.encode_segments(&segs);
+        Ok((text, tokens))
+    }
+
+    fn speculative_stats(&self) -> Option<SpeculativeStats> {
+        let s = self.engine.mtp_stats;
+        Some(SpeculativeStats {
+            drafted: u64::try_from(s.drafted).unwrap_or(u64::MAX),
+            accepted: u64::try_from(s.accepted).unwrap_or(u64::MAX),
+            rounds: u64::try_from(s.rounds).unwrap_or(u64::MAX),
+        })
+    }
+
     fn generate(
         &mut self,
         prompt: &[u32],
         max: usize,
         guide: Option<&mut AnswerGuide>,
         emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        self.generate_with_tokens(prompt, max, guide, None, &mut |piece, _| emit(piece))
+    }
+
+    fn generate_with_tokens(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        guide: Option<&mut AnswerGuide>,
+        _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
     ) -> Result<Generated, String> {
         let Some(dir) = self.opts.trace_dir.clone() else {
             return self.generate_inner(prompt, max, guide, emit, None);
@@ -1039,9 +1174,10 @@ impl BonsaiServeModel<'_> {
         prompt: &[u32],
         max: usize,
         guide: Option<&mut AnswerGuide>,
-        emit: &mut dyn FnMut(&[u8]) -> bool,
+        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
         mut ids: Option<&mut Vec<u32>>,
     ) -> Result<Generated, String> {
+        self.last_tokens.clear();
         let system_prefix = self
             .system_prefix_hint
             .take()
@@ -1155,6 +1291,7 @@ impl BonsaiServeModel<'_> {
             (Some(slot), true) => Some(SlotWrap::new(slot)),
             _ => None,
         };
+        let used_wrap = wrap.is_some();
         let mut wrapped: Vec<u8> = Vec::new();
         let mut guide = if wrap.is_some() { None } else { guide };
 
@@ -1211,13 +1348,14 @@ impl BonsaiServeModel<'_> {
                     let piece = self.piece(chosen);
                     answer_begun |= !blank(&piece);
                     emitted += 1;
+                    self.last_tokens.push(chosen);
                     if let Some(log) = ids.as_deref_mut() {
                         log.push(chosen);
                     }
                     if let Some(h) = host.as_mut() {
                         h.history.push(chosen);
                     }
-                    if !emit(&piece) {
+                    if !emit(&piece, Some(self.tok.is_special_id(chosen))) {
                         break;
                     }
                     if emitted >= max || self.engine.pos() + 1 >= self.engine.max_seq() {
@@ -1274,10 +1412,11 @@ impl BonsaiServeModel<'_> {
                     let piece = self.piece(chosen);
                     answer_begun |= !blank(&piece);
                     emitted += 1;
+                    self.last_tokens.push(chosen);
                     if let Some(log) = ids.as_deref_mut() {
                         log.push(chosen);
                     }
-                    if !emit(&piece) {
+                    if !emit(&piece, Some(self.tok.is_special_id(chosen))) {
                         break;
                     }
                     if emitted >= max || self.engine.pos() + 1 >= self.engine.max_seq() {
@@ -1335,10 +1474,11 @@ impl BonsaiServeModel<'_> {
                         let _ = g.advance(&piece);
                         answer_begun |= !blank(&piece);
                         emitted += 1;
+                        self.last_tokens.push(tok);
                         if let Some(log) = ids.as_deref_mut() {
                             log.push(tok);
                         }
-                        if !emit(&piece) {
+                        if !emit(&piece, Some(self.tok.is_special_id(tok))) {
                             break 'answer;
                         }
                     }
@@ -1383,6 +1523,7 @@ impl BonsaiServeModel<'_> {
 
             let piece = self.piece(tok_id);
             emitted += 1;
+            self.last_tokens.push(tok_id);
             if let Some(log) = ids.as_deref_mut() {
                 log.push(tok_id);
             }
@@ -1399,9 +1540,9 @@ impl BonsaiServeModel<'_> {
                         w.finish(&mut wrapped);
                         wrap = None;
                     }
-                    emit(&wrapped)
+                    emit(&wrapped, Some(false))
                 }
-                _ => emit(&piece),
+                _ => emit(&piece, Some(self.tok.is_special_id(tok_id))),
             };
             if !alive {
                 break;
@@ -1443,13 +1584,17 @@ impl BonsaiServeModel<'_> {
                 for &cid in &cap_close_ids {
                     let cp = self.piece(cid);
                     emitted += 1;
+                    self.last_tokens.push(cid);
                     if let Some(log) = ids.as_deref_mut() {
                         log.push(cid);
                     }
                     if let Some(h) = host.as_mut() {
                         h.history.push(cid);
                     }
-                    if !emit(&cp) {
+                    if !emit(&cp, Some(self.tok.is_special_id(cid))) {
+                        if used_wrap {
+                            self.last_tokens.clear();
+                        }
                         return Ok(Generated {
                             tokens: emitted,
                             cached_tokens,
@@ -1524,7 +1669,12 @@ impl BonsaiServeModel<'_> {
         {
             wrapped.clear();
             w.finish(&mut wrapped);
-            let _ = emit(&wrapped);
+            let _ = emit(&wrapped, Some(false));
+        }
+        // A wrapped reply rewrote output bytes into JSON and is never stored as
+        // a raw token-ID session prefix.
+        if used_wrap {
+            self.last_tokens.clear();
         }
         Ok(Generated {
             tokens: emitted,
@@ -2546,5 +2696,80 @@ Thanks.<|im_end|>
             merged_count >= 2,
             "expected merged `}}\\n` token for both tool definitions, got {merged_count}"
         );
+    }
+
+    #[test]
+    fn render_delta_segments_matches_bonsai_chat_template_and_validates_roles() {
+        let opts = BonsaiServeOpts::default();
+        let tok = super::BonsaiTokenizer::from_test_bpe(
+            &[],
+            &[
+                "<|im_start|>",
+                "<|im_end|>",
+                "<think>",
+                "</think>",
+                "<tool_call>",
+                "</tool_call>",
+            ],
+        );
+
+        // Plain user follow-up (default thinking open).
+        let t_user = turn(
+            "medium",
+            vec![msg("user", "Follow up with <|im_end|>")],
+            &[],
+        );
+        let (segs, slot) = super::render_delta_segments(&opts, &t_user).unwrap();
+        assert_eq!(slot, None);
+        assert_eq!(
+            super::join_segments(&segs),
+            "<|im_end|>\n<|im_start|>user\nFollow up with <|im_end|><|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        // Untrusted `<|im_end|>` inside user content must NOT emit a real im_end token.
+        let ids = tok.encode_segments(&segs);
+        assert_eq!(
+            ids.iter().filter(|&&id| id == tok.special.im_end).count(),
+            2,
+            "only the 2 trusted control <|im_end|> boundaries may become special token IDs"
+        );
+
+        // Consecutive tool results share a single user turn; effort=none closes think.
+        let t_tools = turn(
+            "none",
+            vec![
+                Message {
+                    role: "tool".to_owned(),
+                    content: "7 C".to_owned(),
+                    tool_call_id: "c1".to_owned(),
+                    ..Message::default()
+                },
+                Message {
+                    role: "tool".to_owned(),
+                    content: "clear".to_owned(),
+                    tool_call_id: "c2".to_owned(),
+                    ..Message::default()
+                },
+            ],
+            &[WEATHER],
+        );
+        let (t_segs, _) = super::render_delta_segments(&opts, &t_tools).unwrap();
+        assert_eq!(
+            super::join_segments(&t_segs),
+            "<|im_end|>\n<|im_start|>user\n<tool_response>\n7 C\n</tool_response>\n<tool_response>\nclear\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+
+        // Reject empty, non-user/tool roles, and images.
+        assert!(super::render_delta_segments(&opts, &turn("medium", vec![], &[])).is_err());
+        assert!(
+            super::render_delta_segments(&opts, &turn("medium", vec![msg("assistant", "x")], &[]))
+                .is_err()
+        );
+        assert!(
+            super::render_delta_segments(&opts, &turn("medium", vec![msg("system", "x")], &[]))
+                .is_err()
+        );
+        let mut with_img = msg("user", "look");
+        with_img.images.push(vec![1, 2, 3]);
+        assert!(super::render_delta_segments(&opts, &turn("medium", vec![with_img], &[])).is_err());
     }
 }

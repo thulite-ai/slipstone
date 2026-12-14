@@ -2388,6 +2388,7 @@ fn parse_serve(
     let mut stdin_shutdown = false;
     let mut max_queue = wire::DEFAULT_MAX_QUEUE;
     let mut queue_timeout = wire::DEFAULT_QUEUE_TIMEOUT;
+    let mut max_sessions = 0_usize;
     let mut ram = slipstone_engine::inkling2::ram_cache::RamLimits::default();
     let mut mmproj = None;
     let mut structured = run::serve::Structured::Fast;
@@ -2408,6 +2409,10 @@ fn parse_serve(
             "--queue-timeout-s" => {
                 queue_timeout =
                     wire::parse_queue_timeout(it.next().ok_or("--queue-timeout-s needs a value")?)?;
+            }
+            "--max-sessions" => {
+                max_sessions =
+                    wire::parse_max_sessions(it.next().ok_or("--max-sessions needs a value")?)?;
             }
             "--api-key" => {
                 let v = it.next().ok_or("--api-key needs a value")?;
@@ -2497,6 +2502,7 @@ fn parse_serve(
             stdin_shutdown,
             max_queue,
             queue_timeout,
+            max_sessions,
             ram,
             mmproj,
             structured,
@@ -2570,8 +2576,8 @@ fn usage(command: &str, e: &str, usage: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-const USAGE_SERVE: &str = "slipstone serve --model <dir> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias inkling-2-mini] [--ctx-size 262144] [--max-output-tokens 16384] [--draft-gguf <gguf>] [--draft-len N] [--tree [--tree-ratio R] [--tree-depth D]] [--linear-draft] [--prefill 256] [--ram-cache-slots 16] [--ram-cache-mib 2048] [--mmproj <gguf>] [--structured fast|reference|ab] [--think-max-fraction F] [--think-reserve-tokens N] [--max-queue 8] [--queue-timeout-s 60] [--stdin-shutdown]";
-const USAGE_BONSAI_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 262144] [--max-output-tokens 24576] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--prefill-batch 256] [--thinking-cap 14336] [--sample] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--max-queue 8] [--queue-timeout-s 60] [--stdin-shutdown]";
+const USAGE_SERVE: &str = "slipstone serve --model <dir> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias inkling-2-mini] [--ctx-size 262144] [--max-output-tokens 16384] [--draft-gguf <gguf>] [--draft-len N] [--tree [--tree-ratio R] [--tree-depth D]] [--linear-draft] [--prefill 256] [--ram-cache-slots 16] [--ram-cache-mib 2048] [--mmproj <gguf>] [--structured fast|reference|ab] [--think-max-fraction F] [--think-reserve-tokens N] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--stdin-shutdown]";
+const USAGE_BONSAI_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 262144] [--max-output-tokens 24576] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--prefill-batch 256] [--thinking-cap 14336] [--sample] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--stdin-shutdown]";
 const USAGE_BONSAI_BENCH: &str = "slipstone bench --model <gguf> [--ctx-size 262144] [--max-tokens 64] [--draft-len 4] [--sample] [--seed 1] [--prefix-check] [--out <json>]";
 const USAGE_BONSAI_RUN: &str = "slipstone run --model <gguf> --prompt \"...\" [--system \"...\"] [--think none|low|medium|high|xhigh] [--max-tokens 8192] [--ctx-size 32768] [--thinking-cap 14336] [--sample] [--seed N]";
 const USAGE_RUN: &str = "slipstone run --model <dir> [--prompt \"...\"] [--max-tokens N] [--think LEVEL] [--ctx-size N] [--out <json>]  |  slipstone bench --model <dir> [--draft-gguf <gguf> [--draft-len 1..7] [--tree [--tree-ratio R] [--tree-depth 1..2]] [--linear-draft] [--acceptance] [--speculative-suite]] [--out <json>]";
@@ -2702,6 +2708,8 @@ mod tests {
             "0",
             "--queue-timeout-s",
             "17",
+            "--max-sessions",
+            "16",
         ];
         let mut inkling = strings(&["--checkpoint", "ck"]);
         inkling.extend(strings(&opts));
@@ -2710,15 +2718,28 @@ mod tests {
         let (_, inkling) = super::parse_serve(&inkling, None).unwrap();
         let bonsai = super::run::bonsai::parse_serve(&bonsai, None).unwrap();
         assert_eq!(
-            (inkling.max_queue, inkling.queue_timeout.as_secs()),
-            (0, 17)
+            (
+                inkling.max_queue,
+                inkling.queue_timeout.as_secs(),
+                inkling.max_sessions,
+            ),
+            (0, 17, 16)
         );
-        assert_eq!((bonsai.max_queue, bonsai.queue_timeout.as_secs()), (0, 17));
+        assert_eq!(
+            (
+                bonsai.max_queue,
+                bonsai.queue_timeout.as_secs(),
+                bonsai.max_sessions,
+            ),
+            (0, 17, 16)
+        );
         for (flag, value) in [
             ("--max-queue", "-1"),
             ("--max-queue", "33"),
             ("--queue-timeout-s", "0"),
             ("--queue-timeout-s", "1.5"),
+            ("--max-sessions", "-1"),
+            ("--max-sessions", "257"),
         ] {
             for result in both(&["--alias", "m", flag, value], None) {
                 assert!(result.unwrap_err().contains(flag));

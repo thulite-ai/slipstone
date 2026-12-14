@@ -141,6 +141,127 @@ pub const fn peer_disconnected(_stream: &TcpStream) -> bool {
     false
 }
 
+/// Resident and physical-footprint memory reported for the current process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessMemory {
+    /// Current resident set size in bytes, when available from the OS.
+    pub rss_bytes: Option<u64>,
+    /// macOS `ri_phys_footprint` in bytes (the Activity Monitor / jetsam
+    /// footprint metric, including compressed & GPU-mapped private pages).
+    pub phys_footprint_bytes: Option<u64>,
+}
+
+/// Read the current process's resident memory without spawning a subprocess.
+#[must_use]
+#[cfg(target_os = "linux")]
+pub fn process_memory() -> ProcessMemory {
+    let rss_bytes = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| parse_linux_vm_rss_bytes(&s));
+    ProcessMemory {
+        rss_bytes,
+        phys_footprint_bytes: None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_vm_rss_bytes(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+/// Read the current process's resident size and physical footprint via
+/// `proc_pid_rusage(getpid(), RUSAGE_INFO_V2, &info)` (no subprocess spawn).
+#[must_use]
+#[cfg(target_os = "macos")]
+pub fn process_memory() -> ProcessMemory {
+    const RUSAGE_INFO_V2: core::ffi::c_int = 2;
+    const RUSAGE_INFO_V2_SIZE: usize = 160;
+    const RESIDENT_SIZE_OFFSET: usize = 64;
+    const PHYS_FOOTPRINT_OFFSET: usize = 72;
+
+    /// `struct rusage_info_v2` from macOS SDK `<sys/resource.h>`.
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(
+        clippy::struct_field_names,
+        reason = "matches Apple SDK rusage_info_v2 field names"
+    )]
+    struct RusageInfoV2 {
+        ri_uuid: [u8; 16],
+        ri_user_time: u64,
+        ri_system_time: u64,
+        ri_pkg_idle_wkups: u64,
+        ri_interrupt_wkups: u64,
+        ri_pageins: u64,
+        ri_wired_size: u64,
+        ri_resident_size: u64,
+        ri_phys_footprint: u64,
+        ri_proc_start_abstime: u64,
+        ri_proc_exit_abstime: u64,
+        ri_child_user_time: u64,
+        ri_child_system_time: u64,
+        ri_child_pkg_idle_wkups: u64,
+        ri_child_interrupt_wkups: u64,
+        ri_child_pageins: u64,
+        ri_child_elapsed_abstime: u64,
+        ri_diskio_bytesread: u64,
+        ri_diskio_byteswritten: u64,
+    }
+
+    const _: () = assert!(size_of::<RusageInfoV2>() == RUSAGE_INFO_V2_SIZE);
+    const _: () =
+        assert!(core::mem::offset_of!(RusageInfoV2, ri_resident_size) == RESIDENT_SIZE_OFFSET);
+    const _: () =
+        assert!(core::mem::offset_of!(RusageInfoV2, ri_phys_footprint) == PHYS_FOOTPRINT_OFFSET);
+
+    unsafe extern "C" {
+        fn proc_pid_rusage(
+            pid: core::ffi::c_int,
+            flavor: core::ffi::c_int,
+            buffer: *mut core::ffi::c_void,
+        ) -> core::ffi::c_int;
+    }
+
+    let Ok(pid) = core::ffi::c_int::try_from(std::process::id()) else {
+        return ProcessMemory::default();
+    };
+    let mut info = RusageInfoV2::default();
+    // SAFETY: `info` is a stack-allocated `RusageInfoV2` matching macOS's
+    // `struct rusage_info_v2` (160 bytes) for `RUSAGE_INFO_V2`, and `pid` is
+    // this process's own ID.
+    let rc = unsafe {
+        proc_pid_rusage(
+            pid,
+            RUSAGE_INFO_V2,
+            (&raw mut info).cast::<core::ffi::c_void>(),
+        )
+    };
+    if rc == 0 {
+        ProcessMemory {
+            rss_bytes: Some(info.ri_resident_size),
+            phys_footprint_bytes: Some(info.ri_phys_footprint),
+        }
+    } else {
+        ProcessMemory::default()
+    }
+}
+
+/// Process memory telemetry is unavailable on unsupported platforms.
+#[must_use]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub const fn process_memory() -> ProcessMemory {
+    ProcessMemory {
+        rss_bytes: None,
+        phys_footprint_bytes: None,
+    }
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     #![allow(clippy::unwrap_used, reason = "loopback and signal test fixtures")]
@@ -202,5 +323,17 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(2));
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn process_memory_reports_nonzero_rss() {
+        let m = process_memory();
+        assert!(m.rss_bytes.is_some_and(|b| b > 0));
+        #[cfg(target_os = "macos")]
+        assert!(m.phys_footprint_bytes.is_some_and(|b| b > 0));
+        assert_eq!(
+            parse_linux_vm_rss_bytes("Name:\tslipstone\nVmRSS:\t   12345 kB\n"),
+            Some(12_345 * 1024)
+        );
     }
 }
