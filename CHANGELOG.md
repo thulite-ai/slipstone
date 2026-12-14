@@ -2,6 +2,14 @@
 
 All notable changes to **slipstone** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Native Apple Silicon Metal 4 engine for Ternary-Bonsai-2.5-27B (`BonsaiMetalEngine`, `BonsaiMetalServeModel`):**
+  - Expanded `gdn::msl` / `gdn::metal` to 21 exact-FP32 Metal 4 MSL kernels with single-`CommandBatch` encoding (`bonsai_embed_ptq1_fwht_inv`, `bonsai_gdn_alpha_beta_decay`, `bonsai_q_split_norm_rope` with `f64`-precomputed RoPE cos/sin, bit-exact `Q4_0` KV cache writer `bonsai_kv_norm_rope_q4_write`, split-K `Q4_0` GQA `bonsai_gqa_q4_splitk` + `bonsai_gqa_combine_gate`, `bonsai_residual_add`, deterministic 2-stage `bonsai_argmax`, `bonsai_mtp_concat_norm`, and Qwen 3.5 tiled `hk = hv % nk` GDN recurrence).
+  - Full 64-layer hybrid Gated DeltaNet + Output-Gated Full Attention + `PTQ1_0` ternary + `FWHT_1024` Hadamard forward pass, prefix snapshots, sampling/JSON Schema guidance, token-ID control framing, `--max-sessions` session resume, and `GET /v1/stats` support.
+  - Wired `slipstone run`, `slipstone bench`, and `slipstone serve` for Bonsai `.gguf` files directly on macOS arm64 (`crates/cli/src/metal/bonsai.rs`), verified at `15.5–15.7 tok/s` plain decode in `5.76 GiB` on Apple M6 with 116/116 token-for-token greedy parity against RTX 5070 Ti CUDA.
+
 ## [0.2.3] - 2026-12-14
 
 ### Added

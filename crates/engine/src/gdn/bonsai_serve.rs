@@ -249,7 +249,7 @@ fn push_text(segs: &mut Vec<PromptSegment>, s: &str) {
     }
 }
 
-fn join_segments(segs: &[PromptSegment]) -> String {
+pub(crate) fn join_segments(segs: &[PromptSegment]) -> String {
     let cap: usize = segs.iter().map(|s| s.as_str().len()).sum();
     let mut out = String::with_capacity(cap);
     for seg in segs {
@@ -260,7 +260,7 @@ fn join_segments(segs: &[PromptSegment]) -> String {
 
 /// The leading system frame as control/text segments, with the request's output
 /// wrapper slot and thinking mode.
-fn render_system_segments(
+pub(crate) fn render_system_segments(
     opts: &BonsaiServeOpts,
     turn: &Turn,
 ) -> (Vec<PromptSegment>, Option<String>, bool) {
@@ -356,7 +356,7 @@ fn render_system_segments(
 /// segments (so untrusted message text, tool results, tool declarations, and
 /// tool arguments are tokenized with [`BonsaiTokenizer::encode_text`] and can
 /// never emit control tokens).
-fn render_turn_segments(
+pub(crate) fn render_turn_segments(
     opts: &BonsaiServeOpts,
     turn: &Turn,
 ) -> (Vec<PromptSegment>, Option<String>) {
@@ -461,7 +461,7 @@ fn render_turn_segments(
 /// earlier assistant turn with its thinking, a run of tool results in one user
 /// turn, each text trimmed. The model was trained on that form. This server's own
 /// notes (the reply-format note, `system_suffix`) follow the request's system text.
-fn render_turn(opts: &BonsaiServeOpts, turn: &Turn) -> (String, Option<String>) {
+pub(crate) fn render_turn(opts: &BonsaiServeOpts, turn: &Turn) -> (String, Option<String>) {
     let (segs, slot) = render_turn_segments(opts, turn);
     (join_segments(&segs), slot)
 }
@@ -481,7 +481,7 @@ fn render_turn(opts: &BonsaiServeOpts, turn: &Turn) -> (String, Option<String>) 
 ///
 /// `400` if `turn.messages` is empty, contains images, or includes a role other
 /// than `"user"` or `"tool"`.
-fn render_delta_segments(
+pub(crate) fn render_delta_segments(
     opts: &BonsaiServeOpts,
     turn: &Turn,
 ) -> Result<(Vec<PromptSegment>, Option<String>), HttpError> {
@@ -573,7 +573,7 @@ const fn opens_call(calls_allowed: bool, answer_begun: bool, tok: u32, call_open
 /// rather write prose than the schema's JSON could be handed white space each
 /// time its own token is refused, and never begin. The model's own white space
 /// (the template's blank line after the thinking) stands as before.
-fn is_white(piece: &[u8]) -> bool {
+pub(crate) fn is_white(piece: &[u8]) -> bool {
     !piece.is_empty()
         && piece
             .iter()
@@ -673,7 +673,7 @@ impl core::fmt::Write for SliceWrite<'_> {
 /// held back whole: if the model wrote the JSON object itself after all, the
 /// string it holds is the answer; anything else is wrapped like any other answer.
 #[derive(Debug)]
-struct SlotWrap {
+pub(crate) struct SlotWrap {
     slot: String,
     state: WrapState,
     /// White space not yet sent (dropped if the answer ends on it), or the whole
@@ -692,7 +692,7 @@ enum WrapState {
 }
 
 impl SlotWrap {
-    const fn new(slot: String) -> Self {
+    pub(crate) const fn new(slot: String) -> Self {
         Self {
             slot,
             state: WrapState::Before,
@@ -701,7 +701,7 @@ impl SlotWrap {
     }
 
     /// Whether any of the answer has been seen (white space aside).
-    fn started(&self) -> bool {
+    pub(crate) fn started(&self) -> bool {
         self.state != WrapState::Before
     }
 
@@ -712,7 +712,7 @@ impl SlotWrap {
     }
 
     /// Take more of the answer; what can go out now is appended to `out`.
-    fn push(&mut self, mut piece: &[u8], out: &mut Vec<u8>) {
+    pub(crate) fn push(&mut self, mut piece: &[u8], out: &mut Vec<u8>) {
         if self.state == WrapState::Before {
             let skip = piece.iter().take_while(|b| b.is_ascii_whitespace()).count();
             piece = piece.get(skip..).unwrap_or_default();
@@ -741,7 +741,7 @@ impl SlotWrap {
     }
 
     /// The answer is over: append what closes it to `out`.
-    fn finish(&mut self, out: &mut Vec<u8>) {
+    pub(crate) fn finish(&mut self, out: &mut Vec<u8>) {
         match self.state {
             WrapState::Before => {
                 self.opening(out);

@@ -47,7 +47,7 @@ Exits `0` when a supported NVIDIA (`sm_80+`) or Apple Metal 4 GPU is usable, or 
 
 | Model | Backends | Download | Disk | Recommended `--ctx-size` | Measured memory |
 |---|---|---:|---:|---:|---:|
-| **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) | `5.8 GiB` GGUF | `5.8 GiB` | `262144` (default) | `13.46 GiB` peak VRAM (16 GB GPU) |
+| **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.8 GiB` GGUF | `5.8 GiB` | `262144` CUDA / `65536` Metal | `13.46 GiB` CUDA (262K) / `5.76 GiB` Metal (2K) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | NVIDIA CUDA (`sm_80+`) | `18.8 GiB` raw | `~12 GiB` repacked | `196608` on 16 GB GPU | `15.02 GiB` peak VRAM (with `dspark`) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | Apple Silicon Metal 4 | `18.8 GiB` raw | `~12 GiB` repacked | `262144` default / `1048576` on 32 GiB | `~21 GiB` GPU buffers, no swap growth |
 
@@ -57,15 +57,21 @@ See [docs/models.md](docs/models.md) for `hf` installation, `curl` alternatives,
 
 ## 3. Start a server and send your first request
 
-### Ternary-Bonsai-2.5-27B (Linux NVIDIA CUDA, 16 GB VRAM)
+### Ternary-Bonsai-2.5-27B (NVIDIA CUDA or Apple Metal 4)
 
 ```sh
 hf download prism-ml/Ternary-Bonsai-2.5-27B-GGUF \
   Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf --local-dir models
 
+# Linux NVIDIA CUDA (16 GB VRAM, 262K ctx, MTP d=7)
 ./target/release/slipstone serve \
   --model models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
   --sample --sampled-draft --prefix-slots 4
+
+# Apple Silicon Metal 4 (native PTQ1_0 + Gated DeltaNet + Q4_0 KV, 64K default)
+./target/release/slipstone serve \
+  --model models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
+  --sample --prefix-slots 4
 ```
 
 ### Inkling 2 Mini (Apple Metal 4 or Linux CUDA)
@@ -173,7 +179,7 @@ All throughput numbers use the identical client wall clock via [benchmarks/run_p
 
 ## Limitations
 
-- **Two open models only:** Ternary-Bonsai-2.5-27B (CUDA) and Inkling 2 Mini (Metal 4 and CUDA). Adding a new architecture means writing its PTX/MSL kernels and forward pass in Rust; there is no generic graph interpreter.
+- **Two open models only:** Ternary-Bonsai-2.5-27B (CUDA and Metal 4) and Inkling 2 Mini (Metal 4 and CUDA). Adding a new architecture means writing its PTX/MSL kernels and forward pass in Rust; there is no generic graph interpreter.
 - **Platforms:** Linux x86_64 with NVIDIA `sm_80+` and macOS arm64 with Apple Silicon Metal 4. No native Windows, AMD ROCm, Intel, Vulkan, or multi-GPU tensor parallelism.
 - **Concurrency:** one generation runs on the GPU at a time (no continuous batching); concurrent requests wait in the bounded FIFO queue.
 - **Parsers & network:** HTTP, JSON, GGUF, safetensors, PNG, JPEG, and `.sliptrace` readers are safe Rust and fail closed with unit tests, but have not been continuously fuzz-tested. Plain HTTP only; put TLS in front off loopback ([docs/deploy.md](docs/deploy.md)).
@@ -190,8 +196,8 @@ crates/
     loader.rs    hardened libcuda.so.1 opener (refuses 0o022 paths, records SHA-256)
     sampling.rs  f64-validated sampling, penalties, and guided draw
     trace.rs     streaming .sliptrace (SLIPTRC1) writer, reader, and CPU comparator
-    gdn/         Ternary-Bonsai-2.5-27B (GGUF/PTQ1_0, Gated DeltaNet, CUDA graphs, MTP,
-                 parallel BPE, Metal 4 GDN + PTQ1_0/Q4_0/FWHT kernel suite)
+    gdn/         Ternary-Bonsai-2.5-27B (GGUF/PTQ1_0, Gated DeltaNet, CUDA graphs + MTP,
+                 parallel BPE, native Metal 4 engine and 21-kernel MSL suite)
     inkling2/    Inkling 2 Mini (CUDA + metal/ Metal 4, PNG/JPEG vision, dspark/DFlash2,
                  repacker, JSON-schema grammar guide, shared HTTP/FIFO/stop server)
     recurloop/   Synthetic-weight two-stream recurrent reference (CPU FP32, CUDA PTX, Metal 4 MSL)

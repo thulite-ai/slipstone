@@ -21,8 +21,15 @@
 use super::msl;
 use super::ptq1::{FWHT_BLOCK, PTQ1_0_BLOCK_BYTES, Q4_0_BLOCK_BYTES, QK_PTQ1_0, QK4_0};
 use crate::Refusal;
-use crate::ffi::metal::{Arg, Buffer, Device, Pipeline, RawDispatch};
+use crate::ffi::metal::{Arg, Buffer, CommandBatch, Device, Pipeline, RawDispatch};
 use crate::inkling2::shape;
+
+/// Bytes per `(head, token)` slot in a `Q4_0` KV cache for `head_dim = 256`
+/// (`8` blocks × `18` bytes).
+pub const BONSAI_KV_Q4_ROW_BYTES: usize = 144;
+
+/// Number of Stage-1 reduction blocks for `bonsai_argmax_stage1`.
+pub const ARGMAX_STAGE1_BLOCKS: usize = 256;
 
 const CONV_SILU: usize = 0;
 const QK_L2NORM: usize = 1;
@@ -35,6 +42,34 @@ const Q4_GEMV: usize = 7;
 const FWHT_1024: usize = 8;
 const RMSNORM: usize = 9;
 const SWIGLU: usize = 10;
+const EMBED_PTQ1_FWHT_INV: usize = 11;
+const GDN_ALPHA_BETA_DECAY: usize = 12;
+const BONSAI_Q_SPLIT_NORM_ROPE: usize = 13;
+const KV_NORM_ROPE_Q4_WRITE: usize = 14;
+const GQA_Q4_SPLITK: usize = 15;
+const GQA_COMBINE_GATE: usize = 16;
+const RESIDUAL_ADD: usize = 17;
+const ARGMAX_STAGE1: usize = 18;
+const ARGMAX_STAGE2: usize = 19;
+const MTP_CONCAT_NORM: usize = 20;
+
+/// Compute exact IEEE-754 `f64` NeoX RoPE `(cos, sin)` pairs for position `pos`
+/// packed as little-endian `float2` bytes (`rope_dim / 2 * 8` bytes).
+#[must_use]
+pub fn rope_cos_sin_bytes(rope_dim: usize, pos: usize, freq_base: f64) -> Vec<u8> {
+    let half = rope_dim / 2;
+    let mut out = Vec::with_capacity(half * 8);
+    let pos_f = pos as f64;
+    let rdim_f = rope_dim as f64;
+    for i in 0..half {
+        let inv = freq_base.powf(-2.0 * (i as f64) / rdim_f);
+        let theta = pos_f * inv;
+        let (s, c) = theta.sin_cos();
+        out.extend_from_slice(&(c as f32).to_le_bytes());
+        out.extend_from_slice(&(s as f32).to_le_bytes());
+    }
+    out
+}
 
 fn u32_of(value: usize) -> Result<u32, Refusal> {
     u32::try_from(value).map_err(|_| Refusal::Size)
@@ -226,7 +261,7 @@ impl GdnMetalKernels {
         check_bytes(kn, "beta", g_need, beta.bytes())?;
         check_bytes(kn, "y", vy_need, y.bytes())?;
 
-        let params = pack_u32s(&[u32_of(nk)?, u32_of(nv)?, u32_of(head_dim)?]);
+        let params = pack_u32s(&[u32_of(nk)?, u32_of(nv)?, u32_of(head_dim)?, 0]);
         let row_groups = u32_of(head_dim.div_ceil(4))?;
         device.run_batch(&[RawDispatch {
             pipeline: self.pipe(GDN_STEP)?,
@@ -622,6 +657,703 @@ impl GdnMetalKernels {
             threadgroup_mem: &[],
         }])
     }
+
+    // -----------------------------------------------------------------------
+    // Single-CommandBatch encoders for full 64-layer + MTP Bonsai 2.5 passes
+    // -----------------------------------------------------------------------
+
+    /// Encode `gdn_conv_silu` into `batch`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on buffer/dimension mismatch; `Metal` on encode failure.
+    pub fn encode_conv_silu(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        qkv_in: &Buffer,
+        conv_hist: &Buffer,
+        weights: &Buffer,
+        out: &Buffer,
+        channels: usize,
+        keep: usize,
+    ) -> Result<(), Refusal> {
+        let kn = "gdn_conv_silu";
+        let ksize = keep.checked_add(1).ok_or(Refusal::Size)?;
+        check_bytes(kn, "qkv_in", f32_bytes(channels), qkv_in.bytes())?;
+        if keep > 0 {
+            check_bytes(
+                kn,
+                "conv_hist",
+                keep.checked_mul(channels).and_then(f32_bytes),
+                conv_hist.bytes(),
+            )?;
+        }
+        check_bytes(
+            kn,
+            "weights",
+            channels.checked_mul(ksize).and_then(f32_bytes),
+            weights.bytes(),
+        )?;
+        check_bytes(kn, "out", f32_bytes(channels), out.bytes())?;
+        let params = pack_u32s(&[u32_of(channels)?, u32_of(keep)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(CONV_SILU)?,
+            grid: [u32_of(channels.div_ceil(256))?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(qkv_in),
+                Arg::Buffer(conv_hist),
+                Arg::Buffer(weights),
+                Arg::Buffer(out),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode `gdn_qk_l2norm` reading from `x` at `x_byte_offset` into `batch`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on buffer/dimension mismatch; `Metal` on encode failure.
+    pub fn encode_qk_l2norm_offset(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        x: &Buffer,
+        x_byte_offset: usize,
+        out: &Buffer,
+        num_heads: usize,
+        head_dim: usize,
+        eps: f32,
+        scale: f32,
+    ) -> Result<(), Refusal> {
+        let kn = "gdn_qk_l2norm";
+        let need = num_heads
+            .checked_mul(head_dim)
+            .and_then(f32_bytes)
+            .ok_or(Refusal::Size)?;
+        check_bytes(kn, "x", x_byte_offset.checked_add(need), x.bytes())?;
+        check_bytes(kn, "out", Some(need), out.bytes())?;
+        let params = pack_u32s(&[
+            u32_of(num_heads)?,
+            u32_of(head_dim)?,
+            eps.to_bits(),
+            scale.to_bits(),
+        ]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(QK_L2NORM)?,
+            grid: [u32_of(num_heads)?, 1, 1],
+            block: [32, 1, 1],
+            args: &[
+                Arg::BufferOffset(x, x_byte_offset),
+                Arg::Buffer(out),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode `gdn_step` reading `v` from `v_buf` at `v_byte_offset` into `batch`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on buffer/dimension mismatch; `Metal` on encode failure.
+    pub fn encode_gdn_step_v_offset(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        state: &Buffer,
+        q: &Buffer,
+        k: &Buffer,
+        v_buf: &Buffer,
+        v_byte_offset: usize,
+        decay: &Buffer,
+        beta: &Buffer,
+        y: &Buffer,
+        nk: usize,
+        nv: usize,
+        head_dim: usize,
+        tiled_hk: bool,
+    ) -> Result<(), Refusal> {
+        let kn = "gdn_step";
+        let vy_need = nv
+            .checked_mul(head_dim)
+            .and_then(f32_bytes)
+            .ok_or(Refusal::Size)?;
+        check_bytes(kn, "v", v_byte_offset.checked_add(vy_need), v_buf.bytes())?;
+        check_bytes(kn, "y", Some(vy_need), y.bytes())?;
+        let params = pack_u32s(&[
+            u32_of(nk)?,
+            u32_of(nv)?,
+            u32_of(head_dim)?,
+            u32::from(tiled_hk),
+        ]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(GDN_STEP)?,
+            grid: [u32_of(head_dim.div_ceil(4))?, u32_of(nv)?, 1],
+            block: [128, 1, 1],
+            args: &[
+                Arg::Buffer(state),
+                Arg::Buffer(q),
+                Arg::Buffer(k),
+                Arg::BufferOffset(v_buf, v_byte_offset),
+                Arg::Buffer(decay),
+                Arg::Buffer(beta),
+                Arg::Buffer(y),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode `gdn_norm_gate` into `batch`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on buffer/dimension mismatch; `Metal` on encode failure.
+    pub fn encode_norm_gate(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        y: &Buffer,
+        z: &Buffer,
+        w: &Buffer,
+        out: &Buffer,
+        nv: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<(), Refusal> {
+        let params = pack_u32s(&[u32_of(nv)?, u32_of(head_dim)?, eps.to_bits()]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(NORM_GATE)?,
+            grid: [u32_of(nv)?, 1, 1],
+            block: [32, 1, 1],
+            args: &[
+                Arg::Buffer(y),
+                Arg::Buffer(z),
+                Arg::Buffer(w),
+                Arg::Buffer(out),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode `ptq1_0_gemv` into `batch`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on dimension mismatch; `Metal` on encode failure.
+    pub fn encode_ptq1_0_gemv(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        w: &Buffer,
+        x: &Buffer,
+        y: &Buffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<(), Refusal> {
+        let nb = k / QK_PTQ1_0;
+        let row_bytes = nb.checked_mul(PTQ1_0_BLOCK_BYTES).ok_or(Refusal::Size)?;
+        let params = pack_u32s(&[u32_of(rows)?, u32_of(k)?, u32_of(row_bytes)?, u32_of(nb)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(PTQ1_GEMV)?,
+            grid: [u32_of(rows.div_ceil(32))?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(w),
+                Arg::Buffer(x),
+                Arg::Buffer(y),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode `q4_0_gemv` into `batch`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on dimension mismatch; `Metal` on encode failure.
+    pub fn encode_q4_0_gemv(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        w: &Buffer,
+        x: &Buffer,
+        y: &Buffer,
+        rows: usize,
+        k: usize,
+    ) -> Result<(), Refusal> {
+        let nb = k / QK4_0;
+        let row_bytes = nb.checked_mul(Q4_0_BLOCK_BYTES).ok_or(Refusal::Size)?;
+        let params = pack_u32s(&[u32_of(rows)?, u32_of(k)?, u32_of(row_bytes)?, u32_of(nb)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(Q4_GEMV)?,
+            grid: [u32_of(rows.div_ceil(4))?, 1, 1],
+            block: [128, 1, 1],
+            args: &[
+                Arg::Buffer(w),
+                Arg::Buffer(x),
+                Arg::Buffer(y),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode `fwht_1024_hadamard` into `batch`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on dimension mismatch; `Metal` on encode failure.
+    pub fn encode_fwht_1024_hadamard(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        x: &Buffer,
+        signs: Option<&Buffer>,
+        out: &Buffer,
+        n: usize,
+        inverse: bool,
+        gdn_v_perm: Option<(usize, usize, usize)>,
+    ) -> Result<(), Refusal> {
+        let (perm_hd, perm_nk, perm_rep, perm_bit) = if let Some((hd, nk, rep)) = gdn_v_perm {
+            (u32_of(hd)?, u32_of(nk)?, u32_of(rep)?, 4_u32)
+        } else {
+            (0, 0, 0, 0)
+        };
+        let flags = u32::from(signs.is_some()) | (u32::from(inverse) << 1) | perm_bit;
+        let params = pack_u32s(&[u32_of(n)?, flags, perm_hd, perm_nk, perm_rep]);
+        let signs_buf = signs.unwrap_or(x);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(FWHT_1024)?,
+            grid: [u32_of(n / FWHT_BLOCK)?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(x),
+                Arg::Buffer(signs_buf),
+                Arg::Buffer(out),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode `bonsai_rmsnorm` into `batch`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on dimension mismatch; `Metal` on encode failure.
+    pub fn encode_rmsnorm(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        x: &Buffer,
+        w: &Buffer,
+        out: &Buffer,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<(), Refusal> {
+        let params = pack_u32s(&[u32_of(rows)?, u32_of(dim)?, eps.to_bits()]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(RMSNORM)?,
+            grid: [u32_of(rows)?, 1, 1],
+            block: [32, 1, 1],
+            args: &[
+                Arg::Buffer(x),
+                Arg::Buffer(w),
+                Arg::Buffer(out),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode `bonsai_swiglu` into `batch`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on dimension mismatch; `Metal` on encode failure.
+    pub fn encode_swiglu(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        gate: &Buffer,
+        up: &Buffer,
+        out: &Buffer,
+        n: usize,
+    ) -> Result<(), Refusal> {
+        let params = pack_u32s(&[u32_of(n)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(SWIGLU)?,
+            grid: [u32_of(n.div_ceil(256))?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(gate),
+                Arg::Buffer(up),
+                Arg::Buffer(out),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode fused `PTQ1_0` token embedding unpack + inverse `FWHT_1024` + signs.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` if `hidden` is not a positive multiple of `1024` or buffers are too small.
+    pub fn encode_embed_ptq1_fwht_inv(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        token_embd: &Buffer,
+        signs: &Buffer,
+        out: &Buffer,
+        tok_id: u32,
+        vocab_size: usize,
+        hidden: usize,
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_embed_ptq1_fwht_inv";
+        if hidden == 0 || !hidden.is_multiple_of(FWHT_BLOCK) || (tok_id as usize) >= vocab_size {
+            return Err(shape(kn, "invalid tok_id or hidden dimension"));
+        }
+        let row_bytes = (hidden / QK_PTQ1_0)
+            .checked_mul(PTQ1_0_BLOCK_BYTES)
+            .ok_or(Refusal::Size)?;
+        check_bytes(
+            kn,
+            "token_embd",
+            vocab_size.checked_mul(row_bytes),
+            token_embd.bytes(),
+        )?;
+        check_bytes(kn, "signs", f32_bytes(hidden), signs.bytes())?;
+        check_bytes(kn, "out", f32_bytes(hidden), out.bytes())?;
+        let params = pack_u32s(&[tok_id, u32_of(hidden)?, u32_of(row_bytes)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(EMBED_PTQ1_FWHT_INV)?,
+            grid: [u32_of(hidden / FWHT_BLOCK)?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(token_embd),
+                Arg::Buffer(signs),
+                Arg::Buffer(out),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode fused F32 `alpha`/`beta` GEMV + GDN decay/beta gates.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on buffer/dimension mismatch; `Metal` on encode failure.
+    pub fn encode_gdn_alpha_beta_decay(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        ssm_alpha: &Buffer,
+        ssm_beta: &Buffer,
+        norm_x: &Buffer,
+        ssm_a: &Buffer,
+        dt_bias: &Buffer,
+        decay_out: &Buffer,
+        beta_out: &Buffer,
+        nv: usize,
+        hidden: usize,
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_gdn_alpha_beta_decay";
+        let mat_need = nv.checked_mul(hidden).and_then(f32_bytes);
+        check_bytes(kn, "ssm_alpha", mat_need, ssm_alpha.bytes())?;
+        check_bytes(kn, "ssm_beta", mat_need, ssm_beta.bytes())?;
+        check_bytes(kn, "norm_x", f32_bytes(hidden), norm_x.bytes())?;
+        check_bytes(kn, "ssm_a", f32_bytes(nv), ssm_a.bytes())?;
+        check_bytes(kn, "dt_bias", f32_bytes(nv), dt_bias.bytes())?;
+        check_bytes(kn, "decay_out", f32_bytes(nv), decay_out.bytes())?;
+        check_bytes(kn, "beta_out", f32_bytes(nv), beta_out.bytes())?;
+        let params = pack_u32s(&[u32_of(nv)?, u32_of(hidden)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(GDN_ALPHA_BETA_DECAY)?,
+            grid: [u32_of(nv)?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(ssm_alpha),
+                Arg::Buffer(ssm_beta),
+                Arg::Buffer(norm_x),
+                Arg::Buffer(ssm_a),
+                Arg::Buffer(dt_bias),
+                Arg::Buffer(decay_out),
+                Arg::Buffer(beta_out),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode Q/gate split + Q RMSNorm + `f64`-precomputed partial NeoX RoPE.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on dimension/buffer mismatch; `Metal` on encode failure.
+    pub fn encode_bonsai_q_split_norm_rope(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        q_full: &Buffer,
+        q_norm: &Buffer,
+        q_out: &Buffer,
+        gate_out: &Buffer,
+        rope_cs: &[u8],
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        eps: f32,
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_q_split_norm_rope";
+        if rope_cs.len() != (rope_dim / 2) * 8 {
+            return Err(shape(kn, "rope_cs length must be rope_dim / 2 * 8"));
+        }
+        let params = pack_u32s(&[
+            u32_of(n_heads)?,
+            u32_of(head_dim)?,
+            u32_of(rope_dim)?,
+            eps.to_bits(),
+        ]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(BONSAI_Q_SPLIT_NORM_ROPE)?,
+            grid: [u32_of(n_heads)?, 1, 1],
+            block: [32, 1, 1],
+            args: &[
+                Arg::Buffer(q_full),
+                Arg::Buffer(q_norm),
+                Arg::Buffer(q_out),
+                Arg::Buffer(gate_out),
+                Arg::Bytes(rope_cs),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode K RMSNorm + partial NeoX RoPE + bit-exact `Q4_0` KV cache write.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` if `head_dim != 256`, `pos >= max_seq`, or buffers are too small.
+    pub fn encode_kv_norm_rope_q4_write(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        k_in: &Buffer,
+        v_in: &Buffer,
+        k_norm: &Buffer,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        rope_cs: &[u8],
+        n_kv_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        max_seq: usize,
+        eps: f32,
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_kv_norm_rope_q4_write";
+        if head_dim != 256 || pos >= max_seq || rope_cs.len() != (rope_dim / 2) * 8 {
+            return Err(shape(kn, "requires head_dim == 256, pos < max_seq"));
+        }
+        let cache_need = n_kv_heads
+            .checked_mul(max_seq)
+            .and_then(|n| n.checked_mul(BONSAI_KV_Q4_ROW_BYTES));
+        check_bytes(kn, "k_cache", cache_need, k_cache.bytes())?;
+        check_bytes(kn, "v_cache", cache_need, v_cache.bytes())?;
+        let params = pack_u32s(&[
+            u32_of(n_kv_heads)?,
+            u32_of(head_dim)?,
+            u32_of(rope_dim)?,
+            u32_of(pos)?,
+            u32_of(max_seq)?,
+            eps.to_bits(),
+        ]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(KV_NORM_ROPE_Q4_WRITE)?,
+            grid: [u32_of(n_kv_heads)?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(k_in),
+                Arg::Buffer(v_in),
+                Arg::Buffer(k_norm),
+                Arg::Buffer(k_cache),
+                Arg::Buffer(v_cache),
+                Arg::Bytes(rope_cs),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode split-K `Q4_0` GQA + gated combine (`out = gqa(q, k, v) * sigmoid(gate)`).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on invalid dimensions or buffer sizes; `Metal` on encode failure.
+    pub fn encode_gqa_q4_gated(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        q: &Buffer,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        gate: &Buffer,
+        part_m: &Buffer,
+        part_l: &Buffer,
+        part_o: &Buffer,
+        out: &Buffer,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        seq_len: usize,
+        max_seq: usize,
+        n_splits: usize,
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_gqa_q4_splitk";
+        if head_dim != 256
+            || seq_len == 0
+            || seq_len > max_seq
+            || n_splits == 0
+            || !n_heads.is_multiple_of(n_kv_heads)
+        {
+            return Err(shape(kn, "invalid GQA parameters"));
+        }
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let split_params = pack_u32s(&[
+            u32_of(n_heads)?,
+            u32_of(n_kv_heads)?,
+            u32_of(head_dim)?,
+            u32_of(seq_len)?,
+            u32_of(max_seq)?,
+            u32_of(n_splits)?,
+            scale.to_bits(),
+        ]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(GQA_Q4_SPLITK)?,
+            grid: [u32_of(n_heads)?, u32_of(n_splits)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(q),
+                Arg::Buffer(k_cache),
+                Arg::Buffer(v_cache),
+                Arg::Buffer(part_m),
+                Arg::Buffer(part_l),
+                Arg::Buffer(part_o),
+                Arg::Bytes(&split_params),
+            ],
+            threadgroup_mem: &[],
+        })?;
+        let combine_params = pack_u32s(&[u32_of(n_heads)?, u32_of(head_dim)?, u32_of(n_splits)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(GQA_COMBINE_GATE)?,
+            grid: [u32_of(n_heads)?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(part_m),
+                Arg::Buffer(part_l),
+                Arg::Buffer(part_o),
+                Arg::Buffer(gate),
+                Arg::Buffer(out),
+                Arg::Bytes(&combine_params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode in-place residual add (`h[i] += delta[i]`).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on buffer mismatch; `Metal` on encode failure.
+    pub fn encode_residual_add(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        h: &Buffer,
+        delta: &Buffer,
+        n: usize,
+    ) -> Result<(), Refusal> {
+        let params = pack_u32s(&[u32_of(n)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(RESIDUAL_ADD)?,
+            grid: [u32_of(n.div_ceil(256))?, 1, 1],
+            block: [256, 1, 1],
+            args: &[Arg::Buffer(h), Arg::Buffer(delta), Arg::Bytes(&params)],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode two-stage deterministic `argmax` over `logits[..n]` into `out_id[0]`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on buffer mismatch; `Metal` on encode failure.
+    pub fn encode_argmax(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        logits: &Buffer,
+        am_val: &Buffer,
+        am_idx: &Buffer,
+        out_id: &Buffer,
+        n: usize,
+    ) -> Result<(), Refusal> {
+        let p1 = pack_u32s(&[u32_of(n)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(ARGMAX_STAGE1)?,
+            grid: [u32_of(ARGMAX_STAGE1_BLOCKS)?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(logits),
+                Arg::Buffer(am_val),
+                Arg::Buffer(am_idx),
+                Arg::Bytes(&p1),
+            ],
+            threadgroup_mem: &[],
+        })?;
+        let p2 = pack_u32s(&[u32_of(ARGMAX_STAGE1_BLOCKS)?]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(ARGMAX_STAGE2)?,
+            grid: [1, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(am_val),
+                Arg::Buffer(am_idx),
+                Arg::Buffer(out_id),
+                Arg::Bytes(&p2),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode MTP `[RMSNorm(embd, enorm), RMSNorm(h_prev, hnorm)]` concatenation.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on buffer mismatch; `Metal` on encode failure.
+    pub fn encode_mtp_concat_norm(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        embd: &Buffer,
+        h_prev: &Buffer,
+        enorm: &Buffer,
+        hnorm: &Buffer,
+        out: &Buffer,
+        hidden: usize,
+        eps: f32,
+    ) -> Result<(), Refusal> {
+        let params = pack_u32s(&[u32_of(hidden)?, eps.to_bits()]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(MTP_CONCAT_NORM)?,
+            grid: [2, 1, 1],
+            block: [32, 1, 1],
+            args: &[
+                Arg::Buffer(embd),
+                Arg::Buffer(h_prev),
+                Arg::Buffer(enorm),
+                Arg::Buffer(hnorm),
+                Arg::Buffer(out),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
 }
 
 #[cfg(test)]
@@ -635,12 +1367,13 @@ mod tests {
 
     use super::*;
     use crate::gdn::ptq1::{
-        f32_to_f16, fwht_1024_inplace, hadamard_forward, hadamard_inverse, ptq1_0_gemv_ref,
-        q4_0_gemv_ref, quantize_block_ptq1_0,
+        dequantize_block_ptq1_0, f32_to_f16, fwht_1024_inplace, hadamard_forward, hadamard_inverse,
+        ptq1_0_gemv_ref, q4_0_gemv_ref, quantize_block_ptq1_0,
     };
     use crate::gdn::reference::{
-        GdnState, gated_q_split_norm_rope, gdn_conv_silu_step, gdn_norm_gate, gdn_qk_l2norm,
-        gdn_recurrence_step, moe_route_topk_softmax, rmsnorm_row, silu_f64,
+        GdnState, gated_q_split_norm_rope, gdn_conv_silu_step, gdn_decay_gate, gdn_norm_gate,
+        gdn_qk_l2norm, gdn_recurrence_step, moe_route_topk_softmax, mtp_concat_norm, rmsnorm_row,
+        sigmoid_f64, silu_f64,
     };
 
     fn upload_f32(dev: &Device, xs: &[f32]) -> Buffer {
@@ -985,5 +1718,244 @@ mod tests {
                 best_s * 1e3
             );
         }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "oracle verification across all 10 Bonsai 2.5 full-layer Metal 4 kernels"
+    )]
+    fn metal4_bonsai_full_layer_primitives_match_f64_oracles() {
+        let Some((dev, k)) = open_or_skip() else {
+            return;
+        };
+
+        // 1. bonsai_embed_ptq1_fwht_inv
+        let vocab = 16_usize;
+        let hid = 2048_usize;
+        let tok_id = 11_u32;
+        let src_emb = det_vec(vocab * hid, 501);
+        let mut raw_emb = Vec::with_capacity(vocab * (hid / QK_PTQ1_0) * PTQ1_0_BLOCK_BYTES);
+        for chunk in src_emb.as_chunks::<QK_PTQ1_0>().0 {
+            raw_emb.extend_from_slice(&quantize_block_ptq1_0(chunk));
+        }
+        let signs: Vec<f32> = det_vec(hid, 502)
+            .into_iter()
+            .map(|v| if v >= 0.0 { 1.0 } else { -1.0 })
+            .collect();
+        let row_bytes = (hid / QK_PTQ1_0) * PTQ1_0_BLOCK_BYTES;
+        let row_raw = &raw_emb[(tok_id as usize) * row_bytes..(tok_id as usize + 1) * row_bytes];
+        let mut deq_row = Vec::with_capacity(hid);
+        for blk in row_raw.as_chunks::<PTQ1_0_BLOCK_BYTES>().0 {
+            deq_row.extend_from_slice(&dequantize_block_ptq1_0(blk));
+        }
+        let emb_ref = hadamard_inverse(&deq_row, &signs).unwrap();
+
+        let b_emb_w = dev.buffer(raw_emb.len()).unwrap();
+        b_emb_w.upload(&raw_emb).unwrap();
+        let b_signs = upload_f32(&dev, &signs);
+        let b_emb_out = dev.buffer(hid * 4).unwrap();
+        let mut batch = dev.batch().unwrap();
+        k.encode_embed_ptq1_fwht_inv(
+            &mut batch, &b_emb_w, &b_signs, &b_emb_out, tok_id, vocab, hid,
+        )
+        .unwrap();
+        batch.finish().unwrap();
+        assert!(max_abs_diff(&download_f32(&b_emb_out, hid), &emb_ref) < 2e-6);
+
+        // 2. bonsai_gdn_alpha_beta_decay
+        let nv = 48_usize;
+        let d_hid = 512_usize;
+        let ssm_a_w = det_vec(nv * d_hid, 511);
+        let ssm_b_w = det_vec(nv * d_hid, 512);
+        let norm_x = det_vec(d_hid, 513);
+        let ssm_a: Vec<f32> = det_vec(nv, 514)
+            .into_iter()
+            .map(|v| -v.abs() - 0.1)
+            .collect();
+        let dt_bias = det_vec(nv, 515);
+        let mut alpha_ref = vec![0.0_f32; nv];
+        let mut beta_raw_ref = vec![0.0_f32; nv];
+        for h in 0..nv {
+            let mut sa = 0.0_f64;
+            let mut sb = 0.0_f64;
+            for i in 0..d_hid {
+                let xv = f64::from(norm_x[i]);
+                sa += f64::from(ssm_a_w[h * d_hid + i]) * xv;
+                sb += f64::from(ssm_b_w[h * d_hid + i]) * xv;
+            }
+            alpha_ref[h] = sa as f32;
+            beta_raw_ref[h] = sb as f32;
+        }
+        let (dec_ref, beta_ref) = gdn_decay_gate(&alpha_ref, &beta_raw_ref, &ssm_a, &dt_bias);
+        let b_aw = upload_f32(&dev, &ssm_a_w);
+        let b_bw = upload_f32(&dev, &ssm_b_w);
+        let b_nx = upload_f32(&dev, &norm_x);
+        let b_sa = upload_f32(&dev, &ssm_a);
+        let b_dt = upload_f32(&dev, &dt_bias);
+        let b_dec = dev.buffer(nv * 4).unwrap();
+        let b_bet = dev.buffer(nv * 4).unwrap();
+        let mut batch = dev.batch().unwrap();
+        k.encode_gdn_alpha_beta_decay(
+            &mut batch, &b_aw, &b_bw, &b_nx, &b_sa, &b_dt, &b_dec, &b_bet, nv, d_hid,
+        )
+        .unwrap();
+        batch.finish().unwrap();
+        assert!(max_abs_diff(&download_f32(&b_dec, nv), &dec_ref) < 2e-5);
+        assert!(max_abs_diff(&download_f32(&b_bet, nv), &beta_ref) < 2e-5);
+
+        // 3. bonsai_q_split_norm_rope + kv_norm_rope_q4_write + gqa_q4_splitk + gqa_combine_gate
+        let (nh, nkv, hd, rdim, max_seq, seq_len) =
+            (12_usize, 2_usize, 256_usize, 64_usize, 32_usize, 11_usize);
+        let freq_base = 10_000_000.0_f64;
+        let eps = 1e-6_f32;
+        let q_norm = det_vec(hd, 521);
+        let k_norm = det_vec(hd, 522);
+        let b_qn = upload_f32(&dev, &q_norm);
+        let b_kn = upload_f32(&dev, &k_norm);
+        let kv_bytes = nkv * max_seq * BONSAI_KV_Q4_ROW_BYTES;
+        let b_kc = dev.buffer(kv_bytes).unwrap();
+        let b_vc = dev.buffer(kv_bytes).unwrap();
+
+        let mut k_hist = Vec::with_capacity(seq_len);
+        let mut v_hist = Vec::with_capacity(seq_len);
+        for t in 0..seq_len {
+            let kr = det_vec(nkv * hd, 600 + t as u64 * 2);
+            let vr = det_vec(nkv * hd, 601 + t as u64 * 2);
+            let cs = rope_cos_sin_bytes(rdim, t, freq_base);
+            let b_kr = upload_f32(&dev, &kr);
+            let b_vr = upload_f32(&dev, &vr);
+            let mut batch = dev.batch().unwrap();
+            k.encode_kv_norm_rope_q4_write(
+                &mut batch, &b_kr, &b_vr, &b_kn, &b_kc, &b_vc, &cs, nkv, hd, rdim, t, max_seq, eps,
+            )
+            .unwrap();
+            batch.finish().unwrap();
+
+            // CPU reference K (norm + RoPE, float) and V
+            let mut k_ref_t = vec![0.0_f32; nkv * hd];
+            for hkv in 0..nkv {
+                let mut kh = rmsnorm_row(&kr[hkv * hd..(hkv + 1) * hd], &k_norm, eps);
+                let half = rdim / 2;
+                for i in 0..half {
+                    let theta = (t as f64) * freq_base.powf(-2.0 * (i as f64) / (rdim as f64));
+                    let (s, c) = theta.sin_cos();
+                    let lo = f64::from(kh[i]);
+                    let hi = f64::from(kh[i + half]);
+                    kh[i] = (lo * c - hi * s) as f32;
+                    kh[i + half] = (lo * s + hi * c) as f32;
+                }
+                k_ref_t[hkv * hd..(hkv + 1) * hd].copy_from_slice(&kh);
+            }
+            k_hist.push(k_ref_t);
+            v_hist.push(vr);
+        }
+
+        let pos = seq_len - 1;
+        let q_full = det_vec(nh * 2 * hd, 530);
+        let (q_ref, g_ref) =
+            gated_q_split_norm_rope(&q_full, &q_norm, nh, hd, rdim, pos, freq_base as f32, eps);
+        let cs = rope_cos_sin_bytes(rdim, pos, freq_base);
+        let b_qf = upload_f32(&dev, &q_full);
+        let b_q = dev.buffer(nh * hd * 4).unwrap();
+        let b_g = dev.buffer(nh * hd * 4).unwrap();
+        let n_splits = 4_usize;
+        let b_pm = dev.buffer(nh * n_splits * 4).unwrap();
+        let b_pl = dev.buffer(nh * n_splits * 4).unwrap();
+        let b_po = dev.buffer(nh * n_splits * hd * 4).unwrap();
+        let b_ao = dev.buffer(nh * hd * 4).unwrap();
+        let mut batch = dev.batch().unwrap();
+        k.encode_bonsai_q_split_norm_rope(
+            &mut batch, &b_qf, &b_qn, &b_q, &b_g, &cs, nh, hd, rdim, eps,
+        )
+        .unwrap();
+        k.encode_gqa_q4_gated(
+            &mut batch, &b_q, &b_kc, &b_vc, &b_g, &b_pm, &b_pl, &b_po, &b_ao, nh, nkv, hd, seq_len,
+            max_seq, n_splits,
+        )
+        .unwrap();
+        batch.finish().unwrap();
+
+        assert!(max_abs_diff(&download_f32(&b_q, nh * hd), &q_ref) < 2e-5);
+        assert!(max_abs_diff(&download_f32(&b_g, nh * hd), &g_ref) < 1e-7);
+
+        // Compare Q4_0 GQA output against f64 attention (Q4_0 introduces small ~0.04 quantization noise)
+        let ao_got = download_f32(&b_ao, nh * hd);
+        let scale = 1.0_f64 / (hd as f64).sqrt();
+        let mut ao_ref = vec![0.0_f32; nh * hd];
+        for h in 0..nh {
+            let hkv = h / (nh / nkv);
+            let qh = &q_ref[h * hd..(h + 1) * hd];
+            let mut scores = Vec::with_capacity(seq_len);
+            let mut mx = f64::NEG_INFINITY;
+            for kh_row in &k_hist {
+                let kh = &kh_row[hkv * hd..(hkv + 1) * hd];
+                let s: f64 = qh
+                    .iter()
+                    .zip(kh)
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum::<f64>()
+                    * scale;
+                mx = mx.max(s);
+                scores.push(s);
+            }
+            let ws: Vec<f64> = scores.iter().map(|&s| (s - mx).exp()).collect();
+            let lsum: f64 = ws.iter().sum();
+            for d in 0..hd {
+                let mut acc = 0.0_f64;
+                for t in 0..seq_len {
+                    acc += ws[t] * f64::from(v_hist[t][hkv * hd + d]);
+                }
+                let g = sigmoid_f64(f64::from(g_ref[h * hd + d]));
+                ao_ref[h * hd + d] = ((acc / lsum) * g) as f32;
+            }
+        }
+        let gqa_err = max_abs_diff(&ao_got, &ao_ref);
+        assert!(gqa_err < 0.08, "Q4_0 GQA error {gqa_err} unexpectedly high");
+
+        // 4. residual_add + argmax + mtp_concat_norm
+        let a = det_vec(512, 540);
+        let b = det_vec(512, 541);
+        let sum_ref: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
+        let b_a = upload_f32(&dev, &a);
+        let b_b = upload_f32(&dev, &b);
+
+        let mut logits = det_vec(248_320, 550);
+        logits[173_219] = 99.5;
+        logits[200_000] = 99.5; // tie must pick lower index 173_219!
+        let b_logits = upload_f32(&dev, &logits);
+        let b_am_v = dev.buffer(ARGMAX_STAGE1_BLOCKS * 4).unwrap();
+        let b_am_i = dev.buffer(ARGMAX_STAGE1_BLOCKS * 4).unwrap();
+        let b_am_o = dev.buffer(4).unwrap();
+
+        let emb_m = det_vec(512, 560);
+        let hp_m = det_vec(512, 561);
+        let en_w = det_vec(512, 562);
+        let hn_w = det_vec(512, 563);
+        let mtp_ref = mtp_concat_norm(&emb_m, &hp_m, &en_w, &hn_w, eps);
+        let b_em = upload_f32(&dev, &emb_m);
+        let b_hp = upload_f32(&dev, &hp_m);
+        let b_en = upload_f32(&dev, &en_w);
+        let b_hn = upload_f32(&dev, &hn_w);
+        let b_mc = dev.buffer(1024 * 4).unwrap();
+
+        let mut batch = dev.batch().unwrap();
+        k.encode_residual_add(&mut batch, &b_a, &b_b, 512).unwrap();
+        k.encode_argmax(
+            &mut batch,
+            &b_logits,
+            &b_am_v,
+            &b_am_i,
+            &b_am_o,
+            logits.len(),
+        )
+        .unwrap();
+        k.encode_mtp_concat_norm(&mut batch, &b_em, &b_hp, &b_en, &b_hn, &b_mc, 512, eps)
+            .unwrap();
+        batch.finish().unwrap();
+
+        assert!(max_abs_diff(&download_f32(&b_a, 512), &sum_ref) < 1e-6);
+        assert_eq!(download_u32(&b_am_o, 1)[0], 173_219);
+        assert!(max_abs_diff(&download_f32(&b_mc, 1024), &mtp_ref) < 2e-6);
     }
 }

@@ -1,5 +1,5 @@
-//! `slipstone`: run, serve and benchmark Ternary-Bonsai-2.5-27B (NVIDIA CUDA)
-//! and Inkling 2 Mini (NVIDIA CUDA and Apple Silicon Metal).
+//! `slipstone`: run, serve and benchmark Ternary-Bonsai-2.5-27B and Inkling 2
+//! Mini on NVIDIA CUDA and Apple Silicon Metal 4.
 //!
 //! This file only reads the command and the model path and hands the rest
 //! to the backend's runner in its own spelling: `--model` becomes
@@ -29,8 +29,8 @@ mod report;
 mod trace_cli;
 
 const HELP: &str = "\
-slipstone runs Ternary-Bonsai-2.5-27B (NVIDIA CUDA) and Inkling 2 Mini (NVIDIA
-CUDA, Apple Silicon Metal) on your own GPU.
+slipstone runs Ternary-Bonsai-2.5-27B and Inkling 2 Mini on NVIDIA CUDA and
+Apple Silicon Metal 4.
 
 usage:
   slipstone run    --model <path> --prompt \"...\"
@@ -41,8 +41,8 @@ usage:
   slipstone doctor [--cuda-driver <path>]
   slipstone trace  <record|compare|inspect> ...
 
-<path> is a Bonsai .gguf file (CUDA only) or an Inkling 2 Mini checkpoint
-directory made by `slipstone repack`.
+<path> is a Bonsai .gguf file or an Inkling 2 Mini checkpoint directory made by
+`slipstone repack`.
 
 `slipstone help <command>` lists a command's flags.
 ";
@@ -241,8 +241,8 @@ struct Line {
     model: Option<Model>,
     /// `--out`, when the dispatcher writes it (Bonsai's bench).
     #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "only the CUDA runner's Bonsai bench reads it")
+        not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
+        allow(dead_code, reason = "only GPU runners' Bonsai bench reads it")
     )]
     out: Option<String>,
 }
@@ -357,8 +357,23 @@ fn backend(command: &str, mut line: Line) -> ExitCode {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn backend(command: &str, mut line: Line) -> ExitCode {
     if line.model == Some(Model::Bonsai) {
-        eprintln!("slipstone {command}: Bonsai runs on NVIDIA CUDA only (Linux)");
-        return ExitCode::from(2);
+        let mode = match command {
+            "run" => "bonsai-run",
+            "serve" => "bonsai-serve",
+            "bench" => "bonsai-bench",
+            _ => {
+                eprintln!(
+                    "slipstone check: covers Inkling 2 Mini servers; use `slipstone bench` for Bonsai"
+                );
+                return ExitCode::from(2);
+            }
+        };
+        let mut argv = vec![mode.to_owned()];
+        argv.append(&mut line.args);
+        if let Some(out) = line.out {
+            argv.extend(["--out".to_owned(), out]);
+        }
+        return metal::main(&argv);
     }
     let take = |args: &mut Vec<String>, flag: &str| {
         let at = args.iter().position(|a| a == flag);

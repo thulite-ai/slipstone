@@ -23,6 +23,8 @@
 )]
 
 pub mod bonsai_engine;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod bonsai_metal;
 pub mod bonsai_sample;
 pub mod bonsai_serve;
 pub mod bonsai_tok;
@@ -39,6 +41,8 @@ pub mod ptx_bonsai_attn;
 pub mod ptx_ptq1;
 pub mod reference;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use bonsai_metal::{BonsaiMetalEngine, BonsaiMetalServeModel, BonsaiMetalSnapshot};
 pub use config::{ConfigError, HybridMoEConfig};
 pub use cuda::{GDN_ENTRIES, GDN_PTX, GdnCudaKernels};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

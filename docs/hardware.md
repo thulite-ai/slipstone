@@ -24,24 +24,26 @@ Always size `--ctx-size` to your available memory. Both `serve` backends default
 |---|---|---:|---|---:|---|
 | **Ternary-Bonsai-2.5-27B** | CUDA (`q4_0` KV) | `262,144` | MTP `d=7`, `--prefix-slots 4` | **`13.46 GiB`** peak VRAM (`13,783 MiB`) | RTX 5070 Ti 16 GB, driver `620.85.02` |
 | **Ternary-Bonsai-2.5-27B** | CUDA (`q4_0` KV) | `262,144` | Plain (`--draft-len 0`), `--prefix-slots 4` | **`13.53 GiB`** peak VRAM (`13,855 MiB`) | RTX 5070 Ti 16 GB |
+| **Ternary-Bonsai-2.5-27B** | Metal 4 (`q4_0` KV) | `2,048`–`65,536` | Native `PTQ1_0`, exact FP32 | **`5.76 GiB`** GPU buffers at 2K (`~6.9 GiB` at 64K) | Apple M6 Mac mini 32 GiB (`15.5–15.7 tok/s` plain, 116/116 greedy parity vs CUDA) |
 | **Inkling 2 Mini** (`q3`/`q8`) | CUDA | `196,608` | `dspark Q8_0` drafter | **`15.02 GiB`** peak VRAM (`15,376 MiB`) | RTX 5070 Ti 16 GB |
 | **Inkling 2 Mini** (`q3`/`q8`) | Metal 4 | `1,048,576` | `DFlash2` drafter (`--max-rows 128`) | `~21 GiB` GPU buffers, **no swap growth** | Apple M6 Mac mini 32 GiB |
 
 ### Recommended starting `--ctx-size` by memory tier
 
-| Hardware | Bonsai 2.5-27B (CUDA) | Inkling 2 Mini (CUDA) | Inkling 2 Mini (Metal 4) |
-|---|---|---|---|
-| **16 GB NVIDIA GPU** | `262144` (measured) | `196608` (measured; use `131072` if sharing GPU with a desktop) | — |
-| **24 GB+ NVIDIA GPU** | `262144` | `262144` (default) | — |
-| **24 GiB Apple Silicon** | — | — | `131072`–`262144` (conservative) |
-| **32 GiB+ Apple Silicon** | — | — | `1048576` (measured, needles tested to 67K) |
+| Hardware | Bonsai 2.5-27B (CUDA) | Bonsai 2.5-27B (Metal 4) | Inkling 2 Mini (CUDA) | Inkling 2 Mini (Metal 4) |
+|---|---|---|---|---|
+| **16 GB NVIDIA GPU** | `262144` (measured) | — | `196608` (measured; use `131072` if sharing GPU with a desktop) | — |
+| **24 GB+ NVIDIA GPU** | `262144` | — | `262144` (default) | — |
+| **16 GiB Apple Silicon** | — | `32768`–`65536` (`~6.3`–`6.9 GiB`) | — | — |
+| **24 GiB Apple Silicon** | — | `65536`–`131072` | — | `131072`–`262144` (conservative) |
+| **32 GiB+ Apple Silicon** | — | `65536` default / `262144` (`~10.5 GiB`) | — | `1048576` (measured, needles tested to 67K) |
 
 ### CLI default context windows (when `--ctx-size` is omitted)
 
-| Command | Bonsai (CUDA) | Inkling (CUDA) | Inkling (Metal 4) |
-|---|---:|---:|---:|
-| `slipstone serve` | `262,144` | `262,144` | `262,144` |
-| `slipstone run` | `32,768` | `131,072` | `262,144` |
-| `slipstone bench` | `262,144` | `131,072` | `262,144` |
+| Command | Bonsai (CUDA) | Bonsai (Metal 4) | Inkling (CUDA) | Inkling (Metal 4) |
+|---|---:|---:|---:|---:|
+| `slipstone serve` | `262,144` | `65,536` | `262,144` | `262,144` |
+| `slipstone run` | `32,768` | `32,768` | `131,072` | `262,144` |
+| `slipstone bench` | `262,144` | `32,768` | `131,072` | `262,144` |
 
 See [docs/benchmarks.md](benchmarks.md) for full throughput, prefill, needle, and prefix-cache numbers.

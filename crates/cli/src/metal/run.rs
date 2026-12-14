@@ -38,6 +38,7 @@ use slipstone_text::tokenizer::{
     Tokenizer, TokenizerConfig, flush_valid_utf8_prefix, load_from_bytes_with_config,
 };
 
+pub(crate) mod bonsai;
 pub(crate) mod images;
 pub(crate) mod serve;
 pub(crate) mod vision_bench;
@@ -1323,6 +1324,9 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
         "serve" => serve::serve_main(rest),
         "serve-check" => serve::check_main(rest),
         "vision" => vision_bench::vision_main(rest),
+        "bonsai-run" => bonsai::run_main(rest),
+        "bonsai-bench" => bonsai::bench_main(rest),
+        "bonsai-serve" => bonsai::serve_main(rest),
         other => {
             eprintln!("unknown mode {other}");
             ExitCode::from(2)

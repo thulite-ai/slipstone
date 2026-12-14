@@ -25,7 +25,7 @@ curl -fL --retry 3 -o models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
 
 | Artifact | Upstream repo | Filename / folder | Download | Disk after repack | Required? |
 |---|---|---|---:|---:|---|
-| **Ternary-Bonsai-2.5-27B** (MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` | `5.8 GiB` | `5.8 GiB` (direct) | CUDA Bonsai |
+| **Ternary-Bonsai-2.5-27B** (MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` | `5.8 GiB` | `5.8 GiB` (direct) | CUDA / Metal 4 Bonsai |
 | **Ternary-Bonsai-2.5-27B** (no MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` | `5.6 GiB` | `5.6 GiB` (direct) | Optional |
 | **Inkling 2 Mini** (raw HF) | `thinkingmachines/Inkling-2-Mini` | Full repo (15 files) | `18.8 GiB` | `~12 GiB` (`~31 GiB` peak) | Metal 4 / CUDA Inkling |
 | **dspark** drafter (CUDA) | `unsloth/Inkling-2-Mini-GGUF` | `dspark-Inkling-2-Mini-Q8_0.gguf` | `481 MiB` | `481 MiB` | Optional (Inkling CUDA) |
@@ -34,7 +34,7 @@ curl -fL --retry 3 -o models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
 
 ---
 
-## 1. Ternary-Bonsai-2.5-27B (NVIDIA CUDA)
+## 1. Ternary-Bonsai-2.5-27B (NVIDIA CUDA and Apple Metal 4)
 
 Loads directly from GGUF (`PTQ1_0`, no repack step). Use the `-mtp` build if you want speculative MTP decoding:
 
