@@ -17,7 +17,7 @@ Three strict rules catch OpenAI SDK users on their first request:
 | Method & Path | Auth (`--api-key`) | Description |
 |---|---|---|
 | `GET /health` | Always open | Returns `{"status":"ok","model":"<alias>","ctx_size":...,"speculative":...,"busy":...,"queued":...,"max_queue":...}`. |
-| `GET /v1/stats` | Required if key set | Returns lock-free live telemetry: uptime, queue/request/session counters, prompt cache hit ratio, mean TTFT / decode tok/s, speculative acceptance stats, and process memory (`rss_bytes`; plus `phys_footprint_bytes` on macOS). |
+| `GET /v1/stats` | Required if key set | Returns a live telemetry snapshot without acquiring the generation lock: uptime, queue/request/session counters, prompt cache hit ratio, mean TTFT / decode tok/s, speculative acceptance stats, and process/GPU memory (`rss_bytes`, `phys_footprint_bytes` on macOS, `vram_used_bytes` / `vram_total_bytes` on CUDA). |
 | `GET /v1/models` | Required if key set | Lists the active model alias (and optional `--fast-alias`). |
 | `POST /v1/chat/completions` | Required if key set | OpenAI Chat Completions (`stream: false` JSON or `stream: true` SSE). |
 | `POST /v1/responses` | Required if key set | OpenAI Responses API (`stream: true`, `max_output_tokens` required; `store: true` / `previous_response_id` require `--max-sessions`). |
@@ -118,7 +118,7 @@ Returns a JSON operational snapshot without acquiring the generation lock (prote
 }
 ```
 
-`speculative_stats` is omitted when no speculative drafting rounds have run. On macOS, `memory` also includes `phys_footprint_bytes` (from `proc_pid_rusage`).
+`speculative_stats` is omitted when no speculative drafting rounds have run. On macOS, `memory` also includes `phys_footprint_bytes` (from `proc_pid_rusage`); on CUDA, `memory` includes `vram_used_bytes` and `vram_total_bytes`.
 
 ---
 

@@ -793,17 +793,35 @@ impl BonsaiGguf {
             _ => BTreeSet::new(),
         };
 
+        let file_len = f
+            .metadata()
+            .map_err(|_| shape("gguf", "file metadata failed"))?
+            .len();
+        if n_tensors > 65_536 {
+            return Err(shape("gguf", "tensor count exceeds limit"));
+        }
+
         let mut tensors = BTreeMap::new();
         for _ in 0..n_tensors {
             let name = read_string(&mut f)?;
             let nd = read_u32(&mut f)? as usize;
+            if nd == 0 || nd > 8 {
+                return Err(shape("gguf", "tensor rank out of bounds"));
+            }
             let mut dims = Vec::with_capacity(nd);
             for _ in 0..nd {
-                dims.push(usize::try_from(read_u64(&mut f)?).map_err(|_| Refusal::Size)?);
+                let d = usize::try_from(read_u64(&mut f)?).map_err(|_| Refusal::Size)?;
+                if d == 0 {
+                    return Err(shape("gguf", "zero tensor dimension"));
+                }
+                dims.push(d);
             }
             let ggml_type = read_u32(&mut f)?;
             let offset = read_u64(&mut f)?;
             let byte_len = ggml_tensor_bytes(&dims, ggml_type)?;
+            if tensors.contains_key(&name) {
+                return Err(shape("gguf", "duplicate tensor name"));
+            }
             tensors.insert(
                 name,
                 GgufTensorEntry {
@@ -818,8 +836,28 @@ impl BonsaiGguf {
         let pos = f
             .stream_position()
             .map_err(|_| shape("gguf", "stream_position failed"))?;
-        let align = u64::try_from(get_u("general.alignment").unwrap_or(32)).unwrap_or(32);
-        let data_offset = pos.div_ceil(align) * align;
+        let align =
+            u64::try_from(get_u("general.alignment").unwrap_or(32)).map_err(|_| Refusal::Size)?;
+        if align == 0 || !align.is_power_of_two() || align > (1 << 20) {
+            return Err(shape("gguf", "invalid general.alignment"));
+        }
+        let data_offset = pos
+            .div_ceil(align)
+            .checked_mul(align)
+            .ok_or(Refusal::Size)?;
+        if data_offset > file_len {
+            return Err(shape("gguf", "data_offset past end of file"));
+        }
+        for entry in tensors.values() {
+            let byte_len_u64 = u64::try_from(entry.byte_len).map_err(|_| Refusal::Size)?;
+            let end = data_offset
+                .checked_add(entry.offset)
+                .and_then(|start| start.checked_add(byte_len_u64))
+                .ok_or(Refusal::Size)?;
+            if end > file_len {
+                return Err(shape("gguf", "tensor data range exceeds file size"));
+            }
+        }
 
         let vocab_size = tensors
             .get("output.weight")
@@ -867,7 +905,11 @@ impl BonsaiGguf {
             .tensors
             .get(name)
             .ok_or_else(|| shape("gguf", "missing tensor"))?;
-        f.seek(SeekFrom::Start(self.data_offset + entry.offset))
+        let abs_off = self
+            .data_offset
+            .checked_add(entry.offset)
+            .ok_or(Refusal::Size)?;
+        f.seek(SeekFrom::Start(abs_off))
             .map_err(|_| shape("gguf", "seek tensor failed"))?;
         let mut buf = vec![0_u8; entry.byte_len];
         f.read_exact(&mut buf)

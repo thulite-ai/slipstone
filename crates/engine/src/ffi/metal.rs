@@ -1165,6 +1165,30 @@ impl CommandBatch<'_> {
         Ok(())
     }
 
+    /// Commit what is encoded so far, wait on and release the oldest committed
+    /// command buffers whenever more than `max_in_flight` are queued, and open
+    /// the next encoder. Keeps memory and GPU error latency bounded during long
+    /// prefills.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first GPU fault observed while retiring older buffers or any
+    /// error opening the next encoder.
+    pub fn flush_bounded(&mut self, max_in_flight: usize) -> Result<(), Refusal> {
+        if !self.enc.is_null() {
+            self.commit_current();
+        }
+        let keep = max_in_flight.max(1);
+        while self.committed.len() > keep {
+            let oldest = self.committed.remove(0);
+            let _ = self.device.wait_release(oldest)?;
+        }
+        let (cb, enc) = self.device.open_encoder()?;
+        self.cb = cb;
+        self.enc = enc;
+        Ok(())
+    }
+
     /// Commit the batch and wait for every buffer it committed; the GPU's
     /// time from the first buffer's start to the last one's end, seconds.
     ///

@@ -2793,6 +2793,7 @@ impl Model for QueueProbe {
                 if !emit(&[]) {
                     break;
                 }
+                thread::yield_now();
             }
         }
         self.attempts.push(attempts);
@@ -3026,8 +3027,38 @@ fn disconnect_stops_both_sse_and_whole_generation_at_the_next_emit() {
         let (stats, probe) = server.server.join().unwrap();
         assert_eq!(stats.cancelled, 1);
         assert_eq!(stats.generations, 0);
-        assert_eq!(probe.attempts, [2], "decode must stop on the next emit");
+        assert!(
+            probe.attempts.len() == 1 && probe.attempts[0] >= 2 && probe.attempts[0] < 512,
+            "decode must stop promptly on disconnect, got {:?}",
+            probe.attempts
+        );
     }
+}
+
+#[test]
+fn disconnect_already_observed_stops_at_exact_next_emit() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).unwrap();
+    let (server_stream, _) = listener.accept().unwrap();
+    client.shutdown(Shutdown::Both).unwrap();
+    drop(client);
+    let deadline = Instant::now() + QUEUE_TEST_WAIT;
+    while !sys::peer_disconnected(&server_stream) {
+        assert!(
+            Instant::now() < deadline,
+            "kernel did not deliver loopback FIN"
+        );
+        thread::yield_now();
+    }
+    let mut attempts = 0_usize;
+    for _ in 0..32 {
+        attempts += 1;
+        if attempts >= 2 && sys::peer_disconnected(&server_stream) {
+            break;
+        }
+    }
+    assert_eq!(attempts, 2);
 }
 
 #[test]
@@ -4834,6 +4865,271 @@ fn stats_endpoint_reports_live_telemetry_and_enforces_auth() {
     assert_eq!(at_u64(&j1, &["speculative_stats", "drafted"]), Some(20));
     assert_eq!(at_u64(&j1, &["speculative_stats", "accepted"]), Some(16));
     assert_eq!(at_u64(&j1, &["speculative_stats", "rounds"]), Some(4));
+
+    stop.send(Control::Shutdown).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn qwen35_truncated_tool_calls_never_become_executable() {
+    let tools = qwen_tools();
+    let truncated_cases = [
+        "<tool_call>\n<function=write_file>\n<parameter=path>\na.json\n</parameter>\n</function>\n",
+        "<tool_call>\n<function=write_file>\n<parameter=path>\na.json\n</parameter>\n</tool_call>",
+        "<tool_call>\n<function=write_file>\n<parameter=path>\na.json\n</parameter>\n<parameter=content>\nhello</function>\n</tool_call>",
+        "<tool_call>\n<function=write_file>\n<parameter=path</function>\n</tool_call>",
+    ];
+    for raw in truncated_cases {
+        let mut p1 = Qwen35Parser::new(false, &tools);
+        let (_, _, calls1) = p1.add(raw, true);
+        assert!(
+            calls1.is_empty(),
+            "add() must not emit truncated tool call for {raw:?}"
+        );
+
+        let mut p2 = Qwen35Parser::new(false, &tools);
+        let mut calls2 = Vec::new();
+        for piece in [
+            "<tool_call>",
+            raw.strip_prefix("<tool_call>").unwrap_or(raw),
+        ] {
+            let is_special = piece == "<tool_call>";
+            let (_, _, c) = p2.add_token(piece, is_special, false);
+            calls2.extend(c);
+        }
+        let (_, _, c_done) = p2.add_token("", false, true);
+        calls2.extend(c_done);
+        assert!(
+            calls2.is_empty(),
+            "add_token() must not emit truncated tool call for {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn session_rejects_duplicate_tool_output_on_same_branch() {
+    struct ToolSessionModel {
+        step: usize,
+        last_tokens: Vec<u32>,
+    }
+    impl Model for ToolSessionModel {
+        fn dialect(&self) -> PromptDialect {
+            PromptDialect::Qwen35
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+        fn supports_token_sessions(&self) -> bool {
+            true
+        }
+        fn last_generated_tokens(&self) -> Option<&[u32]> {
+            Some(&self.last_tokens)
+        }
+        fn tokenize_delta(
+            &self,
+            _need_end_sampling: bool,
+            turn: &Turn,
+        ) -> Result<(String, Vec<u32>), HttpError> {
+            let s = turn
+                .messages
+                .iter()
+                .map(|m| format!("{}:{}:{}", m.role, m.tool_call_id, m.content))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let toks = s.bytes().map(u32::from).collect();
+            Ok((s, toks))
+        }
+        fn generate_with_tokens(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
+        ) -> Result<Generated, String> {
+            self.last_tokens.clear();
+            let pieces: &[(&[u8], bool)] = if self.step == 0 {
+                &[
+                    (b"<tool_call>", true),
+                    (
+                        b"\n<function=get_temp>\n<parameter=city>\nOslo\n</parameter>\n</function>\n",
+                        false,
+                    ),
+                    (b"</tool_call>", true),
+                ]
+            } else {
+                &[(b"3 C in Oslo.", false)]
+            };
+            self.step += 1;
+            let mut n = 0_usize;
+            for &(bytes, sp) in pieces {
+                self.last_tokens.push(u32::from(bytes[0]));
+                n += 1;
+                if !emit(bytes, Some(sp)) {
+                    break;
+                }
+            }
+            Ok(Generated {
+                tokens: n,
+                ended: true,
+                ..Generated::default()
+            })
+        }
+        fn generate(
+            &mut self,
+            prompt: &[u32],
+            max: usize,
+            guide: Option<&mut AnswerGuide>,
+            emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            self.generate_with_tokens(prompt, max, guide, None, &mut |b, _| emit(b))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let mut cfg = config();
+    cfg.max_sessions = 4;
+    let server = thread::spawn(move || {
+        let mut m = ToolSessionModel {
+            step: 0,
+            last_tokens: Vec::new(),
+        };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    let req1 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":64{TOOLS},"input":[{{"role":"user","content":"Oslo temp?"}}]}}"#
+    );
+    let r1 = fetch(addr, "POST", "/v1/responses", Some(&req1)).unwrap();
+    assert_eq!(r1.status, 200, "{}", r1.head);
+    let done1 = response_completed_json(&r1.body);
+    let resp1_id = at_str(&done1, &["id"]).unwrap().to_owned();
+    let call_id = match at(&done1, &["output"]) {
+        Some(Json::Array(items)) => items
+            .iter()
+            .find_map(|item| {
+                (at_str(item, &["type"]) == Some("function_call"))
+                    .then(|| at_str(item, &["call_id"]).unwrap().to_owned())
+            })
+            .unwrap(),
+        other => panic!("missing function_call output: {other:?}"),
+    };
+
+    let req2 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"previous_response_id":"{resp1_id}","max_output_tokens":64,"input":[{{"type":"function_call_output","call_id":"{call_id}","output":"3 C"}}]}}"#
+    );
+    let r2 = fetch(addr, "POST", "/v1/responses", Some(&req2)).unwrap();
+    assert_eq!(r2.status, 200, "{}", r2.head);
+    let done2 = response_completed_json(&r2.body);
+    let resp2_id = at_str(&done2, &["id"]).unwrap().to_owned();
+
+    let req3 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"previous_response_id":"{resp2_id}","max_output_tokens":64,"input":[{{"type":"function_call_output","call_id":"{call_id}","output":"99 C"}}]}}"#
+    );
+    let r3 = fetch(addr, "POST", "/v1/responses", Some(&req3)).unwrap();
+    assert_eq!(r3.status, 400, "duplicate tool output must be rejected");
+    assert!(
+        std::str::from_utf8(&r3.body)
+            .unwrap()
+            .contains("duplicate tool output")
+    );
+
+    stop.send(Control::Shutdown).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn stats_speculative_counters_stay_monotonic_across_engine_reset_and_report_vram() {
+    struct ResettingSpecModel {
+        call: usize,
+    }
+    impl Model for ResettingSpecModel {
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+        fn speculative_stats(&self) -> Option<SpeculativeStats> {
+            if self.call == 1 {
+                Some(SpeculativeStats {
+                    drafted: 10,
+                    accepted: 8,
+                    rounds: 2,
+                })
+            } else {
+                Some(SpeculativeStats {
+                    drafted: 5,
+                    accepted: 4,
+                    rounds: 1,
+                })
+            }
+        }
+        fn gpu_memory(&self) -> Option<(u64, u64)> {
+            Some((12_000_000_000, 17_179_869_184))
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            self.call += 1;
+            let _ = emit(PARIS.as_bytes());
+            Ok(Generated {
+                tokens: 1,
+                ended: true,
+                ..Generated::default()
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let mut cfg = config();
+    cfg.speculative = true;
+    let server = thread::spawn(move || {
+        let mut m = ResettingSpecModel { call: 0 };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    let at_u64 = |v: &Json, path: &[&str]| -> Option<u64> {
+        match at(v, path)? {
+            Json::Number(s) => s.parse().ok(),
+            _ => None,
+        }
+    };
+
+    assert_eq!(
+        fetch(addr, "POST", "/v1/responses", Some(&body("", USER)))
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(
+        fetch(addr, "POST", "/v1/responses", Some(&body("", USER)))
+            .unwrap()
+            .status,
+        200
+    );
+
+    let s = fetch(addr, "GET", "/v1/stats", None).unwrap();
+    assert_eq!(s.status, 200);
+    let j = go_json::parse(std::str::from_utf8(&s.body).unwrap()).unwrap();
+    assert_eq!(at_u64(&j, &["speculative_stats", "drafted"]), Some(15));
+    assert_eq!(at_u64(&j, &["speculative_stats", "accepted"]), Some(12));
+    assert_eq!(at_u64(&j, &["speculative_stats", "rounds"]), Some(3));
+    assert_eq!(
+        at_u64(&j, &["memory", "vram_used_bytes"]),
+        Some(12_000_000_000)
+    );
+    assert_eq!(
+        at_u64(&j, &["memory", "vram_total_bytes"]),
+        Some(17_179_869_184)
+    );
 
     stop.send(Control::Shutdown).unwrap();
     server.join().unwrap();

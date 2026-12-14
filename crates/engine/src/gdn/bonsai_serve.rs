@@ -563,7 +563,12 @@ fn render_system(opts: &BonsaiServeOpts, turn: &Turn) -> (String, Option<String>
 /// Whether `tok`, met where a schema-guided answer could still begin, opens a
 /// tool call instead: the turn declared tools, nothing of the answer but white
 /// space is written, and the token is `<tool_call>` (`call_open`).
-const fn opens_call(calls_allowed: bool, answer_begun: bool, tok: u32, call_open: u32) -> bool {
+pub(crate) const fn opens_call(
+    calls_allowed: bool,
+    answer_begun: bool,
+    tok: u32,
+    call_open: u32,
+) -> bool {
     calls_allowed && !answer_begun && tok == call_open
 }
 
@@ -582,7 +587,7 @@ pub(crate) fn is_white(piece: &[u8]) -> bool {
 
 /// Whether a token's bytes are only white space as text (a part of a
 /// character is not: it begins one).
-fn blank(piece: &[u8]) -> bool {
+pub(crate) fn blank(piece: &[u8]) -> bool {
     String::from_utf8_lossy(piece).trim().is_empty()
 }
 
@@ -1058,6 +1063,10 @@ impl Model for BonsaiServeModel<'_> {
             accepted: u64::try_from(s.accepted).unwrap_or(u64::MAX),
             rounds: u64::try_from(s.rounds).unwrap_or(u64::MAX),
         })
+    }
+
+    fn gpu_memory(&self) -> Option<(u64, u64)> {
+        self.engine.vram_memory()
     }
 
     fn generate(
@@ -1572,7 +1581,8 @@ impl BonsaiServeModel<'_> {
                 && pending.is_empty()
                 && let Some(cap) = self.opts.thinking_cap
                 && think_toks >= cap
-                && emitted < max
+                && emitted.saturating_add(cap_close_ids.len()) <= max
+                && self.engine.pos().saturating_add(cap_close_ids.len()) < self.engine.max_seq()
             {
                 in_think = false;
                 if greedy_answer {

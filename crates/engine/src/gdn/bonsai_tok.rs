@@ -30,7 +30,10 @@ const GGUF_ARRAY_MAX: usize = 4_000_000;
 /// Upper bound on a single pre-token chunk before BPE merging (bytes).
 /// Normal words are tens of bytes; splitting pathological multi-megabyte runs
 /// bounds per-chunk working memory alongside the O(n log n) heap merger.
-const MAX_BPE_CHUNK_BYTES: usize = 4_096;
+/// Safety cap on a single pretoken chunk passed to the `O(n log n)` BPE heap
+/// merger (`1 MiB`), avoiding artificial 4 KiB splits that could sever legal
+/// multi-byte merges while still bounding single-chunk scratch memory.
+const MAX_BPE_CHUNK_BYTES: usize = 1 << 20;
 
 /// Minimum plain-text byte length before splitting across worker threads for
 /// parallel cut-point BPE encoding.
@@ -685,8 +688,8 @@ impl BonsaiTokenizer {
     /// ran (even if some worker threads fell back inline), or `false` when no
     /// valid cut point exists so the caller should run sequentially.
     fn encode_plain_parallel(&self, text: &str, workers: usize, out: &mut Vec<u32>) -> bool {
-        enum Work<'a> {
-            Pending(std::thread::ScopedJoinHandle<'a, Vec<u32>>),
+        enum Work<'a, 't> {
+            Pending(&'t str, std::thread::ScopedJoinHandle<'a, Vec<u32>>),
             Ready(Vec<u32>),
         }
         let cuts = find_parallel_cuts(text, workers);
@@ -712,7 +715,7 @@ impl BonsaiTokenizer {
         std::thread::scope(|scope| {
             let mut slice_iter = ranges.iter().copied();
             let first_slice = slice_iter.next().unwrap_or("");
-            let mut work: Vec<Work<'_>> = Vec::with_capacity(ranges.len().saturating_sub(1));
+            let mut work: Vec<Work<'_, '_>> = Vec::with_capacity(ranges.len().saturating_sub(1));
             for slice in slice_iter {
                 if let Ok(h) = std::thread::Builder::new()
                     .name("bonsai-bpe".to_owned())
@@ -722,7 +725,7 @@ impl BonsaiTokenizer {
                         buf
                     })
                 {
-                    work.push(Work::Pending(h));
+                    work.push(Work::Pending(slice, h));
                 } else {
                     // Never panic on thread exhaustion: encode inline instead.
                     let mut buf = Vec::new();
@@ -735,8 +738,13 @@ impl BonsaiTokenizer {
             results.push(first);
             for item in work {
                 match item {
-                    Work::Pending(h) => {
+                    Work::Pending(slice, h) => {
                         if let Ok(buf) = h.join() {
+                            results.push(buf);
+                        } else {
+                            // Never silently drop tokens if a worker unwinds.
+                            let mut buf = Vec::new();
+                            self.encode_plain_seq(slice, &mut buf);
                             results.push(buf);
                         }
                     }

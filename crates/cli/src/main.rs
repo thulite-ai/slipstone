@@ -53,12 +53,12 @@ slipstone run --model <path> --prompt \"...\" [--max-tokens N] [--think LEVEL]
 Answers one prompt. The answer goes to stdout; thinking and timings go to
 stderr.
 
-  --model <path>    Bonsai .gguf (CUDA) or Inkling checkpoint directory
+  --model <path>    Bonsai .gguf (CUDA or Metal) or Inkling checkpoint directory
   --prompt \"...\"    the user message
   --max-tokens N    longest answer, in tokens
   --think LEVEL     none, low, medium, high or xhigh
-  --ctx-size N      context window (default 32768 Bonsai, 131072 Inkling CUDA,
-                    262144 Inkling Metal)
+  --ctx-size N      context window (default 32768 Bonsai CUDA, 65536 Bonsai Metal,
+                    131072 Inkling CUDA, 262144 Inkling Metal)
   --out <json>      Inkling: also write the result as JSON
 ";
 
@@ -69,11 +69,12 @@ Serves an OpenAI-style API on one GPU, with one active generation and a
 bounded FIFO for waiting requests:
 
   GET  /health                 open, even with a key
+  GET  /v1/stats               live telemetry (memory, latency, cache, spec)
   GET  /v1/models
-  POST /v1/responses           streaming only (stream: true, store: false)
+  POST /v1/responses           streaming only (stream: true; store: true needs --max-sessions)
   POST /v1/chat/completions    streaming SSE or one JSON reply
 
-  --model <path>        Bonsai .gguf (CUDA) or Inkling checkpoint directory
+  --model <path>        Bonsai .gguf (CUDA or Metal) or Inkling checkpoint directory
   --bind <addr:port>    where to listen (default 127.0.0.1:8080)
   --allow-remote        allow an address other than loopback (requires a key)
   --api-key <key>       require `Authorization: Bearer <key>` (16 to 512 bytes
@@ -81,8 +82,8 @@ bounded FIFO for waiting requests:
                         it without putting it on the command line
   --alias <name>        model name clients send (default bonsai-2.5-27b or
                         inkling-2-mini; requests with another name get 404)
-  --ctx-size N          context window (default 262144; use 196608 for Inkling
-                        on a 16 GB CUDA GPU)
+  --ctx-size N          context window (default 262144 CUDA / Inkling Metal,
+                        65536 Bonsai Metal; use 196608 for Inkling on 16 GB CUDA)
   --max-output-tokens N longest reply
   --draft-gguf <gguf>   Inkling: the dspark speculative drafter GGUF
   --dflash2-dir <dir>   Inkling (Metal): the DFlash2 speculative drafter folder
@@ -119,8 +120,8 @@ Loads the model, runs the built-in prompts and prints a Markdown table of
 the timings and checks. `--out` writes the full JSON. Exit 0 when every
 check passed, 1 when one failed, 2 when the run was refused.
 
-  Bonsai (CUDA): prefill and decode speed, speculative acceptance and the
-    graph and prefix-cache parity checks.
+  Bonsai (CUDA/Metal): prefill and decode speed, parity checks, and
+    (CUDA) speculative acceptance.
   Inkling (CUDA): the three-prompt suite; --speculative-suite with
     --draft-gguf for the drafter.
   Inkling (Metal): prompts, long-prompt prefill and needle recall; --profile

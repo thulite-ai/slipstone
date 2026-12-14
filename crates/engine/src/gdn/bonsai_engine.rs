@@ -1125,6 +1125,17 @@ impl BonsaiCudaEngine {
         })
     }
 
+    /// Device VRAM `(used_bytes, total_bytes)` reported by `cuMemGetInfo_v2`.
+    #[must_use]
+    pub fn vram_memory(&self) -> Option<(u64, u64)> {
+        let (free, total) = self.ctx.memory().ok()?;
+        let used = total.saturating_sub(free);
+        Some((
+            u64::try_from(used).unwrap_or(u64::MAX),
+            u64::try_from(total).unwrap_or(u64::MAX),
+        ))
+    }
+
     /// Validated model configuration.
     #[must_use]
     pub const fn config(&self) -> &BonsaiConfig {

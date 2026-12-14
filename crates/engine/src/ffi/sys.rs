@@ -1,12 +1,17 @@
 //! Process shutdown signals and non-consuming TCP disconnect checks.
 
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{io, os::fd::AsRawFd};
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static PREV_SIGINT: AtomicUsize = AtomicUsize::new(SIG_DFL);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static PREV_SIGTERM: AtomicUsize = AtomicUsize::new(SIG_DFL);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const SIGINT: i32 = 2;
@@ -52,25 +57,39 @@ extern "C" fn on_signal(_: i32) {
 pub fn install_shutdown_signals() -> Result<(), String> {
     reset_shutdown_signal();
     let handler = on_signal as *const () as usize;
-    for sig in [SIGINT, SIGTERM] {
-        // SAFETY: sig names a catchable signal and on_signal has the C ABI with
-        // static lifetime; it only touches a lock-free atomic and async-signal-safe
-        // signal(SIG_DFL).
-        if unsafe { signal(sig, handler) } == SIG_ERR {
-            return Err(format!("signal {sig}: {}", io::Error::last_os_error()));
-        }
+    // SAFETY: SIGINT is a catchable signal and on_signal has the C ABI with
+    // static lifetime; it only touches a lock-free atomic and async-signal-safe
+    // signal(SIG_DFL).
+    let prev_int = unsafe { signal(SIGINT, handler) };
+    if prev_int == SIG_ERR {
+        return Err(format!("signal {SIGINT}: {}", io::Error::last_os_error()));
     }
+    // SAFETY: same as SIGINT above.
+    let prev_term = unsafe { signal(SIGTERM, handler) };
+    if prev_term == SIG_ERR {
+        let err = io::Error::last_os_error();
+        // Roll back SIGINT so partial installation never leaks.
+        // SAFETY: prev_int is the exact disposition returned by signal(SIGINT).
+        unsafe {
+            let _ = signal(SIGINT, prev_int);
+        }
+        return Err(format!("signal {SIGTERM}: {err}"));
+    }
+    PREV_SIGINT.store(prev_int, Ordering::Release);
+    PREV_SIGTERM.store(prev_term, Ordering::Release);
     Ok(())
 }
 
-/// Restore the default OS disposition (`SIG_DFL`) for SIGINT and SIGTERM.
+/// Restore the previously installed dispositions for SIGINT and SIGTERM.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn restore_default_shutdown_signals() {
-    for sig in [SIGINT, SIGTERM] {
-        // SAFETY: sig is catchable and SIG_DFL (0) restores the default action.
-        unsafe {
-            let _ = signal(sig, SIG_DFL);
-        }
+    let prev_int = PREV_SIGINT.swap(SIG_DFL, Ordering::AcqRel);
+    let prev_term = PREV_SIGTERM.swap(SIG_DFL, Ordering::AcqRel);
+    // SAFETY: prev_int and prev_term are either SIG_DFL or the exact
+    // dispositions returned by signal() during install_shutdown_signals().
+    unsafe {
+        let _ = signal(SIGINT, prev_int);
+        let _ = signal(SIGTERM, prev_term);
     }
 }
 

@@ -15,7 +15,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use slipstone_engine::Refusal;
 use slipstone_engine::ffi::metal::Device;
@@ -25,6 +25,7 @@ use slipstone_engine::gdn::bonsai_serve::BonsaiServeOpts;
 use slipstone_engine::gdn::bonsai_tok::BonsaiTokenizer;
 use slipstone_engine::inkling2::serve::{self as wire, Control, ServeConfig};
 use slipstone_engine::sampling::{History, SamplingOptions};
+use slipstone_text::renderers::PromptSegment;
 
 const USAGE_RUN: &str = "slipstone run --model <gguf> --prompt \"...\" [--system \"...\"] [--think none|low|medium|high|xhigh] [--max-tokens 8192] [--ctx-size 32768] [--sample] [--seed N]";
 const USAGE_BENCH: &str =
@@ -340,11 +341,32 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
     })
 }
 
+fn verify_vocab_match(engine: &BonsaiMetalEngine, tok: &BonsaiTokenizer) -> Result<(), Refusal> {
+    if tok.vocab_size() != engine.config().vocab_size {
+        return Err(Refusal::Loader {
+            check: "bonsai metal vocab",
+            detail: format!(
+                "tokenizer vocab ({}) disagrees with GGUF output.weight rows ({})",
+                tok.vocab_size(),
+                engine.config().vocab_size
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn fresh_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as u64)
+}
+
 fn do_run(o: &RunOpts) -> Result<(), Refusal> {
     let dev = Device::open()?;
     let t0 = Instant::now();
     let mut engine = BonsaiMetalEngine::load(dev, &o.gguf, o.ctx_size)?;
     let tok = BonsaiTokenizer::from_gguf(&o.gguf)?;
+    verify_vocab_match(&engine, &tok)?;
     let load_s = t0.elapsed().as_secs_f64();
     eprintln!(
         "bonsai-metal: loaded {:.2} GiB in {load_s:.2}s (ctx {})",
@@ -353,21 +375,30 @@ fn do_run(o: &RunOpts) -> Result<(), Refusal> {
     );
 
     let no_think = matches!(o.think.as_str(), "none" | "minimal" | "false");
-    let mut prompt_text = String::new();
+    let mut segs: Vec<PromptSegment> = Vec::with_capacity(8);
     if let Some(sys) = &o.system {
-        prompt_text.push_str("<|im_start|>system\n");
-        prompt_text.push_str(sys.trim());
-        prompt_text.push_str("<|im_end|>\n");
+        segs.push(PromptSegment::Control("<|im_start|>system\n".to_owned()));
+        segs.push(PromptSegment::Text(sys.trim().to_owned()));
+        segs.push(PromptSegment::Control("<|im_end|>\n".to_owned()));
     }
-    prompt_text.push_str("<|im_start|>user\n");
-    prompt_text.push_str(o.prompt.trim());
-    prompt_text.push_str("<|im_end|>\n<|im_start|>assistant\n");
-    if no_think {
-        prompt_text.push_str("<think>\n\n</think>\n\n");
+    segs.push(PromptSegment::Control("<|im_start|>user\n".to_owned()));
+    segs.push(PromptSegment::Text(o.prompt.trim().to_owned()));
+    segs.push(PromptSegment::Control(if no_think {
+        "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".to_owned()
     } else {
-        prompt_text.push_str("<think>\n");
+        "<|im_end|>\n<|im_start|>assistant\n<think>\n".to_owned()
+    }));
+    let prompt_ids = tok.encode_segments(&segs);
+    if prompt_ids.len() >= o.ctx_size {
+        return Err(Refusal::Loader {
+            check: "bonsai metal run",
+            detail: format!(
+                "prompt ({} tokens) reaches --ctx-size ({})",
+                prompt_ids.len(),
+                o.ctx_size
+            ),
+        });
     }
-    let prompt_ids = tok.encode(&prompt_text);
 
     let t_pre = Instant::now();
     let mut next = engine.prefill(&prompt_ids)?;
@@ -375,7 +406,7 @@ fn do_run(o: &RunOpts) -> Result<(), Refusal> {
 
     let sampler = o
         .sample
-        .map(|p| SamplingOptions::default().resolve(Some(p), o.seed.unwrap_or(1)));
+        .map(|p| SamplingOptions::default().resolve(Some(p), o.seed.unwrap_or_else(fresh_seed)));
     let mut history = History::new(&prompt_ids, &[]);
     let mut logits = vec![0.0_f32; engine.config().vocab_size];
     if let Some(samp) = sampler.as_ref() {
@@ -387,6 +418,7 @@ fn do_run(o: &RunOpts) -> Result<(), Refusal> {
     let sp = tok.special;
     let mut in_think = !no_think;
     let mut emitted = 0_usize;
+    let mut decode_steps = 0_usize;
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     let t_dec = Instant::now();
@@ -401,9 +433,8 @@ fn do_run(o: &RunOpts) -> Result<(), Refusal> {
         } else if in_think {
             let _ = stderr.write_all(&bytes);
             let _ = stderr.flush();
-        } else {
-            let _ = stdout.write_all(&bytes);
-            let _ = stdout.flush();
+        } else if stdout.write_all(&bytes).is_err() || stdout.flush().is_err() {
+            break;
         }
         emitted += 1;
         history.push(next);
@@ -411,6 +442,7 @@ fn do_run(o: &RunOpts) -> Result<(), Refusal> {
             break;
         }
         next = engine.step_plain(next)?;
+        decode_steps += 1;
         if let Some(samp) = sampler.as_ref() {
             engine.read_logits(&mut logits)?;
             let scores = history.penalize(samp, &logits);
@@ -419,14 +451,20 @@ fn do_run(o: &RunOpts) -> Result<(), Refusal> {
     }
     let dec_s = t_dec.elapsed().as_secs_f64();
     let _ = writeln!(stdout);
+    let dec_tps = if decode_steps > 0 {
+        decode_steps as f64 / dec_s.max(1e-6)
+    } else {
+        0.0
+    };
     eprintln!(
-        "bonsai-metal: prefill {} tok in {:.2}s ({:.1} tok/s) | decode {} tok in {:.2}s ({:.2} tok/s)",
+        "bonsai-metal: prefill {} tok in {:.2}s ({:.1} tok/s) | decode {} steps ({} tok) in {:.2}s ({:.2} tok/s)",
         prompt_ids.len(),
         pre_s,
         prompt_ids.len() as f64 / pre_s.max(1e-6),
+        decode_steps,
         emitted,
         dec_s,
-        emitted as f64 / dec_s.max(1e-6)
+        dec_tps,
     );
     Ok(())
 }
@@ -436,6 +474,7 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
     let t0 = Instant::now();
     let mut engine = BonsaiMetalEngine::load(dev, &o.gguf, o.ctx_size)?;
     let tok = BonsaiTokenizer::from_gguf(&o.gguf)?;
+    verify_vocab_match(&engine, &tok)?;
     let load_s = t0.elapsed().as_secs_f64();
 
     let prompt_ids = tok.encode(
@@ -446,28 +485,37 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
     let pre_s = t_pre.elapsed().as_secs_f64();
 
     let sp = tok.special;
-    let mut emitted = 0_usize;
+    let mut out_ids = Vec::with_capacity(o.max_tokens);
+    let mut decode_steps = 0_usize;
     let t_dec = Instant::now();
-    while emitted < o.max_tokens {
+    while out_ids.len() < o.max_tokens {
         if next == sp.im_end || next == sp.endoftext {
             break;
         }
-        emitted += 1;
-        if emitted >= o.max_tokens || engine.pos() + 1 >= engine.max_seq() {
+        out_ids.push(next);
+        if out_ids.len() >= o.max_tokens || engine.pos() + 1 >= engine.max_seq() {
             break;
         }
         next = engine.step_plain(next)?;
+        decode_steps += 1;
     }
     let dec_s = t_dec.elapsed().as_secs_f64();
     let pre_tps = prompt_ids.len() as f64 / pre_s.max(1e-6);
-    let dec_tps = emitted as f64 / dec_s.max(1e-6);
+    let dec_tps = if decode_steps > 0 {
+        decode_steps as f64 / dec_s.max(1e-6)
+    } else {
+        0.0
+    };
+    let text = tok.decode(&out_ids);
+    let pass = !text.trim().is_empty();
     let json = format!(
-        "{{\"backend\":\"metal4\",\"model\":\"bonsai-2.5-27b\",\"ctx_size\":{},\"gpu_bytes\":{},\"load_s\":{load_s:.3},\"prompt_tokens\":{},\"prefill_tok_s\":{pre_tps:.2},\"generated_tokens\":{emitted},\"decode_tok_s\":{dec_tps:.2},\"pass\":true}}",
+        "{{\"backend\":\"metal4\",\"model\":\"bonsai-2.5-27b\",\"ctx_size\":{},\"gpu_bytes\":{},\"load_s\":{load_s:.3},\"prompt_tokens\":{},\"prefill_tok_s\":{pre_tps:.2},\"generated_tokens\":{},\"decode_steps\":{decode_steps},\"decode_tok_s\":{dec_tps:.2},\"pass\":{pass}}}",
         o.ctx_size,
         engine.gpu_bytes(),
         prompt_ids.len(),
+        out_ids.len(),
     );
-    Ok((json, true))
+    Ok((json, pass))
 }
 
 fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
@@ -475,6 +523,7 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
     let t0 = Instant::now();
     let engine = BonsaiMetalEngine::load(dev, &o.gguf, o.ctx_size)?;
     let tok = BonsaiTokenizer::from_gguf(&o.gguf)?;
+    verify_vocab_match(&engine, &tok)?;
     eprintln!(
         "bonsai-metal serve: loaded {} @ {} ctx in {:.2}s ({:.2} GiB GPU)",
         o.alias,

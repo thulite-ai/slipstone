@@ -18,7 +18,7 @@ Run `slipstone doctor` first to verify whether your GPU and driver meet the mini
 
 ## Verified memory footprints (measured on `0.2.1`)
 
-Always size `--ctx-size` to your available memory. Both `serve` backends default to `--ctx-size 262144`, which fits Bonsai on 16 GB VRAM and Inkling on 24–32 GiB unified memory, **but Inkling on a 16 GB CUDA GPU should pass `--ctx-size 196608` (or lower)**.
+Always size `--ctx-size` to your available memory. CUDA `serve` and Inkling Metal `serve` default to `--ctx-size 262144` (Bonsai Metal `serve` defaults to `65536`), which fits Bonsai on 16 GB VRAM and Inkling on 24–32 GiB unified memory; **Inkling on a 16 GB CUDA GPU should pass `--ctx-size 196608` (or lower)**.
 
 | Model | Backend | `--ctx-size` | Extras | Observed memory | Tested hardware |
 |---|---|---:|---|---:|---|

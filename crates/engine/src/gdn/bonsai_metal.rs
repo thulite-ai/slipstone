@@ -28,17 +28,18 @@ use slipstone_text::api::ThinkBudgetFrame;
 use slipstone_text::think_budget::ThinkBudgetConfig;
 
 use super::bonsai_serve::{
-    BonsaiServeOpts, SlotWrap, is_white, join_segments, render_delta_segments,
+    BonsaiServeOpts, SlotWrap, blank, is_white, join_segments, opens_call, render_delta_segments,
     render_system_segments, render_turn, render_turn_segments,
 };
 use super::bonsai_tok::BonsaiTokenizer;
 use super::metal::{
-    ARGMAX_STAGE1_BLOCKS, BONSAI_KV_Q4_ROW_BYTES, GdnMetalKernels, rope_cos_sin_bytes,
+    ARGMAX_STAGE1_BLOCKS, BONSAI_KV_Q4_ROW_BYTES, GdnMetalKernels, MAX_METAL_BATCH,
+    rope_cos_sin_batch_bytes, rope_cos_sin_bytes,
 };
 use super::ptq1::{BonsaiConfig, BonsaiGguf, GGML_TYPE_F32, GGML_TYPE_PTQ1_0};
 use crate::Refusal;
 use crate::ffi::metal::{Buffer, CommandBatch, Device};
-use crate::inkling2::schema::AnswerGuide;
+use crate::inkling2::schema::{AnswerGuide, Constraint as _};
 use crate::inkling2::schema_fast::Advance as _;
 use crate::inkling2::serve::{Generated, HttpError, Model, PromptDialect, SpeculativeStats, Turn};
 use crate::inkling2::shape;
@@ -47,9 +48,8 @@ use crate::sampling::{History, PenalizedLogits, Sampler, SamplingOptions, sample
 /// Maximum GQA split-K partitions encoded per full-attention layer on Metal.
 const MAX_GQA_SPLITS: usize = 32;
 
-/// Number of prefill tokens encoded before flushing a Metal command buffer so
-/// the GPU stays saturated while the CPU encodes the next chunk.
-const PREFILL_FLUSH_EVERY: usize = 4;
+/// Maximum committed Metal command buffers allowed in flight during prefill.
+const PREFILL_MAX_IN_FLIGHT: usize = 2;
 
 fn upload_raw(
     dev: &Device,
@@ -57,14 +57,30 @@ fn upload_raw(
     f: &mut File,
     name: &str,
     expected_type: u32,
+    expected_dims: &[usize],
     total_bytes: &mut usize,
 ) -> Result<Buffer, Refusal> {
     let entry = gguf
         .tensors
         .get(name)
-        .ok_or_else(|| shape("bonsai_metal_load", "missing tensor"))?;
+        .ok_or_else(|| shape("bonsai_metal_load", format!("missing tensor {name}")))?;
     if entry.ggml_type != expected_type {
-        return Err(shape("bonsai_metal_load", "unexpected GGML tensor type"));
+        return Err(shape(
+            "bonsai_metal_load",
+            format!(
+                "tensor {name}: expected ggml_type {expected_type}, got {}",
+                entry.ggml_type
+            ),
+        ));
+    }
+    if entry.dims != expected_dims {
+        return Err(shape(
+            "bonsai_metal_load",
+            format!(
+                "tensor {name}: expected dims {expected_dims:?}, got {:?}",
+                entry.dims
+            ),
+        ));
     }
     let bytes = gguf.read_raw(f, name)?;
     let buf = dev.buffer(bytes.len())?;
@@ -186,38 +202,37 @@ struct Q4KvLayer {
 }
 
 struct Scratch {
-    h: Buffer,          // [5120] f32
-    norm_x: Buffer,     // [5120] f32
-    rot_x: Buffer,      // [5120] f32
-    proj_out: Buffer,   // [5120] f32
-    gdn_qkv: Buffer,    // [10240] f32
-    gdn_conv: Buffer,   // [10240] f32
-    gdn_q_norm: Buffer, // [2048] f32
-    gdn_k_norm: Buffer, // [2048] f32
-    gdn_z: Buffer,      // [6144] f32
-    gdn_decay: Buffer,  // [48] f32
-    gdn_beta: Buffer,   // [48] f32
-    gdn_y: Buffer,      // [6144] f32
-    gdn_ng: Buffer,     // [6144] f32
-    rot_6144: Buffer,   // [6144] f32
-    q_full: Buffer,     // [12288] f32
-    q_buf: Buffer,      // [6144] f32
-    gate_buf: Buffer,   // [6144] f32
-    k_raw: Buffer,      // [1024] f32
-    v_raw: Buffer,      // [1024] f32
-    part_m: Buffer,     // [24 * MAX_GQA_SPLITS] f32
-    part_l: Buffer,     // [24 * MAX_GQA_SPLITS] f32
-    part_o: Buffer,     // [24 * MAX_GQA_SPLITS * 256] f32
-    attn_out: Buffer,   // [6144] f32
-    ffn_gate: Buffer,   // [17408] f32
-    ffn_up: Buffer,     // [17408] f32
-    ffn_mid: Buffer,    // [17408] f32
-    rot_17408: Buffer,  // [17408] f32
+    h: Buffer,          // [MAX_METAL_BATCH, 5120] f32
+    norm_x: Buffer,     // [MAX_METAL_BATCH, 5120] f32
+    rot_x: Buffer,      // [MAX_METAL_BATCH, 5120] f32
+    proj_out: Buffer,   // [MAX_METAL_BATCH, 5120] f32
+    gdn_qkv: Buffer,    // [MAX_METAL_BATCH, 10240] f32
+    gdn_conv: Buffer,   // [MAX_METAL_BATCH, 10240] f32
+    gdn_q_norm: Buffer, // [MAX_METAL_BATCH, 2048] f32
+    gdn_k_norm: Buffer, // [MAX_METAL_BATCH, 2048] f32
+    gdn_z: Buffer,      // [MAX_METAL_BATCH, 6144] f32
+    gdn_decay: Buffer,  // [MAX_METAL_BATCH, 48] f32
+    gdn_beta: Buffer,   // [MAX_METAL_BATCH, 48] f32
+    gdn_y: Buffer,      // [MAX_METAL_BATCH, 6144] f32
+    gdn_ng: Buffer,     // [MAX_METAL_BATCH, 6144] f32
+    rot_6144: Buffer,   // [MAX_METAL_BATCH, 6144] f32
+    q_full: Buffer,     // [MAX_METAL_BATCH, 12288] f32
+    q_buf: Buffer,      // [MAX_METAL_BATCH, 6144] f32
+    gate_buf: Buffer,   // [MAX_METAL_BATCH, 6144] f32
+    k_raw: Buffer,      // [MAX_METAL_BATCH, 1024] f32
+    v_raw: Buffer,      // [MAX_METAL_BATCH, 1024] f32
+    part_m: Buffer,     // [MAX_METAL_BATCH, 24 * MAX_GQA_SPLITS] f32
+    part_l: Buffer,     // [MAX_METAL_BATCH, 24 * MAX_GQA_SPLITS] f32
+    part_o: Buffer,     // [MAX_METAL_BATCH, 24 * MAX_GQA_SPLITS * 256] f32
+    attn_out: Buffer,   // [MAX_METAL_BATCH, 6144] f32
+    ffn_mid: Buffer,    // [MAX_METAL_BATCH, 17408] f32
+    rot_17408: Buffer,  // [MAX_METAL_BATCH, 17408] f32
     h_nextn: Buffer,    // [5120] f32
     logits: Buffer,     // [vocab] f32
     am_val: Buffer,     // [ARGMAX_STAGE1_BLOCKS] f32
     am_idx: Buffer,     // [ARGMAX_STAGE1_BLOCKS] u32
     am_out: Buffer,     // [1] u32
+    logits_raw: RefCell<Vec<u8>>,
 }
 
 /// Saved recurrent GDN states + active `Q4_0` KV rows at a sequence prefix.
@@ -252,6 +267,9 @@ pub struct BonsaiMetalEngine {
     cfg: BonsaiConfig,
     max_seq: usize,
     pos: usize,
+    /// Set when a Metal batch faults or is cancelled mid-step so recurrent
+    /// state cannot be silently reused without an explicit `reset` or `restore_prefix`.
+    dirty: bool,
     token_embd: Buffer,
     output_norm: Buffer,
     output_w: Buffer,
@@ -293,9 +311,19 @@ impl BonsaiMetalEngine {
         }
         if cfg.hidden != 5120
             || cfg.ffn_dim != 17408
+            || cfg.vocab_size == 0
+            || cfg.trunk_layers == 0
+            || cfg.full_attn_interval == 0
             || cfg.num_q_heads != 24
             || cfg.num_kv_heads != 4
             || cfg.head_dim != 256
+            || cfg.rope_dim == 0
+            || cfg.rope_dim > cfg.head_dim
+            || !cfg.rope_dim.is_multiple_of(2)
+            || !cfg.rms_norm_eps.is_finite()
+            || cfg.rms_norm_eps <= 0.0
+            || !cfg.rope_freq_base.is_finite()
+            || cfg.rope_freq_base <= 0.0
             || cfg.ssm_group_count != 16
             || cfg.ssm_time_step_rank != 48
             || cfg.ssm_state_size != 128
@@ -304,7 +332,7 @@ impl BonsaiMetalEngine {
         {
             return Err(shape(
                 "bonsai_metal_load",
-                "unexpected Bonsai 2.5 architecture dimensions",
+                "unexpected Bonsai 2.5 architecture dimensions or hyperparameters",
             ));
         }
 
@@ -313,12 +341,21 @@ impl BonsaiMetalEngine {
             File::open(gguf_path).map_err(|_| shape("bonsai_metal_load", "open gguf failed"))?;
         let mut gpu_bytes = 0_usize;
 
+        let hid = cfg.hidden;
+        let ffn = cfg.ffn_dim;
+        let vocab = cfg.vocab_size;
+        let conv_c = 2 * cfg.ssm_group_count * cfg.ssm_state_size + cfg.ssm_inner_size;
+        let d_inner = cfg.ssm_inner_size;
+        let q_full_dim = cfg.num_q_heads * 2 * cfg.head_dim;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+
         let token_embd = upload_raw(
             &device,
             &gguf,
             &mut f,
             "token_embd.weight",
             GGML_TYPE_PTQ1_0,
+            &[hid, vocab],
             &mut gpu_bytes,
         )?;
         let output_norm = upload_raw(
@@ -327,6 +364,7 @@ impl BonsaiMetalEngine {
             &mut f,
             "output_norm.weight",
             GGML_TYPE_F32,
+            &[hid],
             &mut gpu_bytes,
         )?;
         let output_w = upload_raw(
@@ -335,27 +373,45 @@ impl BonsaiMetalEngine {
             &mut f,
             "output.weight",
             GGML_TYPE_PTQ1_0,
+            &[hid, vocab],
             &mut gpu_bytes,
         )?;
 
         let s5120 = cfg
             .signs_by_width
             .get(&5120)
-            .ok_or_else(|| shape("bonsai_metal_load", "missing 5120 Hadamard signs"))?;
+            .filter(|v| v.len() == 5120)
+            .ok_or_else(|| {
+                shape(
+                    "bonsai_metal_load",
+                    "missing or invalid 5120 Hadamard signs",
+                )
+            })?;
         let s6144 = cfg
             .signs_by_width
             .get(&6144)
-            .ok_or_else(|| shape("bonsai_metal_load", "missing 6144 Hadamard signs"))?;
+            .filter(|v| v.len() == 6144)
+            .ok_or_else(|| {
+                shape(
+                    "bonsai_metal_load",
+                    "missing or invalid 6144 Hadamard signs",
+                )
+            })?;
         let s17408 = cfg
             .signs_by_width
             .get(&17408)
-            .ok_or_else(|| shape("bonsai_metal_load", "missing 17408 Hadamard signs"))?;
+            .filter(|v| v.len() == 17408)
+            .ok_or_else(|| {
+                shape(
+                    "bonsai_metal_load",
+                    "missing or invalid 17408 Hadamard signs",
+                )
+            })?;
         let signs_5120 = upload_f32_slice(&device, s5120, &mut gpu_bytes)?;
         let signs_6144 = upload_f32_slice(&device, s6144, &mut gpu_bytes)?;
         let signs_17408 = upload_f32_slice(&device, s17408, &mut gpu_bytes)?;
 
         let keep = cfg.ssm_conv_kernel - 1;
-        let conv_c = 2 * cfg.ssm_group_count * cfg.ssm_state_size + cfg.ssm_inner_size;
         let kv_layer_bytes = cfg
             .num_kv_heads
             .checked_mul(max_seq)
@@ -378,6 +434,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.attn_norm.weight"),
                         GGML_TYPE_F32,
+                        &[hid],
                         &mut gpu_bytes,
                     )?,
                     attn_q: upload_raw(
@@ -386,6 +443,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.attn_q.weight"),
                         GGML_TYPE_PTQ1_0,
+                        &[hid, q_full_dim],
                         &mut gpu_bytes,
                     )?,
                     attn_k: upload_raw(
@@ -394,6 +452,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.attn_k.weight"),
                         GGML_TYPE_PTQ1_0,
+                        &[hid, kv_dim],
                         &mut gpu_bytes,
                     )?,
                     attn_v: upload_raw(
@@ -402,6 +461,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.attn_v.weight"),
                         GGML_TYPE_PTQ1_0,
+                        &[hid, kv_dim],
                         &mut gpu_bytes,
                     )?,
                     attn_q_norm: upload_raw(
@@ -410,6 +470,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.attn_q_norm.weight"),
                         GGML_TYPE_F32,
+                        &[cfg.head_dim],
                         &mut gpu_bytes,
                     )?,
                     attn_k_norm: upload_raw(
@@ -418,6 +479,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.attn_k_norm.weight"),
                         GGML_TYPE_F32,
+                        &[cfg.head_dim],
                         &mut gpu_bytes,
                     )?,
                     attn_output: upload_raw(
@@ -426,6 +488,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.attn_output.weight"),
                         GGML_TYPE_PTQ1_0,
+                        &[d_inner, hid],
                         &mut gpu_bytes,
                     )?,
                     post_attn_norm: upload_raw(
@@ -434,6 +497,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.post_attention_norm.weight"),
                         GGML_TYPE_F32,
+                        &[hid],
                         &mut gpu_bytes,
                     )?,
                     ffn_gate: upload_raw(
@@ -442,6 +506,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.ffn_gate.weight"),
                         GGML_TYPE_PTQ1_0,
+                        &[hid, ffn],
                         &mut gpu_bytes,
                     )?,
                     ffn_up: upload_raw(
@@ -450,6 +515,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.ffn_up.weight"),
                         GGML_TYPE_PTQ1_0,
+                        &[hid, ffn],
                         &mut gpu_bytes,
                     )?,
                     ffn_down: upload_raw(
@@ -458,6 +524,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.ffn_down.weight"),
                         GGML_TYPE_PTQ1_0,
+                        &[ffn, hid],
                         &mut gpu_bytes,
                     )?,
                 };
@@ -475,6 +542,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.attn_norm.weight"),
                         GGML_TYPE_F32,
+                        &[hid],
                         &mut gpu_bytes,
                     )?,
                     attn_qkv: upload_raw(
@@ -483,6 +551,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.attn_qkv.weight"),
                         GGML_TYPE_PTQ1_0,
+                        &[hid, conv_c],
                         &mut gpu_bytes,
                     )?,
                     attn_gate: upload_raw(
@@ -491,6 +560,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.attn_gate.weight"),
                         GGML_TYPE_PTQ1_0,
+                        &[hid, d_inner],
                         &mut gpu_bytes,
                     )?,
                     ssm_alpha: upload_raw(
@@ -499,6 +569,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.ssm_alpha.weight"),
                         GGML_TYPE_F32,
+                        &[hid, cfg.ssm_time_step_rank],
                         &mut gpu_bytes,
                     )?,
                     ssm_beta: upload_raw(
@@ -507,6 +578,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.ssm_beta.weight"),
                         GGML_TYPE_F32,
+                        &[hid, cfg.ssm_time_step_rank],
                         &mut gpu_bytes,
                     )?,
                     ssm_a: upload_raw(
@@ -515,6 +587,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.ssm_a"),
                         GGML_TYPE_F32,
+                        &[cfg.ssm_time_step_rank],
                         &mut gpu_bytes,
                     )?,
                     ssm_dt_bias: upload_raw(
@@ -523,6 +596,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.ssm_dt.bias"),
                         GGML_TYPE_F32,
+                        &[cfg.ssm_time_step_rank],
                         &mut gpu_bytes,
                     )?,
                     ssm_conv1d: upload_raw(
@@ -531,6 +605,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.ssm_conv1d.weight"),
                         GGML_TYPE_F32,
+                        &[cfg.ssm_conv_kernel, conv_c],
                         &mut gpu_bytes,
                     )?,
                     ssm_norm: upload_raw(
@@ -539,6 +614,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.ssm_norm.weight"),
                         GGML_TYPE_F32,
+                        &[cfg.ssm_state_size],
                         &mut gpu_bytes,
                     )?,
                     ssm_out: upload_raw(
@@ -547,6 +623,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.ssm_out.weight"),
                         GGML_TYPE_PTQ1_0,
+                        &[d_inner, hid],
                         &mut gpu_bytes,
                     )?,
                     post_attn_norm: upload_raw(
@@ -555,6 +632,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.post_attention_norm.weight"),
                         GGML_TYPE_F32,
+                        &[hid],
                         &mut gpu_bytes,
                     )?,
                     ffn_gate: upload_raw(
@@ -563,6 +641,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.ffn_gate.weight"),
                         GGML_TYPE_PTQ1_0,
+                        &[hid, ffn],
                         &mut gpu_bytes,
                     )?,
                     ffn_up: upload_raw(
@@ -571,6 +650,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.ffn_up.weight"),
                         GGML_TYPE_PTQ1_0,
+                        &[hid, ffn],
                         &mut gpu_bytes,
                     )?,
                     ffn_down: upload_raw(
@@ -579,6 +659,7 @@ impl BonsaiMetalEngine {
                         &mut f,
                         &format!("{p}.ffn_down.weight"),
                         GGML_TYPE_PTQ1_0,
+                        &[ffn, hid],
                         &mut gpu_bytes,
                     )?,
                 };
@@ -592,63 +673,59 @@ impl BonsaiMetalEngine {
             }
         }
 
+        let mb = MAX_METAL_BATCH;
         let scratch = Scratch {
-            h: alloc_buf(&device, cfg.hidden * 4, &mut gpu_bytes)?,
-            norm_x: alloc_buf(&device, cfg.hidden * 4, &mut gpu_bytes)?,
-            rot_x: alloc_buf(&device, cfg.hidden * 4, &mut gpu_bytes)?,
-            proj_out: alloc_buf(&device, cfg.hidden * 4, &mut gpu_bytes)?,
-            gdn_qkv: alloc_buf(&device, conv_c * 4, &mut gpu_bytes)?,
-            gdn_conv: alloc_buf(&device, conv_c * 4, &mut gpu_bytes)?,
+            h: alloc_buf(&device, mb * hid * 4, &mut gpu_bytes)?,
+            norm_x: alloc_buf(&device, mb * hid * 4, &mut gpu_bytes)?,
+            rot_x: alloc_buf(&device, mb * hid * 4, &mut gpu_bytes)?,
+            proj_out: alloc_buf(&device, mb * hid * 4, &mut gpu_bytes)?,
+            gdn_qkv: alloc_buf(&device, mb * conv_c * 4, &mut gpu_bytes)?,
+            gdn_conv: alloc_buf(&device, mb * conv_c * 4, &mut gpu_bytes)?,
             gdn_q_norm: alloc_buf(
                 &device,
-                cfg.ssm_group_count * cfg.ssm_state_size * 4,
+                mb * cfg.ssm_group_count * cfg.ssm_state_size * 4,
                 &mut gpu_bytes,
             )?,
             gdn_k_norm: alloc_buf(
                 &device,
-                cfg.ssm_group_count * cfg.ssm_state_size * 4,
+                mb * cfg.ssm_group_count * cfg.ssm_state_size * 4,
                 &mut gpu_bytes,
             )?,
-            gdn_z: alloc_buf(&device, cfg.ssm_inner_size * 4, &mut gpu_bytes)?,
-            gdn_decay: alloc_buf(&device, cfg.ssm_time_step_rank * 4, &mut gpu_bytes)?,
-            gdn_beta: alloc_buf(&device, cfg.ssm_time_step_rank * 4, &mut gpu_bytes)?,
-            gdn_y: alloc_buf(&device, cfg.ssm_inner_size * 4, &mut gpu_bytes)?,
-            gdn_ng: alloc_buf(&device, cfg.ssm_inner_size * 4, &mut gpu_bytes)?,
-            rot_6144: alloc_buf(&device, cfg.ssm_inner_size * 4, &mut gpu_bytes)?,
-            q_full: alloc_buf(
-                &device,
-                cfg.num_q_heads * 2 * cfg.head_dim * 4,
-                &mut gpu_bytes,
-            )?,
-            q_buf: alloc_buf(&device, cfg.num_q_heads * cfg.head_dim * 4, &mut gpu_bytes)?,
-            gate_buf: alloc_buf(&device, cfg.num_q_heads * cfg.head_dim * 4, &mut gpu_bytes)?,
-            k_raw: alloc_buf(&device, cfg.num_kv_heads * cfg.head_dim * 4, &mut gpu_bytes)?,
-            v_raw: alloc_buf(&device, cfg.num_kv_heads * cfg.head_dim * 4, &mut gpu_bytes)?,
+            gdn_z: alloc_buf(&device, mb * d_inner * 4, &mut gpu_bytes)?,
+            gdn_decay: alloc_buf(&device, mb * cfg.ssm_time_step_rank * 4, &mut gpu_bytes)?,
+            gdn_beta: alloc_buf(&device, mb * cfg.ssm_time_step_rank * 4, &mut gpu_bytes)?,
+            gdn_y: alloc_buf(&device, mb * d_inner * 4, &mut gpu_bytes)?,
+            gdn_ng: alloc_buf(&device, mb * d_inner * 4, &mut gpu_bytes)?,
+            rot_6144: alloc_buf(&device, mb * d_inner * 4, &mut gpu_bytes)?,
+            q_full: alloc_buf(&device, mb * q_full_dim * 4, &mut gpu_bytes)?,
+            q_buf: alloc_buf(&device, mb * d_inner * 4, &mut gpu_bytes)?,
+            gate_buf: alloc_buf(&device, mb * d_inner * 4, &mut gpu_bytes)?,
+            k_raw: alloc_buf(&device, mb * kv_dim * 4, &mut gpu_bytes)?,
+            v_raw: alloc_buf(&device, mb * kv_dim * 4, &mut gpu_bytes)?,
             part_m: alloc_buf(
                 &device,
-                cfg.num_q_heads * MAX_GQA_SPLITS * 4,
+                mb * cfg.num_q_heads * MAX_GQA_SPLITS * 4,
                 &mut gpu_bytes,
             )?,
             part_l: alloc_buf(
                 &device,
-                cfg.num_q_heads * MAX_GQA_SPLITS * 4,
+                mb * cfg.num_q_heads * MAX_GQA_SPLITS * 4,
                 &mut gpu_bytes,
             )?,
             part_o: alloc_buf(
                 &device,
-                cfg.num_q_heads * MAX_GQA_SPLITS * cfg.head_dim * 4,
+                mb * cfg.num_q_heads * MAX_GQA_SPLITS * cfg.head_dim * 4,
                 &mut gpu_bytes,
             )?,
-            attn_out: alloc_buf(&device, cfg.num_q_heads * cfg.head_dim * 4, &mut gpu_bytes)?,
-            ffn_gate: alloc_buf(&device, cfg.ffn_dim * 4, &mut gpu_bytes)?,
-            ffn_up: alloc_buf(&device, cfg.ffn_dim * 4, &mut gpu_bytes)?,
-            ffn_mid: alloc_buf(&device, cfg.ffn_dim * 4, &mut gpu_bytes)?,
-            rot_17408: alloc_buf(&device, cfg.ffn_dim * 4, &mut gpu_bytes)?,
-            h_nextn: alloc_buf(&device, cfg.hidden * 4, &mut gpu_bytes)?,
-            logits: alloc_buf(&device, cfg.vocab_size * 4, &mut gpu_bytes)?,
+            attn_out: alloc_buf(&device, mb * d_inner * 4, &mut gpu_bytes)?,
+            ffn_mid: alloc_buf(&device, mb * ffn * 4, &mut gpu_bytes)?,
+            rot_17408: alloc_buf(&device, mb * ffn * 4, &mut gpu_bytes)?,
+            h_nextn: alloc_buf(&device, hid * 4, &mut gpu_bytes)?,
+            logits: alloc_buf(&device, vocab * 4, &mut gpu_bytes)?,
             am_val: alloc_buf(&device, ARGMAX_STAGE1_BLOCKS * 4, &mut gpu_bytes)?,
             am_idx: alloc_buf(&device, ARGMAX_STAGE1_BLOCKS * 4, &mut gpu_bytes)?,
             am_out: alloc_buf(&device, 4, &mut gpu_bytes)?,
+            logits_raw: RefCell::new(vec![0_u8; vocab * 4]),
         };
 
         Ok(Self {
@@ -657,6 +734,7 @@ impl BonsaiMetalEngine {
             cfg,
             max_seq,
             pos: 0,
+            dirty: false,
             token_embd,
             output_norm,
             output_w,
@@ -695,6 +773,23 @@ impl BonsaiMetalEngine {
         self.gpu_bytes
     }
 
+    /// Exact host byte count a prefix snapshot at `pos` tokens will consume.
+    #[must_use]
+    pub fn snapshot_bytes_for(&self, pos: usize) -> usize {
+        let gdn_bytes: usize = self
+            .gdn_states
+            .iter()
+            .map(|st| st.conv_hist.bytes().saturating_add(st.ssm_state.bytes()))
+            .sum();
+        let kv_per_tok = self
+            .attn_kv
+            .len()
+            .saturating_mul(2)
+            .saturating_mul(self.cfg.num_kv_heads)
+            .saturating_mul(BONSAI_KV_Q4_ROW_BYTES);
+        gdn_bytes.saturating_add(kv_per_tok.saturating_mul(pos))
+    }
+
     /// Reset sequence position to `0` and zero all 48 GDN recurrent states.
     ///
     /// # Errors
@@ -706,6 +801,17 @@ impl BonsaiMetalEngine {
             st.ssm_state.zero()?;
         }
         self.pos = 0;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn ensure_clean(&self, op: &'static str) -> Result<(), Refusal> {
+        if self.dirty {
+            return Err(shape(
+                op,
+                "engine state invalidated by earlier fault or cancellation; call reset() or restore_prefix()",
+            ));
+        }
         Ok(())
     }
 
@@ -743,16 +849,29 @@ impl BonsaiMetalEngine {
             hid,
         )?;
 
-        for layer in &self.layers {
-            self.kernels.encode_rmsnorm(
-                batch,
-                &self.scratch.h,
-                layer.attn_norm(),
-                &self.scratch.norm_x,
-                1,
-                hid,
-                eps,
-            )?;
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if layer_idx == 0 {
+                self.kernels.encode_rmsnorm(
+                    batch,
+                    &self.scratch.h,
+                    layer.attn_norm(),
+                    &self.scratch.norm_x,
+                    1,
+                    hid,
+                    eps,
+                )?;
+            } else {
+                self.kernels.encode_residual_rmsnorm(
+                    batch,
+                    &self.scratch.h,
+                    &self.scratch.proj_out,
+                    layer.attn_norm(),
+                    &self.scratch.norm_x,
+                    1,
+                    hid,
+                    eps,
+                )?;
+            }
             self.kernels.encode_fwht_1024_hadamard(
                 batch,
                 &self.scratch.norm_x,
@@ -796,25 +915,17 @@ impl BonsaiMetalEngine {
                         hid,
                     )?;
                     let qk_bytes = nk * ssm_hd * 4;
-                    self.kernels.encode_qk_l2norm_offset(
+                    self.kernels.encode_qk_l2norm_pair_b(
                         batch,
                         &self.scratch.gdn_conv,
-                        0,
                         &self.scratch.gdn_q_norm,
-                        nk,
-                        ssm_hd,
-                        eps,
-                        q_scale,
-                    )?;
-                    self.kernels.encode_qk_l2norm_offset(
-                        batch,
-                        &self.scratch.gdn_conv,
-                        qk_bytes,
                         &self.scratch.gdn_k_norm,
                         nk,
                         ssm_hd,
+                        conv_c,
+                        1,
                         eps,
-                        1.0,
+                        q_scale,
                     )?;
                     self.kernels.encode_gdn_step_v_offset(
                         batch,
@@ -865,12 +976,6 @@ impl BonsaiMetalEngine {
                         &self.scratch.proj_out,
                         hid,
                         d_inner,
-                    )?;
-                    self.kernels.encode_residual_add(
-                        batch,
-                        &self.scratch.h,
-                        &self.scratch.proj_out,
-                        hid,
                     )?;
                 }
                 TrunkLayer::FullAttn { w, attn_idx } => {
@@ -962,19 +1067,14 @@ impl BonsaiMetalEngine {
                         hid,
                         d_inner,
                     )?;
-                    self.kernels.encode_residual_add(
-                        batch,
-                        &self.scratch.h,
-                        &self.scratch.proj_out,
-                        hid,
-                    )?;
                 }
             }
 
-            // Dense SwiGLU FFN
-            self.kernels.encode_rmsnorm(
+            // Fused attention residual add + post_attn_norm + Dense SwiGLU FFN
+            self.kernels.encode_residual_rmsnorm(
                 batch,
                 &self.scratch.h,
+                &self.scratch.proj_out,
                 layer.post_attn_norm(),
                 &self.scratch.norm_x,
                 1,
@@ -990,28 +1090,14 @@ impl BonsaiMetalEngine {
                 false,
                 None,
             )?;
-            self.kernels.encode_ptq1_0_gemv(
+            self.kernels.encode_ptq1_0_gemv_swiglu(
                 batch,
                 layer.ffn_gate(),
-                &self.scratch.rot_x,
-                &self.scratch.ffn_gate,
-                ffn,
-                hid,
-            )?;
-            self.kernels.encode_ptq1_0_gemv(
-                batch,
                 layer.ffn_up(),
                 &self.scratch.rot_x,
-                &self.scratch.ffn_up,
-                ffn,
-                hid,
-            )?;
-            self.kernels.encode_swiglu(
-                batch,
-                &self.scratch.ffn_gate,
-                &self.scratch.ffn_up,
                 &self.scratch.ffn_mid,
                 ffn,
+                hid,
             )?;
             self.kernels.encode_fwht_1024_hadamard(
                 batch,
@@ -1030,18 +1116,13 @@ impl BonsaiMetalEngine {
                 hid,
                 ffn,
             )?;
-            self.kernels.encode_residual_add(
-                batch,
-                &self.scratch.h,
-                &self.scratch.proj_out,
-                hid,
-            )?;
         }
 
         if compute_logits {
-            self.kernels.encode_rmsnorm(
+            self.kernels.encode_residual_rmsnorm(
                 batch,
                 &self.scratch.h,
+                &self.scratch.proj_out,
                 &self.output_norm,
                 &self.scratch.h_nextn,
                 1,
@@ -1077,19 +1158,381 @@ impl BonsaiMetalEngine {
         Ok(())
     }
 
+    /// Encode a batched prefill chunk (`2 <= tok_ids.len() <= MAX_METAL_BATCH`)
+    /// through all 64 trunk layers without LM-head logits, amortizing ternary
+    /// weight reads and GDN state traffic across the batch.
+    fn encode_batch_no_logits(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        tok_ids: &[u32],
+        pos0: usize,
+    ) -> Result<(), Refusal> {
+        let bs = tok_ids.len();
+        let hid = self.cfg.hidden;
+        let ffn = self.cfg.ffn_dim;
+        let eps = self.cfg.rms_norm_eps;
+        let conv_c = 10_240_usize;
+        let d_inner = self.cfg.ssm_inner_size; // 6144
+        let nk = self.cfg.ssm_group_count; // 16
+        let nv = self.cfg.ssm_time_step_rank; // 48
+        let ssm_hd = self.cfg.ssm_state_size; // 128
+        let q_scale = 1.0_f32 / (ssm_hd as f32).sqrt();
+        let keep = self.cfg.ssm_conv_kernel - 1;
+        let rope_cs = rope_cos_sin_batch_bytes(
+            self.cfg.rope_dim,
+            pos0,
+            bs,
+            f64::from(self.cfg.rope_freq_base),
+        );
+        let max_seq_in_batch = pos0 + bs;
+        let n_splits = max_seq_in_batch.div_ceil(64).clamp(1, MAX_GQA_SPLITS);
+
+        self.kernels.encode_embed_ptq1_fwht_inv_b(
+            batch,
+            &self.token_embd,
+            &self.signs_5120,
+            &self.scratch.h,
+            tok_ids,
+            self.cfg.vocab_size,
+            hid,
+        )?;
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if layer_idx == 0 {
+                self.kernels.encode_rmsnorm(
+                    batch,
+                    &self.scratch.h,
+                    layer.attn_norm(),
+                    &self.scratch.norm_x,
+                    bs,
+                    hid,
+                    eps,
+                )?;
+            } else {
+                self.kernels.encode_residual_rmsnorm(
+                    batch,
+                    &self.scratch.h,
+                    &self.scratch.proj_out,
+                    layer.attn_norm(),
+                    &self.scratch.norm_x,
+                    bs,
+                    hid,
+                    eps,
+                )?;
+            }
+            self.kernels.encode_fwht_1024_hadamard_b(
+                batch,
+                &self.scratch.norm_x,
+                Some(&self.signs_5120),
+                &self.scratch.rot_x,
+                hid,
+                bs,
+                false,
+                None,
+            )?;
+
+            match layer {
+                TrunkLayer::Gdn { w, gdn_idx } => {
+                    let st = self.gdn_states.get(*gdn_idx).ok_or(Refusal::Size)?;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.attn_qkv,
+                        &self.scratch.rot_x,
+                        &self.scratch.gdn_qkv,
+                        conv_c,
+                        hid,
+                        bs,
+                    )?;
+                    self.kernels.encode_conv_silu_b(
+                        batch,
+                        &self.scratch.gdn_qkv,
+                        &st.conv_hist,
+                        &st.conv_hist,
+                        &w.ssm_conv1d,
+                        &self.scratch.gdn_conv,
+                        conv_c,
+                        keep,
+                        bs,
+                    )?;
+                    self.kernels.encode_gdn_alpha_beta_decay_b(
+                        batch,
+                        &w.ssm_alpha,
+                        &w.ssm_beta,
+                        &self.scratch.norm_x,
+                        &w.ssm_a,
+                        &w.ssm_dt_bias,
+                        &self.scratch.gdn_decay,
+                        &self.scratch.gdn_beta,
+                        nv,
+                        hid,
+                        bs,
+                    )?;
+                    self.kernels.encode_qk_l2norm_pair_b(
+                        batch,
+                        &self.scratch.gdn_conv,
+                        &self.scratch.gdn_q_norm,
+                        &self.scratch.gdn_k_norm,
+                        nk,
+                        ssm_hd,
+                        conv_c,
+                        bs,
+                        eps,
+                        q_scale,
+                    )?;
+                    self.kernels.encode_gdn_step_b(
+                        batch,
+                        &st.ssm_state,
+                        &st.ssm_state,
+                        &self.scratch.gdn_q_norm,
+                        &self.scratch.gdn_k_norm,
+                        &self.scratch.gdn_conv,
+                        conv_c,
+                        2 * nk * ssm_hd,
+                        &self.scratch.gdn_decay,
+                        &self.scratch.gdn_beta,
+                        &self.scratch.gdn_y,
+                        nk,
+                        nv,
+                        ssm_hd,
+                        bs,
+                        true,
+                        true,
+                    )?;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.attn_gate,
+                        &self.scratch.rot_x,
+                        &self.scratch.gdn_z,
+                        d_inner,
+                        hid,
+                        bs,
+                    )?;
+                    self.kernels.encode_norm_gate_b(
+                        batch,
+                        &self.scratch.gdn_y,
+                        &self.scratch.gdn_z,
+                        &w.ssm_norm,
+                        &self.scratch.gdn_ng,
+                        nv,
+                        ssm_hd,
+                        bs,
+                        eps,
+                    )?;
+                    self.kernels.encode_fwht_1024_hadamard_b(
+                        batch,
+                        &self.scratch.gdn_ng,
+                        Some(&self.signs_6144),
+                        &self.scratch.rot_6144,
+                        d_inner,
+                        bs,
+                        false,
+                        Some((ssm_hd, nk, nv / nk)),
+                    )?;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.ssm_out,
+                        &self.scratch.rot_6144,
+                        &self.scratch.proj_out,
+                        hid,
+                        d_inner,
+                        bs,
+                    )?;
+                }
+                TrunkLayer::FullAttn { w, attn_idx } => {
+                    let kv = self.attn_kv.get(*attn_idx).ok_or(Refusal::Size)?;
+                    let q_full_dim = self.cfg.num_q_heads * 2 * self.cfg.head_dim;
+                    let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.attn_q,
+                        &self.scratch.rot_x,
+                        &self.scratch.q_full,
+                        q_full_dim,
+                        hid,
+                        bs,
+                    )?;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.attn_k,
+                        &self.scratch.rot_x,
+                        &self.scratch.k_raw,
+                        kv_dim,
+                        hid,
+                        bs,
+                    )?;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.attn_v,
+                        &self.scratch.rot_x,
+                        &self.scratch.v_raw,
+                        kv_dim,
+                        hid,
+                        bs,
+                    )?;
+                    self.kernels.encode_bonsai_q_split_norm_rope_b(
+                        batch,
+                        &self.scratch.q_full,
+                        &w.attn_q_norm,
+                        &self.scratch.q_buf,
+                        &self.scratch.gate_buf,
+                        &rope_cs,
+                        self.cfg.num_q_heads,
+                        self.cfg.head_dim,
+                        self.cfg.rope_dim,
+                        bs,
+                        eps,
+                    )?;
+                    self.kernels.encode_kv_norm_rope_q4_write_b(
+                        batch,
+                        &self.scratch.k_raw,
+                        &self.scratch.v_raw,
+                        &w.attn_k_norm,
+                        &kv.k,
+                        &kv.v,
+                        &rope_cs,
+                        self.cfg.num_kv_heads,
+                        self.cfg.head_dim,
+                        self.cfg.rope_dim,
+                        pos0,
+                        self.max_seq,
+                        bs,
+                        eps,
+                    )?;
+                    self.kernels.encode_gqa_q4_gated_b(
+                        batch,
+                        &self.scratch.q_buf,
+                        &kv.k,
+                        &kv.v,
+                        &self.scratch.gate_buf,
+                        &self.scratch.part_m,
+                        &self.scratch.part_l,
+                        &self.scratch.part_o,
+                        &self.scratch.attn_out,
+                        self.cfg.num_q_heads,
+                        self.cfg.num_kv_heads,
+                        self.cfg.head_dim,
+                        pos0,
+                        self.max_seq,
+                        n_splits,
+                        bs,
+                    )?;
+                    self.kernels.encode_fwht_1024_hadamard_b(
+                        batch,
+                        &self.scratch.attn_out,
+                        Some(&self.signs_6144),
+                        &self.scratch.rot_6144,
+                        d_inner,
+                        bs,
+                        false,
+                        None,
+                    )?;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.attn_output,
+                        &self.scratch.rot_6144,
+                        &self.scratch.proj_out,
+                        hid,
+                        d_inner,
+                        bs,
+                    )?;
+                }
+            }
+
+            self.kernels.encode_residual_rmsnorm(
+                batch,
+                &self.scratch.h,
+                &self.scratch.proj_out,
+                layer.post_attn_norm(),
+                &self.scratch.norm_x,
+                bs,
+                hid,
+                eps,
+            )?;
+            self.kernels.encode_fwht_1024_hadamard_b(
+                batch,
+                &self.scratch.norm_x,
+                Some(&self.signs_5120),
+                &self.scratch.rot_x,
+                hid,
+                bs,
+                false,
+                None,
+            )?;
+            self.kernels.encode_ptq1_0_gemm_swiglu_b(
+                batch,
+                layer.ffn_gate(),
+                layer.ffn_up(),
+                &self.scratch.rot_x,
+                &self.scratch.ffn_mid,
+                ffn,
+                hid,
+                bs,
+            )?;
+            self.kernels.encode_fwht_1024_hadamard_b(
+                batch,
+                &self.scratch.ffn_mid,
+                Some(&self.signs_17408),
+                &self.scratch.rot_17408,
+                ffn,
+                bs,
+                false,
+                None,
+            )?;
+            self.kernels.encode_ptq1_0_gemm_b(
+                batch,
+                layer.ffn_down(),
+                &self.scratch.rot_17408,
+                &self.scratch.proj_out,
+                hid,
+                ffn,
+                bs,
+            )?;
+        }
+        Ok(())
+    }
+
     fn read_argmax(&self) -> Result<u32, Refusal> {
         let mut raw = [0_u8; 4];
         self.scratch.am_out.download(&mut raw)?;
-        Ok(u32::from_le_bytes(raw))
+        let winner = u32::from_le_bytes(raw);
+        if (winner as usize) >= self.cfg.vocab_size {
+            return Err(shape(
+                "bonsai_metal_argmax",
+                format!(
+                    "argmax returned invalid token id {winner} (all-NaN logits or vocab overflow)"
+                ),
+            ));
+        }
+        Ok(winner)
     }
 
-    /// Prefill `tokens` starting at `self.pos` and return the greedy next token
-    /// predicted after the final prompt token.
+    /// Prefill `tokens` starting at `self.pos` using batched `B = 8` passes
+    /// and return the greedy next token predicted after the final prompt token.
     ///
     /// # Errors
     ///
-    /// `Shape` if `tokens` is empty, out of vocabulary, or overflows `max_seq`.
+    /// `Shape` if `tokens` is empty, out of vocabulary, overflows `max_seq`, or
+    /// the engine is dirty; `Metal` on GPU fault.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32, Refusal> {
+        self.prefill_cancellable(tokens, &mut || false)?
+            .ok_or_else(|| shape("bonsai_metal_prefill", "unexpected cancellation"))
+    }
+
+    /// Batched `B = 8` prefill that polls `cancelled()` between chunks and
+    /// bounds in-flight Metal command buffers to [`PREFILL_MAX_IN_FLIGHT`].
+    ///
+    /// Returns `Ok(None)` if `cancelled()` returned `true` (leaving the engine
+    /// marked dirty until [`Self::reset`] or [`Self::restore_prefix`]).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on invalid tokens, overflow, or dirty state; `Metal` on GPU fault.
+    pub fn prefill_cancellable(
+        &mut self,
+        tokens: &[u32],
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<u32>, Refusal> {
+        self.ensure_clean("bonsai_metal_prefill")?;
         if tokens.is_empty() {
             return Err(shape("bonsai_metal_prefill", "empty prompt"));
         }
@@ -1102,18 +1545,90 @@ impl BonsaiMetalEngine {
             }
         }
 
+        self.dirty = true;
         let mut batch = self.device.batch()?;
-        let last_idx = tokens.len() - 1;
-        for (i, &tok) in tokens.iter().enumerate() {
-            let compute_logits = i == last_idx;
-            self.encode_token(&mut batch, tok, self.pos + i, compute_logits)?;
-            if !compute_logits && (i + 1).is_multiple_of(PREFILL_FLUSH_EVERY) {
-                batch.flush()?;
+        let body_len = tokens.len() - 1;
+        let mut offset = 0_usize;
+        while offset < body_len {
+            if cancelled() {
+                let _ = batch.finish();
+                return Ok(None);
+            }
+            let chunk_len = (body_len - offset).min(MAX_METAL_BATCH);
+            let chunk = tokens
+                .get(offset..offset + chunk_len)
+                .ok_or(Refusal::Size)?;
+            if let [single] = chunk {
+                self.encode_token(&mut batch, *single, self.pos + offset, false)?;
+            } else {
+                self.encode_batch_no_logits(&mut batch, chunk, self.pos + offset)?;
+            }
+            offset += chunk_len;
+            batch.flush_bounded(PREFILL_MAX_IN_FLIGHT)?;
+        }
+        if cancelled() {
+            let _ = batch.finish();
+            return Ok(None);
+        }
+        let last_tok = *tokens.last().ok_or(Refusal::Size)?;
+        self.encode_token(&mut batch, last_tok, self.pos + body_len, true)?;
+        batch.finish()?;
+        self.pos += tokens.len();
+        self.dirty = false;
+        self.read_argmax().map(Some)
+    }
+
+    /// Batched `B = 8` prefill for prefix-snapshot boundaries (skips LM head).
+    ///
+    /// Returns `Ok(false)` if cancelled mid-prefill.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on invalid tokens, overflow, or dirty state; `Metal` on GPU fault.
+    pub fn prefill_no_logits_cancellable(
+        &mut self,
+        tokens: &[u32],
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, Refusal> {
+        self.ensure_clean("bonsai_metal_prefill")?;
+        if tokens.is_empty() {
+            return Ok(true);
+        }
+        if self.pos + tokens.len() > self.max_seq {
+            return Err(shape("bonsai_metal_prefill", "context length exceeded"));
+        }
+        for &tok in tokens {
+            if (tok as usize) >= self.cfg.vocab_size {
+                return Err(shape("bonsai_metal_prefill", "token id out of vocab"));
+            }
+        }
+
+        self.dirty = true;
+        let mut batch = self.device.batch()?;
+        let mut offset = 0_usize;
+        while offset < tokens.len() {
+            if cancelled() {
+                let _ = batch.finish();
+                return Ok(false);
+            }
+            let chunk_len = (tokens.len() - offset).min(MAX_METAL_BATCH);
+            let chunk = tokens
+                .get(offset..offset + chunk_len)
+                .ok_or(Refusal::Size)?;
+            if let [single] = chunk {
+                self.encode_token(&mut batch, *single, self.pos + offset, false)?;
+            } else {
+                self.encode_batch_no_logits(&mut batch, chunk, self.pos + offset)?;
+            }
+            offset += chunk_len;
+            if offset < tokens.len() {
+                batch.flush_bounded(PREFILL_MAX_IN_FLIGHT)?;
             }
         }
         batch.finish()?;
         self.pos += tokens.len();
-        self.read_argmax()
+        self.dirty = false;
+        Ok(true)
     }
 
     /// Run one decode step for `tok`, returning the greedy next token ID and
@@ -1121,23 +1636,27 @@ impl BonsaiMetalEngine {
     ///
     /// # Errors
     ///
-    /// `Shape` on out-of-range token or context overflow; `Metal` on GPU fault.
+    /// `Shape` on out-of-range token, dirty state, or context overflow; `Metal` on GPU fault.
     pub fn step_plain(&mut self, tok: u32) -> Result<u32, Refusal> {
+        self.ensure_clean("bonsai_metal_step")?;
         if (tok as usize) >= self.cfg.vocab_size {
             return Err(shape("bonsai_metal_step", "token id out of vocab"));
         }
         if self.pos + 1 > self.max_seq {
             return Err(shape("bonsai_metal_step", "context length exceeded"));
         }
+        self.dirty = true;
         let mut batch = self.device.batch()?;
         self.encode_token(&mut batch, tok, self.pos, true)?;
         batch.finish()?;
         self.pos += 1;
+        self.dirty = false;
         self.read_argmax()
     }
 
     /// Copy the most recent step's full vocabulary logits (`vocab_size` floats)
-    /// from unified GPU memory into `out`.
+    /// from unified GPU memory into `out` using the engine's reusable scratch
+    /// readback buffer.
     ///
     /// # Errors
     ///
@@ -1146,7 +1665,7 @@ impl BonsaiMetalEngine {
         if out.len() != self.cfg.vocab_size {
             return Err(shape("bonsai_metal_logits", "output slice length mismatch"));
         }
-        let mut raw = vec![0_u8; self.cfg.vocab_size * 4];
+        let mut raw = self.scratch.logits_raw.borrow_mut();
         self.scratch.logits.download(&mut raw)?;
         for (dst, chunk) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
             *dst = f32::from_le_bytes(*chunk);
@@ -1239,6 +1758,7 @@ impl BonsaiMetalEngine {
             }
         }
         self.pos = snap.pos;
+        self.dirty = false;
         Ok(())
     }
 }
@@ -1248,6 +1768,92 @@ struct CachedMetalPrefix {
     snap: BonsaiMetalSnapshot,
 }
 
+/// Choose the next token under optional sampler, history penalties, and
+/// schema guide. When `guide` is `Some`, this function has **sole ownership**
+/// of advancing the guide (never call `guide.advance` again for the returned
+/// token!). Returns `(chosen_token, opened_tool_call)`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure token-selection helper shared with unit tests"
+)]
+fn select_next_token<F>(
+    raw_greedy: u32,
+    mut read_logits: F,
+    vocab_pieces: &[Vec<u8>],
+    white_toks: &[u32],
+    is_eos: impl Fn(u32) -> bool,
+    tool_call_open: u32,
+    calls_allowed: bool,
+    answer_begun: bool,
+    pos: u64,
+    sampler: &Sampler,
+    history: &History,
+    guide: Option<&mut AnswerGuide>,
+    force_greedy: bool,
+) -> Result<(u32, bool), String>
+where
+    F: FnMut() -> Result<Vec<f32>, String>,
+{
+    let greedy_sampler = SamplingOptions::default().resolve(None, 0);
+    let active = if force_greedy {
+        &greedy_sampler
+    } else {
+        sampler
+    };
+
+    // Fast unguided greedy path: zero GPU->host logits readback.
+    if guide.is_none() && active.plain_greedy() {
+        return Ok((raw_greedy, false));
+    }
+
+    // Guided + greedy fast path: check tool-call escape first, then check if
+    // the model's own greedy token fits the schema before reading 1 MB logits.
+    if let Some(g) = guide {
+        if active.plain_greedy() {
+            if opens_call(calls_allowed, answer_begun, raw_greedy, tool_call_open) {
+                return Ok((raw_greedy, true));
+            }
+            let own = vocab_pieces
+                .get(raw_greedy as usize)
+                .map_or(&[][..], Vec::as_slice);
+            if !is_eos(raw_greedy) && g.can_advance_bytes(own) {
+                let _ = g.advance(own);
+                return Ok((raw_greedy, false));
+            }
+        }
+        let mut logits = read_logits()?;
+        // For sampled/penalized turns, check whether the model's own unguided
+        // draw opens a tool call before applying the JSON schema mask.
+        if !active.plain_greedy() && calls_allowed && !answer_begun {
+            let unguided_scores = history.penalize(active, &logits);
+            let own_draw = active.pick_scores(&unguided_scores, pos);
+            if opens_call(calls_allowed, answer_begun, own_draw, tool_call_open) {
+                return Ok((own_draw, true));
+            }
+        }
+        if !answer_begun {
+            for &t in white_toks {
+                if let Some(l) = usize::try_from(t).ok().and_then(|idx| logits.get_mut(idx)) {
+                    *l = f32::NEG_INFINITY;
+                }
+            }
+        }
+        let scores = if active.plain_greedy() {
+            PenalizedLogits::raw(&logits)
+        } else {
+            history.penalize(active, &logits)
+        };
+        let chosen = sample_guided_scores(g, &scores, vocab_pieces, is_eos, active, pos)
+            .ok_or_else(|| "schema guide allowed no token".to_owned())?;
+        return Ok((chosen, false));
+    }
+
+    // Unguided sampled / penalized path.
+    let logits = read_logits()?;
+    let scores = history.penalize(active, &logits);
+    Ok((active.pick_scores(&scores, pos), false))
+}
+
 /// [`Model`] implementation backed by [`BonsaiMetalEngine`] and [`BonsaiTokenizer`]
 /// for `slipstone serve` on Apple Silicon Metal 4.
 pub struct BonsaiMetalServeModel {
@@ -1255,8 +1861,12 @@ pub struct BonsaiMetalServeModel {
     tok: BonsaiTokenizer,
     vocab_pieces: Vec<Vec<u8>>,
     white_toks: Vec<u32>,
+    turn_open: Vec<u32>,
     opts: BonsaiServeOpts,
     prefix_cache: VecDeque<CachedMetalPrefix>,
+    system_prefix_hint: Option<usize>,
+    /// Tokens currently committed in the live Metal engine (for zero-restore continuation).
+    device_tokens: Vec<u32>,
     plain_slot: RefCell<Option<String>>,
     calls_allowed: Cell<bool>,
     sampling: SamplingOptions,
@@ -1288,14 +1898,18 @@ impl BonsaiMetalServeModel {
             .filter(|(_, piece)| is_white(piece))
             .filter_map(|(id, _)| u32::try_from(id).ok())
             .collect();
+        let turn_open = tok.encode("<|im_start|>assistant");
         Self {
             logits_buf: vec![0.0_f32; engine.config().vocab_size],
             engine,
             tok,
             vocab_pieces,
             white_toks,
+            turn_open,
             opts,
             prefix_cache: VecDeque::new(),
+            system_prefix_hint: None,
+            device_tokens: Vec::new(),
             plain_slot: RefCell::new(None),
             calls_allowed: Cell::new(false),
             sampling: SamplingOptions::default(),
@@ -1327,80 +1941,89 @@ impl BonsaiMetalServeModel {
         a.iter().zip(b).take_while(|(x, y)| x == y).count()
     }
 
+    fn stable_len(&self, prompt: &[u32]) -> usize {
+        let n = self.turn_open.len();
+        if n == 0 || prompt.len() < n {
+            return prompt.len();
+        }
+        let last = prompt.len() - n;
+        (last.saturating_sub(16)..=last)
+            .rev()
+            .find(|&i| prompt.get(i..i + n) == Some(self.turn_open.as_slice()))
+            .map_or(prompt.len(), |i| i + n)
+    }
+
     fn select_token(
         &mut self,
-        greedy_id: u32,
+        raw_greedy: u32,
         sampler: &Sampler,
         history: &History,
-        guide: Option<(&mut AnswerGuide, bool)>,
+        guide: Option<&mut AnswerGuide>,
+        calls_allowed: bool,
+        answer_begun: bool,
         force_greedy: bool,
-    ) -> Result<u32, String> {
-        let need_logits = guide.is_some() || (!force_greedy && !sampler.plain_greedy());
-        if !need_logits {
-            return Ok(greedy_id);
-        }
-        self.engine
-            .read_logits(&mut self.logits_buf)
-            .map_err(|e| format!("read_logits: {e}"))?;
-        if let Some((_, true)) = guide {
-            for &t in &self.white_toks {
-                if let Some(l) = usize::try_from(t)
-                    .ok()
-                    .and_then(|idx| self.logits_buf.get_mut(idx))
-                {
-                    *l = f32::NEG_INFINITY;
-                }
-            }
-        }
+    ) -> Result<(u32, bool), String> {
         let pos = u64::try_from(self.engine.pos()).map_err(|_| "position past u64".to_owned())?;
         let sp = self.tok.special;
         let is_eos = |id: u32| id == sp.im_end || id == sp.endoftext;
-        let greedy_sampler = SamplingOptions::default().resolve(None, 0);
-        let active = if force_greedy {
-            &greedy_sampler
-        } else {
-            sampler
-        };
-        let scores = if active.plain_greedy() {
-            PenalizedLogits::raw(&self.logits_buf)
-        } else {
-            history.penalize(active, &self.logits_buf)
-        };
-        let Some((g, _)) = guide else {
-            return Ok(active.pick_scores(&scores, pos));
-        };
-        sample_guided_scores(g, &scores, &self.vocab_pieces, is_eos, active, pos)
-            .ok_or_else(|| "schema guide allowed no token".to_owned())
+        let engine = &self.engine;
+        let logits_buf = &mut self.logits_buf;
+        select_next_token(
+            raw_greedy,
+            || {
+                engine
+                    .read_logits(logits_buf)
+                    .map_err(|e| format!("read_logits: {e}"))?;
+                Ok(logits_buf.clone())
+            },
+            &self.vocab_pieces,
+            &self.white_toks,
+            is_eos,
+            sp.tool_call_open,
+            calls_allowed,
+            answer_begun,
+            pos,
+            sampler,
+            history,
+            guide,
+            force_greedy,
+        )
     }
 
-    fn save_prefix_snapshot(&mut self, prefix: Vec<u32>) {
+    fn save_prefix_snapshot(&mut self, prefix: &[u32]) {
         if self.opts.prefix_slots == 0 || prefix.len() < 16 {
+            return;
+        }
+        if self.prefix_cache.iter().any(|c| c.tokens == prefix) {
             return;
         }
         let max_bytes = self.opts.prefix_ram_mib.saturating_mul(1024 * 1024);
         if max_bytes == 0 {
             return;
         }
-        if let Ok(snap) = self.engine.snapshot_prefix() {
-            if snap.bytes() > max_bytes {
-                return;
+        let need_bytes = self.engine.snapshot_bytes_for(self.engine.pos());
+        if need_bytes > max_bytes {
+            return;
+        }
+        // Evict oldest entries BEFORE allocating/downloading the new snapshot.
+        while self.prefix_cache.len() >= self.opts.prefix_slots
+            || self
+                .prefix_cache
+                .iter()
+                .map(|c| c.snap.bytes())
+                .sum::<usize>()
+                .saturating_add(need_bytes)
+                > max_bytes
+        {
+            if self.prefix_cache.pop_front().is_none() {
+                break;
             }
+        }
+        if let Ok(snap) = self.engine.snapshot_prefix() {
             self.prefix_cache.push_back(CachedMetalPrefix {
-                tokens: prefix,
+                tokens: prefix.to_vec(),
                 snap,
             });
-            while self.prefix_cache.len() > self.opts.prefix_slots
-                || self
-                    .prefix_cache
-                    .iter()
-                    .map(|c| c.snap.bytes())
-                    .sum::<usize>()
-                    > max_bytes
-            {
-                if self.prefix_cache.pop_front().is_none() {
-                    break;
-                }
-            }
         }
     }
 }
@@ -1432,6 +2055,10 @@ impl Model for BonsaiMetalServeModel {
             &self.tok.encode_segments(&system),
             prompt_tokens,
         )
+    }
+
+    fn set_system_prefix_hint(&mut self, len: Option<usize>) {
+        self.system_prefix_hint = len;
     }
 
     fn set_sampling(&mut self, opts: &SamplingOptions) {
@@ -1477,11 +2104,12 @@ impl Model for BonsaiMetalServeModel {
         &mut self,
         prompt: &[u32],
         max: usize,
-        mut guide: Option<&mut AnswerGuide>,
+        guide: Option<&mut AnswerGuide>,
         _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
         emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
     ) -> Result<Generated, String> {
         self.last_tokens.clear();
+        let system_prefix = self.system_prefix_hint.take();
         if prompt.is_empty() {
             return Err("empty prompt".to_owned());
         }
@@ -1494,17 +2122,32 @@ impl Model for BonsaiMetalServeModel {
         }
         let t0 = Instant::now();
 
-        // Reuse the longest cached prefix strictly shorter than `prompt`.
+        // 1. Live continuation when the engine already holds an exact prefix
+        //    strictly shorter than `prompt`; otherwise restore the longest
+        //    matching snapshot or reset.
+        let live_reusable = !self.engine.dirty
+            && !self.device_tokens.is_empty()
+            && self.device_tokens.len() == self.engine.pos()
+            && self.device_tokens.len() < prompt.len()
+            && prompt.starts_with(&self.device_tokens);
+
         let mut best_idx = None;
         let mut best_len = 0_usize;
         for (idx, entry) in self.prefix_cache.iter().enumerate() {
             let cp = Self::common_prefix_len(&entry.tokens, prompt);
-            if cp == entry.tokens.len() && cp < prompt.len() && cp > best_len {
+            if cp == entry.tokens.len()
+                && cp == entry.snap.pos()
+                && cp < prompt.len()
+                && cp > best_len
+            {
                 best_len = cp;
                 best_idx = Some(idx);
             }
         }
-        let cached_tokens = if let Some(idx) = best_idx {
+
+        let cached_tokens = if live_reusable && self.device_tokens.len() >= best_len {
+            self.device_tokens.len()
+        } else if let Some(idx) = best_idx {
             let entry = self
                 .prefix_cache
                 .remove(idx)
@@ -1513,35 +2156,76 @@ impl Model for BonsaiMetalServeModel {
                 .restore_prefix(&entry.snap)
                 .map_err(|e| format!("restore_prefix: {e}"))?;
             let reused = entry.snap.pos();
+            self.device_tokens.clear();
+            self.device_tokens.extend_from_slice(&entry.tokens);
             self.prefix_cache.push_back(entry);
             reused
         } else {
             self.engine.reset().map_err(|e| format!("reset: {e}"))?;
+            self.device_tokens.clear();
             0
         };
 
-        let tail = prompt
-            .get(cached_tokens..)
-            .ok_or_else(|| "prompt slice".to_owned())?;
-        let mut cur_tok = if tail.len() > 1 && self.opts.prefix_slots > 0 && cached_tokens == 0 {
-            let snap_end = tail.len() - 1;
-            let _ = self
-                .engine
-                .prefill(
-                    tail.get(..snap_end)
-                        .ok_or_else(|| "tail slice".to_owned())?,
-                )
-                .map_err(|e| format!("prefill: {e}"))?;
-            self.save_prefix_snapshot(prompt.get(..snap_end).unwrap_or_default().to_vec());
-            let last = *tail.last().ok_or_else(|| "tail last".to_owned())?;
-            self.engine
-                .step_plain(last)
-                .map_err(|e| format!("prefill last: {e}"))?
-        } else {
-            self.engine
-                .prefill(tail)
-                .map_err(|e| format!("prefill: {e}"))?
+        // 2. Prefill the remaining prompt in batched B=8 chunks, saving the
+        //    system-prefix boundary and the stable `<|im_start|>assistant`
+        //    conversation boundary (polling disconnect between chunks).
+        let stable = self.stable_len(prompt);
+        let mut marks = [system_prefix.unwrap_or(0), stable];
+        marks.sort_unstable();
+        let mut from = cached_tokens;
+        let mut cancelled = false;
+        let mut check_cancel = || -> bool {
+            if !cancelled && !emit(&[], None) {
+                cancelled = true;
+            }
+            cancelled
         };
+        for mark in marks {
+            if mark <= from || mark >= prompt.len() {
+                continue;
+            }
+            let head = prompt
+                .get(from..mark)
+                .ok_or_else(|| "prefix slice out of bounds".to_owned())?;
+            let ok = self
+                .engine
+                .prefill_no_logits_cancellable(head, &mut check_cancel)
+                .map_err(|e| format!("prefill: {e}"))?;
+            if !ok {
+                self.device_tokens.clear();
+                return Ok(Generated {
+                    tokens: 0,
+                    cached_tokens,
+                    first_token_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    decode_ms: 0.0,
+                    ended: false,
+                });
+            }
+            self.device_tokens.extend_from_slice(head);
+            self.save_prefix_snapshot(prompt.get(..mark).unwrap_or(prompt));
+            from = mark;
+        }
+        let suffix = prompt
+            .get(from..)
+            .ok_or_else(|| "suffix slice out of bounds".to_owned())?;
+        let Some(raw_first) = self
+            .engine
+            .prefill_cancellable(suffix, &mut check_cancel)
+            .map_err(|e| format!("prefill: {e}"))?
+        else {
+            self.device_tokens.clear();
+            return Ok(Generated {
+                tokens: 0,
+                cached_tokens,
+                first_token_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                decode_ms: 0.0,
+                ended: false,
+            });
+        };
+        self.device_tokens.extend_from_slice(suffix);
+        if stable == prompt.len() {
+            self.save_prefix_snapshot(prompt);
+        }
         let first_token_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_dec = Instant::now();
 
@@ -1561,15 +2245,16 @@ impl Model for BonsaiMetalServeModel {
                 .last()
                 .is_some_and(|w| w.first().copied() == Some(sp.think_open));
         let mut think_toks = 0_usize;
-        let cap_close_ids = self.tok.encode("\n</think>\n\n");
+        let cap_close_ids = self.tok.encode("\n</think>");
 
-        let plain_slot = self.plain_slot.borrow_mut().take();
-        let used_wrap = plain_slot.is_some();
-        let mut wrap = plain_slot.map(SlotWrap::new);
+        // Match CUDA: wrap only when both a plain-reply slot and a schema guide exist.
+        let mut wrap = match (self.plain_slot.borrow_mut().take(), guide.is_some()) {
+            (Some(slot), true) => Some(SlotWrap::new(slot)),
+            _ => None,
+        };
+        let used_wrap = wrap.is_some();
         let mut wrapped = Vec::new();
-        if used_wrap {
-            guide = None;
-        }
+        let mut guide = if wrap.is_some() { None } else { guide };
         let mut answer_begun = false;
 
         let mut emitted = 0_usize;
@@ -1577,19 +2262,20 @@ impl Model for BonsaiMetalServeModel {
         let is_eos = |id: u32| id == sp.im_end || id == sp.endoftext;
         let calls_allowed = self.calls_allowed.get();
 
-        // Pick first token from prefill logits under sampler/guide.
+        // Pick first token from prefill logits under sampler / tool-call escape / guide.
         let force_greedy_now = greedy_answer && !in_think;
-        cur_tok = self.select_token(
-            cur_tok,
+        let (mut cur_tok, opened_call) = self.select_token(
+            raw_first,
             &sampler,
             &history,
-            if in_think {
-                None
-            } else {
-                guide.as_deref_mut().map(|g| (g, !answer_begun))
-            },
+            if in_think { None } else { guide.as_deref_mut() },
+            calls_allowed,
+            answer_begun,
             force_greedy_now,
         )?;
+        if opened_call {
+            guide = None;
+        }
 
         while emitted < max {
             if is_eos(cur_tok) {
@@ -1607,17 +2293,10 @@ impl Model for BonsaiMetalServeModel {
                     think_toks += 1;
                 }
             }
-            if !in_think && !closed_think && calls_allowed && cur_tok == sp.tool_call_open {
-                guide = None;
-            }
 
             let piece = self.piece(cur_tok).to_vec();
-            if let Some(g) = guide.as_deref_mut()
-                && !in_think
-                && !closed_think
-            {
-                let _ = g.advance(&piece);
-                answer_begun |= !is_white(&piece);
+            if guide.is_some() && !in_think && !closed_think {
+                answer_begun |= !blank(&piece);
             }
             emitted += 1;
             self.last_tokens.push(cur_tok);
@@ -1642,14 +2321,12 @@ impl Model for BonsaiMetalServeModel {
             if in_think
                 && let Some(cap) = self.opts.thinking_cap
                 && think_toks >= cap
-                && emitted < max
+                && emitted.saturating_add(cap_close_ids.len()) <= max
+                && self.engine.pos().saturating_add(cap_close_ids.len()) < max_seq
             {
                 in_think = false;
                 let mut last_injected = cur_tok;
                 for &cid in &cap_close_ids {
-                    if emitted >= max || self.engine.pos() + 1 >= max_seq {
-                        break;
-                    }
                     let cp = self.piece(cid).to_vec();
                     emitted += 1;
                     self.last_tokens.push(cid);
@@ -1670,6 +2347,7 @@ impl Model for BonsaiMetalServeModel {
                         .engine
                         .step_plain(last_injected)
                         .map_err(|e| format!("cap step: {e}"))?;
+                    self.device_tokens.push(last_injected);
                     last_injected = cid;
                 }
                 cur_tok = last_injected;
@@ -1682,18 +2360,21 @@ impl Model for BonsaiMetalServeModel {
                 .engine
                 .step_plain(cur_tok)
                 .map_err(|e| format!("step_plain: {e}"))?;
+            self.device_tokens.push(cur_tok);
             let force_greedy = greedy_answer && !in_think;
-            cur_tok = self.select_token(
+            let (next_tok, opened_call) = self.select_token(
                 raw_next,
                 &sampler,
                 &history,
-                if in_think {
-                    None
-                } else {
-                    guide.as_deref_mut().map(|g| (g, !answer_begun))
-                },
+                if in_think { None } else { guide.as_deref_mut() },
+                calls_allowed,
+                answer_begun,
                 force_greedy,
             )?;
+            if opened_call {
+                guide = None;
+            }
+            cur_tok = next_tok;
         }
 
         if let Some(mut w) = wrap
@@ -1720,11 +2401,100 @@ impl Model for BonsaiMetalServeModel {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, reason = "ignored live real-GGUF test")]
+    #![allow(clippy::unwrap_used, reason = "unit and real-GGUF tests")]
 
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use super::*;
+    use crate::inkling2::schema::{AnswerGuide, CompiledSchema};
+
+    #[test]
+    fn guided_selection_advances_schema_once_and_allows_tool_call_escape() {
+        // Vocab: 0="{\"a\":\"", 1="a", 2="\"}", 3="<tool_call>", 4="<|im_end|>", 5=" "
+        let vocab: Vec<Vec<u8>> = vec![
+            b"{\"a\":\"".to_vec(),
+            b"a".to_vec(),
+            b"\"}".to_vec(),
+            b"<tool_call>".to_vec(),
+            b"<|im_end|>".to_vec(),
+            b" ".to_vec(),
+        ];
+        let white_toks = vec![5_u32];
+        let is_eos = |id: u32| id == 4;
+        let schema_json = slipstone_text::go_json::parse(
+            r#"{"type":"object","properties":{"a":{"type":"string","const":"aa"}},"required":["a"],"additionalProperties":false}"#,
+        )
+        .unwrap();
+        let schema = Arc::new(CompiledSchema::compile(&schema_json).unwrap());
+        let mut guide = AnswerGuide::new(&schema, &[], false, "").unwrap();
+        let greedy = SamplingOptions::default().resolve(None, 0);
+        let history = History::new(&[], &[]);
+
+        // Emit `{"a":"`, then `a`, then `a`, then `"}`, then EOS.
+        // Before the double-advance fix, emitting `a` once consumed both `a`s!
+        let mut out = Vec::new();
+        let mut answer_begun = false;
+        let steps = [
+            (0_u32, vec![10.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            (1_u32, vec![0.0, 10.0, 0.0, 0.0, 0.0, 0.0]),
+            (1_u32, vec![0.0, 10.0, 0.0, 0.0, 0.0, 0.0]),
+            (2_u32, vec![0.0, 0.0, 10.0, 0.0, 0.0, 0.0]),
+            (4_u32, vec![0.0, 0.0, 0.0, 0.0, 10.0, 0.0]),
+        ];
+        for (pos, (raw, logits)) in steps.into_iter().enumerate() {
+            let (chosen, opened) = select_next_token(
+                raw,
+                || Ok(logits.clone()),
+                &vocab,
+                &white_toks,
+                is_eos,
+                3,
+                false,
+                answer_begun,
+                pos as u64,
+                &greedy,
+                &history,
+                Some(&mut guide),
+                true,
+            )
+            .unwrap();
+            assert!(!opened);
+            if is_eos(chosen) {
+                break;
+            }
+            let piece = vocab.get(chosen as usize).unwrap();
+            answer_begun |= !blank(piece);
+            out.extend_from_slice(piece);
+        }
+        assert_eq!(std::str::from_utf8(&out).unwrap(), r#"{"a":"aa"}"#);
+
+        // Tool-call escape before answer_begun must bypass the JSON schema guide!
+        let schema2_json = slipstone_text::go_json::parse(
+            r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}"#,
+        )
+        .unwrap();
+        let schema2 = Arc::new(CompiledSchema::compile(&schema2_json).unwrap());
+        let mut guide2 = AnswerGuide::new(&schema2, &[], false, "").unwrap();
+        let (chosen, opened) = select_next_token(
+            3,
+            || Ok(vec![0.0, 0.0, 0.0, 10.0, 0.0, 0.0]),
+            &vocab,
+            &white_toks,
+            is_eos,
+            3,
+            true,
+            false,
+            0,
+            &greedy,
+            &history,
+            Some(&mut guide2),
+            true,
+        )
+        .unwrap();
+        assert_eq!(chosen, 3);
+        assert!(opened);
+    }
 
     #[test]
     #[ignore = "needs Apple Silicon Metal 4 GPU and SLIPSTONE_TEST_BONSAI_GGUF"]

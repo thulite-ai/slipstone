@@ -44,7 +44,7 @@ hf download prism-ml/Ternary-Bonsai-2.5-27B-GGUF \
   --local-dir models
 ```
 
-Then serve it:
+Then serve it on CUDA (with native MTP speculation):
 
 ```sh
 slipstone serve \
@@ -52,7 +52,15 @@ slipstone serve \
   --sample --sampled-draft --prefix-slots 4
 ```
 
-(`--draft-len 7` and `--draft-adapt` are already on by default for Bonsai.)
+(`--draft-len 7` and `--draft-adapt` are already on by default for Bonsai on CUDA.)
+
+Or on Apple Silicon (Metal):
+
+```sh
+slipstone serve \
+  --model models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
+  --sample --prefix-slots 4
+```
 
 ---
 

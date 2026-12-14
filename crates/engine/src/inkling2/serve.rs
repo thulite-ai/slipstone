@@ -1989,26 +1989,24 @@ impl Ids {
     }
 
     /// An unguessable 128-bit random identifier for stored sessions whose ID
-    /// acts as a capability token (`previous_response_id`).
-    #[must_use]
-    pub fn session_id(&self, prefix: &str) -> String {
+    /// acts as a capability token (`previous_response_id`). Refuses instead of
+    /// falling back to a weak hash if the OS CSPRNG is unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns `500` if `/dev/urandom` cannot supply 16 random bytes.
+    pub fn try_session_id(&self, prefix: &str) -> Result<String, HttpError> {
         let mut bytes = [0_u8; 16];
-        let filled = std::fs::File::open("/dev/urandom")
+        std::fs::File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(&mut bytes))
-            .is_ok();
-        if !filled {
-            use std::collections::hash_map::RandomState;
-            use std::hash::BuildHasher as _;
-            let n = self.next.fetch_add(1, Ordering::Relaxed);
-            let t = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let hi = RandomState::new().hash_one((self.base, n, t));
-            let lo = RandomState::new().hash_one((t, n, self.base));
-            bytes[..8].copy_from_slice(&hi.to_be_bytes());
-            bytes[8..].copy_from_slice(&lo.to_be_bytes());
-        }
-        format!("{prefix}_{:032x}", u128::from_be_bytes(bytes))
+            .map_err(|_| {
+                http_err(
+                    500,
+                    "server_error",
+                    "cannot generate cryptographically random session ID",
+                )
+            })?;
+        Ok(format!("{prefix}_{:032x}", u128::from_be_bytes(bytes)))
     }
 }
 
@@ -3329,6 +3327,11 @@ pub trait Model {
     fn speculative_stats(&self) -> Option<SpeculativeStats> {
         None
     }
+
+    /// Optional GPU VRAM telemetry `(used_bytes, total_bytes)` for `GET /v1/stats`.
+    fn gpu_memory(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// Waiting requests allowed by default.
@@ -3498,6 +3501,7 @@ struct SessionEntry {
     effort: Option<String>,
     system_prefix_len: Option<usize>,
     call_names: Vec<(String, String)>,
+    answered_call_ids: Vec<String>,
     last_used: u64,
 }
 
@@ -3852,10 +3856,11 @@ pub fn models_json(cfg: &ServeConfig) -> String {
     }
 }
 
-/// `/v1/stats`' lock-free operational telemetry snapshot: uptime, queue depth,
-/// cumulative request and token counters, prefix-cache hit ratio, mean TTFT /
-/// decode throughput, speculative acceptance counters, active sessions, and
-/// live process memory.
+/// `/v1/stats`' operational telemetry snapshot (served without acquiring the
+/// generation lock): uptime, queue depth, cumulative request and token
+/// counters, prefix-cache hit ratio, mean TTFT / decode throughput,
+/// speculative acceptance counters, active sessions, and live process/GPU
+/// memory.
 fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String {
     let state = queue.lock();
     let (busy, queued, max_queue) = (state.running, state.waiting.len(), state.max_queue);
@@ -3915,12 +3920,18 @@ fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String 
     };
 
     let mem = sys::process_memory();
-    let mut mem_parts = Vec::with_capacity(2);
+    let mut mem_parts = Vec::with_capacity(4);
     if let Some(rss) = mem.rss_bytes {
         mem_parts.push(format!("\"rss_bytes\":{rss}"));
     }
     if let Some(phys) = mem.phys_footprint_bytes {
         mem_parts.push(format!("\"phys_footprint_bytes\":{phys}"));
+    }
+    let vram_total = counts.vram_total_bytes.load(Ordering::Relaxed);
+    if vram_total > 0 {
+        let vram_used = counts.vram_used_bytes.load(Ordering::Relaxed);
+        mem_parts.push(format!("\"vram_used_bytes\":{vram_used}"));
+        mem_parts.push(format!("\"vram_total_bytes\":{vram_total}"));
     }
     let fast_field = cfg
         .fast_alias
@@ -4183,6 +4194,11 @@ struct Counts {
     spec_drafted: AtomicU64,
     spec_accepted: AtomicU64,
     spec_rounds: AtomicU64,
+    spec_prev_drafted: AtomicU64,
+    spec_prev_accepted: AtomicU64,
+    spec_prev_rounds: AtomicU64,
+    vram_used_bytes: AtomicU64,
+    vram_total_bytes: AtomicU64,
 }
 
 impl Counts {
@@ -4204,6 +4220,18 @@ impl Counts {
             spec_drafted: AtomicU64::new(0),
             spec_accepted: AtomicU64::new(0),
             spec_rounds: AtomicU64::new(0),
+            spec_prev_drafted: AtomicU64::new(0),
+            spec_prev_accepted: AtomicU64::new(0),
+            spec_prev_rounds: AtomicU64::new(0),
+            vram_used_bytes: AtomicU64::new(0),
+            vram_total_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn update_gpu_memory(&self, vram: Option<(u64, u64)>) {
+        if let Some((used, total)) = vram {
+            self.vram_used_bytes.store(used, Ordering::Relaxed);
+            self.vram_total_bytes.store(total, Ordering::Relaxed);
         }
     }
 
@@ -4246,9 +4274,20 @@ impl Counts {
         self.decode_us_total
             .fetch_add(to_us(decode_ms), Ordering::Relaxed);
         if let Some(s) = spec {
-            self.spec_drafted.store(s.drafted, Ordering::Relaxed);
-            self.spec_accepted.store(s.accepted, Ordering::Relaxed);
-            self.spec_rounds.store(s.rounds, Ordering::Relaxed);
+            // Accumulate monotonic deltas even if the underlying engine resets
+            // its internal speculative counters on a cold context reset.
+            let prev_d = self.spec_prev_drafted.swap(s.drafted, Ordering::Relaxed);
+            let prev_a = self.spec_prev_accepted.swap(s.accepted, Ordering::Relaxed);
+            let prev_r = self.spec_prev_rounds.swap(s.rounds, Ordering::Relaxed);
+            let (dd, da, dr) = if s.rounds >= prev_r && s.drafted >= prev_d && s.accepted >= prev_a
+            {
+                (s.drafted - prev_d, s.accepted - prev_a, s.rounds - prev_r)
+            } else {
+                (s.drafted, s.accepted, s.rounds)
+            };
+            self.spec_drafted.fetch_add(dd, Ordering::Relaxed);
+            self.spec_accepted.fetch_add(da, Ordering::Relaxed);
+            self.spec_rounds.fetch_add(dr, Ordering::Relaxed);
         }
     }
 }
@@ -4379,6 +4418,7 @@ pub fn serve_shared<M: Model>(
 
         let ids = Ids::default();
         let mut sessions = SessionStore::new(cfg.max_sessions);
+        counts.update_gpu_memory(model.gpu_memory());
         let mut generations = 0;
         for job in ready {
             if queue.is_shutting_down() {
@@ -4546,6 +4586,7 @@ fn run_job<M: Model>(
     let t0 = Instant::now();
     let max_prompt_bytes = cfg.ctx_size.saturating_mul(256).max(4096);
     let mut prior_call_names: Vec<(String, String)> = Vec::new();
+    let mut answered_call_ids: Vec<String> = Vec::new();
     let mut prefix_hint = PrefixHint::Compute;
     let mut resumed_id: Option<String> = None;
     let prepared = (|| {
@@ -4592,8 +4633,19 @@ fn run_job<M: Model>(
                     "previous_response_id: reasoning.effort must match the stored response",
                 ));
             }
+            answered_call_ids.clone_from(&prev.answered_call_ids);
             for msg in &mut turn.messages {
                 if msg.role == "tool" {
+                    if answered_call_ids.iter().any(|cid| cid == &msg.tool_call_id) {
+                        return Err(http_err(
+                            400,
+                            "bad_request",
+                            format!(
+                                "duplicate tool output for call_id {:?} on previous_response_id",
+                                msg.tool_call_id
+                            ),
+                        ));
+                    }
                     let Some((_, name)) = prev
                         .call_names
                         .iter()
@@ -4610,6 +4662,7 @@ fn run_job<M: Model>(
                         ));
                     };
                     msg.tool_name = name.clone();
+                    answered_call_ids.push(msg.tool_call_id.clone());
                 }
             }
             let (delta_text, delta_tokens) = model.tokenize_delta(!prev.ended_eos, &turn)?;
@@ -4660,6 +4713,9 @@ fn run_job<M: Model>(
                     prior_call_names.push((call.id.clone(), call.function.name.clone()));
                 }
             }
+            if msg.role == "tool" && !msg.tool_call_id.is_empty() {
+                answered_call_ids.push(msg.tool_call_id.clone());
+            }
         }
         Ok((text, tokens))
     })();
@@ -4667,6 +4723,20 @@ fn run_job<M: Model>(
         model.discard_images();
         return JobOutcome::Cancelled;
     }
+    let session_resp_id = if matches!(&wire, Wire::Responses) && turn.store && cfg.max_sessions > 0
+    {
+        match ids.try_session_id("resp") {
+            Ok(id) => Some(id),
+            Err(e) => {
+                model.discard_images();
+                drop(lease);
+                answer_error(&mut stream, &e);
+                return JobOutcome::Refused;
+            }
+        }
+    } else {
+        None
+    };
     let prepared =
         prepared.and_then(|(text, tokens)| finish_turn_preparation(&mut turn, cfg, text, tokens));
     let (text, tokens, guide) = match prepared {
@@ -4710,12 +4780,14 @@ fn run_job<M: Model>(
             prompt: &text,
             guide,
             prefix_hint,
+            session_resp_id,
         },
         cfg,
         (model, lease),
         ids,
         t0,
     );
+    counts.update_gpu_memory(model.gpu_memory());
     if let Some(m) = metrics {
         counts.record_generation(
             tokens.len(),
@@ -4743,6 +4815,10 @@ fn run_job<M: Model>(
                 let drop_n = prior_call_names.len().saturating_sub(TOOL_INPUT_MAX);
                 prior_call_names.drain(..drop_n);
             }
+            if answered_call_ids.len() > TOOL_INPUT_MAX {
+                let drop_n = answered_call_ids.len().saturating_sub(TOOL_INPUT_MAX);
+                answered_call_ids.drain(..drop_n);
+            }
             sessions.insert(SessionEntry {
                 id: done.id,
                 fast_mode: turn.fast_mode,
@@ -4755,6 +4831,7 @@ fn run_job<M: Model>(
                 effort: turn.effort,
                 system_prefix_len: done.system_prefix_len,
                 call_names: prior_call_names,
+                answered_call_ids,
                 last_used: 0,
             });
         }
@@ -4835,19 +4912,24 @@ impl Qwen35Parser {
         let after_eq = &trimmed[fn_start + "<function=".len()..];
         let fn_end = after_eq.find('>')?;
         let name = after_eq[..fn_end].trim().to_owned();
-        let mut body = &after_eq[fn_end + 1..];
-        if let Some(close) = body.find("</function>") {
-            body = &body[..close];
+        if name.is_empty() {
+            return None;
         }
+        let after_open = &after_eq[fn_end + 1..];
+        // Require a complete closing `</function>` tag so a generation cut off
+        // mid-call can never become an executable tool invocation.
+        let close = after_open.find("</function>")?;
+        let mut body = &after_open[..close];
         let mut args = ToolCallFunctionArguments::new();
         while let Some(ps) = body.find("<parameter=") {
             let after_p = &body[ps + "<parameter=".len()..];
-            let Some(pe) = after_p.find('>') else { break };
+            let pe = after_p.find('>')?;
             let key = after_p[..pe].trim().to_owned();
+            if key.is_empty() {
+                return None;
+            }
             let val_rest = &after_p[pe + 1..];
-            let Some(vc) = val_rest.find("</parameter>") else {
-                break;
-            };
+            let vc = val_rest.find("</parameter>")?;
             // The model writes a value bare, on lines of its own. So a declared
             // string is the text between those two line ends, whatever it spells
             // (`123`, `null`, a JSON document, text that ends in spaces); any
@@ -4900,11 +4982,9 @@ impl Qwen35Parser {
                     continue;
                 }
                 if done {
-                    self.tool_buf.push_str(&self.buf);
+                    // Never promote an unclosed `<tool_call>` frame into an executable call.
+                    self.in_tool = false;
                     self.buf.clear();
-                    if let Some(tc) = self.parse_tool_call(&self.tool_buf) {
-                        calls.push(tc);
-                    }
                     self.tool_buf.clear();
                 } else if self.buf.len() > 16 {
                     let keep = 15;
@@ -5047,10 +5127,8 @@ impl Qwen35Parser {
                 self.buf.clear();
             }
             if self.in_tool {
+                // Unclosed `<tool_call>` frame at EOF/truncation: never emit a callable tool.
                 self.in_tool = false;
-                if let Some(tc) = self.parse_tool_call(&self.tool_buf) {
-                    calls.push(tc);
-                }
                 self.tool_buf.clear();
             }
         }
@@ -5408,6 +5486,7 @@ struct StreamInput<'a> {
     prompt: &'a str,
     guide: Option<AnswerGuide>,
     prefix_hint: PrefixHint,
+    session_resp_id: Option<String>,
 }
 
 #[allow(
@@ -5423,6 +5502,7 @@ fn stream_generation<M: Model>(
         prompt,
         mut guide,
         prefix_hint,
+        session_resp_id,
     }: StreamInput<'_>,
     cfg: &ServeConfig,
     (model, lease): (&mut M, Lease),
@@ -5450,11 +5530,7 @@ fn stream_generation<M: Model>(
     };
     let events = match wire {
         Wire::Responses => {
-            let resp_id = if turn.store && cfg.max_sessions > 0 {
-                ids.session_id("resp")
-            } else {
-                ids.id("resp")
-            };
+            let resp_id = session_resp_id.unwrap_or_else(|| ids.id("resp"));
             Events::Responses(ResponseStream::new(resp_id, served_alias, turn))
         }
         Wire::Chat(o) => Events::Chat(ChatStream::new(ids.id("chatcmpl"), served_alias, o.clone())),
