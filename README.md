@@ -6,7 +6,21 @@
 
 ## 1. Install and verify (no GPU required)
 
-### Build from source
+### Download a prebuilt release binary
+
+Download the Linux x86_64 (`glibc 2.35+`) or Apple Silicon macOS arm64 archive and `SHA256SUMS` from [GitHub Releases](https://github.com/thulite-ai/slipstone/releases/latest):
+
+```sh
+# Example (Linux x86_64; substitute aarch64-macos on Apple Silicon)
+curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.2.2/slipstone-v0.2.2-x86_64-linux.tar.gz
+curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.2.2/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+tar -xzf slipstone-v0.2.2-x86_64-linux.tar.gz
+```
+
+On macOS, verify with `shasum -a 256 --ignore-missing -c SHA256SUMS` and clear Gatekeeper quarantine on the extracted binary (`xattr -dr com.apple.quarantine ./slipstone`).
+
+### Or build from source
 
 Prerequisites: `rustup` and a C linker (`cc`). `rust-toolchain.toml` pins the Rust version used by CI (MSRV in `Cargo.toml` is `1.96`).
 
@@ -17,7 +31,7 @@ cargo build --release
 sh scripts/smoke.sh ./target/release/slipstone
 ```
 
-`scripts/smoke.sh` runs the CPU-only numerical tracer on the built-in synthetic Recurloop fixture and exits `0` on any Linux or macOS machine. For distributable binaries with local source/home paths remapped out and scanned (requires `strings`), run `sh scripts/build-release.sh`. Prebuilt Linux x86_64 and macOS arm64 archives with `SHA256SUMS` are published on [GitHub Releases](https://github.com/thulite-ai/slipstone/releases) starting with the next tagged release (on macOS, run `xattr -dr com.apple.quarantine ./slipstone` after verifying the checksum).
+`scripts/smoke.sh` runs the CPU-only numerical tracer on the built-in synthetic Recurloop fixture and exits `0` on any Linux or macOS machine. For distributable binaries with local source/home paths remapped out and scanned (requires `strings`), run `sh scripts/build-release.sh`.
 
 ### Check your GPU
 

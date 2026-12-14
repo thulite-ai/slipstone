@@ -2,7 +2,7 @@
 
 All notable changes to **slipstone** are documented in this file.
 
-## [Unreleased]
+## [0.2.2] - 2026-12-14
 
 ### Added
 - Tag-triggered GitHub Release workflow (`.github/workflows/release.yml`) packaging Linux x86_64 (`ubuntu-22.04` glibc 2.35+) and macOS arm64 archives with required `NOTICE` licenses and `SHA256SUMS`.
