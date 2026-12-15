@@ -84,6 +84,8 @@ pub(crate) struct BonsaiServerOpts {
     pub(crate) serve: BonsaiServeOpts,
     /// The bearer key every route but `/health` requires, when set.
     pub(crate) api_key: Option<String>,
+    /// Optional `x402` v2 seller middleware (off by default).
+    pub(crate) x402: Option<slipstone_engine::x402::X402Config>,
 }
 
 pub(crate) fn parse_check(args: &[String]) -> Result<BonsaiCheckOpts, String> {
@@ -253,6 +255,7 @@ pub(crate) fn parse_serve(
     let mut max_queue = wire::DEFAULT_MAX_QUEUE;
     let mut queue_timeout = wire::DEFAULT_QUEUE_TIMEOUT;
     let mut max_sessions = 0_usize;
+    let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
     let mut serve = BonsaiServeOpts::default();
     let mut i = 0_usize;
     while i < args.len() {
@@ -428,7 +431,22 @@ pub(crate) fn parse_serve(
                 stdin_shutdown = true;
                 i += 1;
             }
-            other => return Err(format!("unknown option {other:?}")),
+            other => {
+                let mut taken = 1_usize;
+                let mut next_val = || {
+                    let v = args
+                        .get(i + taken)
+                        .cloned()
+                        .ok_or_else(|| format!("missing value for {other}"))?;
+                    taken += 1;
+                    Ok(v)
+                };
+                if x402.take_flag(other, &mut next_val)? {
+                    i += taken;
+                } else {
+                    return Err(format!("unknown option {other:?}"));
+                }
+            }
         }
     }
     let gguf = gguf.ok_or_else(|| "missing --gguf <path>".to_owned())?;
@@ -442,6 +460,7 @@ pub(crate) fn parse_serve(
     let listen = wire::listen_address(&listen, allow_remote)?;
     let api_key = wire::resolve_api_key(api_key, env_key)?;
     wire::remote_needs_key(listen, api_key.as_deref())?;
+    let x402 = x402.build_from_env()?;
     Ok(BonsaiServerOpts {
         gguf,
         alias,
@@ -454,6 +473,7 @@ pub(crate) fn parse_serve(
         max_sessions,
         serve,
         api_key,
+        x402,
     })
 }
 
@@ -1252,6 +1272,7 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         max_queue: o.max_queue,
         queue_timeout: o.queue_timeout,
         max_sessions: o.max_sessions,
+        x402: o.x402.clone(),
     };
 
     let mut model = BonsaiServeModel::try_new(eng, &stream, tok, o.serve.clone()).map_err(bad)?;

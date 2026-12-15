@@ -837,6 +837,16 @@ fn one(
         if let Some(auth) = &req.authorization {
             let _ = write!(head, "Authorization: {auth}\r\n");
         }
+        if req.scope_digest != [0_u8; 32] {
+            let _ = write!(
+                head,
+                "X-Slipstone-Scope: {}\r\n",
+                slipstone_engine::snapshot::format_hex_32(&req.scope_digest)
+            );
+        }
+        if let Some(pay) = &req.payment_signature {
+            let _ = write!(head, "PAYMENT-SIGNATURE: {pay}\r\n");
+        }
         if req.method != "GET" {
             let _ = write!(
                 head,
@@ -1333,5 +1343,75 @@ mod tests {
             "HTTP/1.1 503 Service Unavailable"
         );
         drop(f0);
+    }
+
+    #[test]
+    fn front_forwards_payment_signature_and_scope_headers_to_wire() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wire_side = TcpListener::bind("127.0.0.1:0").unwrap();
+        let wire_addr = wire_side.local_addr().unwrap();
+        let spec = VisionSpec {
+            projection_dim: 8,
+            image_size: 40,
+            patch_size: 20,
+            embed_dim: 8,
+            ffn_dim: 8,
+            blocks: 1,
+            heads: 1,
+            spatial_merge: 2,
+            layer_norm_eps: 1e-5,
+            image_mean: [0.5; 3],
+            image_std: [0.5; 3],
+        };
+        let queue = Arc::new(ServeQueue::new(wire::DEFAULT_MAX_QUEUE));
+        let f = front(
+            listener,
+            wire_addr,
+            Arc::new(Images::new(4)),
+            spec,
+            None,
+            queue,
+            wire::DEFAULT_QUEUE_TIMEOUT,
+        )
+        .unwrap();
+
+        let scope = "cd".repeat(32);
+        let pay_sig = "e30=";
+        let srv = std::thread::spawn(move || {
+            let (mut up, _) = wire_side.accept().unwrap();
+            let mut buf = [0_u8; 4096];
+            let n = up.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nPAYMENT-RESPONSE: e30=\r\nX-Slipstone-Usage: prompt_tokens=5, completion_tokens=3, cached_tokens=0, total_tokens=8\r\nConnection: close\r\n\r\n{}";
+            up.write_all(resp.as_bytes()).unwrap();
+            req
+        });
+
+        let body = r#"{"model":"m","stream":false,"messages":[]}"#;
+        let raw_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Slipstone-Scope: {scope}\r\nPAYMENT-SIGNATURE: {pay_sig}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw_req.as_bytes()).unwrap();
+        let mut got = String::new();
+        s.read_to_string(&mut got).unwrap();
+        let seen_up = srv.join().unwrap();
+        assert!(
+            seen_up.contains(&format!("X-Slipstone-Scope: {scope}\r\n")),
+            "front dropped X-Slipstone-Scope: {seen_up}"
+        );
+        assert!(
+            seen_up.contains(&format!("PAYMENT-SIGNATURE: {pay_sig}\r\n")),
+            "front dropped PAYMENT-SIGNATURE: {seen_up}"
+        );
+        assert!(got.contains("PAYMENT-RESPONSE: e30=\r\n"), "{got}");
+        assert!(
+            got.contains("X-Slipstone-Usage: prompt_tokens=5, completion_tokens=3, cached_tokens=0, total_tokens=8\r\n"),
+            "{got}"
+        );
+        drop(f);
     }
 }

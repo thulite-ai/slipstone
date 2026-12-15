@@ -5846,3 +5846,583 @@ fn x_slipstone_scope_isolates_sessions_rejects_malformed_headers_and_reports_sna
     stop2.send(Control::Shutdown).unwrap();
     server2.join().unwrap();
 }
+
+#[test]
+fn x_slipstone_usage_header_emitted_on_stream_and_whole_when_x402_disabled() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let cfg = config();
+    assert!(cfg.x402.is_none());
+    let server = thread::spawn(move || {
+        let mut m = Fake::new(None);
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    // 1. Streaming /v1/responses emits prompt_tokens and max_completion_tokens.
+    let resp_body = body("", USER);
+    let r1 = fetch(addr, "POST", "/v1/responses", Some(&resp_body)).unwrap();
+    assert_eq!(r1.status, 200, "{}", r1.head);
+    assert!(
+        r1.head.contains("X-Slipstone-Usage: prompt_tokens=")
+            && r1.head.contains(", max_completion_tokens=512\r\n"),
+        "missing stream X-Slipstone-Usage header: {}",
+        r1.head
+    );
+    assert!(!r1.head.contains("PAYMENT-REQUIRED"));
+    assert!(!r1.head.contains("PAYMENT-RESPONSE"));
+
+    // 2. Non-streaming /v1/chat/completions emits exact post-generation usage counts.
+    let chat_body = format!(
+        r#"{{"model":"{ALIAS}","stream":false,"max_tokens":128,"messages":[{{"role":"user","content":"hi"}}]}}"#
+    );
+    let r2 = fetch(addr, "POST", "/v1/chat/completions", Some(&chat_body)).unwrap();
+    assert_eq!(r2.status, 200, "{}", r2.head);
+    let j = go_json::parse(&String::from_utf8_lossy(&r2.body)).unwrap();
+    let prompt_toks = match at(&j, &["usage", "prompt_tokens"]) {
+        Some(Json::Number(s)) => s.clone(),
+        other => panic!("missing prompt_tokens: {other:?}"),
+    };
+    let comp_toks = match at(&j, &["usage", "completion_tokens"]) {
+        Some(Json::Number(s)) => s.clone(),
+        other => panic!("missing completion_tokens: {other:?}"),
+    };
+    let total_toks = match at(&j, &["usage", "total_tokens"]) {
+        Some(Json::Number(s)) => s.clone(),
+        other => panic!("missing total_tokens: {other:?}"),
+    };
+    let expected_usage = format!(
+        "X-Slipstone-Usage: prompt_tokens={prompt_toks}, completion_tokens={comp_toks}, cached_tokens=0, total_tokens={total_toks}\r\n"
+    );
+    assert!(
+        r2.head.contains(&expected_usage),
+        "expected {expected_usage:?} in:\n{}",
+        r2.head
+    );
+
+    // 3. GET /v1/stats omits "x402" when disabled.
+    let stats = fetch(addr, "GET", "/v1/stats", None).unwrap();
+    assert_eq!(stats.status, 200);
+    assert!(!String::from_utf8_lossy(&stats.body).contains("\"x402\""));
+
+    stop.send(Control::Shutdown).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn x402_invalid_config_fails_closed_at_serve_startup() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut cfg = config();
+    cfg.x402 = Some(crate::x402::X402Config::new(
+        "192.168.1.99:4020".parse().unwrap(),
+        String::new(),
+        "exact".to_owned(),
+        "eip155:8453".to_owned(),
+        "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".to_owned(),
+        "0x1111111111111111111111111111111111111111".to_owned(),
+        100,
+        0,
+        60,
+        Duration::from_secs(2),
+    ));
+    let mut m = Fake::new(None);
+    let err = serve(listener, &cfg, &mut m, (tx, rx)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "end-to-end x402 v2 challenge, verify, settle, TOCTOU replay, failure, and stats suite"
+)]
+fn x402_end_to_end_challenge_verify_settle_replay_failures_and_stats() {
+    use crate::x402::{X402Config, decode_base64_strict, encode_base64};
+
+    const ASSET: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+    const PAY_TO: &str = "0x1111111111111111111111111111111111111111";
+    const PAYER: &str = "0x2222222222222222222222222222222222222222";
+    let hex32 = |tag: u8| -> String { format!("0x{tag:02x}{}", "aa".repeat(31)) };
+    let n_stream = hex32(0x01);
+    let n_whole = hex32(0x02);
+    let n_retry = hex32(0x03);
+    let n_verify_deny = hex32(0x10);
+    let n_settle_deny = hex32(0x11);
+    let n_settle_badnet = hex32(0x12);
+    let n_settle_500 = hex32(0x13);
+    let n_hold_race = hex32(0x20);
+
+    // Mock loopback facilitator with nonce-byte-driven outcomes and a
+    // synchronization gate for deterministic concurrent TOCTOU testing.
+    let fac_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fac_addr = fac_listener.local_addr().unwrap();
+    let fac_stop = Arc::new(AtomicBool::new(false));
+    let fac_stop_srv = Arc::clone(&fac_stop);
+    let fac_verify_calls = Arc::new(AtomicUsize::new(0));
+    let fac_settle_calls = Arc::new(AtomicUsize::new(0));
+    let fac_v = Arc::clone(&fac_verify_calls);
+    let fac_s = Arc::clone(&fac_settle_calls);
+    let (hold_entered_tx, hold_entered_rx) = mpsc::channel::<()>();
+    let (hold_release_tx, hold_release_rx) = mpsc::channel::<()>();
+    let hold_release = Arc::new(Mutex::new(Some(hold_release_rx)));
+    let hold_entered = Arc::new(Mutex::new(Some(hold_entered_tx)));
+    let expected_tok = "facilitator-secret-1234";
+
+    let n_verify_deny_srv = n_verify_deny.clone();
+    let n_settle_deny_srv = n_settle_deny.clone();
+    let n_settle_badnet_srv = n_settle_badnet.clone();
+    let n_settle_500_srv = n_settle_500.clone();
+    let n_hold_race_srv = n_hold_race.clone();
+
+    fac_listener.set_nonblocking(true).unwrap();
+    let fac_thread = thread::spawn(move || {
+        while !fac_stop_srv.load(Ordering::Acquire) {
+            let (mut s, _) = match fac_listener.accept() {
+                Ok(p) => p,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 4096];
+            let head_end = loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break None;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos);
+                }
+            };
+            let Some(head_end) = head_end else {
+                continue;
+            };
+            let head_str = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+            let cl: usize = head_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let mut body_bytes = raw[head_end + 4..].to_vec();
+            while body_bytes.len() < cl {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body_bytes.extend_from_slice(&buf[..n]);
+            }
+            assert!(
+                head_str.contains(&format!("Authorization: Bearer {expected_tok}\r\n")),
+                "missing facilitator bearer auth: {head_str}"
+            );
+            let req_line = head_str.lines().next().unwrap_or("");
+            let body_json = go_json::parse(&String::from_utf8_lossy(&body_bytes)).unwrap();
+            let nonce = at_str(
+                &body_json,
+                &["paymentPayload", "payload", "authorization", "nonce"],
+            )
+            .unwrap_or("")
+            .to_owned();
+
+            if req_line.starts_with("POST /v2/verify HTTP/1.1") {
+                fac_v.fetch_add(1, Ordering::Relaxed);
+                if nonce == n_hold_race_srv {
+                    if let Some(tx_h) = hold_entered.lock().unwrap().take() {
+                        let _ = tx_h.send(());
+                    }
+                    if let Some(rx_h) = hold_release.lock().unwrap().take() {
+                        let _ = rx_h.recv();
+                    }
+                }
+                let resp_body = if nonce == n_verify_deny_srv {
+                    r#"{"isValid":false,"invalidReason":"bad_signature"}"#
+                } else {
+                    r#"{"isValid":true}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            } else if req_line.starts_with("POST /v2/settle HTTP/1.1") {
+                fac_s.fetch_add(1, Ordering::Relaxed);
+                let tx_hash = format!("0x{}", "12".repeat(32));
+                let (status, resp_body) = if nonce == n_settle_deny_srv {
+                    (
+                        "200 OK",
+                        r#"{"success":false,"errorReason":"insufficient_funds"}"#.to_owned(),
+                    )
+                } else if nonce == n_settle_badnet_srv {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"success":true,"transaction":"{tx_hash}","network":"eip155:1","payer":"{PAYER}"}}"#
+                        ),
+                    )
+                } else if nonce == n_settle_500_srv {
+                    (
+                        "500 Internal Server Error",
+                        r#"{"error":"boom"}"#.to_owned(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"success":true,"transaction":"{tx_hash}","network":"eip155:8453","payer":"{PAYER}"}}"#
+                        ),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            } else {
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            }
+        }
+    });
+
+    let xcfg = X402Config::new(
+        fac_addr,
+        "/v2".to_owned(),
+        "exact".to_owned(),
+        "eip155:8453".to_owned(),
+        ASSET.to_owned(),
+        PAY_TO.to_owned(),
+        100,
+        250,
+        60,
+        Duration::from_secs(5),
+    )
+    .with_facilitator_token(Some(expected_tok.to_owned()))
+    .unwrap();
+
+    let mut cfg = config();
+    cfg.ctx_size = 256;
+    cfg.max_output_tokens = 1000;
+    cfg.x402 = Some(xcfg.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let mut m = Fake::new(None);
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap()
+    });
+
+    let post_raw = |path: &str, extra_hdrs: &str, body_str: &str| -> (u16, String, Vec<u8>) {
+        let raw = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n{extra_hdrs}Content-Length: {}\r\n\r\n{body_str}",
+            body_str.len()
+        );
+        raw_exchange(addr, raw.as_bytes())
+    };
+    let make_sig_with = |amount: u128, nonce: &str, sig_hex: &str| -> String {
+        let json = format!(
+            "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"{amount}\",\"asset\":\"{ASSET}\",\"payTo\":\"{PAY_TO}\",\"extra\":{{\"name\":\"USD Coin\",\"version\":\"2\"}}}},\"payload\":{{\"signature\":\"{sig_hex}\",\"authorization\":{{\"from\":\"{PAYER}\",\"to\":\"{PAY_TO}\",\"value\":\"{amount}\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{nonce}\"}}}}}}",
+        );
+        encode_base64(json.as_bytes())
+    };
+    let make_sig =
+        |amount: u128, nonce: &str| -> String { make_sig_with(amount, nonce, "0xdeadbeef") };
+    let find_hdr = |head: &str, name: &str| -> Option<String> {
+        head.split("\r\n").find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+        })
+    };
+
+    // 1. Operational routes stay free and /v1/stats never leaks facilitator credentials.
+    assert_eq!(fetch(addr, "GET", "/health", None).unwrap().status, 200);
+    assert_eq!(fetch(addr, "GET", "/v1/models", None).unwrap().status, 200);
+    let st0 = fetch(addr, "GET", "/v1/stats", None).unwrap();
+    assert_eq!(st0.status, 200);
+    let st0_text = String::from_utf8_lossy(&st0.body);
+    assert!(st0_text.contains("\"x402\":{\"enabled\":true"));
+    assert!(!st0_text.contains(expected_tok));
+    assert!(!st0_text.contains(&fac_addr.to_string()));
+
+    // 2. Unpaid /v1/responses (max_output_tokens=20 -> 100 + ceil(20*250/1000) = 105) -> 402
+    //    with canonical ERC-3009 EIP-712 `extra: { name, version }` and <= 8,192 B encoded.
+    let resp_req = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":false,"max_output_tokens":20,"input":{USER}}}"#
+    );
+    let (s402, h402, _) = post_raw("/v1/responses", "", &resp_req);
+    assert_eq!(s402, 402, "{h402}");
+    let pr_b64 = find_hdr(&h402, "PAYMENT-REQUIRED").expect("missing PAYMENT-REQUIRED");
+    assert!(pr_b64.len() <= crate::x402::MAX_PAYMENT_HEADER_BYTES);
+    let pr_raw = decode_base64_strict(&pr_b64, 8192).unwrap();
+    assert!(pr_raw.len() <= crate::x402::MAX_PAYMENT_DECODED_BYTES);
+    let pr_json = go_json::parse(&String::from_utf8(pr_raw).unwrap()).unwrap();
+    assert!(matches!(
+        at(&pr_json, &["x402Version"]),
+        Some(Json::Number(n)) if n == "2"
+    ));
+    assert_eq!(
+        at_str(&pr_json, &["resource", "url"]),
+        Some("/v1/responses")
+    );
+    assert_eq!(
+        at_str(&pr_json, &["resource", "mimeType"]),
+        Some("text/event-stream")
+    );
+    let accepts = match at(&pr_json, &["accepts"]) {
+        Some(Json::Array(a)) => a,
+        other => panic!("bad accepts: {other:?}"),
+    };
+    assert_eq!(accepts.len(), 1);
+    assert_eq!(at_str(&accepts[0], &["amount"]), Some("105"));
+    assert_eq!(at_str(&accepts[0], &["extra", "name"]), Some("USD Coin"));
+    assert_eq!(at_str(&accepts[0], &["extra", "version"]), Some("2"));
+    assert_eq!(fac_verify_calls.load(Ordering::Relaxed), 0);
+
+    // 3. Malformed body (400) and unknown model (404) never touch facilitator.
+    let (s400, _, _) = post_raw("/v1/responses", "", "{not json");
+    assert_eq!(s400, 400);
+    let (s404, _, _) = post_raw(
+        "/v1/responses",
+        "",
+        r#"{"model":"wrong","stream":true,"store":false,"max_output_tokens":10,"input":"hi"}"#,
+    );
+    assert_eq!(s404, 404);
+    assert_eq!(fac_verify_calls.load(Ordering::Relaxed), 0);
+
+    // 4. Repeated PAYMENT-SIGNATURE header -> 400 bad_head.
+    let sig_ok1 = make_sig(105, &n_stream);
+    let (s_dup_hdr, _, _) = post_raw(
+        "/v1/responses",
+        &format!("PAYMENT-SIGNATURE: {sig_ok1}\r\nPAYMENT-SIGNATURE: {sig_ok1}\r\n"),
+        &resp_req,
+    );
+    assert_eq!(s_dup_hdr, 400);
+
+    // 5. Duplicate-key JSON and Permit2 extensions -> 402 before hitting facilitator.
+    let dup_json = format!(
+        "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"105\",\"amount\":\"1\",\"asset\":\"{ASSET}\",\"payTo\":\"{PAY_TO}\"}},\"payload\":{{\"signature\":\"0xdeadbeef\",\"authorization\":{{\"from\":\"{PAYER}\",\"to\":\"{PAY_TO}\",\"value\":\"105\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{n_stream}\"}}}}}}",
+    );
+    let (s_dup_json, _, _) = post_raw(
+        "/v1/responses",
+        &format!(
+            "PAYMENT-SIGNATURE: {}\r\n",
+            encode_base64(dup_json.as_bytes())
+        ),
+        &resp_req,
+    );
+    assert_eq!(s_dup_json, 402);
+    let permit2_json = format!(
+        "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"105\",\"asset\":\"{ASSET}\",\"payTo\":\"{PAY_TO}\",\"extra\":{{\"assetTransferMethod\":\"permit2\"}}}},\"payload\":{{\"signature\":\"0xdeadbeef\",\"authorization\":{{\"from\":\"{PAYER}\",\"to\":\"{PAY_TO}\",\"value\":\"105\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{n_stream}\"}}}}}}",
+    );
+    let (s_permit2, _, _) = post_raw(
+        "/v1/responses",
+        &format!(
+            "PAYMENT-SIGNATURE: {}\r\n",
+            encode_base64(permit2_json.as_bytes())
+        ),
+        &resp_req,
+    );
+    assert_eq!(s_permit2, 402);
+    assert_eq!(fac_verify_calls.load(Ordering::Relaxed), 0);
+
+    // 6. Paid streaming /v1/responses -> 200 OK with PAYMENT-RESPONSE and X-Slipstone-Usage.
+    let (s200, h200, _) = post_raw(
+        "/v1/responses",
+        &format!("PAYMENT-SIGNATURE: {sig_ok1}\r\n"),
+        &resp_req,
+    );
+    assert_eq!(s200, 200, "{h200}");
+    let pay_resp_b64 = find_hdr(&h200, "PAYMENT-RESPONSE").expect("missing PAYMENT-RESPONSE");
+    let pay_resp = go_json::parse(
+        &String::from_utf8(decode_base64_strict(&pay_resp_b64, 4096).unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        at(&pay_resp, &["success"]),
+        Some(Json::Bool(true))
+    ));
+    let expected_tx = format!("0x{}", "12".repeat(32));
+    assert_eq!(
+        at_str(&pay_resp, &["transaction"]),
+        Some(expected_tx.as_str())
+    );
+    assert_eq!(at_str(&pay_resp, &["network"]), Some("eip155:8453"));
+    assert_eq!(at_str(&pay_resp, &["payer"]), Some(PAYER));
+    assert!(
+        h200.contains("X-Slipstone-Usage: prompt_tokens=")
+            && h200.contains(", max_completion_tokens=20\r\n"),
+        "{h200}"
+    );
+
+    // 7. Non-streaming /v1/chat/completions omitting max_tokens (priced on server ceiling 1000 ->
+    //    100 + 250 = 350, even though fit_output_to_context trims max_output_tokens to ctx_size=256!).
+    let chat_req = format!(
+        r#"{{"model":"{ALIAS}","stream":false,"messages":[{{"role":"user","content":"hi"}}]}}"#
+    );
+    let sig_whole = make_sig(350, &n_whole);
+    let (sw, hw, _) = post_raw(
+        "/v1/chat/completions",
+        &format!("PAYMENT-SIGNATURE: {sig_whole}\r\n"),
+        &chat_req,
+    );
+    assert_eq!(sw, 200, "{hw}");
+    assert!(find_hdr(&hw, "PAYMENT-RESPONSE").is_some(), "{hw}");
+    assert!(
+        hw.contains("X-Slipstone-Usage: prompt_tokens=")
+            && hw.contains(", completion_tokens=")
+            && hw.contains(", cached_tokens=0, total_tokens="),
+        "{hw}"
+    );
+
+    // 8. Replaying n_whole (both exact AND with different signature bytes reusing the same
+    //    (network, asset, payer, nonce)) -> 402 without touching the facilitator!
+    let v_before_replay = fac_verify_calls.load(Ordering::Relaxed);
+    let (s_rep1, _, _) = post_raw(
+        "/v1/chat/completions",
+        &format!("PAYMENT-SIGNATURE: {sig_whole}\r\n"),
+        &chat_req,
+    );
+    assert_eq!(s_rep1, 402);
+    let sig_malleated = make_sig_with(350, &n_whole, "0xcafebabe");
+    let (s_rep2, _, _) = post_raw(
+        "/v1/chat/completions",
+        &format!("PAYMENT-SIGNATURE: {sig_malleated}\r\n"),
+        &chat_req,
+    );
+    assert_eq!(s_rep2, 402);
+    assert_eq!(fac_verify_calls.load(Ordering::Relaxed), v_before_replay);
+
+    // 9. Pre-settle failure (501 scope_unsupported on Fake): /verify runs, /settle does NOT run,
+    //    and the InFlight reservation is released so retrying without scope succeeds (200)!
+    let s_before_501 = fac_settle_calls.load(Ordering::Relaxed);
+    let sig_retry = make_sig(105, &n_retry);
+    let scope_hex = "ab".repeat(32);
+    let (s501, _, _) = post_raw(
+        "/v1/responses",
+        &format!("X-Slipstone-Scope: {scope_hex}\r\nPAYMENT-SIGNATURE: {sig_retry}\r\n"),
+        &resp_req,
+    );
+    assert_eq!(s501, 501);
+    assert_eq!(
+        fac_settle_calls.load(Ordering::Relaxed),
+        s_before_501,
+        "client must never be settled when run_job refuses with 501"
+    );
+    let (s_retry_ok, _, _) = post_raw(
+        "/v1/responses",
+        &format!("PAYMENT-SIGNATURE: {sig_retry}\r\n"),
+        &resp_req,
+    );
+    assert_eq!(
+        s_retry_ok, 200,
+        "unsettled reservation must be released for clean retry"
+    );
+
+    // 10. Facilitator /verify deny -> 402, zero /settle calls.
+    let s_before_vdeny = fac_settle_calls.load(Ordering::Relaxed);
+    let (s_vd, h_vd, _) = post_raw(
+        "/v1/responses",
+        &format!("PAYMENT-SIGNATURE: {}\r\n", make_sig(105, &n_verify_deny)),
+        &resp_req,
+    );
+    assert_eq!(s_vd, 402, "{h_vd}");
+    assert_eq!(fac_settle_calls.load(Ordering::Relaxed), s_before_vdeny);
+
+    // 11. Facilitator /settle deny -> 402, zero generation.
+    let (st_settle_deny, hd_settle_deny, _) = post_raw(
+        "/v1/responses",
+        &format!("PAYMENT-SIGNATURE: {}\r\n", make_sig(105, &n_settle_deny)),
+        &resp_req,
+    );
+    assert_eq!(st_settle_deny, 402, "{hd_settle_deny}");
+
+    // 12. Facilitator /settle mismatched network -> 502, marked Ambiguous (replay blocked with 402!).
+    let sig_badnet = make_sig(105, &n_settle_badnet);
+    let (s_bn, _, _) = post_raw(
+        "/v1/responses",
+        &format!("PAYMENT-SIGNATURE: {sig_badnet}\r\n"),
+        &resp_req,
+    );
+    assert_eq!(s_bn, 502);
+    let (s_bn_rep, _, _) = post_raw(
+        "/v1/responses",
+        &format!("PAYMENT-SIGNATURE: {sig_badnet}\r\n"),
+        &resp_req,
+    );
+    assert_eq!(
+        s_bn_rep, 402,
+        "ambiguous settle must block immediate replay"
+    );
+
+    // 13. Facilitator /settle HTTP 500 -> 502, marked Ambiguous.
+    let sig_500 = make_sig(105, &n_settle_500);
+    let (s_500, _, _) = post_raw(
+        "/v1/responses",
+        &format!("PAYMENT-SIGNATURE: {sig_500}\r\n"),
+        &resp_req,
+    );
+    assert_eq!(s_500, 502);
+    let (s_500_rep, _, _) = post_raw(
+        "/v1/responses",
+        &format!("PAYMENT-SIGNATURE: {sig_500}\r\n"),
+        &resp_req,
+    );
+    assert_eq!(s_500_rep, 402);
+
+    // 14. Concurrent TOCTOU replay: second connection arriving while first is inside /verify
+    //     must immediately fail closed with 402.
+    let sig_race = make_sig(105, &n_hold_race);
+    let race_hdr = format!("PAYMENT-SIGNATURE: {sig_race}\r\n");
+    let race_body = resp_req.clone();
+    let t1 = thread::spawn(move || {
+        let raw = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n{race_hdr}Content-Length: {}\r\n\r\n{race_body}",
+            race_body.len()
+        );
+        raw_exchange(addr, raw.as_bytes()).0
+    });
+    hold_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let (s_race2, _, _) = post_raw(
+        "/v1/responses",
+        &format!("PAYMENT-SIGNATURE: {sig_race}\r\n"),
+        &resp_req,
+    );
+    assert_eq!(
+        s_race2, 402,
+        "concurrent duplicate payload must be blocked in flight"
+    );
+    hold_release_tx.send(()).unwrap();
+    assert_eq!(t1.join().unwrap(), 200);
+
+    // 15. Verify GET /v1/stats x402 accounting (4 settled: 105 + 350 + 105 + 105 = 665).
+    let st_end = fetch(addr, "GET", "/v1/stats", None).unwrap();
+    assert_eq!(st_end.status, 200);
+    let st_j = go_json::parse(&String::from_utf8_lossy(&st_end.body)).unwrap();
+    assert!(matches!(
+        at(&st_j, &["x402", "settled"]),
+        Some(Json::Number(n)) if n == "4"
+    ));
+    assert_eq!(at_str(&st_j, &["x402", "settled_amount"]), Some("665"));
+    assert!(matches!(
+        at(&st_j, &["x402", "facilitator_errors"]),
+        Some(Json::Number(n)) if n == "2"
+    ));
+
+    stop.send(Control::Shutdown).unwrap();
+    let stats = server.join().unwrap();
+    assert_eq!(stats.generations, 4);
+    fac_stop.store(true, Ordering::Release);
+    fac_thread.join().unwrap();
+}

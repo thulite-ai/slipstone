@@ -108,6 +108,8 @@ pub(crate) struct ServeOpts {
     pub(crate) think_budget: ThinkBudgetConfig,
     /// The bearer key every route but `/health` requires, when set.
     pub(crate) api_key: Option<String>,
+    /// Optional `x402` v2 seller middleware (off by default).
+    pub(crate) x402: Option<slipstone_engine::x402::X402Config>,
 }
 
 /// How a structured (JSON schema) answer decodes.
@@ -1444,6 +1446,7 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
             max_queue: o.max_queue,
             queue_timeout: o.queue_timeout,
             max_sessions: o.max_sessions,
+            x402: o.x402.clone(),
         };
         let listener =
             TcpListener::bind(o.listen).map_err(|e| bad(format!("listen {}: {e}", o.listen)))?;

@@ -2396,6 +2396,7 @@ fn parse_serve(
     let mut think_reserve_tokens: Option<String> = None;
     let mut allow_remote = false;
     let mut api_key = None;
+    let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
     let mut rest = Vec::new();
     let mut ctx_given = false;
     let mut it = args.iter();
@@ -2472,7 +2473,16 @@ fn parse_serve(
                 let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
                 rest.extend([flag.clone(), v.clone()]);
             }
-            _ => return Err(format!("serve: unknown argument {flag}")),
+            _ => {
+                let mut next = || {
+                    it.next()
+                        .cloned()
+                        .ok_or_else(|| format!("{flag} needs a value"))
+                };
+                if !x402.take_flag(flag.as_str(), &mut next)? {
+                    return Err(format!("serve: unknown argument {flag}"));
+                }
+            }
         }
     }
     if !ctx_given {
@@ -2493,6 +2503,7 @@ fn parse_serve(
         think_max_fraction.as_deref(),
         think_reserve_tokens.as_deref(),
     )?;
+    let x402 = x402.build_from_env()?;
     Ok((
         a,
         run::serve::ServeOpts {
@@ -2508,6 +2519,7 @@ fn parse_serve(
             structured,
             think_budget,
             api_key,
+            x402,
         },
     ))
 }
@@ -2891,6 +2903,84 @@ mod tests {
                     "bonsai-2.5-27b",
                     "--prefix-codec",
                     "invalid",
+                ]),
+                None,
+            )
+            .is_err()
+        );
+        assert!(bonsai_ok.x402.is_none());
+        // Optional x402 v2 flags parse cleanly on both CUDA Inkling and CUDA Bonsai,
+        // and reject remote facilitator URLs.
+        let (_, inkling_x402) = super::parse_serve(
+            &s(&[
+                "--checkpoint",
+                "/tmp/inkling",
+                "--alias",
+                "inkling-2-mini",
+                "--x402-facilitator",
+                "http://127.0.0.1:4020/v2",
+                "--x402-network",
+                "eip155:8453",
+                "--x402-asset",
+                "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "--x402-pay-to",
+                "0x1111111111111111111111111111111111111111",
+                "--x402-amount",
+                "500",
+            ]),
+            None,
+        )
+        .unwrap();
+        let ix = inkling_x402.x402.unwrap();
+        assert_eq!(ix.amount, 500);
+        assert_eq!(ix.facilitator_base_path, "/v2");
+
+        let bonsai_x402 = super::run::bonsai::parse_serve(
+            &s(&[
+                "--gguf",
+                "/tmp/bonsai.gguf",
+                "--alias",
+                "bonsai-2.5-27b",
+                "--x402-facilitator",
+                "http://[::1]:4020",
+                "--x402-network",
+                "eip155:8453",
+                "--x402-asset",
+                "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "--x402-pay-to",
+                "0x1111111111111111111111111111111111111111",
+                "--x402-amount-per-1k-tokens",
+                "250",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            bonsai_x402
+                .x402
+                .as_ref()
+                .unwrap()
+                .required_amount(1000)
+                .unwrap(),
+            250
+        );
+        assert!(
+            super::run::bonsai::parse_serve(
+                &s(&[
+                    "--gguf",
+                    "/tmp/bonsai.gguf",
+                    "--alias",
+                    "bonsai-2.5-27b",
+                    "--x402-facilitator",
+                    "https://facilitator.example.com",
+                    "--x402-network",
+                    "eip155:8453",
+                    "--x402-asset",
+                    "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                    "--x402-pay-to",
+                    "0x1111111111111111111111111111111111111111",
+                    "--x402-amount",
+                    "500",
                 ]),
                 None,
             )

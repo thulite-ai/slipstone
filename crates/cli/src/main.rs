@@ -118,6 +118,19 @@ bounded FIFO for waiting requests:
   --max-queue N         waiting requests allowed (0 to 32, default 8)
   --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)
   --max-sessions N      stored /v1/responses token-ID sessions (0 to 256, default 0)
+  --x402-facilitator U  optional x402 v2 loopback facilitator URL
+                        (http://127.0.0.1:<port>[/base] or [::1]; off by default;
+                        SLIPSTONE_X402_FACILITATOR_TOKEN adds a Bearer token)
+  --x402-network ID     x402 v2 CAIP-2 EVM network (eip155:<chain-id>)
+  --x402-asset ADDR     x402 v2 ERC-3009 asset contract (0x<40-hex>)
+  --x402-asset-name S   x402 v2 EIP-712 domain name (default `USD Coin`)
+  --x402-asset-version S  x402 v2 EIP-712 domain version (default `2`)
+  --x402-pay-to ADDR    x402 v2 seller recipient address (0x<40-hex>)
+  --x402-amount N       x402 v2 flat atomic units per request
+  --x402-amount-per-1k-tokens N  x402 v2 surcharge per 1,000 max_output_tokens
+  --x402-scheme NAME    x402 v2 scheme (default exact)
+  --x402-timeout-s S    facilitator HTTP wall-clock timeout (1 to 30, default 5)
+  --x402-max-timeout-s S  advertised maxTimeoutSeconds (5 to 3600, default 60)
   --stdin-shutdown      exit when stdin closes
 
 Reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`) is set per request
@@ -563,6 +576,8 @@ mod tests {
         assert!(super::HELP_SERVE.contains("--max-sessions"));
         assert!(super::HELP_SERVE.contains("--prefix-codec"));
         assert!(super::HELP_SERVE.contains("--snapshot-dir"));
+        assert!(super::HELP_SERVE.contains("--x402-facilitator"));
+        assert!(super::HELP_SERVE.contains("--x402-amount-per-1k-tokens"));
         assert!(super::HELP_DOCTOR.contains("SLIPSTONE_CUDA_DRIVER"));
     }
 }

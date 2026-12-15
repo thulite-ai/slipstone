@@ -350,7 +350,7 @@ fn http_err(status: u16, code: &'static str, message: impl Into<String>) -> Http
 }
 
 /// One request, read whole.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     /// The method (`GET`, `POST`, ...).
     pub method: String,
@@ -358,32 +358,75 @@ pub struct Request {
     pub target: String,
     /// The body (empty without one).
     pub body: Vec<u8>,
-    /// The `Authorization` field's value, if sent.
+    /// The `Authorization` field's value, if sent (redacted in `Debug`).
     pub authorization: Option<String>,
     /// Opaque 32-byte isolation scope digest parsed from `X-Slipstone-Scope`
     /// (`[0; 32]` when absent).
     pub scope_digest: [u8; 32],
+    /// The `PAYMENT-SIGNATURE` header value, if sent (used only when
+    /// [`ServeConfig::x402`] is enabled; redacted in `Debug`).
+    pub payment_signature: Option<String>,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("target", &self.target)
+            .field("body_len", &self.body.len())
+            .field(
+                "authorization",
+                &self.authorization.as_ref().map(|_| "<redacted>"),
+            )
+            .field("scope_digest", &self.scope_digest)
+            .field(
+                "payment_signature",
+                &self.payment_signature.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// One request's head, read and checked before any byte of its body is
 /// waited for or kept: a server routes and authenticates on it first
 /// ([`read_head`], then [`read_body`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RequestHead {
     /// The method (`GET`, `POST`, ...).
     pub method: String,
     /// The request target, as sent.
     pub target: String,
-    /// The `Authorization` field's value, if sent.
+    /// The `Authorization` field's value, if sent (redacted in `Debug`).
     pub authorization: Option<String>,
     /// Opaque 32-byte isolation scope digest parsed from `X-Slipstone-Scope`
     /// (`[0; 32]` when absent).
     pub scope_digest: [u8; 32],
+    /// The `PAYMENT-SIGNATURE` header value, if sent (redacted in `Debug`).
+    pub payment_signature: Option<String>,
     /// The body's length (`Content-Length`, 0 without one), at most
     /// [`BODY_BYTES_MAX`].
     pub content_length: usize,
     /// Body bytes that arrived with the head (at most `content_length`).
     early: Vec<u8>,
+}
+
+impl std::fmt::Debug for RequestHead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestHead")
+            .field("method", &self.method)
+            .field("target", &self.target)
+            .field(
+                "authorization",
+                &self.authorization.as_ref().map(|_| "<redacted>"),
+            )
+            .field("scope_digest", &self.scope_digest)
+            .field(
+                "payment_signature",
+                &self.payment_signature.as_ref().map(|_| "<redacted>"),
+            )
+            .field("content_length", &self.content_length)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RequestHead {
@@ -842,6 +885,7 @@ pub fn read_head<R: Read>(r: &mut R) -> Result<RequestHead, HttpError> {
     let mut length: Option<usize> = None;
     let mut authorization: Option<String> = None;
     let mut scope_digest: Option<[u8; 32]> = None;
+    let mut payment_signature: Option<String> = None;
     for field in lines {
         let Some((name, value)) = field.split_once(':') else {
             return Err(http_err(400, "bad_head", "a field with no colon"));
@@ -875,6 +919,12 @@ pub fn read_head<R: Read>(r: &mut R) -> Result<RequestHead, HttpError> {
             })?;
             scope_digest = Some(parsed);
         }
+        if name.eq_ignore_ascii_case(crate::x402::HEADER_PAYMENT_SIGNATURE) {
+            if payment_signature.is_some() {
+                return Err(http_err(400, "bad_head", "a repeated PAYMENT-SIGNATURE"));
+            }
+            payment_signature = Some(value.to_owned());
+        }
         if name.eq_ignore_ascii_case("content-length") {
             if length.is_some() {
                 return Err(http_err(400, "framing", "a repeated Content-Length"));
@@ -903,6 +953,7 @@ pub fn read_head<R: Read>(r: &mut R) -> Result<RequestHead, HttpError> {
         target: target.to_owned(),
         authorization,
         scope_digest: scope_digest.unwrap_or([0_u8; 32]),
+        payment_signature,
         content_length: n,
         early,
     })
@@ -921,6 +972,7 @@ pub fn read_body<R: Read>(r: &mut R, head: RequestHead) -> Result<Request, HttpE
         target,
         authorization,
         scope_digest,
+        payment_signature,
         content_length: n,
         early: mut body,
     } = head;
@@ -938,6 +990,7 @@ pub fn read_body<R: Read>(r: &mut R, head: RequestHead) -> Result<Request, HttpE
         body,
         authorization,
         scope_digest,
+        payment_signature,
     })
 }
 
@@ -946,6 +999,7 @@ const fn reason(status: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        402 => "Payment Required",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -955,14 +1009,17 @@ const fn reason(status: u16) -> &'static str {
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         505 => "HTTP Version Not Supported",
         _ => "Error",
     }
 }
 
-/// Longest set of extra header lines a writer sends.
-const EXTRA_HEAD_BYTES_MAX: usize = 1 << 10;
+/// Longest set of extra header lines a writer sends (16 KiB, matching
+/// [`HEAD_BYTES_MAX`] so base64 `PAYMENT-REQUIRED` / `PAYMENT-RESPONSE` and
+/// `X-Slipstone-Usage` headers fit with room to spare).
+const EXTRA_HEAD_BYTES_MAX: usize = 16 << 10;
 
 /// Whether `extra` is header lines a response head may carry: empty, or
 /// at most [`EXTRA_HEAD_BYTES_MAX`] bytes of `Name: value` lines each
@@ -3538,6 +3595,8 @@ pub struct ServeConfig {
     /// `previous_response_id` resumption (LRU-evicted). Zero (the default)
     /// keeps the server strictly stateless and refuses `store: true`.
     pub max_sessions: usize,
+    /// Optional `x402` v2 payment seller middleware (strictly off by default).
+    pub x402: Option<crate::x402::X402Config>,
 }
 
 impl Default for ServeConfig {
@@ -3554,6 +3613,7 @@ impl Default for ServeConfig {
             max_queue: DEFAULT_MAX_QUEUE,
             queue_timeout: DEFAULT_QUEUE_TIMEOUT,
             max_sessions: 0,
+            x402: None,
         }
     }
 }
@@ -3868,6 +3928,7 @@ pub struct Job {
     turn: Turn,
     wire: Wire,
     scope_digest: [u8; 32],
+    payment: Option<crate::x402::VerifiedPayment>,
     lease: Lease,
     /// The connection's place, kept until the generating connection
     /// closes, so admitted connections never pass [`CONNECTIONS_MAX`].
@@ -4041,9 +4102,12 @@ fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String 
         .map_or_else(String::new, |fa| format!(",\"fast_model\":{}", q(fa)));
 
     let snap_field = snapshot_stats_field(counts);
+    let x402_field = cfg.x402.as_ref().map_or_else(String::new, |xcfg| {
+        format!(",\"x402\":{}", counts.x402.stats_json(xcfg))
+    });
 
     format!(
-        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field},\"memory\":{{{}}}}}",
+        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{x402_field},\"memory\":{{{}}}}}",
         q(env!("CARGO_PKG_VERSION")),
         q(&cfg.alias),
         cfg.ctx_size,
@@ -4051,6 +4115,30 @@ fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String 
         cfg.max_sessions,
         mem_parts.join(",")
     )
+}
+
+/// Answer an `x402` v2 `402 Payment Required` challenge with its base64
+/// `PAYMENT-REQUIRED` header and close the connection cleanly.
+#[allow(clippy::too_many_arguments, reason = "x402 challenge response fields")]
+fn answer_payment_required(
+    stream: &mut TcpStream,
+    xcfg: &crate::x402::X402Config,
+    resource_path: &str,
+    mime_type: &str,
+    model_alias: &str,
+    amount: u128,
+    reason: &str,
+) {
+    let (extra_hdr, body) = crate::x402::build_payment_required(
+        xcfg,
+        resource_path,
+        mime_type,
+        model_alias,
+        amount,
+        reason,
+    );
+    let _ = write_json_with(stream, 402, &body, &extra_hdr);
+    linger_close(stream);
 }
 
 /// Answer a refusal on `stream` ([`error_json`] with its status) and close
@@ -4161,7 +4249,11 @@ fn accept_one(
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-#[allow(clippy::too_many_arguments, reason = "job submission context")]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "job body read, validation, optional x402 verification, and FIFO queue admission"
+)]
 fn submit_job(
     mut stream: TcpStream,
     slot: ConnectionSlot,
@@ -4200,6 +4292,7 @@ fn submit_job(
         return refuse(&mut stream, &shutting_down_error());
     };
     let scope_digest = req.scope_digest;
+    let payment_signature = req.payment_signature.clone();
     let parsed = if responses {
         parse_turn_for(&req.body, cfg).map(|t| (t, Wire::Responses))
     } else {
@@ -4210,6 +4303,129 @@ fn submit_job(
     let (turn, wire) = match parsed {
         Ok(p) => p,
         Err(e) => return refuse(&mut stream, &e),
+    };
+    if sys::peer_disconnected(&stream) {
+        counts.cancelled.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let payment = if let Some(ref xcfg) = cfg.x402 {
+        let resource_path = if responses {
+            "/v1/responses"
+        } else {
+            "/v1/chat/completions"
+        };
+        let mime_type = if matches!(&wire, Wire::Chat(o) if !o.stream) {
+            "application/json"
+        } else {
+            "text/event-stream"
+        };
+        let served_alias = if turn.fast_mode {
+            cfg.fast_alias.as_deref().unwrap_or(&cfg.alias)
+        } else {
+            &cfg.alias
+        };
+        let priced_max = turn.max_output_tokens;
+        let required_amount = match xcfg.required_amount(priced_max) {
+            Ok(a) => a,
+            Err(e) => return refuse(&mut stream, &http_err(500, "x402_config_error", e)),
+        };
+        let Some(raw_sig) = payment_signature.as_deref() else {
+            counts.x402.record_challenge();
+            counts.refused.fetch_add(1, Ordering::Relaxed);
+            answer_payment_required(
+                &mut stream,
+                xcfg,
+                resource_path,
+                mime_type,
+                served_alias,
+                required_amount,
+                "PAYMENT-SIGNATURE header is required",
+            );
+            return;
+        };
+        let parsed_pay = match crate::x402::parse_payment_signature(raw_sig, xcfg, required_amount)
+        {
+            Ok(p) => p,
+            Err(reason) => {
+                counts.x402.record_rejected();
+                counts.x402.record_challenge();
+                counts.refused.fetch_add(1, Ordering::Relaxed);
+                answer_payment_required(
+                    &mut stream,
+                    xcfg,
+                    resource_path,
+                    mime_type,
+                    served_alias,
+                    required_amount,
+                    reason,
+                );
+                return;
+            }
+        };
+        let reservation = match counts
+            .x402_ledger
+            .try_reserve(parsed_pay.payload_digest, parsed_pay.auth_claim_key)
+        {
+            Ok(r) => r,
+            Err(reason) => {
+                counts.x402.record_rejected();
+                counts.x402.record_challenge();
+                counts.refused.fetch_add(1, Ordering::Relaxed);
+                answer_payment_required(
+                    &mut stream,
+                    xcfg,
+                    resource_path,
+                    mime_type,
+                    served_alias,
+                    required_amount,
+                    reason,
+                );
+                return;
+            }
+        };
+        match crate::x402::verify_with_facilitator(xcfg, &parsed_pay, &|| queue.is_shutting_down())
+        {
+            Ok(crate::x402::VerifyOutcome::Valid) => {
+                counts.x402.record_verified();
+                Some(crate::x402::VerifiedPayment {
+                    parsed: parsed_pay,
+                    resource_path: resource_path.to_owned(),
+                    mime_type: mime_type.to_owned(),
+                    model_alias: served_alias.to_owned(),
+                    reservation,
+                })
+            }
+            Ok(crate::x402::VerifyOutcome::Invalid(reason)) => {
+                reservation.release();
+                counts.x402.record_rejected();
+                counts.x402.record_challenge();
+                counts.refused.fetch_add(1, Ordering::Relaxed);
+                answer_payment_required(
+                    &mut stream,
+                    xcfg,
+                    resource_path,
+                    mime_type,
+                    served_alias,
+                    required_amount,
+                    &reason,
+                );
+                return;
+            }
+            Err(crate::x402::FacilitatorError::ShuttingDown) => {
+                reservation.release();
+                return refuse(&mut stream, &shutting_down_error());
+            }
+            Err(e) => {
+                reservation.release();
+                counts.x402.record_facilitator_error();
+                return refuse(
+                    &mut stream,
+                    &http_err(502, "x402_facilitator_error", e.to_string()),
+                );
+            }
+        }
+    } else {
+        None
     };
     if sys::peer_disconnected(&stream) {
         counts.cancelled.fetch_add(1, Ordering::Relaxed);
@@ -4242,6 +4458,7 @@ fn submit_job(
         turn,
         wire,
         scope_digest,
+        payment,
         lease,
         slot,
     });
@@ -4306,6 +4523,8 @@ struct Counts {
     vram_used_bytes: AtomicU64,
     vram_total_bytes: AtomicU64,
     snapshot_stats: Mutex<Option<crate::snapshot::SnapshotCacheStats>>,
+    x402: crate::x402::X402Stats,
+    x402_ledger: Arc<crate::x402::PaymentLedger>,
 }
 
 impl Counts {
@@ -4333,6 +4552,8 @@ impl Counts {
             vram_used_bytes: AtomicU64::new(0),
             vram_total_bytes: AtomicU64::new(0),
             snapshot_stats: Mutex::new(None),
+            x402: crate::x402::X402Stats::default(),
+            x402_ledger: Arc::new(crate::x402::PaymentLedger::new()),
         }
     }
 
@@ -4495,6 +4716,10 @@ pub fn serve_shared<M: Model>(
     (tx, control): (mpsc::Sender<Control>, mpsc::Receiver<Control>),
     queue: &Arc<ServeQueue>,
 ) -> io::Result<ServeStats> {
+    if let Some(ref xcfg) = cfg.x402 {
+        xcfg.validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
     listener.set_nonblocking(true)?;
     let counts = Counts::new();
     thread::scope(|scope| {
@@ -4540,7 +4765,7 @@ pub fn serve_shared<M: Model>(
                 refuse_job(*job, counts);
                 continue;
             }
-            match run_job(*job, cfg, model, &ids, &mut sessions, counts) {
+            match run_job(*job, cfg, model, &ids, &mut sessions, queue, counts) {
                 JobOutcome::Generated => generations += 1,
                 JobOutcome::Refused => {
                     counts.refused.fetch_add(1, Ordering::Relaxed);
@@ -4676,7 +4901,8 @@ fn finish_turn_preparation(
 /// Render and tokenize the checked request and run its generation.
 #[allow(
     clippy::too_many_lines,
-    reason = "session lookup, prompt preparation, generation, and optional session commit"
+    clippy::too_many_arguments,
+    reason = "session lookup, prompt preparation, optional x402 settlement, generation, and session commit"
 )]
 fn run_job<M: Model>(
     job: Job,
@@ -4684,6 +4910,7 @@ fn run_job<M: Model>(
     model: &mut M,
     ids: &Ids,
     sessions: &mut SessionStore,
+    queue: &Arc<ServeQueue>,
     counts: &Counts,
 ) -> JobOutcome {
     // `_slot` binds first, so it drops last: the connection's place is
@@ -4694,6 +4921,7 @@ fn run_job<M: Model>(
         mut turn,
         wire,
         scope_digest,
+        payment,
         lease,
     } = job;
     if sys::peer_disconnected(&stream) {
@@ -4875,15 +5103,78 @@ fn run_job<M: Model>(
             return JobOutcome::Refused;
         }
     };
+    if sys::peer_disconnected(&stream) {
+        model.discard_images();
+        return JobOutcome::Cancelled;
+    }
+    let payment_header = if let (Some(vp), Some(xcfg)) = (payment, cfg.x402.as_ref()) {
+        match crate::x402::settle_with_facilitator(xcfg, &vp.parsed, &|| queue.is_shutting_down()) {
+            Ok(crate::x402::SettleOutcome::Settled(receipt)) => {
+                vp.reservation.mark_settled();
+                counts.x402.record_settled(vp.parsed.amount);
+                receipt.response_header_line
+            }
+            Ok(crate::x402::SettleOutcome::Rejected(reason)) => {
+                vp.reservation.release();
+                counts.x402.record_rejected();
+                counts.x402.record_challenge();
+                model.discard_images();
+                drop(lease);
+                answer_payment_required(
+                    &mut stream,
+                    xcfg,
+                    &vp.resource_path,
+                    &vp.mime_type,
+                    &vp.model_alias,
+                    vp.parsed.amount,
+                    &reason,
+                );
+                return JobOutcome::Refused;
+            }
+            Err((crate::x402::FacilitatorError::ShuttingDown, sent)) => {
+                if sent {
+                    vp.reservation.mark_ambiguous();
+                } else {
+                    vp.reservation.release();
+                }
+                model.discard_images();
+                drop(lease);
+                answer_error(&mut stream, &shutting_down_error());
+                return JobOutcome::Refused;
+            }
+            Err((e, sent)) => {
+                if sent {
+                    vp.reservation.mark_ambiguous();
+                } else {
+                    vp.reservation.release();
+                }
+                counts.x402.record_facilitator_error();
+                model.discard_images();
+                drop(lease);
+                answer_error(
+                    &mut stream,
+                    &http_err(502, "x402_facilitator_error", e.to_string()),
+                );
+                return JobOutcome::Refused;
+            }
+        }
+    } else {
+        String::new()
+    };
     if let Some(prev_id) = resumed_id {
         sessions.touch(&prev_id);
     }
     let streamed = !matches!(&wire, Wire::Chat(o) if !o.stream);
-    let extra = match &wire {
+    let mut extra = match &wire {
         Wire::Chat(o) => o.header(),
         Wire::Responses => String::new(),
     };
+    extra.push_str(&payment_header);
     let out = if streamed {
+        extra.push_str(&crate::x402::format_usage_header_stream(
+            tokens.len(),
+            turn.max_output_tokens,
+        ));
         let Ok(sse) = ChunkedSse::start_with(&stream, &extra) else {
             model.discard_images();
             return JobOutcome::Cancelled;
@@ -5870,7 +6161,15 @@ fn stream_generation<M: Model>(
                         Events::Responses(_) => None,
                     };
                     let written = match (whole, &result, &a.failed) {
-                        (Some(body), Ok(_), None) => write_json_with(&mut w, 200, &body, &extra),
+                        (Some(body), Ok(_), None) => {
+                            let mut full_extra = extra;
+                            full_extra.push_str(&crate::x402::format_usage_header_whole(
+                                a.usage.input_tokens,
+                                a.usage.output_tokens,
+                                a.usage.cached_tokens,
+                            ));
+                            write_json_with(&mut w, 200, &body, &full_extra)
+                        }
                         (_, Err(e), _) | (_, Ok(_), Some(e)) => write_json_with(
                             &mut w,
                             500,

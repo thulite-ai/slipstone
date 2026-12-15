@@ -972,6 +972,8 @@ struct ServeOpts {
     think_budget: ThinkBudgetConfig,
     /// The bearer key every route but `/health` requires, when set.
     api_key: Option<String>,
+    /// Optional `x402` v2 seller middleware (off by default).
+    x402: Option<slipstone_engine::x402::X402Config>,
 }
 
 fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
@@ -1110,6 +1112,7 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
         max_queue: o.max_queue,
         queue_timeout: o.queue_timeout,
         max_sessions: o.max_sessions,
+        x402: o.x402.clone(),
     };
     let queue = Arc::new(wire::ServeQueue::new(cfg_s.max_queue));
     let public =
@@ -1827,9 +1830,11 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
         guided: Guided::Speculative,
         think_budget: wire::default_think_budget(),
         api_key: None,
+        x402: None,
     };
     let mut listen = "127.0.0.1:8080".to_owned();
     let mut allow_remote = false;
+    let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
     let mut draft = String::new();
     let mut think_max_fraction: Option<String> = None;
     let mut think_reserve_tokens: Option<String> = None;
@@ -1910,10 +1915,14 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
                 own.push(flag.clone());
                 Ok(())
             }
-            _ => value().map(|v| {
-                own.push(flag.clone());
-                own.push(v);
-            }),
+            _ => match x402.take_flag(flag.as_str(), &mut value) {
+                Ok(true) => Ok(()),
+                Ok(false) => value().map(|v| {
+                    own.push(flag.clone());
+                    own.push(v);
+                }),
+                Err(e) => Err(e),
+            },
         };
         if let Err(e) = r {
             err = Some(e);
@@ -1925,6 +1934,7 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
         match wire::listen_address(&listen, allow_remote).and_then(|a| {
             o.api_key = wire::resolve_api_key(o.api_key.take(), env_key.as_deref())?;
             wire::remote_needs_key(a, o.api_key.as_deref())?;
+            o.x402 = x402.build_from_env()?;
             Ok(a)
         }) {
             Ok(a) => o.listen = a,

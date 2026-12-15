@@ -69,6 +69,7 @@ struct ServerOpts {
     max_queue: usize,
     queue_timeout: Duration,
     max_sessions: usize,
+    x402: Option<slipstone_engine::x402::X402Config>,
     serve: BonsaiServeOpts,
 }
 
@@ -262,6 +263,7 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
     let mut max_queue = wire::DEFAULT_MAX_QUEUE;
     let mut queue_timeout = wire::DEFAULT_QUEUE_TIMEOUT;
     let mut max_sessions = 0_usize;
+    let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
     let mut serve = BonsaiServeOpts::default();
     let mut i = 0_usize;
     while i < args.len() {
@@ -435,7 +437,22 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
                 stdin_shutdown = true;
                 i += 1;
             }
-            other => return Err(format!("unknown option {other:?}")),
+            other => {
+                let mut taken = 1_usize;
+                let mut next_val = || {
+                    let v = args
+                        .get(i + taken)
+                        .cloned()
+                        .ok_or_else(|| format!("missing value for {other}"))?;
+                    taken += 1;
+                    Ok(v)
+                };
+                if x402.take_flag(other, &mut next_val)? {
+                    i += taken;
+                } else {
+                    return Err(format!("unknown option {other:?}"));
+                }
+            }
         }
     }
     let gguf = gguf.ok_or_else(|| "missing --model <gguf>".to_owned())?;
@@ -449,6 +466,7 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
     let listen = wire::listen_address(&listen, allow_remote)?;
     let api_key = wire::resolve_api_key(api_key, env_key)?;
     wire::remote_needs_key(listen, api_key.as_deref())?;
+    let x402 = x402.build_from_env()?;
     Ok(ServerOpts {
         gguf,
         alias,
@@ -460,6 +478,7 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
         max_queue,
         queue_timeout,
         max_sessions,
+        x402,
         serve,
     })
 }
@@ -926,6 +945,7 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
         max_sessions: o.max_sessions,
         think_budget: slipstone_text::think_budget::ThinkBudgetConfig::default(),
         api_key: o.api_key.clone(),
+        x402: o.x402.clone(),
     };
     let listener = TcpListener::bind(o.listen).map_err(|e| Refusal::Loader {
         check: "bonsai metal serve",
@@ -1124,6 +1144,39 @@ mod tests {
             parse_serve(&strings(&["--gguf", "m.gguf", "--snapshot-dir", ""]), None)
                 .unwrap_err()
                 .contains("--snapshot-dir")
+        );
+
+        assert!(o_snap.x402.is_none());
+        let o_x402 = parse_serve(
+            &strings(&[
+                "--gguf",
+                "m.gguf",
+                "--x402-facilitator",
+                "http://127.0.0.1:4020",
+                "--x402-network",
+                "eip155:8453",
+                "--x402-asset",
+                "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "--x402-pay-to",
+                "0x1111111111111111111111111111111111111111",
+                "--x402-amount",
+                "200",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(o_x402.x402.as_ref().unwrap().amount, 200);
+        assert!(
+            parse_serve(
+                &strings(&[
+                    "--gguf",
+                    "m.gguf",
+                    "--x402-facilitator",
+                    "http://127.0.0.1:4020"
+                ]),
+                None
+            )
+            .is_err()
         );
     }
 

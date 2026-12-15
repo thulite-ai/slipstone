@@ -120,7 +120,25 @@ Returns a JSON operational snapshot without acquiring the generation lock (prote
 }
 ```
 
-`speculative_stats` is omitted when no speculative drafting rounds have run. When `--prefix-codec` (other than `none`) or `--snapshot-dir` is enabled on Bonsai, `/v1/stats` also includes a `"snapshot_cache"` object (`codec`, `ram_entries`, `ram_bytes`, `ram_uncompressed_bytes`, `compression_ratio`, `ram_hits`, `disk_entries`, `disk_bytes`, `disk_hits`, `disk_write_errors`). All `/v1/stats` counters are server-wide aggregates across scopes; protect `/v1/stats` with `--api-key` in multi-scope deployments. On macOS, `memory` also includes `phys_footprint_bytes` (from `proc_pid_rusage`); on Bonsai CUDA, `memory` includes `vram_used_bytes` and `vram_total_bytes`.
+`speculative_stats` is omitted when no speculative drafting rounds have run. When `--prefix-codec` (other than `none`) or `--snapshot-dir` is enabled on Bonsai, `/v1/stats` also includes a `"snapshot_cache"` object (`codec`, `ram_entries`, `ram_bytes`, `ram_uncompressed_bytes`, `compression_ratio`, `ram_hits`, `disk_entries`, `disk_bytes`, `disk_hits`, `disk_write_errors`). When optional `x402` v2 payment middleware is enabled (`--x402-*`), `/v1/stats` also includes an `"x402"` object (`enabled`, `scheme`, `network`, `asset`, `pay_to`, `challenges`, `verified`, `settled`, `rejected`, `facilitator_errors`, `settled_amount` — never exposing facilitator URLs or credentials). All `/v1/stats` counters are server-wide aggregates across scopes; protect `/v1/stats` with `--api-key` in multi-scope deployments. On macOS, `memory` also includes `phys_footprint_bytes` (from `proc_pid_rusage`); on Bonsai CUDA, `memory` includes `vram_used_bytes` and `vram_total_bytes`.
+
+---
+
+## Response metering (`X-Slipstone-Usage`) and optional `x402` v2 payment hook
+
+Every `200 OK` generation response includes an `X-Slipstone-Usage` HTTP header (integers only; zero prompt text or scope data):
+- Non-streaming (`POST /v1/chat/completions` with `"stream": false`): `X-Slipstone-Usage: prompt_tokens=<u64>, completion_tokens=<u64>, cached_tokens=<u64>, total_tokens=<u64>`
+- Streaming SSE (`POST /v1/responses` and streaming `/v1/chat/completions`): `X-Slipstone-Usage: prompt_tokens=<u64>, max_completion_tokens=<u64>` (with final `output_tokens` / `completion_tokens` and `cached_tokens` in the terminal SSE usage payload)
+
+To gate `POST /v1/responses` and `POST /v1/chat/completions` behind **x402 v2** ERC-3009 (`exact`) HTTP micropayments (strictly **off by default**; `GET /health`, `/v1/models`, and `/v1/stats` remain free), pass:
+
+- `--x402-facilitator http://127.0.0.1:<port>[/base]` (or `[::1]`; strictly loopback, port `>= 1024`, no DNS or remote cleartext hops — use a local loopback TLS/Portage sidecar proxy for remote facilitators; set `SLIPSTONE_X402_FACILITATOR_TOKEN` to send `Authorization: Bearer <token>` to the facilitator)
+- `--x402-network eip155:<chain-id>` (e.g. `eip155:8453`), `--x402-asset 0x<40-hex>`, `--x402-pay-to 0x<40-hex>`
+- Optional `--x402-asset-name <name>` (default `"USD Coin"`) and `--x402-asset-version <ver>` (default `"2"`) for the ERC-3009 EIP-712 `extra: { name, version }` tuple
+- `--x402-amount <atomic_units>` and/or `--x402-amount-per-1k-tokens <atomic_units>` (exact `u128` ceiling pricing on parsed `max_output_tokens`; total price must be `> 0`)
+- Optional `--x402-scheme exact`, `--x402-timeout-s <1..=30>` (default `5`), `--x402-max-timeout-s <5..=3600>` (default `60`)
+
+Unpaid or invalid requests receive `402 Payment Required` with a canonical RFC 4648 base64-encoded `PAYMENT-REQUIRED` JSON header (`x402Version: 2`, `<= 8,192 B` encoded / `<= 6,144 B` decoded, depth `<= 8`). Paid retries supply `PAYMENT-SIGNATURE: <base64(PaymentPayload)>`; Slipstone validates canonical base64, duplicate-key-free JSON (`depth <= 8`), and ERC-3009 `authorization` fields (refusing Permit2, approvals, and prepaid extensions and never logging or echoing `PAYMENT-SIGNATURE`), atomically reserves both the canonical payload SHA-256 and `(network, asset, payer, nonce)` in an in-process replay ledger, verifies via `POST {base}/verify` before FIFO queue admission, settles via `POST {base}/settle` only after prompt/session/context validation passes (preventing charges on `400`/`404`/`501`/disconnects), and emits `PAYMENT-RESPONSE: <base64(SettleResponse)>` (`success`, `transaction: 0x<64-hex>`, `network`, optional `payer: 0x<40-hex>`) on `200 OK`.
 
 ---
 
@@ -130,9 +148,11 @@ Returns a JSON operational snapshot without acquiring the generation lock (prote
 |---|---|---|
 | `400` | `bad_request` / `invalid_json_schema` | Malformed JSON, unknown field on `/v1/responses`, invalid sampling range, unsupported `logprobs`, or unsupported JSON Schema construct. |
 | `401` | `unauthorized` | Missing or wrong `Authorization: Bearer <key>`. |
+| `402` | `payment_required` | Missing, malformed, replayed, or facilitator-rejected `PAYMENT-SIGNATURE` when `--x402-*` is enabled (includes base64 `PAYMENT-REQUIRED` header). |
 | `404` | `model_not_found` | `model` does not match the server's `--alias` (or `--fast-alias`). |
 | `429` | `queue_full` / rate limit | All `--max-queue` waiting slots are occupied (`Retry-After: 1`), or 8 failed auth attempts from one peer IP within 60 seconds. |
 | `501` | `scope_unsupported` | Non-zero `X-Slipstone-Scope` sent to a backend that does not implement scope-isolated prefix caching (such as Inkling 2 Mini). |
+| `502` | `x402_facilitator_error` | Local `x402` facilitator unreachable, timed out, or returned a non-200 / malformed / mismatched-network response. |
 | `503` | `busy` / `queue_timeout` / `shutting_down` | `--max-queue 0` busy, waited longer than `--queue-timeout-s`, connection cap reached (64), or server draining on `SIGINT`/`SIGTERM`. |
 
 ---

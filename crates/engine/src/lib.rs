@@ -51,6 +51,7 @@ pub mod sampling;
 pub mod sha256;
 pub mod snapshot;
 pub mod trace;
+pub mod x402;
 
 /// Why the device layer refused.
 #[derive(Clone, Debug, PartialEq)]
