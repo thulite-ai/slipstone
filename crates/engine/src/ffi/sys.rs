@@ -290,36 +290,48 @@ pub fn effective_uid() -> u32 {
     unsafe { geteuid() }
 }
 
-/// Open an existing regular file read-only without following a final symlink
-/// (`O_NOFOLLOW`), preventing symlink-swap TOCTOU attacks (e.g. swapping a
-/// snapshot file for a symlink to `/dev/zero`).
+/// Open an existing regular file or directory read-only without following a final
+/// symlink (`O_NOFOLLOW`) and without blocking on a planted FIFO (`O_NONBLOCK`),
+/// preventing symlink-swap TOCTOU and FIFO-hang attacks.
 ///
 /// # Errors
 ///
 /// Returns an [`std::io::Error`] if `path` does not exist, is a symlink (`ELOOP`),
 /// or cannot be opened read-only.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos"
+))]
 pub fn open_nofollow_readonly(path: &std::path::Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    const O_NOFOLLOW: i32 = 0o100_000;
-    #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
-    const O_NOFOLLOW: i32 = 0o400_000;
+    const FLAGS: i32 = 0x10000 | 0x800; // O_NOFOLLOW | O_NONBLOCK (linux-aarch64)
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const FLAGS: i32 = 0x20000 | 0x800; // O_NOFOLLOW | O_NONBLOCK (linux-x86_64)
     #[cfg(target_os = "macos")]
-    const O_NOFOLLOW: i32 = 0x0100;
+    const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK (darwin)
 
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(FLAGS)
         .open(path)
 }
 
-/// Open an existing file read-only on platforms without `O_NOFOLLOW`.
+/// Open an existing file read-only on platforms without pinned `O_NOFOLLOW` constants.
 ///
 /// # Errors
 ///
 /// Returns an [`std::io::Error`] if `path` is a symlink or cannot be opened.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    target_os = "macos"
+)))]
 pub fn open_nofollow_readonly(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {

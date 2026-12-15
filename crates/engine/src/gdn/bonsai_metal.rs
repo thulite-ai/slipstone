@@ -529,7 +529,7 @@ impl BonsaiMetalEngine {
         max_seq: usize,
         enable_mtp: bool,
     ) -> Result<Self, Refusal> {
-        let gguf = BonsaiGguf::open(gguf_path)?;
+        let (gguf, mut f, gguf_stamp) = BonsaiGguf::open_with_file(gguf_path)?;
         let cfg = gguf.cfg.clone();
         if max_seq == 0 || max_seq > cfg.context_length {
             return Err(shape(
@@ -565,8 +565,6 @@ impl BonsaiMetalEngine {
         }
 
         let kernels = GdnMetalKernels::compile(&device)?;
-        let mut f =
-            File::open(gguf_path).map_err(|_| shape("bonsai_metal_load", "open gguf failed"))?;
         let mut gpu_bytes = 0_usize;
 
         let hid = cfg.hidden;
@@ -1121,9 +1119,10 @@ impl BonsaiMetalEngine {
         };
 
         let mb = MAX_METAL_BATCH;
-        // Hash the complete GGUF after tensor reads so OS page cache is already warm.
+        // Hash the exact same open GGUF file descriptor used for header + tensor reads
+        // (eliminates pathname-swap races and keeps OS page cache warm).
+        let model_fingerprint = gguf.fingerprint_sha256_file(&mut f, &gguf_stamp)?;
         drop(f);
-        let model_fingerprint = gguf.fingerprint_sha256(gguf_path)?;
 
         let rope_bytes = mb * (cfg.rope_dim / 2) * 8;
         let rope_cs = alloc_buf(&device, rope_bytes, &mut gpu_bytes)?;

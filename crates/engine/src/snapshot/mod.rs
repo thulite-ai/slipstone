@@ -87,7 +87,7 @@ pub enum SnapshotCodec {
     Lossless,
     /// `SinkState` (`99.9%` SVD energy) + `KVTC` (`K=1.375 / V=1.625` bits/dim, sinks/recent exact).
     Balanced,
-    /// `SinkState` (`99.7%` SVD energy) + `KVTC` (`K=1.125 / V=1.375` bits/dim, sinks/recent exact).
+    /// `SinkState` (`99.7%` SVD energy) + `KVTC` (`K=1.250 / V=1.500` bits/dim, sinks/recent exact).
     Compact,
 }
 
@@ -1221,9 +1221,9 @@ fn ensure_safe_dir(dir: &Path) -> Result<(), SnapshotError> {
             )));
         }
         let perm = meta.mode() & 0o777;
-        if (perm & 0o077) != 0 {
+        if (perm & 0o077) != 0 || (perm & 0o700) != 0o700 {
             return Err(SnapshotError::Io(format!(
-                "snapshot-dir {} permissions {perm:04o} must not be group/world accessible (use 0700)",
+                "snapshot-dir {} permissions {perm:04o} must be owner-only rwx (use 0700)",
                 dir.display()
             )));
         }
@@ -1278,9 +1278,9 @@ impl SnapshotDiskStore {
             .map_err(|e| SnapshotError::Io(format!("read_dir {}: {e}", self.dir.display())))?;
         let mut indexed: Vec<(std::time::SystemTime, DiskEntry)> = Vec::new();
         for item_res in rd {
-            let Ok(item) = item_res else {
-                continue;
-            };
+            let item = item_res.map_err(|e| {
+                SnapshotError::Io(format!("read_dir entry {}: {e}", self.dir.display()))
+            })?;
             let path = item.path();
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
@@ -1339,7 +1339,7 @@ impl SnapshotDiskStore {
             self.total_bytes = self.total_bytes.saturating_add(entry.bytes);
             self.entries.push_back(entry);
         }
-        let _ = self.evict_to_budget(0);
+        let _ = self.evict_to_budget(0)?;
         Ok(())
     }
 
@@ -1474,13 +1474,13 @@ impl SnapshotDiskStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(SnapshotError::Io(format!("rename snapshot: {e}")));
         }
-        let _ = crate::ffi::sys::sync_dir(&self.dir);
-
         self.total_bytes = self.total_bytes.saturating_add(need);
         self.entries.push_back(DiskEntry {
             key_hex,
             bytes: need,
         });
+        crate::ffi::sys::sync_dir(&self.dir)
+            .map_err(|e| SnapshotError::Io(format!("sync_dir {}: {e}", self.dir.display())))?;
         Ok(true)
     }
 
@@ -1560,6 +1560,7 @@ impl SnapshotDiskStore {
                 key_hex,
                 bytes: file_len,
             });
+            let _ = self.evict_to_budget(0);
         }
         self.hits = self.hits.saturating_add(1);
         Some((header, raw, bytes))
@@ -2165,7 +2166,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            // Refuses group/world-accessible existing directory (e.g. 0755).
+            // Refuses group/world-accessible (0755) AND owner-read-only (0500) directories.
             fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(
                 SnapshotDiskStore::open(
@@ -2176,6 +2177,21 @@ mod tests {
                 )
                 .is_err(),
                 "0755 snapshot-dir must be refused"
+            );
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o500)).unwrap();
+            assert!(
+                SnapshotDiskStore::preflight_dir(&base).is_err(),
+                "0500 read-only snapshot-dir must be refused by preflight_dir"
+            );
+            assert!(
+                SnapshotDiskStore::open(
+                    base.clone(),
+                    1024 * 1024,
+                    raw.model_fingerprint_sha256,
+                    raw.layout,
+                )
+                .is_err(),
+                "0500 read-only snapshot-dir must be refused by open"
             );
             fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
 

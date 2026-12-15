@@ -695,14 +695,66 @@ fn ggml_tensor_bytes(dims: &[usize], ggml_type: u32) -> Result<usize, Refusal> {
     rows.checked_mul(row_bytes).ok_or(Refusal::Size)
 }
 
+/// Identity & stability stamp captured from an open GGUF [`File`] handle
+/// (`fstat` size, plus `(dev, ino, mtime)` on Unix) so header parsing, tensor
+/// loading, and full-file SHA-256 fingerprinting stay bound to the exact same
+/// unmodified inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GgufFileStamp {
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+}
+
+impl GgufFileStamp {
+    fn capture(f: &File) -> Result<Self, Refusal> {
+        let meta = f
+            .metadata()
+            .map_err(|_| shape("gguf", "file metadata failed"))?;
+        if !meta.is_file() {
+            return Err(shape("gguf", "gguf path must be a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Ok(Self {
+                len: meta.len(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self { len: meta.len() })
+        }
+    }
+}
+
 impl BonsaiGguf {
     /// Open and fail-closed validate a `Ternary-Bonsai-2.5-27B` GGUF file header
     /// and tensor index.
     pub fn open(path: &Path) -> Result<Self, Refusal> {
+        Self::open_with_file(path).map(|(gguf, _, _)| gguf)
+    }
+
+    /// Open and fail-closed validate a `Ternary-Bonsai-2.5-27B` GGUF file,
+    /// returning the parsed metadata alongside the same open [`File`] handle and
+    /// its initial [`GgufFileStamp`] so subsequent tensor reads and
+    /// [`Self::fingerprint_sha256_file`] stay pinned to the exact same inode.
+    pub fn open_with_file(path: &Path) -> Result<(Self, File, GgufFileStamp), Refusal> {
         let mut f = File::open(path).map_err(|e| Refusal::Loader {
             check: "bonsai gguf open",
             detail: e.to_string(),
         })?;
+        let stamp = GgufFileStamp::capture(&f)?;
         let mut magic = [0_u8; 4];
         f.read_exact(&mut magic)
             .map_err(|_| shape("gguf", "short header"))?;
@@ -793,10 +845,7 @@ impl BonsaiGguf {
             _ => BTreeSet::new(),
         };
 
-        let file_len = f
-            .metadata()
-            .map_err(|_| shape("gguf", "file metadata failed"))?
-            .len();
+        let file_len = stamp.len;
         if n_tensors > 65_536 {
             return Err(shape("gguf", "tensor count exceeds limit"));
         }
@@ -892,11 +941,15 @@ impl BonsaiGguf {
             inverse_weights,
         };
 
-        Ok(Self {
-            cfg,
-            data_offset,
-            tensors,
-        })
+        Ok((
+            Self {
+                cfg,
+                data_offset,
+                tensors,
+            },
+            f,
+            stamp,
+        ))
     }
 
     /// Read raw encoded bytes of tensor `name` from an open file handle.
@@ -918,29 +971,39 @@ impl BonsaiGguf {
     }
 
     /// Compute a complete, deterministic 32-byte cryptographic checkpoint digest
-    /// covering **every byte** of the GGUF file at `path` (headers, metadata,
+    /// covering **every byte** of the open GGUF [`File`] handle (headers, metadata,
     /// tensor directory, and every weight byte) using sequential 16 MiB chunked
     /// reads pipelined into parallel SHA-256 workers
     /// (`SHA-256("SLIPSNP1-GGUF-V1\0" || le_u64(len) || le_u64(chunk) || le_u64(data_offset) || sha256(c0)...)`).
     ///
-    /// Produces the exact same 32-byte digest across CUDA and Metal regardless
-    /// of CPU thread count, keeps I/O strictly sequential (1 `open`, 0 random
-    /// seeks), bounds in-flight staging RAM to `<= 128 MiB`, and fails closed if
-    /// the file size changes mid-hash.
+    /// Hashing the exact open file handle used for tensor loading eliminates
+    /// pathname-swap races; [`GgufFileStamp`] is verified both before and after
+    /// hashing to detect in-place modification or size changes. Produces the exact
+    /// same 32-byte digest across CUDA and Metal regardless of CPU thread count,
+    /// keeps I/O strictly sequential (0 random seeks), and bounds peak staging
+    /// memory to `(workers + 3) * 16 MiB` (`<= 176 MiB` at `workers <= 8`).
     ///
     /// # Errors
     ///
-    /// Returns [`Refusal`] if `path` cannot be opened, stated, or read cleanly.
-    pub fn fingerprint_sha256(&self, path: &Path) -> Result<[u8; 32], Refusal> {
+    /// Returns [`Refusal`] if `file` metadata changed, or cannot be sought or read cleanly.
+    pub fn fingerprint_sha256_file(
+        &self,
+        file: &mut File,
+        expected_stamp: &GgufFileStamp,
+    ) -> Result<[u8; 32], Refusal> {
         const CHUNK_BYTES: u64 = 16 * 1024 * 1024;
         const CHUNK_USIZE: usize = 16 * 1024 * 1024;
 
-        let mut file =
-            File::open(path).map_err(|_| shape("gguf", "open failed during fingerprint"))?;
-        let file_len = file
-            .metadata()
-            .map_err(|_| shape("gguf", "stat failed during fingerprint"))?
-            .len();
+        let before = GgufFileStamp::capture(file)?;
+        if &before != expected_stamp {
+            return Err(shape(
+                "gguf",
+                "gguf file changed between load and fingerprint",
+            ));
+        }
+        let file_len = expected_stamp.len;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| shape("gguf", "seek failed during fingerprint"))?;
 
         let n_chunks = usize::try_from(file_len.div_ceil(CHUNK_BYTES))
             .map_err(|_| shape("gguf", "gguf file chunk count overflow"))?;
@@ -972,7 +1035,8 @@ impl BonsaiGguf {
         } else {
             use std::sync::{Mutex, mpsc};
 
-            let (tx, rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(workers);
+            // Queue depth 2 keeps peak staging bounded to `(workers + 2 + 1) * 16 MiB <= 176 MiB`.
+            let (tx, rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(2);
             let rx = Mutex::new(rx);
             let out = Mutex::new(&mut chunk_hashes);
 
@@ -1038,6 +1102,11 @@ impl BonsaiGguf {
                 }
                 read_res
             })?;
+        }
+
+        let after = GgufFileStamp::capture(file)?;
+        if &after != expected_stamp {
+            return Err(shape("gguf", "gguf file modified during fingerprint"));
         }
 
         let mut root = crate::sha256::Sha256::new();
@@ -1439,5 +1508,82 @@ mod tests {
         assert!(emb.iter().all(|v| v.is_finite()));
         let l2: f32 = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!(l2 > 0.01 && l2 < 100.0, "unexpected embed l2={l2}");
+    }
+
+    #[test]
+    fn fingerprint_sha256_file_stays_pinned_to_open_inode_and_rejects_mutation() {
+        let dir = std::env::temp_dir().join(format!("slipstone-ptq1-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("model.gguf");
+        let path_b = dir.join("model_replacement.gguf");
+        std::fs::write(&path_a, vec![0x11_u8; 4096]).unwrap();
+        std::fs::write(&path_b, vec![0x22_u8; 4096]).unwrap();
+
+        let dummy = BonsaiGguf {
+            cfg: BonsaiConfig {
+                block_count: 1,
+                trunk_layers: 1,
+                mtp_layers: 0,
+                hidden: 128,
+                ffn_dim: 256,
+                vocab_size: 16,
+                context_length: 128,
+                num_q_heads: 2,
+                num_kv_heads: 1,
+                head_dim: 64,
+                rope_dim: 64,
+                rope_freq_base: 10_000.0,
+                full_attn_interval: 1,
+                rms_norm_eps: 1e-6,
+                ssm_conv_kernel: 4,
+                ssm_group_count: 1,
+                ssm_state_size: 64,
+                ssm_time_step_rank: 2,
+                ssm_inner_size: 128,
+                hadamard_block: 1024,
+                gdn_v_grouped: true,
+                signs_by_width: BTreeMap::new(),
+                rotated_weights: BTreeSet::new(),
+                inverse_weights: BTreeSet::new(),
+            },
+            data_offset: 64,
+            tensors: BTreeMap::new(),
+        };
+
+        let mut f_a = File::open(&path_a).unwrap();
+        let stamp_a = GgufFileStamp::capture(&f_a).unwrap();
+        let digest_orig = dummy.fingerprint_sha256_file(&mut f_a, &stamp_a).unwrap();
+
+        // Atomically replace pathname `model.gguf` while `f_a` remains open:
+        // hashing `f_a` must still produce the exact digest of the original open inode!
+        std::fs::rename(&path_b, &path_a).unwrap();
+        let digest_after_swap = dummy.fingerprint_sha256_file(&mut f_a, &stamp_a).unwrap();
+        assert_eq!(digest_orig, digest_after_swap);
+
+        // Opening the replaced pathname produces a distinct digest.
+        let mut f_new = File::open(&path_a).unwrap();
+        let stamp_new = GgufFileStamp::capture(&f_new).unwrap();
+        let digest_new = dummy
+            .fingerprint_sha256_file(&mut f_new, &stamp_new)
+            .unwrap();
+        assert_ne!(digest_orig, digest_new);
+
+        // Mutating the same open file in place must be refused by the stamp check.
+        let mut f_rw = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path_a)
+            .unwrap();
+        let stamp_before_mut = GgufFileStamp::capture(&f_rw).unwrap();
+        f_rw.set_len(4097).unwrap();
+        assert!(
+            dummy
+                .fingerprint_sha256_file(&mut f_rw, &stamp_before_mut)
+                .is_err(),
+            "in-place file mutation must be refused"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

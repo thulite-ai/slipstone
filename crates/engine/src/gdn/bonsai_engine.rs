@@ -732,7 +732,7 @@ impl BonsaiCudaEngine {
     ///
     /// Returns [`Refusal`] on GGUF validation error, OOM, or CUDA load failure.
     pub fn load(ctx: &Context, gguf_path: &Path, max_seq: usize) -> Result<Self, Refusal> {
-        let gguf = BonsaiGguf::open(gguf_path)?;
+        let (gguf, mut f, gguf_stamp) = BonsaiGguf::open_with_file(gguf_path)?;
         let cfg = gguf.cfg.clone();
         if max_seq == 0 || max_seq > cfg.context_length {
             return Err(shape(
@@ -760,8 +760,6 @@ impl BonsaiCudaEngine {
         let (_, before_bytes) = ctx.live_allocations();
         let ptq1 = Ptq1CudaKernels::load(ctx)?;
         let attn = BonsaiAttnCudaKernels::load(ctx)?;
-
-        let mut f = File::open(gguf_path).map_err(|_| shape("bonsai_load", "open gguf failed"))?;
 
         let token_embd = upload_raw(ctx, &gguf, &mut f, "token_embd.weight", GGML_TYPE_PTQ1_0)?;
         let output_norm = upload_f32(ctx, &gguf, &mut f, "output_norm.weight")?;
@@ -1050,9 +1048,10 @@ impl BonsaiCudaEngine {
             draft_q_id: DeviceSlice::scratch(ctx, MAX_DRAFT_LEN * MAX_TOP_K)?,
         };
 
-        // Hash the complete GGUF after tensor reads so OS page cache is already warm.
+        // Hash the exact same open GGUF file descriptor used for header + tensor reads
+        // (eliminates pathname-swap races and keeps OS page cache warm).
+        let model_fingerprint = gguf.fingerprint_sha256_file(&mut f, &gguf_stamp)?;
         drop(f);
-        let model_fingerprint = gguf.fingerprint_sha256(gguf_path)?;
 
         let host_stage = ctx.pinned(STAGE_BYTES)?;
         let (_, after_bytes) = ctx.live_allocations();
