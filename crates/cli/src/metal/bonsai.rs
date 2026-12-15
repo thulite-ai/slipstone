@@ -26,9 +26,9 @@ use slipstone_engine::gdn::bonsai_tok::BonsaiTokenizer;
 use slipstone_engine::inkling2::serve::{self as wire, Control, ServeConfig};
 use slipstone_text::renderers::PromptSegment;
 
-const USAGE_RUN: &str = "slipstone run --model <gguf> --prompt \"...\" [--system \"...\"] [--think none|low|medium|high|xhigh] [--max-tokens 8192] [--ctx-size 32768] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--sampled-draft] [--seed N]";
-const USAGE_BENCH: &str = "slipstone bench --model <gguf> [--ctx-size 32768] [--max-tokens 64] [--draft-len 7] [--sampled-draft] [--no-mtp] [--out <json>]";
-const USAGE_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 65536] [--max-output-tokens 24576] [--thinking-cap 14336] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--sampled-draft] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--prefix-ram-mib 2048] [--prefix-codec none|lossless|balanced|compact] [--snapshot-dir <dir>] [--snapshot-dir-mib 4096] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--stdin-shutdown]";
+const USAGE_RUN: &str = "slipstone run --model <gguf> --prompt \"...\" [--system \"...\"] [--think none|low|medium|high|xhigh] [--max-tokens 8192] [--ctx-size 32768] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--sampled-draft] [--tree-draft] [--seed N]";
+const USAGE_BENCH: &str = "slipstone bench --model <gguf> [--ctx-size 32768] [--max-tokens 64] [--draft-len 7] [--sampled-draft] [--tree-draft] [--no-mtp] [--out <json>]";
+const USAGE_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 65536] [--max-output-tokens 24576] [--thinking-cap 14336] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--sampled-draft] [--tree-draft] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--prefix-ram-mib 2048] [--prefix-codec none|lossless|balanced|compact] [--snapshot-dir <dir>] [--snapshot-dir-mib 4096] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--stdin-shutdown]";
 
 #[derive(Debug)]
 struct RunOpts {
@@ -42,6 +42,7 @@ struct RunOpts {
     draft_adapt: bool,
     sample: Option<SampleParams>,
     sampled_draft: bool,
+    tree_draft: bool,
     seed: Option<u64>,
 }
 
@@ -52,6 +53,7 @@ struct BenchOpts {
     max_tokens: usize,
     draft_len: usize,
     sampled_draft: bool,
+    tree_draft: bool,
     out: Option<String>,
 }
 
@@ -81,6 +83,7 @@ fn parse_run(args: &[String]) -> Result<RunOpts, String> {
     let mut draft_adapt = true;
     let mut sample: Option<SampleParams> = None;
     let mut sampled_draft = false;
+    let mut tree_draft = false;
     let mut seed: Option<u64> = None;
     let mut i = 0_usize;
     while i < args.len() {
@@ -148,6 +151,10 @@ fn parse_run(args: &[String]) -> Result<RunOpts, String> {
                 sampled_draft = true;
                 i += 1;
             }
+            "--tree-draft" => {
+                tree_draft = true;
+                i += 1;
+            }
             "--seed" => {
                 seed = Some(next()?.parse().map_err(|_| "--seed: integer".to_owned())?);
                 i += 2;
@@ -166,6 +173,7 @@ fn parse_run(args: &[String]) -> Result<RunOpts, String> {
         draft_adapt,
         sample,
         sampled_draft,
+        tree_draft,
         seed,
     })
 }
@@ -176,6 +184,7 @@ fn parse_bench(args: &[String]) -> Result<BenchOpts, String> {
     let mut max_tokens = 64_usize;
     let mut draft_len = 7_usize;
     let mut sampled_draft = false;
+    let mut tree_draft = false;
     let mut out: Option<String> = None;
     let mut i = 0_usize;
     while i < args.len() {
@@ -215,6 +224,10 @@ fn parse_bench(args: &[String]) -> Result<BenchOpts, String> {
                 sampled_draft = true;
                 i += 1;
             }
+            "--tree-draft" => {
+                tree_draft = true;
+                i += 1;
+            }
             "--no-mtp" => {
                 draft_len = 0;
                 i += 1;
@@ -232,6 +245,7 @@ fn parse_bench(args: &[String]) -> Result<BenchOpts, String> {
         max_tokens,
         draft_len,
         sampled_draft,
+        tree_draft,
         out,
     })
 }
@@ -367,6 +381,10 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
             }
             "--sampled-draft" => {
                 serve.sampled_draft = true;
+                i += 1;
+            }
+            "--tree-draft" => {
+                serve.tree_draft = true;
                 i += 1;
             }
             "--temp" => {
@@ -509,6 +527,7 @@ fn do_run(o: &RunOpts) -> Result<(), Refusal> {
     let seed = o.seed.unwrap_or_else(fresh_seed);
     engine.set_sampler(o.sample.map(|p| (p, seed)))?;
     engine.set_sampled_draft(o.sampled_draft);
+    engine.set_tree_draft(o.tree_draft);
 
     let t_pre = Instant::now();
     let mut next = engine.prefill(&prompt_ids)?;
@@ -595,8 +614,13 @@ fn do_run(o: &RunOpts) -> Result<(), Refusal> {
     if ms.rounds > 0 {
         let acc_pct = 100.0 * ms.accepted as f64 / ms.drafted.max(1) as f64;
         let tok_rd = ms.emitted as f64 / ms.rounds as f64;
+        let tree_note = if o.tree_draft {
+            format!(", twig_alt={}", engine.tree_alt_branches())
+        } else {
+            String::new()
+        };
         eprintln!(
-            "bonsai-metal: prefill {} tok in {:.2}s ({:.1} tok/s) | decode {} tok in {:.2}s ({:.2} tok/s, MTP {tok_rd:.2} tok/rd, {acc_pct:.1}% accept)",
+            "bonsai-metal: prefill {} tok in {:.2}s ({:.1} tok/s) | decode {} tok in {:.2}s ({:.2} tok/s, MTP {tok_rd:.2} tok/rd, {acc_pct:.1}% accept{tree_note})",
             prompt_ids.len(),
             pre_s,
             prompt_ids.len() as f64 / pre_s.max(1e-6),
@@ -667,10 +691,12 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
     let mut mtp_match_prefix: Option<usize> = None;
     let mut mtp_accept_rate: Option<f64> = None;
     let mut mtp_tok_per_round: Option<f64> = None;
+    let mut tree_alt_branches = 0_usize;
     let mtp_enabled = engine.has_mtp() && o.draft_len > 0;
     if mtp_enabled {
         engine.reset()?;
         engine.reset_mtp_stats();
+        engine.set_tree_draft(o.tree_draft);
         let mut cur = engine.prefill(&prompt_ids)?;
         let mut mtp_ids = Vec::with_capacity(o.max_tokens);
         let mut mtp_steps = 0_usize;
@@ -710,6 +736,7 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
         }
         let mtp_s = t_mtp.elapsed().as_secs_f64();
         let ms = engine.mtp_stats();
+        tree_alt_branches = engine.tree_alt_branches();
         mtp_rounds = ms.rounds;
         if ms.rounds > 0 {
             mtp_tps = Some(if mtp_steps > 0 {
@@ -739,6 +766,7 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
         engine.reset()?;
         engine.set_sampler(Some((SampleParams::MODEL, 42)))?;
         engine.set_sampled_draft(true);
+        engine.set_tree_draft(o.tree_draft);
         let before = engine.mtp_stats();
         let mut cur = engine.prefill(&prompt_ids)?;
         let mut s_emitted = 0_usize;
@@ -826,8 +854,13 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
     } else {
         String::new()
     };
+    let tree_fields = if o.tree_draft {
+        format!(",\"tree_draft\":true,\"tree_alt_branches\":{tree_alt_branches}")
+    } else {
+        String::new()
+    };
     let json = format!(
-        "{{\"backend\":\"metal4\",\"mpp\":{},\"model\":\"bonsai-2.5-27b\",\"ctx_size\":{},\"gpu_bytes\":{},\"load_s\":{load_s:.3},\"prompt_tokens\":{},\"prefill_tok_s\":{pre_tps:.2},\"generated_tokens\":{},\"plain_tok_s\":{plain_tps:.2},\"mtp_rounds\":{mtp_rounds},\"mtp_tok_s\":{},\"mtp_accept_rate\":{},\"mtp_tok_per_round\":{},\"mtp_match_prefix\":{},\"mtp_parity\":{}{sampled_fields},\"pass\":{pass}}}",
+        "{{\"backend\":\"metal4\",\"mpp\":{},\"model\":\"bonsai-2.5-27b\",\"ctx_size\":{},\"gpu_bytes\":{},\"load_s\":{load_s:.3},\"prompt_tokens\":{},\"prefill_tok_s\":{pre_tps:.2},\"generated_tokens\":{},\"plain_tok_s\":{plain_tps:.2},\"mtp_rounds\":{mtp_rounds},\"mtp_tok_s\":{},\"mtp_accept_rate\":{},\"mtp_tok_per_round\":{},\"mtp_match_prefix\":{},\"mtp_parity\":{}{tree_fields}{sampled_fields},\"pass\":{pass}}}",
         engine.has_mpp(),
         o.ctx_size,
         engine.gpu_bytes(),
@@ -859,13 +892,14 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
     verify_vocab_match(&engine, &tok)?;
     let speculative = engine.has_mtp() && o.serve.draft_len > 0;
     eprintln!(
-        "bonsai-metal serve: loaded {} @ {} ctx in {:.2}s ({:.2} GiB GPU, mpp={}, mtp={})",
+        "bonsai-metal serve: loaded {} @ {} ctx in {:.2}s ({:.2} GiB GPU, mpp={}, mtp={}, tree_draft={})",
         o.alias,
         o.ctx_size,
         t0.elapsed().as_secs_f64(),
         engine.gpu_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
         engine.has_mpp(),
         speculative,
+        speculative && o.serve.tree_draft,
     );
     let mut model = BonsaiMetalServeModel::try_new(engine, tok, o.serve.clone()).map_err(|e| {
         Refusal::Loader {
@@ -1014,6 +1048,7 @@ mod tests {
                 "--no-draft-adapt",
                 "--sample",
                 "--sampled-draft",
+                "--tree-draft",
             ]),
             None,
         )
@@ -1022,6 +1057,20 @@ mod tests {
         assert!(!o_mtp.serve.draft_adapt);
         assert!(o_mtp.serve.sample.is_some());
         assert!(o_mtp.serve.sampled_draft);
+        assert!(o_mtp.serve.tree_draft);
+
+        let o_run_tree = parse_run(&strings(&[
+            "--gguf",
+            "m.gguf",
+            "--prompt",
+            "hi",
+            "--tree-draft",
+        ]))
+        .unwrap();
+        assert!(o_run_tree.tree_draft);
+
+        let o_bench_tree = parse_bench(&strings(&["--gguf", "m.gguf", "--tree-draft"])).unwrap();
+        assert!(o_bench_tree.tree_draft);
 
         let o_no_mtp = parse_serve(&strings(&["--gguf", "m.gguf", "--no-mtp"]), None).unwrap();
         assert_eq!(o_no_mtp.serve.draft_len, 0);

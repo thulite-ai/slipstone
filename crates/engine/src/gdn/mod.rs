@@ -40,6 +40,7 @@ pub mod ptx;
 pub mod ptx_bonsai_attn;
 pub mod ptx_ptq1;
 pub mod reference;
+pub mod twig;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use bonsai_metal::{BonsaiMetalEngine, BonsaiMetalServeModel, BonsaiMetalSnapshot};

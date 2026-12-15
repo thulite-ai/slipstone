@@ -65,6 +65,7 @@ stderr.
   --no-mtp          Bonsai (Metal): skip loading blk.64 MTP weights and KV cache
   --sample          Bonsai: enable model-recommended sampling
   --sampled-draft   Bonsai (Metal): Leviathan/Chen sampled MTP verification
+  --tree-draft      Bonsai (Metal): Twig factorized tree speculative verification
   --out <json>      Inkling: also write the result as JSON
 ";
 
@@ -106,6 +107,7 @@ bounded FIFO for waiting requests:
                         sampling when a request omits sampling fields
                         (per-request sampling fields apply either way)
   --sampled-draft       Bonsai: Leviathan/Chen sampled MTP verification
+  --tree-draft          Bonsai (Metal): Twig factorized tree speculative verification
   --prefix-slots N      Bonsai: host-pinned / unified KV prefix cache slots
   --prefix-ram-mib N    Bonsai: pinned host / unified RAM cap in MiB for prefix
                         snapshots (default 2048)

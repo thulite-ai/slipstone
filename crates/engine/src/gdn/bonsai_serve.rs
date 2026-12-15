@@ -96,6 +96,11 @@ pub struct BonsaiServeOpts {
     /// Leviathan/Chen rejection/residual sampling (default off = greedy argmax drafts
     /// matching plain `B=1` sampling token for token).
     pub sampled_draft: bool,
+    /// Enable `Twig` factorized token-level tree speculative verification over Bonsai's
+    /// 48 Gated DeltaNet layers (`--tree-draft`, default off). Branches top-2 children
+    /// per level (`<= 16` nodes, depth `<= 7`) with zero extra GDN state copies and
+    /// exact target-distribution preservation.
+    pub tree_draft: bool,
     /// Decode a schema-guided answer with draft rounds too, as the thinking is
     /// (default on). The answer is the same token for token: every token a round
     /// takes is checked against the guide, and the round is taken back at the
@@ -132,6 +137,7 @@ impl Default for BonsaiServeOpts {
             seed: None,
             greedy_answer: false,
             sampled_draft: false,
+            tree_draft: false,
             guided_drafts: true,
             effort_note: true,
             trace_dir: None,

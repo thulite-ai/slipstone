@@ -50,6 +50,14 @@ pub const ENTRIES: &[&str] = &[
     "bonsai_draft_topk_sample_chain",
     "bonsai_gqa_q4_grouped",
     "bonsai_gqa_q4_flash_b",
+    "gdn_conv_silu_tree",
+    "gdn_step_tree",
+    "gdn_conv_silu_path",
+    "gdn_step_path",
+    "bonsai_gqa_q4_tree",
+    "bonsai_kv_compact_q4",
+    "bonsai_gather_rows_f32",
+    "bonsai_draft_tree_select_b",
 ];
 
 /// Declared Metal 4 matrix-unit kernel entry points in [`MPP_SOURCE`].
@@ -3079,6 +3087,829 @@ kernel void bonsai_gqa_q4_flash_b(
         #pragma unroll
         for (uint b = 0u; b < 8u; ++b) {
             part_o[o1 + b * 32u + lane] = acc1[b];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Twig factorized token-level tree speculative verification kernels (N <= 16)
+// ---------------------------------------------------------------------------
+
+struct GdnConvTreeParams {
+    uint channels;
+    uint keep;
+    uint n_nodes;
+    uint _pad;
+    int parents[16];
+};
+
+struct GdnStepTreeParams {
+    uint nk;
+    uint nv;
+    uint head_dim;
+    uint conv_c;
+    uint v_offset;
+    uint n_nodes;
+    uint tiled_hk;
+    uint _pad;
+    int parents[16];
+};
+
+struct GdnConvPathParams {
+    uint channels;
+    uint keep;
+    uint path_len;
+    uint _pad;
+    uint win_nodes[16];
+};
+
+struct GdnStepPathParams {
+    uint nk;
+    uint nv;
+    uint head_dim;
+    uint conv_c;
+    uint v_offset;
+    uint path_len;
+    uint tiled_hk;
+    uint _pad;
+    uint win_nodes[16];
+};
+
+struct GqaTreeParams {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint pos0;
+    uint max_seq;
+    uint n_splits;
+    uint batch;
+    uint kv_end;
+    float scale;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    uint anc_mask[16];
+};
+
+struct KvCompactQ4Params {
+    uint n_kv_heads;
+    uint row_bytes;
+    uint pos0;
+    uint max_seq;
+    uint path_len;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    uint win_nodes[16];
+};
+
+struct GatherRowsParams {
+    uint row_len;
+    uint n_rows;
+    uint max_src_rows;
+    uint _pad;
+    uint src_idx[16];
+};
+
+struct DraftTreeSelectParams {
+    uint n_cand;
+    uint k;
+    uint id_map_len;
+    uint batch;
+    uint base_pos;
+    uint seed_lo;
+    uint seed_hi;
+    uint sampled;
+    float q_temp;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    uint child1[4];
+    uint child2[4];
+};
+
+// Tree causal depthwise conv1d + SiLU (read-only conv_hist_in, N <= 16 nodes).
+// Grid: (ceil(channels / 256), 1, 1), Block: (256, 1, 1).
+kernel void gdn_conv_silu_tree(
+    device const float* qkv_in [[buffer(0)]],
+    device const float* conv_hist_in [[buffer(1)]],
+    device const float* weights [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant GdnConvTreeParams& p [[buffer(4)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= p.channels || p.keep > 3u || p.n_nodes == 0u || p.n_nodes > 16u) return;
+    const uint ksize = p.keep + 1u;
+    const ulong wbase = ulong(tid) * ulong(ksize);
+    const float w0 = weights[wbase];
+    const float w1 = (p.keep >= 1u) ? weights[wbase + 1ul] : 0.0f;
+    const float w2 = (p.keep >= 2u) ? weights[wbase + 2ul] : 0.0f;
+    const float w3 = (p.keep >= 3u) ? weights[wbase + 3ul] : 0.0f;
+    const float h0 = (p.keep >= 1u) ? conv_hist_in[tid] : 0.0f;
+    const float h1 = (p.keep >= 2u) ? conv_hist_in[ulong(p.channels) + tid] : 0.0f;
+    const float h2 = (p.keep >= 3u) ? conv_hist_in[2ul * ulong(p.channels) + tid] : 0.0f;
+
+    for (uint i = 0u; i < p.n_nodes; ++i) {
+        const int p1 = (i == 0u) ? -1 : p.parents[i];
+        const int p2 = (p1 >= 0 && uint(p1) < i) ? p.parents[uint(p1)] : -1;
+        const int p3 = (p2 >= 0 && uint(p2) < uint(p1)) ? p.parents[uint(p2)] : -1;
+        const ulong off = ulong(i) * ulong(p.channels) + tid;
+        const float cur = qkv_in[off];
+        float acc;
+        if (p.keep == 3u) {
+            float t0, t1, t2;
+            if (p1 < 0 || uint(p1) >= i) {
+                t0 = h0; t1 = h1; t2 = h2;
+            } else if (p2 < 0 || uint(p2) >= uint(p1)) {
+                t0 = h1; t1 = h2; t2 = qkv_in[ulong(uint(p1)) * ulong(p.channels) + tid];
+            } else if (p3 < 0 || uint(p3) >= uint(p2)) {
+                t0 = h2;
+                t1 = qkv_in[ulong(uint(p2)) * ulong(p.channels) + tid];
+                t2 = qkv_in[ulong(uint(p1)) * ulong(p.channels) + tid];
+            } else {
+                t0 = qkv_in[ulong(uint(p3)) * ulong(p.channels) + tid];
+                t1 = qkv_in[ulong(uint(p2)) * ulong(p.channels) + tid];
+                t2 = qkv_in[ulong(uint(p1)) * ulong(p.channels) + tid];
+            }
+            acc = t0 * w0 + t1 * w1 + t2 * w2 + cur * w3;
+        } else if (p.keep == 2u) {
+            float t0, t1;
+            if (p1 < 0 || uint(p1) >= i) {
+                t0 = h0; t1 = h1;
+            } else if (p2 < 0 || uint(p2) >= uint(p1)) {
+                t0 = h1; t1 = qkv_in[ulong(uint(p1)) * ulong(p.channels) + tid];
+            } else {
+                t0 = qkv_in[ulong(uint(p2)) * ulong(p.channels) + tid];
+                t1 = qkv_in[ulong(uint(p1)) * ulong(p.channels) + tid];
+            }
+            acc = t0 * w0 + t1 * w1 + cur * w2;
+        } else if (p.keep == 1u) {
+            const float t0 = (p1 >= 0 && uint(p1) < i)
+                ? qkv_in[ulong(uint(p1)) * ulong(p.channels) + tid]
+                : h0;
+            acc = t0 * w0 + cur * w1;
+        } else {
+            acc = cur * w0;
+        }
+        out[off] = gdn_silu(acc);
+    }
+}
+
+// Twig division-free factorized register-resident GDN tree recurrence (head_dim == 128, N <= 16).
+// Zero stack spills: stages k[16, 128], backward cumulative decay products, and per-SG deltas
+// in 9.9 KiB threadgroup SRAM; reads `state_in` ONCE with ZERO state_out writes or extra copies!
+// Grid: (32, nv, 1), Block: (128, 1, 1).
+kernel void gdn_step_tree(
+    device const float* state_in [[buffer(0)]],
+    device const float* q [[buffer(1)]],
+    device const float* k [[buffer(2)]],
+    device const float* conv_v [[buffer(3)]],
+    device const float* decay [[buffer(4)]],
+    device const float* beta [[buffer(5)]],
+    device float* y [[buffer(6)]],
+    constant GdnStepTreeParams& p [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint hv = tg.y;
+    if (p.nk == 0u || p.nv == 0u || (p.nv % p.nk) != 0u || hv >= p.nv || tg.x >= 32u || p.head_dim != 128u || p.n_nodes == 0u || p.n_nodes > 16u) return;
+    const uint row = tg.x * 4u + sg;
+    const uint hk = (p.tiled_hk != 0u) ? (hv % p.nk) : (hv / (p.nv / p.nk));
+    const ulong sbase = ulong(hv * 128u + row) * 128ul;
+    const ulong qk_row_stride = ulong(p.nk) * 128ul;
+    const ulong y_row_stride = ulong(p.nv) * 128ul;
+
+    threadgroup float sm_k[16 * 128];
+    threadgroup float sm_g[16];
+    threadgroup float sm_b[16];
+    threadgroup uchar sm_anc[16 * 16];
+    threadgroup uchar sm_d[16];
+    threadgroup float sm_cum_g[16 * 16];
+    threadgroup float sm_total_g[16];
+    threadgroup float sm_deltas[4][16];
+
+    for (uint i = 0u; i < p.n_nodes; ++i) {
+        sm_k[i * 128u + tid] = k[ulong(i) * qk_row_stride + ulong(hk) * 128ul + tid];
+    }
+    if (tid < p.n_nodes) {
+        sm_g[tid] = decay[ulong(tid) * ulong(p.nv) + hv];
+        sm_b[tid] = beta[ulong(tid) * ulong(p.nv) + hv];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < p.n_nodes) {
+        float prod = sm_g[tid];
+        uint cnt = 0u;
+        uint cur_u = tid;
+        int par = (tid == 0u) ? -1 : p.parents[tid];
+        for (uint hop = 0u; hop < 16u; ++hop) {
+            if (par < 0 || uint(par) >= cur_u) break;
+            const uint anc = uint(par);
+            sm_anc[tid * 16u + cnt] = uchar(anc);
+            sm_cum_g[tid * 16u + cnt] = prod;
+            prod *= sm_g[anc];
+            cnt++;
+            cur_u = anc;
+            par = (anc == 0u) ? -1 : p.parents[anc];
+        }
+        sm_d[tid] = uchar(cnt);
+        sm_total_g[tid] = prod;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float s0 = state_in[sbase + lane];
+    const float s1 = state_in[sbase + lane + 32u];
+    const float s2 = state_in[sbase + lane + 64u];
+    const float s3 = state_in[sbase + lane + 96u];
+
+    for (uint i = 0u; i < p.n_nodes; ++i) {
+        const float total_g = sm_total_g[i];
+        float p0 = total_g * s0;
+        float p1 = total_g * s1;
+        float p2 = total_g * s2;
+        float p3 = total_g * s3;
+        const uint d = uint(sm_d[i]);
+        const uint a_off = i * 16u;
+        for (uint t = 0u; t < d; ++t) {
+            const uint anc = uint(sm_anc[a_off + t]);
+            const float w = sm_cum_g[a_off + t] * sm_deltas[sg][anc];
+            const uint k_off = anc * 128u;
+            p0 = fma(w, sm_k[k_off + lane], p0);
+            p1 = fma(w, sm_k[k_off + lane + 32u], p1);
+            p2 = fma(w, sm_k[k_off + lane + 64u], p2);
+            p3 = fma(w, sm_k[k_off + lane + 96u], p3);
+        }
+
+        const uint ki_off = i * 128u;
+        const float k0 = sm_k[ki_off + lane];
+        const float k1 = sm_k[ki_off + lane + 32u];
+        const float k2 = sm_k[ki_off + lane + 64u];
+        const float k3 = sm_k[ki_off + lane + 96u];
+        const float v_val = conv_v[ulong(i) * ulong(p.conv_c) + ulong(p.v_offset) + ulong(hv) * 128ul + row];
+        const float pred = simd_sum(fma(p0, k0, fma(p1, k1, fma(p2, k2, p3 * k3))));
+        const float d_i = (v_val - pred) * sm_b[i];
+        if (lane == 0u) {
+            sm_deltas[sg][i] = d_i;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        p0 = fma(k0, d_i, p0);
+        p1 = fma(k1, d_i, p1);
+        p2 = fma(k2, d_i, p2);
+        p3 = fma(k3, d_i, p3);
+
+        const ulong qbase = ulong(i) * qk_row_stride + ulong(hk) * 128ul;
+        const float q0 = q[qbase + lane];
+        const float q1 = q[qbase + lane + 32u];
+        const float q2 = q[qbase + lane + 64u];
+        const float q3 = q[qbase + lane + 96u];
+        const float out_v = simd_sum(fma(p0, q0, fma(p1, q1, fma(p2, q2, p3 * q3))));
+        if (lane == 0u) {
+            y[ulong(i) * y_row_stride + ulong(hv) * 128ul + row] = out_v;
+        }
+    }
+}
+
+// Winning-path causal depthwise conv1d + SiLU commit (gathers win_nodes[0..path_len],
+// updates conv_hist_in -> conv_hist_out, writes packed out[0..path_len]).
+// Grid: (ceil(channels / 256), 1, 1), Block: (256, 1, 1).
+kernel void gdn_conv_silu_path(
+    device const float* qkv_in [[buffer(0)]],
+    device const float* conv_hist_in [[buffer(1)]],
+    device float* conv_hist_out [[buffer(2)]],
+    device const float* weights [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant GdnConvPathParams& p [[buffer(5)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= p.channels || p.keep > 3u || p.path_len == 0u || p.path_len > 16u) return;
+    const uint ksize = p.keep + 1u;
+    const ulong wbase = ulong(tid) * ulong(ksize);
+    const float w0 = weights[wbase];
+    const float w1 = (p.keep >= 1u) ? weights[wbase + 1ul] : 0.0f;
+    const float w2 = (p.keep >= 2u) ? weights[wbase + 2ul] : 0.0f;
+    const float w3 = (p.keep >= 3u) ? weights[wbase + 3ul] : 0.0f;
+    float h0 = (p.keep >= 1u) ? conv_hist_in[tid] : 0.0f;
+    float h1 = (p.keep >= 2u) ? conv_hist_in[ulong(p.channels) + tid] : 0.0f;
+    float h2 = (p.keep >= 3u) ? conv_hist_in[2ul * ulong(p.channels) + tid] : 0.0f;
+
+    for (uint s = 0u; s < p.path_len; ++s) {
+        const uint node = p.win_nodes[s];
+        if (node >= 16u) return;
+        const float cur = qkv_in[ulong(node) * ulong(p.channels) + tid];
+        float acc;
+        if (p.keep == 3u) {
+            acc = h0 * w0 + h1 * w1 + h2 * w2 + cur * w3;
+            h0 = h1; h1 = h2; h2 = cur;
+        } else if (p.keep == 2u) {
+            acc = h0 * w0 + h1 * w1 + cur * w2;
+            h0 = h1; h1 = cur;
+        } else if (p.keep == 1u) {
+            acc = h0 * w0 + cur * w1;
+            h0 = cur;
+        } else {
+            acc = cur * w0;
+        }
+        out[ulong(s) * ulong(p.channels) + tid] = gdn_silu(acc);
+    }
+    if (p.keep >= 1u) conv_hist_out[tid] = h0;
+    if (p.keep >= 2u) conv_hist_out[ulong(p.channels) + tid] = h1;
+    if (p.keep >= 3u) conv_hist_out[2ul * ulong(p.channels) + tid] = h2;
+}
+
+// Winning-path GDN state commit: reads state_in ONCE, replays packed k/v with indexed
+// decay/beta along win_nodes[0..path_len], and writes final state_out ONCE (zero GEMVs).
+// Grid: (32, nv, 1), Block: (128, 1, 1).
+kernel void gdn_step_path(
+    device const float* state_in [[buffer(0)]],
+    device float* state_out [[buffer(1)]],
+    device const float* k_packed [[buffer(2)]],
+    device const float* conv_v_packed [[buffer(3)]],
+    device const float* decay_tree [[buffer(4)]],
+    device const float* beta_tree [[buffer(5)]],
+    constant GdnStepPathParams& p [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint row = tg.x * 4u + sg;
+    const uint hv = tg.y;
+    if (p.nk == 0u || p.nv == 0u || (p.nv % p.nk) != 0u || hv >= p.nv || row >= 128u || p.head_dim != 128u || p.path_len == 0u || p.path_len > 16u) return;
+    const uint hk = (p.tiled_hk != 0u) ? (hv % p.nk) : (hv / (p.nv / p.nk));
+    const ulong sbase = ulong(hv * 128u + row) * 128ul;
+    const ulong qk_row_stride = ulong(p.nk) * 128ul;
+
+    float s0 = state_in[sbase + lane];
+    float s1 = state_in[sbase + lane + 32u];
+    float s2 = state_in[sbase + lane + 64u];
+    float s3 = state_in[sbase + lane + 96u];
+
+    for (uint s = 0u; s < p.path_len; ++s) {
+        const uint node = p.win_nodes[s];
+        if (node >= 16u) return;
+        const float g = decay_tree[ulong(node) * ulong(p.nv) + hv];
+        const float b = beta_tree[ulong(node) * ulong(p.nv) + hv];
+        const float v_val = conv_v_packed[ulong(s) * ulong(p.conv_c) + ulong(p.v_offset) + ulong(hv) * 128ul + row];
+        const ulong kbase = ulong(s) * qk_row_stride + ulong(hk) * 128ul;
+        const float k0 = k_packed[kbase + lane];
+        const float k1 = k_packed[kbase + lane + 32u];
+        const float k2 = k_packed[kbase + lane + 64u];
+        const float k3 = k_packed[kbase + lane + 96u];
+
+        s0 *= g; s1 *= g; s2 *= g; s3 *= g;
+        const float pred = simd_sum(fma(s0, k0, fma(s1, k1, fma(s2, k2, s3 * k3))));
+        const float delta = (v_val - pred) * b;
+        s0 = fma(k0, delta, s0);
+        s1 = fma(k1, delta, s1);
+        s2 = fma(k2, delta, s2);
+        s3 = fma(k3, delta, s3);
+    }
+
+    state_out[sbase + lane] = s0;
+    state_out[sbase + lane + 32u] = s1;
+    state_out[sbase + lane + 64u] = s2;
+    state_out[sbase + lane + 96u] = s3;
+}
+
+// Tree-masked exact-FP32 compressed-domain Q4_0 Flash-SDPA (N <= 16 nodes, head_dim == 256).
+// Supports both 16 trunk Full-Attention layers and blk.64 batched tree drafting levels:
+// prefix slots `pp < pos0` are always visible; tree slots `pos0 <= pp < kv_end` are visible
+// iff `(anc_mask[bi] >> (pp - pos0)) & 1 != 0`.
+// Grid: (n_kv_heads, ceil(batch * group / 16), n_splits), Block: (256, 1, 1).
+kernel void bonsai_gqa_q4_tree(
+    device const float* q [[buffer(0)]],
+    device const uchar* k_cache [[buffer(1)]],
+    device const uchar* v_cache [[buffer(2)]],
+    device float* part_m [[buffer(3)]],
+    device float* part_l [[buffer(4)]],
+    device float* part_o [[buffer(5)]],
+    constant GqaTreeParams& p [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint hkv = tgid.x;
+    const uint q_tile = tgid.y;
+    const uint split = tgid.z;
+    if (p.n_kv_heads == 0u || p.n_splits == 0u || p.batch == 0u || p.batch > 16u || p.head_dim != 256u) return;
+    if (p.kv_end < p.pos0 || p.kv_end > p.max_seq || (p.kv_end - p.pos0) > 16u) return;
+    const uint group = p.n_heads / p.n_kv_heads;
+    if (group == 0u || p.n_heads != group * p.n_kv_heads) return;
+    const uint npairs = p.batch * group;
+    const uint c_base = q_tile * 16u;
+    if (hkv >= p.n_kv_heads || split >= p.n_splits || c_base >= npairs) return;
+
+    constexpr uint TK = 16u;
+    threadgroup uint sk_u32[TK * 36u];
+    threadgroup uint sv_u32[TK * 36u];
+
+    const uint t_start = uint((ulong(p.kv_end) * ulong(split)) / ulong(p.n_splits));
+    const uint t_end = uint((ulong(p.kv_end) * ulong(split + 1u)) / ulong(p.n_splits));
+
+    const uint c0 = c_base + sg * 2u;
+    const uint c1 = c0 + 1u;
+    const bool v0 = c0 < npairs;
+    const bool v1 = c1 < npairs;
+    const uint bi0 = v0 ? (c0 / group) : 0u;
+    const uint h0 = v0 ? (hkv * group + (c0 % group)) : 0u;
+    const uint mask0 = v0 ? p.anc_mask[bi0] : 0u;
+    const uint bi1 = v1 ? (c1 / group) : 0u;
+    const uint h1 = v1 ? (hkv * group + (c1 % group)) : 0u;
+    const uint mask1 = v1 ? p.anc_mask[bi1] : 0u;
+
+    float q0[8];
+    float q1[8];
+    float acc0[8];
+    float acc1[8];
+    float m0 = -INFINITY;
+    float l0 = 0.0f;
+    float m1 = -INFINITY;
+    float l1 = 0.0f;
+    #pragma unroll
+    for (uint b = 0u; b < 8u; ++b) {
+        acc0[b] = 0.0f;
+        acc1[b] = 0.0f;
+    }
+
+    if (t_start < t_end) {
+        const ulong qb0 = (ulong(bi0) * ulong(p.n_heads) + ulong(h0)) * 256ul;
+        const ulong qb1 = (ulong(bi1) * ulong(p.n_heads) + ulong(h1)) * 256ul;
+        #pragma unroll
+        for (uint b = 0u; b < 8u; ++b) {
+            q0[b] = v0 ? (q[qb0 + b * 32u + lane] * p.scale) : 0.0f;
+            q1[b] = v1 ? (q[qb1 + b * 32u + lane] * p.scale) : 0.0f;
+        }
+
+        threadgroup const uchar* sm_k = reinterpret_cast<threadgroup const uchar*>(sk_u32);
+        threadgroup const uchar* sm_v = reinterpret_cast<threadgroup const uchar*>(sv_u32);
+        const uint nib_byte = 2u + (lane & 15u);
+        const uint nib_shift = (lane >= 16u) ? 4u : 0u;
+        const ulong kv_head_u32 = ulong(hkv) * ulong(p.max_seq) * 36ul;
+
+        for (uint t0 = t_start; t0 < t_end; t0 += TK) {
+            const uint tile_len = min(TK, t_end - t0);
+            const uint n_words = tile_len * 36u;
+            device const uint* k_u32 = reinterpret_cast<device const uint*>(k_cache) + kv_head_u32 + ulong(t0) * 36ul;
+            device const uint* v_u32 = reinterpret_cast<device const uint*>(v_cache) + kv_head_u32 + ulong(t0) * 36ul;
+            for (uint i = tid; i < n_words; i += 256u) {
+                sk_u32[i] = k_u32[i];
+                sv_u32[i] = v_u32[i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint k = 0u; k < tile_len; ++k) {
+                const uint pp = t0 + k;
+                const bool act0 = v0 && ((pp < p.pos0) || (((mask0 >> (pp - p.pos0)) & 1u) != 0u));
+                const bool act1 = v1 && ((pp < p.pos0) || (((mask1 >> (pp - p.pos0)) & 1u) != 0u));
+                if (!act0 && !act1) continue;
+
+                threadgroup const uchar* k_tok = sm_k + k * 144u;
+                float dot0 = 0.0f;
+                float dot1 = 0.0f;
+                #pragma unroll
+                for (uint b = 0u; b < 8u; ++b) {
+                    threadgroup const uchar* kb = k_tok + b * 18u;
+                    const ushort dk_bits = ushort(kb[0]) | (ushort(kb[1]) << 8u);
+                    const float dk = float(as_type<half>(dk_bits));
+                    const float kv = (float((kb[nib_byte] >> nib_shift) & 15u) - 8.0f) * dk;
+                    dot0 = fma(q0[b], kv, dot0);
+                    dot1 = fma(q1[b], kv, dot1);
+                }
+                const float s0 = simd_sum(dot0);
+                const float s1 = simd_sum(dot1);
+
+                float alpha0 = 1.0f;
+                float w0 = 0.0f;
+                if (act0) {
+                    const float m_new = metal::max(m0, s0);
+                    alpha0 = (m0 == -INFINITY) ? 0.0f : metal::exp(m0 - m_new);
+                    w0 = metal::exp(s0 - m_new);
+                    l0 = l0 * alpha0 + w0;
+                    m0 = m_new;
+                }
+                float alpha1 = 1.0f;
+                float w1 = 0.0f;
+                if (act1) {
+                    const float m_new = metal::max(m1, s1);
+                    alpha1 = (m1 == -INFINITY) ? 0.0f : metal::exp(m1 - m_new);
+                    w1 = metal::exp(s1 - m_new);
+                    l1 = l1 * alpha1 + w1;
+                    m1 = m_new;
+                }
+
+                threadgroup const uchar* v_tok = sm_v + k * 144u;
+                #pragma unroll
+                for (uint b = 0u; b < 8u; ++b) {
+                    threadgroup const uchar* vb = v_tok + b * 18u;
+                    const ushort dv_bits = ushort(vb[0]) | (ushort(vb[1]) << 8u);
+                    const float dv = float(as_type<half>(dv_bits));
+                    const float vv = (float((vb[nib_byte] >> nib_shift) & 15u) - 8.0f) * dv;
+                    if (act0) acc0[b] = fma(acc0[b], alpha0, w0 * vv);
+                    if (act1) acc1[b] = fma(acc1[b], alpha1, w1 * vv);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (v0) {
+        const uint p0 = (bi0 * p.n_heads + h0) * p.n_splits + split;
+        if (lane == 0u) {
+            part_m[p0] = m0;
+            part_l[p0] = l0;
+        }
+        const ulong o0 = ulong(p0) * 256ul;
+        #pragma unroll
+        for (uint b = 0u; b < 8u; ++b) {
+            part_o[o0 + b * 32u + lane] = acc0[b];
+        }
+    }
+    if (v1) {
+        const uint p1 = (bi1 * p.n_heads + h1) * p.n_splits + split;
+        if (lane == 0u) {
+            part_m[p1] = m1;
+            part_l[p1] = l1;
+        }
+        const ulong o1 = ulong(p1) * 256ul;
+        #pragma unroll
+        for (uint b = 0u; b < 8u; ++b) {
+            part_o[o1 + b * 32u + lane] = acc1[b];
+        }
+    }
+}
+
+// Overlap-safe in-place Q4_0 K+V winning-path compaction: copies slot `pos0 + win_nodes[k]`
+// down to `pos0 + k` for ascending `k = 1..path_len` (topological order ensures win_nodes[k] >= k).
+// Grid: (n_kv_heads, 1, 1), Block: (256, 1, 1).
+kernel void bonsai_kv_compact_q4(
+    device uchar* k_cache [[buffer(0)]],
+    device uchar* v_cache [[buffer(1)]],
+    constant KvCompactQ4Params& p [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint hkv = tg;
+    if (hkv >= p.n_kv_heads || p.row_bytes == 0u || p.path_len <= 1u || p.path_len > 16u) return;
+    const ulong head_off = ulong(hkv) * ulong(p.max_seq) * ulong(p.row_bytes);
+    for (uint k = 1u; k < p.path_len; ++k) {
+        const uint src_node = p.win_nodes[k];
+        if (src_node < k || ulong(p.pos0) + ulong(src_node) >= ulong(p.max_seq)) return;
+        if (src_node != k) {
+            const ulong src_row = head_off + ulong(p.pos0 + src_node) * ulong(p.row_bytes);
+            const ulong dst_row = head_off + ulong(p.pos0 + k) * ulong(p.row_bytes);
+            for (uint b = tid; b < p.row_bytes; b += 256u) {
+                k_cache[dst_row + b] = k_cache[src_row + b];
+                v_cache[dst_row + b] = v_cache[src_row + b];
+            }
+        }
+    }
+}
+
+// Gather indexed f32 rows `dst[ri, :] = src[src_idx[ri], :]` (`n_rows <= 16`).
+// Grid: (ceil(row_len / 256), n_rows, 1), Block: (256, 1, 1).
+kernel void bonsai_gather_rows_f32(
+    device float* dst [[buffer(0)]],
+    device const float* src [[buffer(1)]],
+    constant GatherRowsParams& p [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    const uint col = tg.x * 256u + tid;
+    const uint ri = tg.y;
+    if (col >= p.row_len || ri >= p.n_rows || p.n_rows > 16u) return;
+    const uint si = p.src_idx[ri];
+    if (si >= p.max_src_rows) return;
+    dst[ulong(ri) * ulong(p.row_len) + col] = src[ulong(si) * ulong(p.row_len) + col];
+}
+
+// Batched Stage-2 tree child selector for up to 4 concurrent blk.64 parents:
+// - Greedy (`sampled == 0`): writes distinct top-1 into `tok_ids[child1]` and top-2 into `tok_ids[child2]`.
+// - Sampled (`sampled != 0`): builds exact 24-bit integer CDF Q^(1) for `child1`, draws `t1`,
+//   then zeroes `t1`, builds exact without-replacement 24-bit integer CDF Q^(2)(. | t1) for `child2`,
+//   and draws `t2 != t1` (or writes all-zero sentinel to `out_prob[child2]` if remaining mass == 0).
+// Grid: (1, batch, 1), Block: (256, 1, 1).
+kernel void bonsai_draft_tree_select_b(
+    device const float* cand_val [[buffer(0)]],
+    device const uint* cand_idx [[buffer(1)]],
+    device const uint* id_map [[buffer(2)]],
+    device float* out_prob [[buffer(3)]],
+    device uint* out_id [[buffer(4)]],
+    device uint* tok_ids [[buffer(5)]],
+    constant DraftTreeSelectParams& p [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint bi = tg.y;
+    if (bi >= p.batch || p.batch == 0u || p.batch > 4u || p.k == 0u || p.k > 64u || p.n_cand > 4096u) return;
+    const uint c1 = p.child1[bi];
+    const uint c2 = p.child2[bi];
+    if (c1 == 0u || c1 >= 16u) return;
+
+    float lv[16];
+    uint li[16];
+    const ulong in_base = ulong(bi) * ulong(p.n_cand);
+    for (uint r = 0u; r < 16u; ++r) {
+        const uint pos = r * 256u + tid;
+        if (pos < p.n_cand) {
+            lv[r] = cand_val[in_base + pos];
+            li[r] = cand_idx[in_base + pos];
+        } else {
+            lv[r] = -INFINITY;
+            li[r] = 0xFFFFFFFFu;
+        }
+    }
+
+    threadgroup float sm_v[2][8];
+    threadgroup uint sm_i[2][8];
+    threadgroup float top_v[64];
+    threadgroup uint top_i[64];
+
+    for (uint j = 0u; j < p.k; ++j) {
+        const uint par = j & 1u;
+        float bv = -INFINITY;
+        uint bi_loc = 0xFFFFFFFFu;
+        uint b_slot = 16u;
+        for (uint r = 0u; r < 16u; ++r) {
+            const float v = lv[r];
+            const uint idx = li[r];
+            if (idx != 0xFFFFFFFFu && (v > bv || (v == bv && idx < bi_loc))) {
+                bv = v;
+                bi_loc = idx;
+                b_slot = r;
+            }
+        }
+        float rv = bv;
+        uint ri = bi_loc;
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float ov = simd_shuffle_down(rv, off);
+            const uint oi = simd_shuffle_down(ri, off);
+            if (oi != 0xFFFFFFFFu && (ri == 0xFFFFFFFFu || ov > rv || (ov == rv && oi < ri))) {
+                rv = ov;
+                ri = oi;
+            }
+        }
+        if (lane == 0u) {
+            sm_v[par][sg] = rv;
+            sm_i[par][sg] = ri;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float win_v = sm_v[par][0];
+        uint win_i = sm_i[par][0];
+        for (uint w = 1u; w < 8u; ++w) {
+            const float ov = sm_v[par][w];
+            const uint oi = sm_i[par][w];
+            if (oi != 0xFFFFFFFFu && (win_i == 0xFFFFFFFFu || ov > win_v || (ov == win_v && oi < win_i))) {
+                win_v = ov;
+                win_i = oi;
+            }
+        }
+        if (tid == 0u) {
+            top_v[j] = win_v;
+            top_i[j] = (win_i < p.id_map_len) ? id_map[win_i] : 0u;
+        }
+        if (b_slot < 16u && bi_loc == win_i) {
+            lv[b_slot] = -INFINITY;
+            li[b_slot] = 0xFFFFFFFFu;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        if (p.sampled == 0u) {
+            tok_ids[c1] = top_i[0];
+            if (c2 > 0u && c2 < 16u && c2 != c1) {
+                tok_ids[c2] = (p.k >= 2u) ? top_i[1] : top_i[0];
+            }
+            return;
+        }
+
+        const float top0 = top_v[0];
+        float w[64];
+        float sum_w = 0.0f;
+        if (metal::isfinite(top0)) {
+            for (uint j = 0u; j < p.k; ++j) {
+                const float diff = (top_v[j] - top0) / p.q_temp;
+                const float ej = (diff > -88.0f) ? metal::exp(diff) : 0.0f;
+                w[j] = ej;
+                sum_w += ej;
+            }
+        } else if (metal::isinf(top0) && top0 > 0.0f) {
+            for (uint j = 0u; j < p.k; ++j) {
+                const float ej = (metal::isinf(top_v[j]) && top_v[j] > 0.0f) ? 1.0f : 0.0f;
+                w[j] = ej;
+                sum_w += ej;
+            }
+        }
+        if (sum_w <= 0.0f || !metal::isfinite(sum_w) || !metal::isfinite(1.0f / sum_w)) {
+            const float inv = 1.0f / float(p.k);
+            for (uint j = 0u; j < p.k; ++j) w[j] = inv;
+            sum_w = 1.0f;
+        }
+
+        const ulong seed = ulong(p.seed_lo) | (ulong(p.seed_hi) << 32ul);
+
+        // Child 1: exact 24-bit integer CDF over w[0..k].
+        const ulong base1 = ulong(c1) * ulong(p.k);
+        const float inv1 = 1.0f / sum_w;
+        uint cdf1[64];
+        uint prev1 = 0u;
+        float run1 = 0.0f;
+        uint last_nz1 = 0u;
+        for (uint j = 0u; j < p.k; ++j) {
+            if (w[j] > 0.0f) last_nz1 = j;
+        }
+        for (uint j = 0u; j < p.k; ++j) {
+            run1 += w[j];
+            uint cur;
+            if (w[j] <= 0.0f) {
+                cur = prev1;
+            } else if (j == last_nz1) {
+                cur = 16777216u;
+            } else {
+                cur = min(16777216u, uint(metal::rint((run1 * inv1) * 16777216.0f)));
+                if (cur < prev1) cur = prev1;
+            }
+            cdf1[j] = cur;
+            out_prob[base1 + j] = float(cur - prev1) * (1.0f / 16777216.0f);
+            out_id[base1 + j] = top_i[j];
+            prev1 = cur;
+        }
+        ulong z1 = (seed ^ 0x2468ACE013579BDFul)
+            ^ (ulong(p.base_pos) * 32ul + ulong(c1) + 1ul) * 0x9e3779b97f4a7c15ul;
+        z1 = (z1 ^ (z1 >> 30ul)) * 0xbf58476d1ce4e5b9ul;
+        z1 = (z1 ^ (z1 >> 27ul)) * 0x94d049bb133111ebul;
+        z1 ^= z1 >> 31ul;
+        const uint u1 = uint(z1 >> 40ul);
+        uint chosen1 = last_nz1;
+        for (uint j = 0u; j < p.k; ++j) {
+            if (u1 < cdf1[j]) {
+                chosen1 = j;
+                break;
+            }
+        }
+        tok_ids[c1] = top_i[chosen1];
+
+        // Child 2 (without replacement): zero out chosen1 and build exact 24-bit CDF Q^(2).
+        if (c2 > 0u && c2 < 16u && c2 != c1) {
+            const ulong base2 = ulong(c2) * ulong(p.k);
+            w[chosen1] = 0.0f;
+            float sum2 = 0.0f;
+            uint last_nz2 = 0u;
+            bool has_nz2 = false;
+            for (uint j = 0u; j < p.k; ++j) {
+                if (w[j] > 0.0f) {
+                    sum2 += w[j];
+                    last_nz2 = j;
+                    has_nz2 = true;
+                }
+            }
+            if (!has_nz2 || sum2 <= 0.0f || !metal::isfinite(sum2) || !metal::isfinite(1.0f / sum2)) {
+                for (uint j = 0u; j < p.k; ++j) {
+                    out_prob[base2 + j] = 0.0f;
+                    out_id[base2 + j] = top_i[j];
+                }
+                tok_ids[c2] = top_i[chosen1];
+            } else {
+                const float inv2 = 1.0f / sum2;
+                uint cdf2[64];
+                uint prev2 = 0u;
+                float run2 = 0.0f;
+                for (uint j = 0u; j < p.k; ++j) {
+                    run2 += w[j];
+                    uint cur;
+                    if (w[j] <= 0.0f) {
+                        cur = prev2;
+                    } else if (j == last_nz2) {
+                        cur = 16777216u;
+                    } else {
+                        cur = min(16777216u, uint(metal::rint((run2 * inv2) * 16777216.0f)));
+                        if (cur < prev2) cur = prev2;
+                    }
+                    cdf2[j] = cur;
+                    out_prob[base2 + j] = float(cur - prev2) * (1.0f / 16777216.0f);
+                    out_id[base2 + j] = top_i[j];
+                    prev2 = cur;
+                }
+                ulong z2 = (seed ^ 0x2468ACE013579BDFul)
+                    ^ (ulong(p.base_pos) * 32ul + ulong(c2) + 1ul) * 0x9e3779b97f4a7c15ul;
+                z2 = (z2 ^ (z2 >> 30ul)) * 0xbf58476d1ce4e5b9ul;
+                z2 = (z2 ^ (z2 >> 27ul)) * 0x94d049bb133111ebul;
+                z2 ^= z2 >> 31ul;
+                const uint u2 = uint(z2 >> 40ul);
+                uint chosen2 = last_nz2;
+                for (uint j = 0u; j < p.k; ++j) {
+                    if (u2 < cdf2[j]) {
+                        chosen2 = j;
+                        break;
+                    }
+                }
+                tok_ids[c2] = top_i[chosen2];
+            }
         }
     }
 }

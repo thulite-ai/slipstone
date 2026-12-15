@@ -77,6 +77,14 @@ const TOP_K_STAGE2: usize = 39;
 const DRAFT_TOPK_SAMPLE_CHAIN: usize = 40;
 const GQA_Q4_GROUPED: usize = 41;
 const GQA_Q4_FLASH_B: usize = 42;
+const CONV_SILU_TREE: usize = 43;
+const GDN_STEP_TREE: usize = 44;
+const CONV_SILU_PATH: usize = 45;
+const GDN_STEP_PATH: usize = 46;
+const GQA_Q4_TREE: usize = 47;
+const KV_COMPACT_Q4: usize = 48;
+const GATHER_ROWS_F32: usize = 49;
+const DRAFT_TREE_SELECT_B: usize = 50;
 
 /// Maximum batch width supported by batched Bonsai kernels (prefill up to 32).
 pub const MAX_METAL_BATCH: usize = 32;
@@ -107,6 +115,33 @@ pub fn rope_cos_sin_batch_bytes(
     let mut out = Vec::with_capacity(batch * half * 8);
     for bi in 0..batch {
         let pos_f = (pos0 + bi) as f64;
+        for &inv in &invs {
+            let (s, c) = (pos_f * inv).sin_cos();
+            out.extend_from_slice(&(c as f32).to_le_bytes());
+            out.extend_from_slice(&(s as f32).to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Compute exact IEEE-754 `f64` NeoX RoPE `(cos, sin)` pairs for arbitrary
+/// per-row positions (e.g. token-level speculative tree depths) packed as
+/// `[positions.len(), rope_dim / 2]` little-endian `float2` bytes.
+#[must_use]
+pub fn rope_cos_sin_positions_bytes(
+    rope_dim: usize,
+    positions: &[usize],
+    freq_base: f64,
+) -> Vec<u8> {
+    let half = rope_dim / 2;
+    let mut invs = Vec::with_capacity(half);
+    let rdim_f = rope_dim as f64;
+    for i in 0..half {
+        invs.push(freq_base.powf(-2.0 * (i as f64) / rdim_f));
+    }
+    let mut out = Vec::with_capacity(positions.len() * half * 8);
+    for &pos in positions {
+        let pos_f = pos as f64;
         for &inv in &invs {
             let (s, c) = (pos_f * inv).sin_cos();
             out.extend_from_slice(&(c as f32).to_le_bytes());
@@ -3205,6 +3240,768 @@ impl GdnMetalKernels {
             threadgroup_mem: &[],
         })
     }
+
+    fn validate_tree_parents(kn: &'static str, parents: &[i32]) -> Result<[u32; 16], Refusal> {
+        let n_nodes = parents.len();
+        if n_nodes == 0 || n_nodes > 16 {
+            return Err(shape(kn, "tree n_nodes must be in 1..=16"));
+        }
+        if parents.first().copied() != Some(-1) {
+            return Err(shape(kn, "tree root parent must be -1"));
+        }
+        let mut out = [(-1_i32).cast_unsigned(); 16];
+        for (i, (&par, slot)) in parents.iter().zip(out.iter_mut()).enumerate() {
+            if i > 0 && !usize::try_from(par).is_ok_and(|pu| pu < i) {
+                return Err(shape(
+                    kn,
+                    format!("tree parent[{i}]={par} violates topological order"),
+                ));
+            }
+            *slot = par.cast_unsigned();
+        }
+        Ok(out)
+    }
+
+    fn validate_win_nodes(
+        kn: &'static str,
+        win_nodes: &[usize],
+    ) -> Result<([u32; 16], usize), Refusal> {
+        let path_len = win_nodes.len();
+        if path_len == 0 || path_len > 16 {
+            return Err(shape(kn, "winning path length must be in 1..=16"));
+        }
+        if win_nodes.first().copied() != Some(0) {
+            return Err(shape(kn, "winning path must start at root node 0"));
+        }
+        let mut out = [0_u32; 16];
+        let mut prev = 0_usize;
+        for (k, (&node, slot)) in win_nodes.iter().zip(out.iter_mut()).enumerate() {
+            if node >= 16 || (k > 0 && node <= prev) {
+                return Err(shape(
+                    kn,
+                    format!("winning path node[{k}]={node} must be strictly increasing in 0..16"),
+                ));
+            }
+            *slot = u32_of(node)?;
+            prev = node;
+        }
+        Ok((out, prev))
+    }
+
+    /// Encode read-only tree causal depthwise conv1d + SiLU (`N <= 16` nodes).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on invalid tree topology, dimensions, or undersized buffers; `Metal` on encode failure.
+    pub fn encode_conv_silu_tree(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        qkv_in: &Buffer,
+        conv_hist_in: &Buffer,
+        weights: &Buffer,
+        out: &Buffer,
+        channels: usize,
+        keep: usize,
+        parents: &[i32],
+    ) -> Result<(), Refusal> {
+        let kn = "gdn_conv_silu_tree";
+        let par_words = Self::validate_tree_parents(kn, parents)?;
+        let n_nodes = parents.len();
+        if channels == 0 || keep > 3 {
+            return Err(shape(kn, "invalid channels or keep (<=3)"));
+        }
+        let ksize = keep + 1;
+        let io_need = n_nodes.checked_mul(channels).and_then(f32_bytes);
+        check_bytes(kn, "qkv_in", io_need, qkv_in.bytes())?;
+        check_bytes(kn, "out", io_need, out.bytes())?;
+        if keep > 0 {
+            check_bytes(
+                kn,
+                "conv_hist_in",
+                keep.checked_mul(channels).and_then(f32_bytes),
+                conv_hist_in.bytes(),
+            )?;
+        }
+        check_bytes(
+            kn,
+            "weights",
+            channels.checked_mul(ksize).and_then(f32_bytes),
+            weights.bytes(),
+        )?;
+        let mut words = Vec::with_capacity(20);
+        words.extend_from_slice(&[u32_of(channels)?, u32_of(keep)?, u32_of(n_nodes)?, 0]);
+        words.extend_from_slice(&par_words);
+        let params = pack_u32s(&words);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(CONV_SILU_TREE)?,
+            grid: [u32_of(channels.div_ceil(256))?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(qkv_in),
+                Arg::Buffer(conv_hist_in),
+                Arg::Buffer(weights),
+                Arg::Buffer(out),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode `Twig` division-free factorized register-resident GDN tree recurrence
+    /// (`head_dim == 128`, `N <= 16` nodes, reads `state_in` once with zero extra state copies).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on invalid tree topology, dimensions, or undersized buffers; `Metal` on encode failure.
+    pub fn encode_gdn_step_tree(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        state_in: &Buffer,
+        q: &Buffer,
+        k: &Buffer,
+        conv_v: &Buffer,
+        conv_c: usize,
+        v_offset: usize,
+        decay: &Buffer,
+        beta: &Buffer,
+        y: &Buffer,
+        nk: usize,
+        nv: usize,
+        head_dim: usize,
+        parents: &[i32],
+        tiled_hk: bool,
+    ) -> Result<(), Refusal> {
+        let kn = "gdn_step_tree";
+        let par_words = Self::validate_tree_parents(kn, parents)?;
+        let n_nodes = parents.len();
+        let v_dim = nv.checked_mul(head_dim).ok_or(Refusal::Size)?;
+        let v_end = v_offset.checked_add(v_dim).ok_or(Refusal::Size)?;
+        if nk == 0 || nv == 0 || head_dim != 128 || !nv.is_multiple_of(nk) || conv_c < v_end {
+            return Err(shape(kn, "invalid gdn_step_tree dimensions"));
+        }
+        let state_need = nv
+            .checked_mul(head_dim)
+            .and_then(|x| x.checked_mul(head_dim))
+            .and_then(f32_bytes);
+        let qk_need = n_nodes
+            .checked_mul(nk)
+            .and_then(|x| x.checked_mul(head_dim))
+            .and_then(f32_bytes);
+        let conv_need = n_nodes.checked_mul(conv_c).and_then(f32_bytes);
+        let g_need = n_nodes.checked_mul(nv).and_then(f32_bytes);
+        let y_need = n_nodes.checked_mul(v_dim).and_then(f32_bytes);
+        check_bytes(kn, "state_in", state_need, state_in.bytes())?;
+        check_bytes(kn, "q", qk_need, q.bytes())?;
+        check_bytes(kn, "k", qk_need, k.bytes())?;
+        check_bytes(kn, "conv_v", conv_need, conv_v.bytes())?;
+        check_bytes(kn, "decay", g_need, decay.bytes())?;
+        check_bytes(kn, "beta", g_need, beta.bytes())?;
+        check_bytes(kn, "y", y_need, y.bytes())?;
+
+        let mut words = Vec::with_capacity(24);
+        words.extend_from_slice(&[
+            u32_of(nk)?,
+            u32_of(nv)?,
+            u32_of(head_dim)?,
+            u32_of(conv_c)?,
+            u32_of(v_offset)?,
+            u32_of(n_nodes)?,
+            u32::from(tiled_hk),
+            0,
+        ]);
+        words.extend_from_slice(&par_words);
+        let params = pack_u32s(&words);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(GDN_STEP_TREE)?,
+            grid: [u32_of(head_dim / 4)?, u32_of(nv)?, 1],
+            block: [128, 1, 1],
+            args: &[
+                Arg::Buffer(state_in),
+                Arg::Buffer(q),
+                Arg::Buffer(k),
+                Arg::Buffer(conv_v),
+                Arg::Buffer(decay),
+                Arg::Buffer(beta),
+                Arg::Buffer(y),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode winning-path causal depthwise conv1d + SiLU commit along `win_nodes[0..path_len]`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on invalid winning path, dimensions, or undersized buffers; `Metal` on encode failure.
+    pub fn encode_conv_silu_path(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        qkv_in: &Buffer,
+        conv_hist_in: &Buffer,
+        conv_hist_out: &Buffer,
+        weights: &Buffer,
+        out: &Buffer,
+        channels: usize,
+        keep: usize,
+        win_nodes: &[usize],
+    ) -> Result<(), Refusal> {
+        let kn = "gdn_conv_silu_path";
+        let (win_words, max_node) = Self::validate_win_nodes(kn, win_nodes)?;
+        let path_len = win_nodes.len();
+        if channels == 0 || keep > 3 {
+            return Err(shape(kn, "invalid channels or keep (<=3)"));
+        }
+        let ksize = keep + 1;
+        let qkv_need = (max_node + 1).checked_mul(channels).and_then(f32_bytes);
+        let out_need = path_len.checked_mul(channels).and_then(f32_bytes);
+        check_bytes(kn, "qkv_in", qkv_need, qkv_in.bytes())?;
+        check_bytes(kn, "out", out_need, out.bytes())?;
+        if keep > 0 {
+            let h_need = keep.checked_mul(channels).and_then(f32_bytes);
+            check_bytes(kn, "conv_hist_in", h_need, conv_hist_in.bytes())?;
+            check_bytes(kn, "conv_hist_out", h_need, conv_hist_out.bytes())?;
+        }
+        check_bytes(
+            kn,
+            "weights",
+            channels.checked_mul(ksize).and_then(f32_bytes),
+            weights.bytes(),
+        )?;
+        let mut words = Vec::with_capacity(20);
+        words.extend_from_slice(&[u32_of(channels)?, u32_of(keep)?, u32_of(path_len)?, 0]);
+        words.extend_from_slice(&win_words);
+        let params = pack_u32s(&words);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(CONV_SILU_PATH)?,
+            grid: [u32_of(channels.div_ceil(256))?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(qkv_in),
+                Arg::Buffer(conv_hist_in),
+                Arg::Buffer(conv_hist_out),
+                Arg::Buffer(weights),
+                Arg::Buffer(out),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode winning-path GDN recurrent state commit (`state_in -> state_out`, zero GEMVs)
+    /// reading packed `k_packed`/`conv_v_packed[0..path_len]` and tree-indexed `decay`/`beta`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on invalid winning path, dimensions, or undersized buffers; `Metal` on encode failure.
+    pub fn encode_gdn_step_path(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        state_in: &Buffer,
+        state_out: &Buffer,
+        k_packed: &Buffer,
+        conv_v_packed: &Buffer,
+        conv_c: usize,
+        v_offset: usize,
+        decay_tree: &Buffer,
+        beta_tree: &Buffer,
+        nk: usize,
+        nv: usize,
+        head_dim: usize,
+        win_nodes: &[usize],
+        tiled_hk: bool,
+    ) -> Result<(), Refusal> {
+        let kn = "gdn_step_path";
+        let (win_words, max_node) = Self::validate_win_nodes(kn, win_nodes)?;
+        let path_len = win_nodes.len();
+        let v_dim = nv.checked_mul(head_dim).ok_or(Refusal::Size)?;
+        let v_end = v_offset.checked_add(v_dim).ok_or(Refusal::Size)?;
+        if nk == 0 || nv == 0 || head_dim != 128 || !nv.is_multiple_of(nk) || conv_c < v_end {
+            return Err(shape(kn, "invalid gdn_step_path dimensions"));
+        }
+        let state_need = nv
+            .checked_mul(head_dim)
+            .and_then(|x| x.checked_mul(head_dim))
+            .and_then(f32_bytes);
+        let k_need = path_len
+            .checked_mul(nk)
+            .and_then(|x| x.checked_mul(head_dim))
+            .and_then(f32_bytes);
+        let conv_need = path_len.checked_mul(conv_c).and_then(f32_bytes);
+        let g_need = (max_node + 1).checked_mul(nv).and_then(f32_bytes);
+        check_bytes(kn, "state_in", state_need, state_in.bytes())?;
+        check_bytes(kn, "state_out", state_need, state_out.bytes())?;
+        check_bytes(kn, "k_packed", k_need, k_packed.bytes())?;
+        check_bytes(kn, "conv_v_packed", conv_need, conv_v_packed.bytes())?;
+        check_bytes(kn, "decay_tree", g_need, decay_tree.bytes())?;
+        check_bytes(kn, "beta_tree", g_need, beta_tree.bytes())?;
+
+        let mut words = Vec::with_capacity(24);
+        words.extend_from_slice(&[
+            u32_of(nk)?,
+            u32_of(nv)?,
+            u32_of(head_dim)?,
+            u32_of(conv_c)?,
+            u32_of(v_offset)?,
+            u32_of(path_len)?,
+            u32::from(tiled_hk),
+            0,
+        ]);
+        words.extend_from_slice(&win_words);
+        let params = pack_u32s(&words);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(GDN_STEP_PATH)?,
+            grid: [u32_of(head_dim / 4)?, u32_of(nv)?, 1],
+            block: [128, 1, 1],
+            args: &[
+                Arg::Buffer(state_in),
+                Arg::Buffer(state_out),
+                Arg::Buffer(k_packed),
+                Arg::Buffer(conv_v_packed),
+                Arg::Buffer(decay_tree),
+                Arg::Buffer(beta_tree),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode tree-masked exact-FP32 compressed-domain `Q4_0` Flash-SDPA + gated combine
+    /// (`1 <= batch_size <= 16`, `head_dim == 256`).
+    ///
+    /// Prefix slots `pp < pos0` are always visible; tree slots `pos0 <= pp < kv_end`
+    /// (`kv_end - pos0 <= 16`) are visible to query row `bi` iff
+    /// `(anc_mask[bi] >> (pp - pos0)) & 1 != 0`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on invalid mask, dimensions, or undersized buffers; `Metal` on encode failure.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "checks all tree GQA buffer lengths and encodes tree split + gated combine"
+    )]
+    pub fn encode_gqa_q4_tree_gated(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        q: &Buffer,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        gate: &Buffer,
+        part_m: &Buffer,
+        part_l: &Buffer,
+        part_o: &Buffer,
+        out: &Buffer,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        pos0: usize,
+        kv_end: usize,
+        max_seq: usize,
+        n_splits: usize,
+        anc_mask: &[u32],
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_gqa_q4_tree";
+        let batch_size = anc_mask.len();
+        if n_heads == 0
+            || n_kv_heads == 0
+            || head_dim != 256
+            || batch_size == 0
+            || batch_size > 16
+            || kv_end < pos0
+            || kv_end > max_seq
+            || kv_end - pos0 > 16
+            || n_splits == 0
+            || !n_heads.is_multiple_of(n_kv_heads)
+        {
+            return Err(shape(kn, "invalid tree GQA parameters"));
+        }
+        let tree_kv_len = kv_end - pos0;
+        let valid_bits = if tree_kv_len == 0 {
+            0_u32
+        } else {
+            (1_u32 << tree_kv_len) - 1
+        };
+        let mut mask_words = [0_u32; 16];
+        for (bi, (&mask, slot)) in anc_mask.iter().zip(mask_words.iter_mut()).enumerate() {
+            if pos0 == 0 && (mask & valid_bits) == 0 {
+                return Err(shape(
+                    kn,
+                    format!("tree query row {bi} has empty visible attention set"),
+                ));
+            }
+            *slot = mask;
+        }
+        let q_need = batch_size
+            .checked_mul(n_heads)
+            .and_then(|n| n.checked_mul(head_dim))
+            .and_then(f32_bytes);
+        let cache_need = n_kv_heads
+            .checked_mul(max_seq)
+            .and_then(|n| n.checked_mul(BONSAI_KV_Q4_ROW_BYTES));
+        let pm_need = batch_size
+            .checked_mul(n_heads)
+            .and_then(|n| n.checked_mul(n_splits))
+            .and_then(f32_bytes);
+        let po_need = batch_size
+            .checked_mul(n_heads)
+            .and_then(|n| n.checked_mul(n_splits))
+            .and_then(|n| n.checked_mul(head_dim))
+            .and_then(f32_bytes);
+        check_bytes(kn, "q", q_need, q.bytes())?;
+        check_bytes(kn, "k_cache", cache_need, k_cache.bytes())?;
+        check_bytes(kn, "v_cache", cache_need, v_cache.bytes())?;
+        check_bytes(kn, "gate", q_need, gate.bytes())?;
+        check_bytes(kn, "part_m", pm_need, part_m.bytes())?;
+        check_bytes(kn, "part_l", pm_need, part_l.bytes())?;
+        check_bytes(kn, "part_o", po_need, part_o.bytes())?;
+        check_bytes(kn, "out", q_need, out.bytes())?;
+
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let mut words = Vec::with_capacity(28);
+        words.extend_from_slice(&[
+            u32_of(n_heads)?,
+            u32_of(n_kv_heads)?,
+            u32_of(head_dim)?,
+            u32_of(pos0)?,
+            u32_of(max_seq)?,
+            u32_of(n_splits)?,
+            u32_of(batch_size)?,
+            u32_of(kv_end)?,
+            scale.to_bits(),
+            0,
+            0,
+            0,
+        ]);
+        words.extend_from_slice(&mask_words);
+        let split_params = pack_u32s(&words);
+        let group = n_heads / n_kv_heads;
+        let npairs = batch_size.checked_mul(group).ok_or(Refusal::Size)?;
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(GQA_Q4_TREE)?,
+            grid: [
+                u32_of(n_kv_heads)?,
+                u32_of(npairs.div_ceil(16))?,
+                u32_of(n_splits)?,
+            ],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(q),
+                Arg::Buffer(k_cache),
+                Arg::Buffer(v_cache),
+                Arg::Buffer(part_m),
+                Arg::Buffer(part_l),
+                Arg::Buffer(part_o),
+                Arg::Bytes(&split_params),
+            ],
+            threadgroup_mem: &[],
+        })?;
+        let combine_params = pack_u32s(&[
+            u32_of(n_heads)?,
+            u32_of(head_dim)?,
+            u32_of(n_splits)?,
+            u32_of(batch_size)?,
+        ]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(GQA_COMBINE_GATE_B)?,
+            grid: [u32_of(n_heads)?, u32_of(batch_size)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(part_m),
+                Arg::Buffer(part_l),
+                Arg::Buffer(part_o),
+                Arg::Buffer(gate),
+                Arg::Buffer(out),
+                Arg::Bytes(&combine_params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode overlap-safe in-place `Q4_0` K+V winning-path compaction, copying
+    /// slot `pos0 + win_nodes[k]` down to `pos0 + k` for `k = 1..win_nodes.len()`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on invalid winning path, bounds overflow, or undersized KV buffers;
+    /// `Metal` on encode failure.
+    pub fn encode_kv_compact_q4(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        n_kv_heads: usize,
+        row_bytes: usize,
+        pos0: usize,
+        max_seq: usize,
+        win_nodes: &[usize],
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_kv_compact_q4";
+        let (win_words, max_node) = Self::validate_win_nodes(kn, win_nodes)?;
+        let path_len = win_nodes.len();
+        let end_slot = pos0.checked_add(max_node).ok_or(Refusal::Size)?;
+        if n_kv_heads == 0 || row_bytes == 0 || end_slot >= max_seq {
+            return Err(shape(kn, "invalid KV compaction bounds"));
+        }
+        let cache_need = n_kv_heads
+            .checked_mul(max_seq)
+            .and_then(|n| n.checked_mul(row_bytes));
+        check_bytes(kn, "k_cache", cache_need, k_cache.bytes())?;
+        check_bytes(kn, "v_cache", cache_need, v_cache.bytes())?;
+        if path_len <= 1 || win_nodes.iter().enumerate().all(|(k, &node)| node == k) {
+            return Ok(());
+        }
+        let mut words = Vec::with_capacity(24);
+        words.extend_from_slice(&[
+            u32_of(n_kv_heads)?,
+            u32_of(row_bytes)?,
+            u32_of(pos0)?,
+            u32_of(max_seq)?,
+            u32_of(path_len)?,
+            0,
+            0,
+            0,
+        ]);
+        words.extend_from_slice(&win_words);
+        let params = pack_u32s(&words);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(KV_COMPACT_Q4)?,
+            grid: [u32_of(n_kv_heads)?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(k_cache),
+                Arg::Buffer(v_cache),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode indexed `f32` row gather `dst[ri, :] = src[src_idx[ri], :]` (`src_idx.len() <= 16`).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on out-of-range source indices or undersized buffers; `Metal` on encode failure.
+    pub fn encode_gather_rows_f32(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        dst: &Buffer,
+        src: &Buffer,
+        row_len: usize,
+        max_src_rows: usize,
+        src_idx: &[usize],
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_gather_rows_f32";
+        let n_rows = src_idx.len();
+        if row_len == 0 || n_rows == 0 || n_rows > 16 || max_src_rows == 0 {
+            return Err(shape(kn, "invalid gather row parameters"));
+        }
+        let mut idx_words = [0_u32; 16];
+        for (ri, (&si, slot)) in src_idx.iter().zip(idx_words.iter_mut()).enumerate() {
+            if si >= max_src_rows {
+                return Err(shape(
+                    kn,
+                    format!("gather src_idx[{ri}]={si} >= max_src_rows={max_src_rows}"),
+                ));
+            }
+            *slot = u32_of(si)?;
+        }
+        check_bytes(
+            kn,
+            "dst",
+            n_rows.checked_mul(row_len).and_then(f32_bytes),
+            dst.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "src",
+            max_src_rows.checked_mul(row_len).and_then(f32_bytes),
+            src.bytes(),
+        )?;
+        let mut words = Vec::with_capacity(20);
+        words.extend_from_slice(&[u32_of(row_len)?, u32_of(n_rows)?, u32_of(max_src_rows)?, 0]);
+        words.extend_from_slice(&idx_words);
+        let params = pack_u32s(&words);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(GATHER_ROWS_F32)?,
+            grid: [u32_of(row_len.div_ceil(256))?, u32_of(n_rows)?, 1],
+            block: [256, 1, 1],
+            args: &[Arg::Buffer(dst), Arg::Buffer(src), Arg::Bytes(&params)],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Encode Stage-1 + Stage-2 batched tree child selector for up to 4 concurrent
+    /// `blk.64` parents (`children[bi] = (child1, Option<child2>)`).
+    ///
+    /// - When `sampled == false`: writes distinct top-1 into `tok_ids[child1]` and top-2
+    ///   into `tok_ids[child2]`.
+    /// - When `sampled == true`: builds exact 24-bit integer CDF `Q^(1)` at `out_prob[child1 * k..]`
+    ///   and draws `t1`, then builds exact without-replacement 24-bit integer CDF `Q^(2)(. | t1)`
+    ///   at `out_prob[child2 * k..]` and draws `t2 != t1` (or writes all-zero sentinel when no
+    ///   remaining positive support exists).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on invalid child slots, duplicate destinations, temperature, or undersized buffers;
+    /// `Metal` on encode failure.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "validates distinct child slots, buffer lengths, and encodes stage-1 + stage-2 tree select"
+    )]
+    pub fn encode_draft_tree_select_b(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        logits: &Buffer,
+        cand_val: &Buffer,
+        cand_idx: &Buffer,
+        id_map: &Buffer,
+        out_prob: &Buffer,
+        out_id: &Buffer,
+        tok_ids: &Buffer,
+        vocab: usize,
+        k: usize,
+        children: &[(usize, Option<usize>)],
+        base_pos: usize,
+        seed: u64,
+        sampled: bool,
+        q_temp: f32,
+    ) -> Result<(), Refusal> {
+        let kn = "bonsai_draft_tree_select_b";
+        let batch_size = children.len();
+        if vocab == 0
+            || batch_size == 0
+            || batch_size > 4
+            || k == 0
+            || k > 64
+            || k > vocab
+            || (sampled && (!q_temp.is_finite() || q_temp <= 0.0))
+        {
+            return Err(shape(
+                kn,
+                "invalid vocab, batch (1..=4), k (1..=64), or q_temp",
+            ));
+        }
+        let mut child1_words = [u32::MAX; 4];
+        let mut child2_words = [u32::MAX; 4];
+        let mut seen_mask = 0_u32;
+        let mut max_child = 0_usize;
+        let mut any_second = false;
+        for (bi, (&(c1, c2), (slot1, slot2))) in children
+            .iter()
+            .zip(child1_words.iter_mut().zip(child2_words.iter_mut()))
+            .enumerate()
+        {
+            if c1 == 0 || c1 >= 16 {
+                return Err(shape(kn, format!("child1[{bi}]={c1} must be in 1..16")));
+            }
+            if (seen_mask & (1_u32 << c1)) != 0 {
+                return Err(shape(kn, format!("duplicate child target slot {c1}")));
+            }
+            seen_mask |= 1_u32 << c1;
+            max_child = max_child.max(c1);
+            *slot1 = u32_of(c1)?;
+            if let Some(c2_id) = c2 {
+                if c2_id == 0 || c2_id >= 16 {
+                    return Err(shape(kn, format!("child2[{bi}]={c2_id} must be in 1..16")));
+                }
+                if (seen_mask & (1_u32 << c2_id)) != 0 {
+                    return Err(shape(kn, format!("duplicate child target slot {c2_id}")));
+                }
+                seen_mask |= 1_u32 << c2_id;
+                max_child = max_child.max(c2_id);
+                *slot2 = u32_of(c2_id)?;
+                any_second = true;
+            }
+        }
+        if !sampled && any_second && k < 2 {
+            return Err(shape(kn, "greedy dual-child selection requires k >= 2"));
+        }
+
+        let n_blocks = vocab.div_ceil(TOPK_STAGE1_ELEMS);
+        let n_cand = n_blocks.checked_mul(k).ok_or(Refusal::Size)?;
+        if n_cand > 4096 {
+            return Err(shape(kn, "stage-2 candidate count exceeds 4096"));
+        }
+        check_bytes(
+            kn,
+            "logits",
+            batch_size.checked_mul(vocab).and_then(f32_bytes),
+            logits.bytes(),
+        )?;
+        let cand_need = batch_size.checked_mul(n_cand).and_then(f32_bytes);
+        check_bytes(kn, "cand_val", cand_need, cand_val.bytes())?;
+        check_bytes(kn, "cand_idx", cand_need, cand_idx.bytes())?;
+        check_bytes(kn, "id_map", f32_bytes(vocab), id_map.bytes())?;
+        check_bytes(
+            kn,
+            "tok_ids",
+            (max_child + 1).checked_mul(4),
+            tok_ids.bytes(),
+        )?;
+        if sampled {
+            let out_need = (max_child + 1).checked_mul(k).and_then(f32_bytes);
+            check_bytes(kn, "out_prob", out_need, out_prob.bytes())?;
+            check_bytes(kn, "out_id", out_need, out_id.bytes())?;
+        }
+
+        let p1 = pack_u32s(&[
+            u32_of(vocab)?,
+            u32_of(batch_size)?,
+            u32_of(k)?,
+            u32_of(n_blocks)?,
+        ]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(TOP_K_STAGE1)?,
+            grid: [u32_of(n_blocks)?, u32_of(batch_size)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(logits),
+                Arg::Buffer(cand_val),
+                Arg::Buffer(cand_idx),
+                Arg::Bytes(&p1),
+            ],
+            threadgroup_mem: &[],
+        })?;
+
+        let temp_bits = if sampled {
+            q_temp.to_bits()
+        } else {
+            1.0_f32.to_bits()
+        };
+        let mut words = Vec::with_capacity(20);
+        words.extend_from_slice(&[
+            u32_of(n_cand)?,
+            u32_of(k)?,
+            u32_of(vocab)?,
+            u32_of(batch_size)?,
+            u32_of(base_pos)?,
+            seed as u32,
+            (seed >> 32) as u32,
+            u32::from(sampled),
+            temp_bits,
+            0,
+            0,
+            0,
+        ]);
+        words.extend_from_slice(&child1_words);
+        words.extend_from_slice(&child2_words);
+        let p2 = pack_u32s(&words);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(DRAFT_TREE_SELECT_B)?,
+            grid: [1, u32_of(batch_size)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(cand_val),
+                Arg::Buffer(cand_idx),
+                Arg::Buffer(id_map),
+                Arg::Buffer(out_prob),
+                Arg::Buffer(out_id),
+                Arg::Buffer(tok_ids),
+                Arg::Bytes(&p2),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
 }
 
 #[cfg(test)]
@@ -5078,6 +5875,567 @@ mod tests {
                 abs_err / ref_peak
             );
         }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "f64 cloning-oracle verification for Twig GDN tree + winning-path commit"
+    )]
+    fn metal4_twig_gdn_tree_and_path_commit_match_f64_cloning_oracle() {
+        use crate::gdn::twig::{TwigTree, reference_gdn_tree_cloning_f64};
+        let Some((dev, k)) = open_or_skip() else {
+            return;
+        };
+
+        let tree = TwigTree::bonsai_wide(7, 16);
+        let n = tree.n_nodes;
+        let (nk, nv, hd, keep) = (2_usize, 6_usize, 128_usize, 3_usize);
+        let conv_c = 2 * nk * hd + nv * hd;
+        let v_off = 2 * nk * hd;
+        let eps = 1e-6_f32;
+        let q_scale = 1.0_f32 / (hd as f32).sqrt();
+
+        let mut init_state = GdnState::zeros(nk, nv, hd, keep + 1);
+        init_state.conv_history = det_vec(keep * conv_c, 7101);
+        init_state.ssm_state = det_vec(nv * hd * hd, 7102);
+
+        let qkv_tree = det_vec(n * conv_c, 7103);
+        let conv_w = det_vec(conv_c * (keep + 1), 7104);
+        let mut decay_tree: Vec<f32> = det_vec(n * nv, 7105)
+            .into_iter()
+            .map(|v| 0.45 + 0.45 * v.abs())
+            .collect();
+        // Inject exact g == 0.0 hard resets on multiple nodes/heads to prove division-free stability.
+        decay_tree[1] = 0.0;
+        decay_tree[2 * nv + 3] = 0.0;
+        decay_tree[5 * nv] = 0.0;
+        decay_tree[11 * nv + 5] = 0.0;
+        let beta_tree: Vec<f32> = det_vec(n * nv, 7106)
+            .into_iter()
+            .map(|v| 0.1 + 0.6 * v.abs())
+            .collect();
+
+        // CPU f64 cloning oracle (tiled_hk = true).
+        let (ref_ys, ref_states) = reference_gdn_tree_cloning_f64(
+            &tree,
+            &init_state,
+            &qkv_tree,
+            &conv_w,
+            &decay_tree,
+            &beta_tree,
+            nk,
+            nv,
+            hd,
+            keep + 1,
+            eps,
+            true,
+        );
+
+        let b_qkv = upload_f32(&dev, &qkv_tree);
+        let b_hist_in = upload_f32(&dev, &init_state.conv_history);
+        let b_hist_out = dev.buffer(keep * conv_c * 4).unwrap();
+        let b_w = upload_f32(&dev, &conv_w);
+        let b_conv_out = dev.buffer(n * conv_c * 4).unwrap();
+        let b_q = dev.buffer(n * nk * hd * 4).unwrap();
+        let b_k = dev.buffer(n * nk * hd * 4).unwrap();
+        let b_st_in = upload_f32(&dev, &init_state.ssm_state);
+        let b_st_out = dev.buffer(nv * hd * hd * 4).unwrap();
+        let b_dec = upload_f32(&dev, &decay_tree);
+        let b_beta = upload_f32(&dev, &beta_tree);
+        let b_y = dev.buffer(n * nv * hd * 4).unwrap();
+
+        // Poison output buffers with NaN bytes before dispatch.
+        b_conv_out
+            .upload(&vec![0xFF_u8; b_conv_out.bytes()])
+            .unwrap();
+        b_y.upload(&vec![0xFF_u8; b_y.bytes()]).unwrap();
+
+        let mut batch = dev.batch().unwrap();
+        k.encode_conv_silu_tree(
+            &mut batch,
+            &b_qkv,
+            &b_hist_in,
+            &b_w,
+            &b_conv_out,
+            conv_c,
+            keep,
+            &tree.parents[..n],
+        )
+        .unwrap();
+        k.encode_qk_l2norm_pair_b(
+            &mut batch,
+            &b_conv_out,
+            &b_q,
+            &b_k,
+            nk,
+            hd,
+            conv_c,
+            n,
+            eps,
+            q_scale,
+        )
+        .unwrap();
+        k.encode_gdn_step_tree(
+            &mut batch,
+            &b_st_in,
+            &b_q,
+            &b_k,
+            &b_conv_out,
+            conv_c,
+            v_off,
+            &b_dec,
+            &b_beta,
+            &b_y,
+            nk,
+            nv,
+            hd,
+            &tree.parents[..n],
+            true,
+        )
+        .unwrap();
+        batch.finish().unwrap();
+
+        let got_y = download_f32(&b_y, n * nv * hd);
+        for node in 0..n {
+            let ref_f32: Vec<f32> = ref_ys[node].iter().map(|&v| v as f32).collect();
+            let err = max_abs_diff(&got_y[node * nv * hd..(node + 1) * nv * hd], &ref_f32);
+            assert!(
+                err < 2e-4,
+                "gdn_step_tree node {node} max_abs_diff {err} >= 2e-4"
+            );
+        }
+        // Verify read-only inputs were untouched.
+        assert_eq!(
+            download_f32(&b_hist_in, keep * conv_c),
+            init_state.conv_history
+        );
+        assert_eq!(download_f32(&b_st_in, nv * hd * hd), init_state.ssm_state);
+
+        // Verify winning-path commit for every node in the tree (depth 0..=7, both primary and alt paths).
+        for (target_node, ref_state) in ref_states.iter().enumerate().take(n) {
+            let path = tree.path_to(target_node);
+            b_hist_out
+                .upload(&vec![0xFF_u8; b_hist_out.bytes()])
+                .unwrap();
+            b_st_out.upload(&vec![0xFF_u8; b_st_out.bytes()]).unwrap();
+            let mut batch = dev.batch().unwrap();
+            k.encode_conv_silu_path(
+                &mut batch,
+                &b_qkv,
+                &b_hist_in,
+                &b_hist_out,
+                &b_w,
+                &b_conv_out,
+                conv_c,
+                keep,
+                &path,
+            )
+            .unwrap();
+            k.encode_qk_l2norm_pair_b(
+                &mut batch,
+                &b_conv_out,
+                &b_q,
+                &b_k,
+                nk,
+                hd,
+                conv_c,
+                path.len(),
+                eps,
+                q_scale,
+            )
+            .unwrap();
+            k.encode_gdn_step_path(
+                &mut batch,
+                &b_st_in,
+                &b_st_out,
+                &b_k,
+                &b_conv_out,
+                conv_c,
+                v_off,
+                &b_dec,
+                &b_beta,
+                nk,
+                nv,
+                hd,
+                &path,
+                true,
+            )
+            .unwrap();
+            batch.finish().unwrap();
+
+            let h_err = max_abs_diff(
+                &download_f32(&b_hist_out, keep * conv_c),
+                &ref_state.conv_history,
+            );
+            let s_err = max_abs_diff(&download_f32(&b_st_out, nv * hd * hd), &ref_state.ssm_state);
+            assert!(
+                h_err < 1e-6,
+                "gdn_conv_silu_path node {target_node} ({path:?}) hist err {h_err}"
+            );
+            assert!(
+                s_err < 2e-4,
+                "gdn_step_path node {target_node} ({path:?}) state err {s_err}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "f64 oracle for tree-masked Q4 Flash-SDPA, KV compaction, and row gather"
+    )]
+    fn metal4_twig_gqa_q4_tree_and_kv_compact_match_f64_oracle() {
+        use crate::gdn::twig::TwigTree;
+        let Some((dev, k)) = open_or_skip() else {
+            return;
+        };
+
+        let tree = TwigTree::bonsai_wide(7, 16);
+        let n = tree.n_nodes;
+        let (nh, nkv, hd, rdim, pos0, max_seq, n_splits) = (
+            24_usize, 4_usize, 256_usize, 64_usize, 37_usize, 80_usize, 4_usize,
+        );
+        let group = nh / nkv;
+        let eps = 1e-6_f32;
+        let freq_base = 10_000_000.0_f64;
+        let scale = 1.0_f64 / (hd as f64).sqrt();
+
+        let k_norm = det_vec(hd, 7201);
+        let b_kn = upload_f32(&dev, &k_norm);
+        let kv_bytes = nkv * max_seq * BONSAI_KV_Q4_ROW_BYTES;
+        let b_kc = dev.buffer(kv_bytes).unwrap();
+        let b_vc = dev.buffer(kv_bytes).unwrap();
+
+        // Populate prefix [0..pos0] with standard consecutive RoPE positions.
+        let kr_pre = det_vec(pos0 * nkv * hd, 7202);
+        let vr_pre = det_vec(pos0 * nkv * hd, 7203);
+        let b_kr = dev.buffer(32 * nkv * hd * 4).unwrap();
+        let b_vr = dev.buffer(32 * nkv * hd * 4).unwrap();
+        let mut p = 0_usize;
+        while p < pos0 {
+            let chunk = (pos0 - p).min(16);
+            let mut kb = Vec::with_capacity(chunk * nkv * hd * 4);
+            let mut vb = Vec::with_capacity(chunk * nkv * hd * 4);
+            for &v in &kr_pre[p * nkv * hd..(p + chunk) * nkv * hd] {
+                kb.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &vr_pre[p * nkv * hd..(p + chunk) * nkv * hd] {
+                vb.extend_from_slice(&v.to_le_bytes());
+            }
+            b_kr.upload_at(0, &kb).unwrap();
+            b_vr.upload_at(0, &vb).unwrap();
+            let cs = rope_cos_sin_batch_bytes(rdim, p, chunk, freq_base);
+            let mut batch = dev.batch().unwrap();
+            k.encode_kv_norm_rope_q4_write_b(
+                &mut batch, &b_kr, &b_vr, &b_kn, &b_kc, &b_vc, &cs, nkv, hd, rdim, p, max_seq,
+                chunk, eps,
+            )
+            .unwrap();
+            batch.finish().unwrap();
+            p += chunk;
+        }
+
+        // Write 16 tree KV rows at slots [pos0..pos0+n] using per-node depth RoPE positions!
+        let tree_positions: Vec<usize> = (0..n).map(|i| pos0 + tree.depths[i] as usize).collect();
+        let tree_cs = rope_cos_sin_positions_bytes(rdim, &tree_positions, freq_base);
+        let kr_tree = det_vec(n * nkv * hd, 7204);
+        let vr_tree = det_vec(n * nkv * hd, 7205);
+        let b_kr_t = upload_f32(&dev, &kr_tree);
+        let b_vr_t = upload_f32(&dev, &vr_tree);
+        let mut batch = dev.batch().unwrap();
+        k.encode_kv_norm_rope_q4_write_b(
+            &mut batch, &b_kr_t, &b_vr_t, &b_kn, &b_kc, &b_vc, &tree_cs, nkv, hd, rdim, pos0,
+            max_seq, n, eps,
+        )
+        .unwrap();
+        batch.finish().unwrap();
+
+        let mut kc_raw = vec![0_u8; kv_bytes];
+        let mut vc_raw = vec![0_u8; kv_bytes];
+        b_kc.download(&mut kc_raw).unwrap();
+        b_vc.download(&mut vc_raw).unwrap();
+        let mut k_deq = vec![vec![[0.0_f32; 256]; pos0 + n]; nkv];
+        let mut v_deq = vec![vec![[0.0_f32; 256]; pos0 + n]; nkv];
+        for hkv in 0..nkv {
+            for t in 0..pos0 + n {
+                let off = (hkv * max_seq + t) * BONSAI_KV_Q4_ROW_BYTES;
+                k_deq[hkv][t] = dequant_q4_row_256(&kc_raw[off..off + BONSAI_KV_Q4_ROW_BYTES]);
+                v_deq[hkv][t] = dequant_q4_row_256(&vc_raw[off..off + BONSAI_KV_Q4_ROW_BYTES]);
+            }
+        }
+
+        let q = det_vec(n * nh * hd, 7206);
+        let gate = det_vec(n * nh * hd, 7207);
+        let b_q = upload_f32(&dev, &q);
+        let b_g = upload_f32(&dev, &gate);
+        let b_pm = dev.buffer(n * nh * n_splits * 4).unwrap();
+        let b_pl = dev.buffer(n * nh * n_splits * 4).unwrap();
+        let b_po = dev.buffer(n * nh * n_splits * hd * 4).unwrap();
+        let b_ao = dev.buffer(n * nh * hd * 4).unwrap();
+        b_pm.upload(&vec![0xFF_u8; b_pm.bytes()]).unwrap();
+        b_pl.upload(&vec![0xFF_u8; b_pl.bytes()]).unwrap();
+        b_po.upload(&vec![0xFF_u8; b_po.bytes()]).unwrap();
+        b_ao.upload(&vec![0xFF_u8; b_ao.bytes()]).unwrap();
+
+        let anc_masks: Vec<u32> = tree.anc_masks[..n].to_vec();
+        let mut ao_ref = vec![0.0_f32; n * nh * hd];
+        for bi in 0..n {
+            let mask = anc_masks[bi];
+            for h in 0..nh {
+                let hkv = h / group;
+                let qh = &q[(bi * nh + h) * hd..(bi * nh + h + 1) * hd];
+                let mut scores = Vec::new();
+                let mut rows = Vec::new();
+                let mut mx = f64::NEG_INFINITY;
+                for (pp, k_row) in k_deq[hkv].iter().enumerate().take(pos0 + n) {
+                    let visible = pp < pos0 || ((mask >> (pp - pos0)) & 1) != 0;
+                    if !visible {
+                        continue;
+                    }
+                    let s: f64 = qh
+                        .iter()
+                        .zip(k_row)
+                        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                        .sum::<f64>()
+                        * scale;
+                    mx = mx.max(s);
+                    scores.push(s);
+                    rows.push(pp);
+                }
+                let ws: Vec<f64> = scores.iter().map(|&s| (s - mx).exp()).collect();
+                let lsum: f64 = ws.iter().sum();
+                let mut acc = [0.0_f64; 256];
+                for (w, &pp) in ws.iter().zip(&rows) {
+                    for (a, &vv) in acc.iter_mut().zip(&v_deq[hkv][pp]) {
+                        *a += w * f64::from(vv);
+                    }
+                }
+                let base = (bi * nh + h) * hd;
+                for (d, &a) in acc.iter().enumerate() {
+                    let idx = base + d;
+                    ao_ref[idx] = ((a / lsum) * sigmoid_f64(f64::from(gate[idx]))) as f32;
+                }
+            }
+        }
+
+        let mut batch = dev.batch().unwrap();
+        k.encode_gqa_q4_tree_gated(
+            &mut batch,
+            &b_q,
+            &b_kc,
+            &b_vc,
+            &b_g,
+            &b_pm,
+            &b_pl,
+            &b_po,
+            &b_ao,
+            nh,
+            nkv,
+            hd,
+            pos0,
+            pos0 + n,
+            max_seq,
+            n_splits,
+            &anc_masks,
+        )
+        .unwrap();
+        batch.finish().unwrap();
+        let got_ao = download_f32(&b_ao, n * nh * hd);
+        let err = max_abs_diff(&got_ao, &ao_ref);
+        assert!(err < 1e-4, "bonsai_gqa_q4_tree max_abs_diff {err} >= 1e-4");
+
+        // Verify overlap-safe KV compaction along a non-trivial alt-branch path: 0 -> 2 -> 5 -> 7 -> 12.
+        let win_path = tree.path_to(12);
+        assert_eq!(win_path, vec![0, 2, 5, 7, 12]);
+        let mut batch = dev.batch().unwrap();
+        k.encode_kv_compact_q4(
+            &mut batch,
+            &b_kc,
+            &b_vc,
+            nkv,
+            BONSAI_KV_Q4_ROW_BYTES,
+            pos0,
+            max_seq,
+            &win_path,
+        )
+        .unwrap();
+        batch.finish().unwrap();
+        let mut kc_after = vec![0_u8; kv_bytes];
+        let mut vc_after = vec![0_u8; kv_bytes];
+        b_kc.download(&mut kc_after).unwrap();
+        b_vc.download(&mut vc_after).unwrap();
+        for hkv in 0..nkv {
+            for (step, &node) in win_path.iter().enumerate() {
+                let src_off = (hkv * max_seq + pos0 + node) * BONSAI_KV_Q4_ROW_BYTES;
+                let dst_off = (hkv * max_seq + pos0 + step) * BONSAI_KV_Q4_ROW_BYTES;
+                assert_eq!(
+                    &kc_after[dst_off..dst_off + BONSAI_KV_Q4_ROW_BYTES],
+                    &kc_raw[src_off..src_off + BONSAI_KV_Q4_ROW_BYTES],
+                    "K compact mismatch head {hkv} step {step} (node {node})"
+                );
+                assert_eq!(
+                    &vc_after[dst_off..dst_off + BONSAI_KV_Q4_ROW_BYTES],
+                    &vc_raw[src_off..src_off + BONSAI_KV_Q4_ROW_BYTES],
+                    "V compact mismatch head {hkv} step {step} (node {node})"
+                );
+            }
+        }
+
+        // Verify bonsai_gather_rows_f32 on arbitrary non-contiguous rows.
+        let row_len = 513_usize;
+        let src_rows = det_vec(16 * row_len, 7208);
+        let b_src = upload_f32(&dev, &src_rows);
+        let gather_idx = [0_usize, 2, 5, 9, 15, 7];
+        let b_dst = dev.buffer(gather_idx.len() * row_len * 4).unwrap();
+        b_dst.upload(&vec![0xFF_u8; b_dst.bytes()]).unwrap();
+        let mut batch = dev.batch().unwrap();
+        k.encode_gather_rows_f32(&mut batch, &b_dst, &b_src, row_len, 16, &gather_idx)
+            .unwrap();
+        batch.finish().unwrap();
+        let got_g = download_f32(&b_dst, gather_idx.len() * row_len);
+        for (ri, &si) in gather_idx.iter().enumerate() {
+            assert_eq!(
+                &got_g[ri * row_len..(ri + 1) * row_len],
+                &src_rows[si * row_len..(si + 1) * row_len]
+            );
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "tests greedy top-2, without-replacement 24-bit CDF Q^(1)/Q^(2), and degenerate zero-mass sentinel"
+    )]
+    fn metal4_twig_draft_tree_select_greedy_and_without_replacement_sampled() {
+        let Some((dev, k)) = open_or_skip() else {
+            return;
+        };
+        let vocab = 5000_usize;
+        let topk = 16_usize;
+        let batch_size = 3_usize;
+        let n_blocks = vocab.div_ceil(TOPK_STAGE1_ELEMS);
+        let n_cand = n_blocks * topk;
+
+        let mut logits = det_vec(batch_size * vocab, 7301);
+        // Row 0: clear distinct peaks so greedy top-1 / top-2 are unambiguous.
+        logits[137] = 12.0;
+        logits[4102] = 9.5;
+        logits[2000] = 8.0;
+        // Row 1: two close peaks so sampled child-2 has non-trivial support.
+        logits[vocab + 512] = 6.0;
+        logits[vocab + 4999] = 5.5;
+        // Row 2: degenerate single huge peak so child-2 hits zero-remaining-mass sentinel!
+        logits[2 * vocab + 77] = 1000.0;
+
+        let id_map: Vec<u32> = (0..vocab).map(|i| 10_000 + (i as u32) * 3).collect();
+        let b_logits = upload_f32(&dev, &logits);
+        let b_cv = dev.buffer(batch_size * n_cand * 4).unwrap();
+        let b_ci = dev.buffer(batch_size * n_cand * 4).unwrap();
+        let mut id_bytes = Vec::with_capacity(vocab * 4);
+        for &id in &id_map {
+            id_bytes.extend_from_slice(&id.to_le_bytes());
+        }
+        let b_id_map = dev.buffer(vocab * 4).unwrap();
+        b_id_map.upload(&id_bytes).unwrap();
+        let b_out_p = dev.buffer(16 * topk * 4).unwrap();
+        let b_out_i = dev.buffer(16 * topk * 4).unwrap();
+        let b_toks = dev.buffer(16 * 4).unwrap();
+        b_toks.upload(&[0xAA_u8; 16 * 4]).unwrap();
+
+        let children = [(3_usize, Some(4_usize)), (5, Some(6)), (7, Some(8))];
+
+        // 1. Greedy dual-child mode (`sampled = false`, `k = 2`): exact distinct top-1 & top-2.
+        let mut batch = dev.batch().unwrap();
+        k.encode_draft_tree_select_b(
+            &mut batch,
+            &b_logits,
+            &b_cv,
+            &b_ci,
+            &b_id_map,
+            &b_out_p,
+            &b_out_i,
+            &b_toks,
+            vocab,
+            2,
+            &children,
+            42,
+            0xDEAD_BEEF,
+            false,
+            1.0,
+        )
+        .unwrap();
+        batch.finish().unwrap();
+        let g_toks = download_u32(&b_toks, 16);
+        assert_eq!(g_toks[3], id_map[137]);
+        assert_eq!(g_toks[4], id_map[4102]);
+        assert_eq!(g_toks[5], id_map[512]);
+        assert_eq!(g_toks[6], id_map[4999]);
+        assert_eq!(g_toks[7], id_map[77]);
+        assert_ne!(g_toks[8], g_toks[7]);
+
+        // 2. Sampled without-replacement mode (`sampled = true`, `k = 16`):
+        //    - Row 0 & Row 1: Q^(1) sums identically to 1.0, Q^(2) sums identically to 1.0,
+        //      Q^(2)(chosen1) == 0.0, and chosen2 != chosen1!
+        //    - Row 2: degenerate peak -> Q^(1) sums to 1.0, Q^(2) writes all-zero sentinel!
+        b_out_p.upload(&vec![0xFF_u8; b_out_p.bytes()]).unwrap();
+        b_out_i.upload(&vec![0xFF_u8; b_out_i.bytes()]).unwrap();
+        let mut batch = dev.batch().unwrap();
+        k.encode_draft_tree_select_b(
+            &mut batch,
+            &b_logits,
+            &b_cv,
+            &b_ci,
+            &b_id_map,
+            &b_out_p,
+            &b_out_i,
+            &b_toks,
+            vocab,
+            topk,
+            &children,
+            42,
+            0x1234_5678_9ABC_DEF0,
+            true,
+            0.8,
+        )
+        .unwrap();
+        batch.finish().unwrap();
+
+        let s_toks = download_u32(&b_toks, 16);
+        let s_probs = download_f32(&b_out_p, 16 * topk);
+        let s_ids = download_u32(&b_out_i, 16 * topk);
+
+        for (c1, c2) in [(3_usize, 4_usize), (5, 6)] {
+            let p1 = &s_probs[c1 * topk..(c1 + 1) * topk];
+            let i1 = &s_ids[c1 * topk..(c1 + 1) * topk];
+            let p2 = &s_probs[c2 * topk..(c2 + 1) * topk];
+            let i2 = &s_ids[c2 * topk..(c2 + 1) * topk];
+            let sum1: f64 = p1.iter().map(|&x| f64::from(x)).sum();
+            let sum2: f64 = p2.iter().map(|&x| f64::from(x)).sum();
+            assert_eq!(sum1, 1.0, "Q^(1) at slot {c1} must sum identically to 1.0");
+            assert_eq!(sum2, 1.0, "Q^(2) at slot {c2} must sum identically to 1.0");
+            assert_ne!(
+                s_toks[c1], s_toks[c2],
+                "without-replacement children must differ"
+            );
+            // Verify chosen1 has zero probability in Q^(2) and both chosen tokens have >0 mass.
+            let pos1 = i1.iter().position(|&id| id == s_toks[c1]).unwrap();
+            assert!(p1[pos1] > 0.0);
+            let pos1_in_2 = i2.iter().position(|&id| id == s_toks[c1]).unwrap();
+            assert_eq!(p2[pos1_in_2], 0.0, "chosen1 must have 0 mass in Q^(2)");
+            let pos2 = i2.iter().position(|&id| id == s_toks[c2]).unwrap();
+            assert!(p2[pos2] > 0.0);
+        }
+
+        // Degenerate row 2 (slot 7 & 8): Q^(1) puts 1.0 on id_map[77], Q^(2) writes all zeros.
+        let p7 = &s_probs[7 * topk..8 * topk];
+        let p8 = &s_probs[8 * topk..9 * topk];
+        assert_eq!(p7.iter().map(|&x| f64::from(x)).sum::<f64>(), 1.0);
+        assert_eq!(s_toks[7], id_map[77]);
+        assert!(
+            p8.iter().all(|&x| x == 0.0),
+            "degenerate child2 must write all-zero sentinel: {p8:?}"
+        );
     }
 
     #[test]

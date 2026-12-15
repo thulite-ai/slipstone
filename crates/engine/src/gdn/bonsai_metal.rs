@@ -36,11 +36,15 @@ use super::bonsai_serve::{
 use super::bonsai_tok::BonsaiTokenizer;
 use super::metal::{
     ARGMAX_STAGE1_BLOCKS, BONSAI_KV_Q4_ROW_BYTES, GdnMetalKernels, MAX_METAL_BATCH,
-    TOPK_STAGE1_ELEMS, rope_cos_sin_batch_bytes, rope_cos_sin_bytes,
+    TOPK_STAGE1_ELEMS, rope_cos_sin_batch_bytes, rope_cos_sin_bytes, rope_cos_sin_positions_bytes,
 };
 use super::ptq1::{
     BonsaiConfig, BonsaiGguf, GGML_TYPE_F32, GGML_TYPE_PTQ1_0, GGML_TYPE_Q4_0, PTQ1_0_BLOCK_BYTES,
     QK_PTQ1_0,
+};
+use super::twig::{
+    DEFAULT_TWIG_NODES, MAX_TWIG_LEVEL_WIDTH, MAX_TWIG_NODES, NO_CHILD, TwigDraftLevel, TwigTree,
+    verify_twig_deterministic, verify_twig_sampled,
 };
 use crate::Refusal;
 use crate::ffi::metal::{Buffer, CommandBatch, Device};
@@ -61,8 +65,15 @@ const MAX_GQA_SPLITS_BATCH: usize = 8;
 /// Maximum native `blk.64` MTP drafts per speculative round on Metal (`B = 1 + 7 = 8`).
 pub const MAX_METAL_DRAFT_LEN: usize = 7;
 
-/// Maximum verify batch width (`1` target + `MAX_METAL_DRAFT_LEN` drafts).
-const MAX_VERIFY_BATCH: usize = 1 + MAX_METAL_DRAFT_LEN;
+/// Maximum verify batch width (`Twig` tree up to `MAX_TWIG_NODES = 16` nodes).
+const MAX_VERIFY_BATCH: usize = MAX_TWIG_NODES;
+
+/// Metadata for rewinding the most recent speculative round (linear or `Twig` tree).
+#[derive(Clone, Debug)]
+struct LastRound {
+    base_pos: usize,
+    win_nodes: Vec<usize>,
+}
 
 /// Hot vocabulary rows cached in the MTP drafts' compact output head (`37 MiB`).
 const DRAFT_HEAD_ROWS: usize = 32_768;
@@ -407,6 +418,7 @@ struct Scratch {
     mtp_concat: Buffer,   // [MAX_METAL_BATCH, 10240] f32
     mtp_h: Buffer,        // [MAX_METAL_BATCH, 5120] f32
     mtp_h_out: Buffer,    // [5120] f32
+    mtp_h_tree: Buffer,   // [MAX_TWIG_NODES, 5120] f32
     logits: Buffer,       // [MAX_VERIFY_BATCH, vocab] f32
     am_val: Buffer,       // [MAX_VERIFY_BATCH * ARGMAX_STAGE1_BLOCKS] f32
     am_idx: Buffer,       // [MAX_VERIFY_BATCH * ARGMAX_STAGE1_BLOCKS] u32
@@ -415,8 +427,8 @@ struct Scratch {
     topk_cand_i: Buffer,  // [MAX_VERIFY_BATCH * topk_blocks * MAX_TOP_K] u32
     topk_val: Buffer,     // [MAX_VERIFY_BATCH * MAX_TOP_K] f32
     topk_id: Buffer,      // [MAX_VERIFY_BATCH * MAX_TOP_K] u32
-    draft_q_prob: Buffer, // [MAX_METAL_DRAFT_LEN * MAX_TOP_K] f32
-    draft_q_id: Buffer,   // [MAX_METAL_DRAFT_LEN * MAX_TOP_K] u32
+    draft_q_prob: Buffer, // [MAX_TWIG_NODES * MAX_TOP_K] f32
+    draft_q_id: Buffer,   // [MAX_TWIG_NODES * MAX_TOP_K] u32
     logits_raw: RefCell<Vec<u8>>,
 }
 
@@ -488,9 +500,11 @@ pub struct BonsaiMetalEngine {
     draft_policy: MetalDraftPolicy,
     sampler: Option<(SampleParams, u64)>,
     sampled_draft: bool,
+    tree_draft: bool,
+    tree_alt_branches: usize,
     last_row: usize,
     valid_logits_rows: usize,
-    last_round: Option<(usize, usize)>,
+    last_round: Option<LastRound>,
     gpu_bytes: usize,
 }
 
@@ -1102,7 +1116,8 @@ impl BonsaiMetalEngine {
             }
             let head_ids = alloc_buf(&device, n_head * 4, &mut gpu_bytes)?;
             head_ids.upload(&init_ids)?;
-            let head_logits = alloc_buf(&device, n_head * 4, &mut gpu_bytes)?;
+            let head_logits =
+                alloc_buf(&device, MAX_TWIG_LEVEL_WIDTH * n_head * 4, &mut gpu_bytes)?;
             Some(MtpState {
                 w: mtp_w,
                 kv: mtp_kv,
@@ -1182,6 +1197,7 @@ impl BonsaiMetalEngine {
             mtp_concat: alloc_buf(&device, mb * 2 * hid * 4, &mut gpu_bytes)?,
             mtp_h: alloc_buf(&device, mb * hid * 4, &mut gpu_bytes)?,
             mtp_h_out: alloc_buf(&device, hid * 4, &mut gpu_bytes)?,
+            mtp_h_tree: alloc_buf(&device, MAX_TWIG_NODES * hid * 4, &mut gpu_bytes)?,
             logits: alloc_buf(&device, MAX_VERIFY_BATCH * vocab * 4, &mut gpu_bytes)?,
             am_val: alloc_buf(
                 &device,
@@ -1206,8 +1222,8 @@ impl BonsaiMetalEngine {
             )?,
             topk_val: alloc_buf(&device, MAX_VERIFY_BATCH * MAX_TOP_K * 4, &mut gpu_bytes)?,
             topk_id: alloc_buf(&device, MAX_VERIFY_BATCH * MAX_TOP_K * 4, &mut gpu_bytes)?,
-            draft_q_prob: alloc_buf(&device, MAX_METAL_DRAFT_LEN * MAX_TOP_K * 4, &mut gpu_bytes)?,
-            draft_q_id: alloc_buf(&device, MAX_METAL_DRAFT_LEN * MAX_TOP_K * 4, &mut gpu_bytes)?,
+            draft_q_prob: alloc_buf(&device, MAX_TWIG_NODES * MAX_TOP_K * 4, &mut gpu_bytes)?,
+            draft_q_id: alloc_buf(&device, MAX_TWIG_NODES * MAX_TOP_K * 4, &mut gpu_bytes)?,
             logits_raw: RefCell::new(vec![0_u8; vocab * 4]),
         };
 
@@ -1237,6 +1253,8 @@ impl BonsaiMetalEngine {
             draft_policy: MetalDraftPolicy::for_backend(has_mpp),
             sampler: None,
             sampled_draft: false,
+            tree_draft: false,
+            tree_alt_branches: 0,
             last_row: 0,
             valid_logits_rows: 0,
             last_round: None,
@@ -1286,6 +1304,26 @@ impl BonsaiMetalEngine {
         self.sampled_draft = enabled;
     }
 
+    /// Enable or disable `Twig` factorized token-level tree speculative
+    /// verification (branches top-2 children per level over up to 16 nodes with
+    /// zero extra GDN state buffers and exact target-distribution preservation).
+    pub const fn set_tree_draft(&mut self, enabled: bool) {
+        self.tree_draft = enabled;
+    }
+
+    /// Whether `Twig` tree speculative verification is enabled.
+    #[must_use]
+    pub const fn tree_draft(&self) -> bool {
+        self.tree_draft
+    }
+
+    /// Cumulative speculative rounds where a `Twig` alternate (non-primary) branch
+    /// rescued a rejected primary draft.
+    #[must_use]
+    pub const fn tree_alt_branches(&self) -> usize {
+        self.tree_alt_branches
+    }
+
     /// Cumulative speculative decoding counters since engine load (preserved
     /// across [`Self::reset`] so server telemetry stays cumulative across cold
     /// turns; call [`Self::reset_mtp_stats`] to zero explicitly).
@@ -1297,6 +1335,7 @@ impl BonsaiMetalEngine {
     /// Zero the cumulative speculative decoding counters.
     pub fn reset_mtp_stats(&mut self) {
         self.mtp_stats = MtpStats::default();
+        self.tree_alt_branches = 0;
     }
 
     /// Row index in `scratch.logits` produced for the most recently returned token.
@@ -2177,6 +2216,724 @@ impl BonsaiMetalEngine {
         }
     }
 
+    /// Encode one batched `blk.64` `Q4_0` tree-drafting level (`1 <= m <= 4`
+    /// contiguous parents sharing logical depth `level.depth`), writing top-2
+    /// greedy or without-replacement sampled children directly into `tok_ids_buf`
+    /// (and `draft_q_prob`/`draft_q_id` when sampled) with zero CPU sync.
+    fn encode_mtp_draft_tree_level(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        level: &TwigDraftLevel,
+        base_pos: usize,
+    ) -> Result<(), Refusal> {
+        let mtp = self.mtp.as_ref().ok_or(Refusal::Size)?;
+        let hid = self.cfg.hidden;
+        let ffn = self.cfg.ffn_dim;
+        let d_inner = self.cfg.ssm_inner_size;
+        let q_full_dim = self.cfg.num_q_heads * 2 * self.cfg.head_dim;
+        let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
+        let eps = self.cfg.rms_norm_eps;
+        let m = level.parent_count;
+        let start = level.parent_start;
+        let depth = level.depth as usize;
+        if m == 0 || m > MAX_TWIG_LEVEL_WIDTH {
+            return Err(shape("bonsai_metal_twig", "invalid draft level width"));
+        }
+        let step_pos = base_pos.checked_add(depth).ok_or(Refusal::Size)?;
+        let kv_write_pos = base_pos.checked_add(start).ok_or(Refusal::Size)?;
+        let kv_end = kv_write_pos.checked_add(m).ok_or(Refusal::Size)?;
+        let n_splits = kv_end.div_ceil(64).clamp(1, MAX_GQA_SPLITS_BATCH);
+        let rope_positions = vec![step_pos; m];
+        let rope_cs = rope_cos_sin_positions_bytes(
+            self.cfg.rope_dim,
+            &rope_positions,
+            f64::from(self.cfg.rope_freq_base),
+        );
+
+        self.kernels.encode_embed_ptq1_fwht_inv_dev(
+            batch,
+            &self.token_embd,
+            &self.signs_5120,
+            &self.scratch.mtp_embd,
+            &self.scratch.tok_ids_buf,
+            self.cfg.vocab_size,
+            hid,
+            start,
+            m,
+        )?;
+        let h_src = if depth == 0 {
+            if start != 0 || m != 1 {
+                return Err(shape(
+                    "bonsai_metal_twig",
+                    "depth 0 must contain only root node 0",
+                ));
+            }
+            &self.scratch.pending_h
+        } else {
+            let mut gp_idx = Vec::with_capacity(m);
+            for &gp in level.parent_of_parent.iter().take(m) {
+                gp_idx.push(gp as usize);
+            }
+            self.kernels.encode_gather_rows_f32(
+                batch,
+                &self.scratch.mtp_h_in,
+                &self.scratch.mtp_h_tree,
+                hid,
+                MAX_TWIG_NODES,
+                &gp_idx,
+            )?;
+            &self.scratch.mtp_h_in
+        };
+        self.kernels.encode_mtp_concat_norm_b(
+            batch,
+            &self.scratch.mtp_embd,
+            h_src,
+            &mtp.w.enorm,
+            &mtp.w.hnorm,
+            &self.scratch.mtp_concat,
+            hid,
+            m,
+            eps,
+        )?;
+        self.kernels.encode_q4_0_gemm_b(
+            batch,
+            &mtp.w.eh_proj,
+            &self.scratch.mtp_concat,
+            &self.scratch.mtp_h,
+            hid,
+            2 * hid,
+            m,
+        )?;
+        self.kernels.encode_rmsnorm(
+            batch,
+            &self.scratch.mtp_h,
+            &mtp.w.attn_norm,
+            &self.scratch.norm_x,
+            m,
+            hid,
+            eps,
+        )?;
+        self.kernels.encode_q4_0_gemm_b(
+            batch,
+            &mtp.w.attn_q,
+            &self.scratch.norm_x,
+            &self.scratch.q_full,
+            q_full_dim,
+            hid,
+            m,
+        )?;
+        self.kernels.encode_q4_0_gemm_b(
+            batch,
+            &mtp.w.attn_k,
+            &self.scratch.norm_x,
+            &self.scratch.k_raw,
+            kv_dim,
+            hid,
+            m,
+        )?;
+        self.kernels.encode_q4_0_gemm_b(
+            batch,
+            &mtp.w.attn_v,
+            &self.scratch.norm_x,
+            &self.scratch.v_raw,
+            kv_dim,
+            hid,
+            m,
+        )?;
+        self.kernels.encode_bonsai_q_split_norm_rope_b(
+            batch,
+            &self.scratch.q_full,
+            &mtp.w.attn_q_norm,
+            &self.scratch.q_buf,
+            &self.scratch.gate_buf,
+            &rope_cs,
+            self.cfg.num_q_heads,
+            self.cfg.head_dim,
+            self.cfg.rope_dim,
+            m,
+            eps,
+        )?;
+        self.kernels.encode_kv_norm_rope_q4_write_b(
+            batch,
+            &self.scratch.k_raw,
+            &self.scratch.v_raw,
+            &mtp.w.attn_k_norm,
+            &mtp.kv.k,
+            &mtp.kv.v,
+            &rope_cs,
+            self.cfg.num_kv_heads,
+            self.cfg.head_dim,
+            self.cfg.rope_dim,
+            kv_write_pos,
+            self.max_seq,
+            m,
+            eps,
+        )?;
+        self.kernels.encode_gqa_q4_tree_gated(
+            batch,
+            &self.scratch.q_buf,
+            &mtp.kv.k,
+            &mtp.kv.v,
+            &self.scratch.gate_buf,
+            &self.scratch.part_m,
+            &self.scratch.part_l,
+            &self.scratch.part_o,
+            &self.scratch.attn_out,
+            self.cfg.num_q_heads,
+            self.cfg.num_kv_heads,
+            self.cfg.head_dim,
+            base_pos,
+            kv_end,
+            self.max_seq,
+            n_splits,
+            level.parent_anc_mask.get(..m).ok_or(Refusal::Size)?,
+        )?;
+        self.kernels.encode_q4_0_gemm_b(
+            batch,
+            &mtp.w.attn_output,
+            &self.scratch.attn_out,
+            &self.scratch.proj_out,
+            hid,
+            d_inner,
+            m,
+        )?;
+        self.kernels.encode_residual_rmsnorm(
+            batch,
+            &self.scratch.mtp_h,
+            &self.scratch.proj_out,
+            &mtp.w.post_attn_norm,
+            &self.scratch.norm_x,
+            m,
+            hid,
+            eps,
+        )?;
+        if m == 1 {
+            self.kernels.encode_q4_0_gemv_swiglu(
+                batch,
+                &mtp.w.ffn_gate,
+                &mtp.w.ffn_up,
+                &self.scratch.norm_x,
+                &self.scratch.ffn_mid,
+                ffn,
+                hid,
+            )?;
+        } else {
+            self.kernels.encode_q4_0_gemm_b(
+                batch,
+                &mtp.w.ffn_gate,
+                &self.scratch.norm_x,
+                &self.scratch.ffn_mid,
+                ffn,
+                hid,
+                m,
+            )?;
+            self.kernels.encode_q4_0_gemm_b(
+                batch,
+                &mtp.w.ffn_up,
+                &self.scratch.norm_x,
+                &self.scratch.rot_17408,
+                ffn,
+                hid,
+                m,
+            )?;
+            self.kernels.encode_swiglu(
+                batch,
+                &self.scratch.ffn_mid,
+                &self.scratch.rot_17408,
+                &self.scratch.ffn_mid,
+                m * ffn,
+            )?;
+        }
+        self.kernels.encode_q4_0_gemm_b(
+            batch,
+            &mtp.w.ffn_down,
+            &self.scratch.ffn_mid,
+            &self.scratch.proj_out,
+            hid,
+            ffn,
+            m,
+        )?;
+        self.kernels.encode_residual_rmsnorm(
+            batch,
+            &self.scratch.mtp_h,
+            &self.scratch.proj_out,
+            &mtp.w.shared_head_norm,
+            &self.scratch.norm_x,
+            m,
+            hid,
+            eps,
+        )?;
+        self.kernels.encode_copy_f32(
+            batch,
+            &self.scratch.mtp_h_tree,
+            &self.scratch.norm_x,
+            start * hid,
+            0,
+            m * hid,
+        )?;
+        self.kernels.encode_fwht_1024_hadamard_b(
+            batch,
+            &self.scratch.norm_x,
+            Some(&self.signs_5120),
+            &self.scratch.rot_x,
+            hid,
+            m,
+            false,
+            None,
+        )?;
+        let n_head = mtp.head.rows.tok_of.len();
+        self.kernels.encode_ptq1_0_gemm_b(
+            batch,
+            &mtp.head.w,
+            &self.scratch.rot_x,
+            &mtp.head.logits,
+            n_head,
+            hid,
+            m,
+        )?;
+        let mut children = Vec::with_capacity(m);
+        let mut any_second = false;
+        for (&raw_c1, &raw_c2) in level.child1.iter().zip(level.child2.iter()).take(m) {
+            let c1 = raw_c1 as usize;
+            let c2 = if raw_c2 == NO_CHILD {
+                None
+            } else {
+                any_second = true;
+                Some(raw_c2 as usize)
+            };
+            children.push((c1, c2));
+        }
+        if self.sampled_draft
+            && let Some((params, seed)) = self.sampler
+        {
+            let q_temp = (params.temp * 0.80).max(1e-4);
+            self.kernels.encode_draft_tree_select_b(
+                batch,
+                &mtp.head.logits,
+                &self.scratch.topk_cand_v,
+                &self.scratch.topk_cand_i,
+                &mtp.head.ids,
+                &self.scratch.draft_q_prob,
+                &self.scratch.draft_q_id,
+                &self.scratch.tok_ids_buf,
+                n_head,
+                params.top_k.min(n_head),
+                &children,
+                base_pos,
+                seed,
+                true,
+                q_temp,
+            )
+        } else {
+            let k = if any_second { 2 } else { 1 };
+            self.kernels.encode_draft_tree_select_b(
+                batch,
+                &mtp.head.logits,
+                &self.scratch.topk_cand_v,
+                &self.scratch.topk_cand_i,
+                &mtp.head.ids,
+                &self.scratch.draft_q_prob,
+                &self.scratch.draft_q_id,
+                &self.scratch.tok_ids_buf,
+                n_head,
+                k,
+                &children,
+                base_pos,
+                0,
+                false,
+                1.0,
+            )
+        }
+    }
+
+    /// Encode a single-pass `Twig` tree-verification trunk forward pass over all
+    /// `tree.n_nodes` (`<= 16`) drafted tokens in `tok_ids_buf[0..n]`.
+    ///
+    /// Expects `self.scratch.rope_cs` to already hold per-node depth RoPE pairs
+    /// for `[base_pos + tree.depths[i]]`. Leaves committed GDN bank `self.gdn_bank`
+    /// completely untouched (read-only) while recording `replay_qkv/decay/beta`.
+    fn encode_tree_trunk(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        tree: &TwigTree,
+        base_pos: usize,
+    ) -> Result<(), Refusal> {
+        let hid = self.cfg.hidden;
+        let ffn = self.cfg.ffn_dim;
+        let eps = self.cfg.rms_norm_eps;
+        let conv_c = 10_240_usize;
+        let d_inner = self.cfg.ssm_inner_size;
+        let nk = self.cfg.ssm_group_count;
+        let nv = self.cfg.ssm_time_step_rank;
+        let ssm_hd = self.cfg.ssm_state_size;
+        let q_scale = 1.0_f32 / (ssm_hd as f32).sqrt();
+        let keep = self.cfg.ssm_conv_kernel - 1;
+        let bs = tree.n_nodes;
+        let parents = tree.parents.get(..bs).ok_or(Refusal::Size)?;
+        let anc_masks = tree.anc_masks.get(..bs).ok_or(Refusal::Size)?;
+        let rope_buf = &self.scratch.rope_cs;
+        let kv_end = base_pos.checked_add(bs).ok_or(Refusal::Size)?;
+        let n_splits = kv_end.div_ceil(64).clamp(1, MAX_GQA_SPLITS_BATCH);
+        let bank = self.gdn_bank;
+
+        self.kernels.encode_embed_ptq1_fwht_inv_dev(
+            batch,
+            &self.token_embd,
+            &self.signs_5120,
+            &self.scratch.h,
+            &self.scratch.tok_ids_buf,
+            self.cfg.vocab_size,
+            hid,
+            0,
+            bs,
+        )?;
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if layer_idx == 0 {
+                self.kernels.encode_rmsnorm(
+                    batch,
+                    &self.scratch.h,
+                    layer.attn_norm(),
+                    &self.scratch.norm_x,
+                    bs,
+                    hid,
+                    eps,
+                )?;
+            } else {
+                self.kernels.encode_residual_rmsnorm(
+                    batch,
+                    &self.scratch.h,
+                    &self.scratch.proj_out,
+                    layer.attn_norm(),
+                    &self.scratch.norm_x,
+                    bs,
+                    hid,
+                    eps,
+                )?;
+            }
+            self.kernels.encode_fwht_1024_hadamard_b(
+                batch,
+                &self.scratch.norm_x,
+                Some(&self.signs_5120),
+                &self.scratch.rot_x,
+                hid,
+                bs,
+                false,
+                None,
+            )?;
+
+            match layer {
+                TrunkLayer::Gdn { w, gdn_idx } => {
+                    let st = self.gdn_states.get(*gdn_idx).ok_or(Refusal::Size)?;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.attn_qkv,
+                        &self.scratch.rot_x,
+                        &st.replay_qkv,
+                        conv_c,
+                        hid,
+                        bs,
+                    )?;
+                    self.kernels.encode_conv_silu_tree(
+                        batch,
+                        &st.replay_qkv,
+                        st.conv(bank),
+                        &w.ssm_conv1d,
+                        &self.scratch.gdn_conv,
+                        conv_c,
+                        keep,
+                        parents,
+                    )?;
+                    self.kernels.encode_gdn_alpha_beta_decay_b(
+                        batch,
+                        &w.ssm_alpha,
+                        &w.ssm_beta,
+                        &self.scratch.norm_x,
+                        &w.ssm_a,
+                        &w.ssm_dt_bias,
+                        &st.replay_decay,
+                        &st.replay_beta,
+                        nv,
+                        hid,
+                        bs,
+                    )?;
+                    self.kernels.encode_qk_l2norm_pair_b(
+                        batch,
+                        &self.scratch.gdn_conv,
+                        &self.scratch.gdn_q_norm,
+                        &self.scratch.gdn_k_norm,
+                        nk,
+                        ssm_hd,
+                        conv_c,
+                        bs,
+                        eps,
+                        q_scale,
+                    )?;
+                    self.kernels.encode_gdn_step_tree(
+                        batch,
+                        st.ssm(bank),
+                        &self.scratch.gdn_q_norm,
+                        &self.scratch.gdn_k_norm,
+                        &self.scratch.gdn_conv,
+                        conv_c,
+                        2 * nk * ssm_hd,
+                        &st.replay_decay,
+                        &st.replay_beta,
+                        &self.scratch.gdn_y,
+                        nk,
+                        nv,
+                        ssm_hd,
+                        parents,
+                        true,
+                    )?;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.attn_gate,
+                        &self.scratch.rot_x,
+                        &self.scratch.gdn_z,
+                        d_inner,
+                        hid,
+                        bs,
+                    )?;
+                    self.kernels.encode_norm_gate_b(
+                        batch,
+                        &self.scratch.gdn_y,
+                        &self.scratch.gdn_z,
+                        &w.ssm_norm,
+                        &self.scratch.gdn_ng,
+                        nv,
+                        ssm_hd,
+                        bs,
+                        eps,
+                    )?;
+                    self.kernels.encode_fwht_1024_hadamard_b(
+                        batch,
+                        &self.scratch.gdn_ng,
+                        Some(&self.signs_6144),
+                        &self.scratch.rot_6144,
+                        d_inner,
+                        bs,
+                        false,
+                        Some((ssm_hd, nk, nv / nk)),
+                    )?;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.ssm_out,
+                        &self.scratch.rot_6144,
+                        &self.scratch.proj_out,
+                        hid,
+                        d_inner,
+                        bs,
+                    )?;
+                }
+                TrunkLayer::FullAttn { w, attn_idx } => {
+                    let kv = self.attn_kv.get(*attn_idx).ok_or(Refusal::Size)?;
+                    let q_full_dim = self.cfg.num_q_heads * 2 * self.cfg.head_dim;
+                    let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.attn_q,
+                        &self.scratch.rot_x,
+                        &self.scratch.q_full,
+                        q_full_dim,
+                        hid,
+                        bs,
+                    )?;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.attn_k,
+                        &self.scratch.rot_x,
+                        &self.scratch.k_raw,
+                        kv_dim,
+                        hid,
+                        bs,
+                    )?;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.attn_v,
+                        &self.scratch.rot_x,
+                        &self.scratch.v_raw,
+                        kv_dim,
+                        hid,
+                        bs,
+                    )?;
+                    self.kernels.encode_bonsai_q_split_norm_rope_buf(
+                        batch,
+                        &self.scratch.q_full,
+                        &w.attn_q_norm,
+                        &self.scratch.q_buf,
+                        &self.scratch.gate_buf,
+                        rope_buf,
+                        self.cfg.num_q_heads,
+                        self.cfg.head_dim,
+                        self.cfg.rope_dim,
+                        bs,
+                        eps,
+                    )?;
+                    self.kernels.encode_kv_norm_rope_q4_write_buf(
+                        batch,
+                        &self.scratch.k_raw,
+                        &self.scratch.v_raw,
+                        &w.attn_k_norm,
+                        &kv.k,
+                        &kv.v,
+                        rope_buf,
+                        self.cfg.num_kv_heads,
+                        self.cfg.head_dim,
+                        self.cfg.rope_dim,
+                        base_pos,
+                        self.max_seq,
+                        bs,
+                        eps,
+                    )?;
+                    self.kernels.encode_gqa_q4_tree_gated(
+                        batch,
+                        &self.scratch.q_buf,
+                        &kv.k,
+                        &kv.v,
+                        &self.scratch.gate_buf,
+                        &self.scratch.part_m,
+                        &self.scratch.part_l,
+                        &self.scratch.part_o,
+                        &self.scratch.attn_out,
+                        self.cfg.num_q_heads,
+                        self.cfg.num_kv_heads,
+                        self.cfg.head_dim,
+                        base_pos,
+                        kv_end,
+                        self.max_seq,
+                        n_splits,
+                        anc_masks,
+                    )?;
+                    self.kernels.encode_fwht_1024_hadamard_b(
+                        batch,
+                        &self.scratch.attn_out,
+                        Some(&self.signs_6144),
+                        &self.scratch.rot_6144,
+                        d_inner,
+                        bs,
+                        false,
+                        None,
+                    )?;
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &w.attn_output,
+                        &self.scratch.rot_6144,
+                        &self.scratch.proj_out,
+                        hid,
+                        d_inner,
+                        bs,
+                    )?;
+                }
+            }
+
+            self.kernels.encode_residual_rmsnorm(
+                batch,
+                &self.scratch.h,
+                &self.scratch.proj_out,
+                layer.post_attn_norm(),
+                &self.scratch.norm_x,
+                bs,
+                hid,
+                eps,
+            )?;
+            self.kernels.encode_fwht_1024_hadamard_b(
+                batch,
+                &self.scratch.norm_x,
+                Some(&self.signs_5120),
+                &self.scratch.rot_x,
+                hid,
+                bs,
+                false,
+                None,
+            )?;
+            self.kernels.encode_ptq1_0_gemm_swiglu_b(
+                batch,
+                layer.ffn_gate(),
+                layer.ffn_up(),
+                &self.scratch.rot_x,
+                &self.scratch.ffn_mid,
+                ffn,
+                hid,
+                bs,
+            )?;
+            self.kernels.encode_fwht_1024_hadamard_b(
+                batch,
+                &self.scratch.ffn_mid,
+                Some(&self.signs_17408),
+                &self.scratch.rot_17408,
+                ffn,
+                bs,
+                false,
+                None,
+            )?;
+            self.kernels.encode_ptq1_0_gemm_b(
+                batch,
+                layer.ffn_down(),
+                &self.scratch.rot_17408,
+                &self.scratch.proj_out,
+                hid,
+                ffn,
+                bs,
+            )?;
+        }
+
+        self.kernels.encode_residual_rmsnorm(
+            batch,
+            &self.scratch.h,
+            &self.scratch.proj_out,
+            &self.output_norm,
+            &self.scratch.h_nextn,
+            bs,
+            hid,
+            eps,
+        )?;
+        self.kernels.encode_fwht_1024_hadamard_b(
+            batch,
+            &self.scratch.h_nextn,
+            Some(&self.signs_5120),
+            &self.scratch.rot_x,
+            hid,
+            bs,
+            false,
+            None,
+        )?;
+        self.kernels.encode_ptq1_0_gemm_b(
+            batch,
+            &self.output_w,
+            &self.scratch.rot_x,
+            &self.scratch.logits,
+            self.cfg.vocab_size,
+            hid,
+            bs,
+        )?;
+        if let Some((params, _)) = self.sampler {
+            self.kernels.encode_top_k_b(
+                batch,
+                &self.scratch.logits,
+                &self.scratch.topk_cand_v,
+                &self.scratch.topk_cand_i,
+                &self.scratch.topk_val,
+                &self.scratch.topk_id,
+                &self.scratch.am_out,
+                self.cfg.vocab_size,
+                bs,
+                params.top_k,
+            )?;
+        } else {
+            self.kernels.encode_argmax_b(
+                batch,
+                &self.scratch.logits,
+                &self.scratch.am_val,
+                &self.scratch.am_idx,
+                &self.scratch.am_out,
+                self.cfg.vocab_size,
+                bs,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Encode a batched trunk pass (`2 <= bs <= MAX_METAL_BATCH`) for either
     /// prefill (`host_toks = Some(...)`, `compute_logits = false`, `record_spec = false`)
     /// or MTP verify (`host_toks = None`, reads `tok_ids_buf[0..bs]`, `compute_logits = true`,
@@ -2704,6 +3461,71 @@ impl BonsaiMetalEngine {
         Ok(())
     }
 
+    /// Commit an arbitrary winning tree path `win_nodes[0..path_len]` across all
+    /// 48 GDN layers from untouched pre-round `src_bank` into `src_bank ^ 1` (zero GEMVs!).
+    fn encode_rollback_gdn_path(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        win_nodes: &[usize],
+        src_bank: usize,
+    ) -> Result<(), Refusal> {
+        let conv_c = 10_240_usize;
+        let nk = self.cfg.ssm_group_count;
+        let nv = self.cfg.ssm_time_step_rank;
+        let ssm_hd = self.cfg.ssm_state_size;
+        let eps = self.cfg.rms_norm_eps;
+        let q_scale = 1.0_f32 / (ssm_hd as f32).sqrt();
+        let keep = self.cfg.ssm_conv_kernel - 1;
+        let path_len = win_nodes.len();
+        let dst_bank = src_bank ^ 1;
+
+        for layer in &self.layers {
+            if let TrunkLayer::Gdn { w, gdn_idx } = layer {
+                let st = self.gdn_states.get(*gdn_idx).ok_or(Refusal::Size)?;
+                self.kernels.encode_conv_silu_path(
+                    batch,
+                    &st.replay_qkv,
+                    st.conv(src_bank),
+                    st.conv(dst_bank),
+                    &w.ssm_conv1d,
+                    &self.scratch.gdn_conv,
+                    conv_c,
+                    keep,
+                    win_nodes,
+                )?;
+                self.kernels.encode_qk_l2norm_pair_b(
+                    batch,
+                    &self.scratch.gdn_conv,
+                    &self.scratch.gdn_q_norm,
+                    &self.scratch.gdn_k_norm,
+                    nk,
+                    ssm_hd,
+                    conv_c,
+                    path_len,
+                    eps,
+                    q_scale,
+                )?;
+                self.kernels.encode_gdn_step_path(
+                    batch,
+                    st.ssm(src_bank),
+                    st.ssm(dst_bank),
+                    &self.scratch.gdn_k_norm,
+                    &self.scratch.gdn_conv,
+                    conv_c,
+                    2 * nk * ssm_hd,
+                    &st.replay_decay,
+                    &st.replay_beta,
+                    nk,
+                    nv,
+                    ssm_hd,
+                    win_nodes,
+                    true,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Ensure every token in `tokens` has a hot row in the compact `DraftHead`,
     /// copying newly seen rows directly from unified `output_w` (zero duplicate host copy).
     fn note_tokens(&mut self, tokens: &[u32]) -> Result<(), Refusal> {
@@ -3045,6 +3867,14 @@ impl BonsaiMetalEngine {
         if k_draft == 0 {
             return Ok(vec![self.step_plain(tok)?]);
         }
+        if self.tree_draft
+            && self
+                .mtp
+                .as_ref()
+                .is_some_and(|m| self.sampled_draft || m.head.rows.tok_of.len() >= 2)
+        {
+            return self.step_mtp_twig_until(tok, k_draft, stop_tok);
+        }
 
         let hid = self.cfg.hidden;
         let base_pos = self.pos;
@@ -3211,8 +4041,233 @@ impl BonsaiMetalEngine {
         self.mtp_stats.emitted += emitted.len();
         self.last_row = emitted.len().saturating_sub(1);
         self.valid_logits_rows = emitted.len();
-        self.last_round = Some((base_pos, n_accept));
+        self.last_round = Some(LastRound {
+            base_pos,
+            win_nodes: (0..=n_accept).collect(),
+        });
         Ok(emitted)
+    }
+
+    /// `Twig` factorized token-level tree speculative decode step over up to 16
+    /// drafted nodes (depth `<= 7`, top-2 branching) with zero extra GDN state
+    /// copies and exact target-distribution preservation.
+    fn step_mtp_twig_until(
+        &mut self,
+        tok: u32,
+        max_depth: usize,
+        stop_tok: Option<u32>,
+    ) -> Result<Vec<u32>, Refusal> {
+        let base_pos = self.pos;
+        let avail = self.max_seq.saturating_sub(base_pos);
+        let tree = TwigTree::bonsai_default(
+            max_depth.min(MAX_METAL_DRAFT_LEN),
+            avail.min(DEFAULT_TWIG_NODES),
+        );
+        self.step_mtp_with_tree(tok, &tree, stop_tok)
+    }
+
+    fn step_mtp_with_tree(
+        &mut self,
+        tok: u32,
+        tree: &TwigTree,
+        stop_tok: Option<u32>,
+    ) -> Result<Vec<u32>, Refusal> {
+        let base_pos = self.pos;
+        if tree.n_nodes <= 1 || tree.draft_levels.is_empty() {
+            return Ok(vec![self.step_plain(tok)?]);
+        }
+
+        let hid = self.cfg.hidden;
+        let n_nodes = tree.n_nodes;
+        let bank = self.gdn_bank;
+
+        let tree_positions: Vec<usize> = tree
+            .depths
+            .iter()
+            .take(n_nodes)
+            .map(|&d| base_pos + d as usize)
+            .collect();
+        let tree_rope = rope_cos_sin_positions_bytes(
+            self.cfg.rope_dim,
+            &tree_positions,
+            f64::from(self.cfg.rope_freq_base),
+        );
+
+        self.valid_logits_rows = 0;
+        self.dirty = true;
+        self.scratch.tok_ids_buf.upload_at(0, &tok.to_le_bytes())?;
+        self.scratch.rope_cs.upload_at(0, &tree_rope)?;
+
+        // Phase 1+2: batched `blk.64` tree levels + single-pass `B = n_nodes`
+        // factorized GDN + tree-masked Q4 Flash-SDPA trunk + LM head in ONE batch.
+        let mut batch = self.device.batch()?;
+        for level in &tree.draft_levels {
+            self.encode_mtp_draft_tree_level(&mut batch, level, base_pos)?;
+        }
+        self.encode_tree_trunk(&mut batch, tree, base_pos)?;
+        batch.finish()?;
+
+        // Read back all drafted tokens across the tree and verify on host.
+        let mut tok_raw = vec![0_u8; n_nodes * 4];
+        self.scratch.tok_ids_buf.download_at(0, &mut tok_raw)?;
+        let draft_tokens: Vec<u32> = tok_raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        for &d_tok in &draft_tokens {
+            if (d_tok as usize) >= self.cfg.vocab_size {
+                return Err(shape("bonsai_metal_twig", "draft token id out of vocab"));
+            }
+        }
+
+        let res = if self.sampled_draft
+            && let Some((params, seed)) = self.sampler
+        {
+            let k = params.top_k;
+            let draft_k = self
+                .mtp
+                .as_ref()
+                .map_or(k, |m| k.min(m.head.rows.tok_of.len()));
+            let (all_vals, all_ids) = self.read_topk_rows(n_nodes, k)?;
+            let n_d = n_nodes.checked_mul(draft_k).ok_or(Refusal::Size)?;
+            let mut raw_qp = vec![0_u8; n_d * 4];
+            let mut raw_qi = vec![0_u8; n_d * 4];
+            self.scratch.draft_q_prob.download_at(0, &mut raw_qp)?;
+            self.scratch.draft_q_id.download_at(0, &mut raw_qi)?;
+            let dq_probs: Vec<f32> = raw_qp
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            let dq_ids: Vec<u32> = raw_qi
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            verify_twig_sampled(
+                tree,
+                &params,
+                &draft_tokens,
+                &all_vals,
+                &all_ids,
+                k,
+                &dq_probs,
+                &dq_ids,
+                draft_k,
+                seed,
+                base_pos,
+                stop_tok,
+            )
+        } else {
+            let chosen = if let Some((params, seed)) = self.sampler {
+                let k = params.top_k;
+                let (all_vals, all_ids) = self.read_topk_rows(n_nodes, k)?;
+                let mut out = Vec::with_capacity(n_nodes);
+                for (u, &d_u32) in tree.depths.iter().enumerate().take(n_nodes) {
+                    let vals = all_vals.get(u * k..(u + 1) * k).ok_or(Refusal::Size)?;
+                    let ids = all_ids.get(u * k..(u + 1) * k).ok_or(Refusal::Size)?;
+                    let depth = d_u32 as usize;
+                    let pos = u64::try_from(base_pos + 1 + depth).map_err(|_| Refusal::Size)?;
+                    let at = pick(&params, vals, uniform(seed, pos));
+                    out.push(*ids.get(at).ok_or(Refusal::Size)?);
+                }
+                out
+            } else {
+                self.read_argmax_rows(n_nodes)?
+            };
+            verify_twig_deterministic(tree, &draft_tokens, &chosen, stop_tok)
+        };
+
+        if res.emitted.len() != res.win_nodes.len() || res.win_nodes.len() != 1 + res.n_accept {
+            return Err(shape(
+                "bonsai_metal_twig",
+                "twig verification returned inconsistent winning path",
+            ));
+        }
+
+        // Phase 3: compact 16 full-attention KV caches, commit 48 GDN states along
+        // `win_nodes` (`bank -> bank ^ 1`, zero GEMVs), refresh `blk.64` KV with true
+        // trunk `h_nextn[win_nodes[..n_accept]]`, and update `pending_h`.
+        let mut post = self.device.batch()?;
+        for kv in &self.attn_kv {
+            self.kernels.encode_kv_compact_q4(
+                &mut post,
+                &kv.k,
+                &kv.v,
+                self.cfg.num_kv_heads,
+                BONSAI_KV_Q4_ROW_BYTES,
+                base_pos,
+                self.max_seq,
+                &res.win_nodes,
+            )?;
+        }
+        self.encode_rollback_gdn_path(&mut post, &res.win_nodes, bank)?;
+        if res.n_accept > 0 {
+            let win_toks: Vec<u32> = res
+                .win_nodes
+                .iter()
+                .skip(1)
+                .map(|&node| draft_tokens.get(node).copied().ok_or(Refusal::Size))
+                .collect::<Result<_, _>>()?;
+            let h_prev_idx = res.win_nodes.get(..res.n_accept).ok_or(Refusal::Size)?;
+            self.kernels.encode_gather_rows_f32(
+                &mut post,
+                &self.scratch.mtp_h_in,
+                &self.scratch.h_nextn,
+                hid,
+                MAX_VERIFY_BATCH,
+                h_prev_idx,
+            )?;
+            let acc_rope = rope_cos_sin_batch_bytes(
+                self.cfg.rope_dim,
+                base_pos + 1,
+                res.n_accept,
+                f64::from(self.cfg.rope_freq_base),
+            );
+            self.scratch.rope_cs.upload_at(0, &acc_rope)?;
+            self.encode_mtp_kv_only_b(
+                &mut post,
+                Some(&win_toks),
+                0,
+                &self.scratch.mtp_h_in,
+                &self.scratch.rope_cs,
+                base_pos + 1,
+                res.n_accept,
+            )?;
+        }
+        let last_win_node = *res.win_nodes.last().ok_or(Refusal::Size)?;
+        self.kernels.encode_copy_f32(
+            &mut post,
+            &self.scratch.pending_h,
+            &self.scratch.h_nextn,
+            0,
+            last_win_node * hid,
+            hid,
+        )?;
+        post.finish()?;
+
+        self.gdn_bank = bank ^ 1;
+        self.pos += 1 + res.n_accept;
+        self.dirty = false;
+        self.note_tokens(&res.emitted)?;
+        self.mtp_stats.rounds += 1;
+        self.mtp_stats.drafted += res.path_drafted;
+        self.mtp_stats.accepted += res.n_accept;
+        self.mtp_stats.emitted += res.emitted.len();
+        if res.took_alt_branch {
+            self.tree_alt_branches = self.tree_alt_branches.saturating_add(1);
+        }
+        self.last_row = res.n_accept;
+        self.valid_logits_rows = res.win_nodes.len();
+        self.last_round = Some(LastRound {
+            base_pos,
+            win_nodes: res.win_nodes,
+        });
+        Ok(res.emitted)
     }
 
     /// Rewind the tail of the most recent MTP draft round so only the first
@@ -3224,9 +4279,10 @@ impl BonsaiMetalEngine {
     /// `Shape` if no draft round is active or `keep > kept`; `Metal` on GPU fault.
     pub fn rewind_round(&mut self, keep: usize) -> Result<(), Refusal> {
         self.ensure_clean("bonsai_metal_rewind")?;
-        let Some((base_pos, kept)) = self.last_round else {
+        let Some(lr) = self.last_round.clone() else {
             return Err(shape("bonsai_metal_rewind", "no draft round to rewind"));
         };
+        let kept = lr.win_nodes.len().saturating_sub(1);
         if keep > kept {
             return Err(shape(
                 "bonsai_metal_rewind",
@@ -3236,23 +4292,28 @@ impl BonsaiMetalEngine {
         if keep < kept {
             let src_bank = self.gdn_bank ^ 1;
             let hid = self.cfg.hidden;
+            let keep_path = lr.win_nodes.get(..=keep).ok_or(Refusal::Size)?;
+            let target_node = *keep_path.last().ok_or(Refusal::Size)?;
             self.valid_logits_rows = 0;
             self.dirty = true;
             let mut batch = self.device.batch()?;
-            self.encode_rollback_gdn_and_replay(&mut batch, keep, src_bank)?;
+            self.encode_rollback_gdn_path(&mut batch, keep_path, src_bank)?;
             self.kernels.encode_copy_f32(
                 &mut batch,
                 &self.scratch.pending_h,
                 &self.scratch.h_nextn,
                 0,
-                keep * hid,
+                target_node * hid,
                 hid,
             )?;
             batch.finish()?;
-            self.pos = base_pos + 1 + keep;
+            self.pos = lr.base_pos + 1 + keep;
             self.mtp_stats.accepted = self.mtp_stats.accepted.saturating_sub(kept - keep);
             self.mtp_stats.emitted = self.mtp_stats.emitted.saturating_sub(kept - keep);
-            self.last_round = Some((base_pos, keep));
+            self.last_round = Some(LastRound {
+                base_pos: lr.base_pos,
+                win_nodes: keep_path.to_vec(),
+            });
             self.dirty = false;
         }
         self.last_row = keep;
@@ -3285,12 +4346,25 @@ impl BonsaiMetalEngine {
                 "logits row unavailable for current engine state",
             ));
         }
+        let phys_row = self
+            .last_round
+            .as_ref()
+            .and_then(|lr| lr.win_nodes.get(row).copied())
+            .unwrap_or(row);
+        if phys_row >= MAX_VERIFY_BATCH {
+            return Err(shape(
+                "bonsai_metal_logits",
+                "physical logits row out of bounds",
+            ));
+        }
         if out.len() != self.cfg.vocab_size {
             return Err(shape("bonsai_metal_logits", "output slice length mismatch"));
         }
         let mut raw = self.scratch.logits_raw.borrow_mut();
         let row_bytes = self.cfg.vocab_size * 4;
-        self.scratch.logits.download_at(row * row_bytes, &mut raw)?;
+        self.scratch
+            .logits
+            .download_at(phys_row * row_bytes, &mut raw)?;
         for (dst, chunk) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
             *dst = f32::from_le_bytes(*chunk);
         }
@@ -4378,6 +5452,7 @@ impl Model for BonsaiMetalServeModel {
             .set_sampler(first_dev_sampler)
             .map_err(|e| format!("set_sampler: {e}"))?;
         self.engine.set_sampled_draft(self.opts.sampled_draft);
+        self.engine.set_tree_draft(self.opts.tree_draft);
 
         let suffix = prompt
             .get(from..)
@@ -5294,5 +6369,217 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "needs Apple Silicon Metal 4 GPU and SLIPSTONE_TEST_BONSAI_GGUF"]
+    fn metal4_bonsai25_twig_tree_parity_and_sampled_bench() {
+        let Some(path_os) = std::env::var_os("SLIPSTONE_TEST_BONSAI_GGUF") else {
+            return;
+        };
+        let path = Path::new(&path_os);
+        assert!(path.exists(), "Bonsai GGUF missing at {}", path.display());
+        let dev = Device::open().unwrap();
+        let tok = BonsaiTokenizer::from_gguf(path).unwrap();
+        let mut engine = BonsaiMetalEngine::load(dev, path, 2048).unwrap();
+        assert!(engine.has_mtp(), "Bonsai GGUF must contain blk.64 MTP");
+
+        let prompt_str = "<|im_start|>user\nWrite a concise, well-commented Rust implementation of a lock-free ring buffer (SPSC) and explain the Acquire/Release memory orderings.<|im_end>\n<|im_start|>assistant\n<think>\n";
+        let prompt = tok.encode(prompt_str);
+
+        // 1. Greedy parity & rewind verification over 96 tokens (plain vs Twig tree).
+        let n_parity = 96_usize;
+        engine.set_sampler(None).unwrap();
+        engine.set_sampled_draft(false);
+        engine.set_tree_draft(false);
+        let mut plain_toks = Vec::with_capacity(n_parity);
+        let mut cur = engine.prefill(&prompt).unwrap();
+        plain_toks.push(cur);
+        while plain_toks.len() < n_parity {
+            cur = engine.step_plain(cur).unwrap();
+            plain_toks.push(cur);
+        }
+
+        // Verify linear MTP greedy parity + measure linear greedy speed over 192 tokens.
+        let n_bench = 192_usize;
+        engine.reset().unwrap();
+        engine.reset_mtp_stats();
+        engine.set_tree_draft(false);
+        let mut lin_greedy_toks = Vec::with_capacity(n_bench + 16);
+        let mut cur = engine.prefill(&prompt).unwrap();
+        lin_greedy_toks.push(cur);
+        let t_lg = Instant::now();
+        while lin_greedy_toks.len() < n_bench {
+            let chunk = engine.step_mtp_until(cur, 7, None).unwrap();
+            lin_greedy_toks.extend_from_slice(&chunk);
+            cur = *chunk.last().unwrap();
+        }
+        let lin_g_s = t_lg.elapsed().as_secs_f64();
+        let lin_g_stats = engine.mtp_stats();
+
+        // Verify Twig tree greedy parity + rewind_round + measure Twig greedy speed over 192 tokens.
+        engine.reset().unwrap();
+        engine.reset_mtp_stats();
+        engine.set_tree_draft(true);
+        let mut twig_greedy_toks = Vec::with_capacity(n_bench + 16);
+        let mut cur = engine.prefill(&prompt).unwrap();
+        twig_greedy_toks.push(cur);
+        let t_tg = Instant::now();
+        while twig_greedy_toks.len() < n_bench {
+            let chunk = engine.step_mtp_until(cur, 7, None).unwrap();
+            twig_greedy_toks.extend_from_slice(&chunk);
+            cur = *chunk.last().unwrap();
+        }
+        let twig_g_s = t_tg.elapsed().as_secs_f64();
+        let twig_g_stats = engine.mtp_stats();
+        let twig_g_alts = engine.tree_alt_branches();
+
+        // Compare Twig greedy against linear greedy (both use batched MPP verify) AND against plain!
+        let lin_vs_twig_matches = lin_greedy_toks
+            .iter()
+            .zip(&twig_greedy_toks)
+            .take(n_parity)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let plain_vs_twig_matches = plain_toks
+            .iter()
+            .zip(&twig_greedy_toks)
+            .take(n_parity)
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        eprintln!(
+            "TWIG GREEDY (192 tok): linear={:.2} tok/s ({:.2} tok/rd, {}/{} acc) | twig={:.2} tok/s ({:.2} tok/rd, {}/{} acc, alt_rescues={}) | parity lin==twig {}/{}, plain==twig {}/{}",
+            (lin_greedy_toks.len() - 1) as f64 / lin_g_s,
+            lin_g_stats.emitted as f64 / lin_g_stats.rounds.max(1) as f64,
+            lin_g_stats.accepted,
+            lin_g_stats.drafted,
+            (twig_greedy_toks.len() - 1) as f64 / twig_g_s,
+            twig_g_stats.emitted as f64 / twig_g_stats.rounds.max(1) as f64,
+            twig_g_stats.accepted,
+            twig_g_stats.drafted,
+            twig_g_alts,
+            lin_vs_twig_matches,
+            n_parity,
+            plain_vs_twig_matches,
+            n_parity,
+        );
+        // Check exact rewind_round alignment after a Twig tree round with n_accept >= 1.
+        engine.reset().unwrap();
+        engine.set_tree_draft(true);
+        let mut c = engine.prefill(&prompt).unwrap();
+        let mut rewind_checked = false;
+        for _ in 0..16 {
+            let snap_before = engine.snapshot_prefix().unwrap();
+            let pre_tok = c;
+            let chunk = engine.step_mtp_until(c, 7, None).unwrap();
+            if chunk.len() >= 3 {
+                let keep = 1_usize;
+                engine.rewind_round(keep).unwrap();
+                let mut rew_logits = vec![0.0_f32; engine.config().vocab_size];
+                engine.read_logits(&mut rew_logits).unwrap();
+                assert!(engine.read_logits_row(keep + 1, &mut rew_logits).is_err());
+                let next_after_rew = engine.step_plain(*chunk.get(keep).unwrap()).unwrap();
+                let mut next_logits_rew = vec![0.0_f32; engine.config().vocab_size];
+                engine.read_logits(&mut next_logits_rew).unwrap();
+
+                engine.restore_prefix(&snap_before).unwrap();
+                let _ = engine.step_plain(pre_tok).unwrap();
+                let _ = engine.step_plain(*chunk.first().unwrap()).unwrap();
+                let next_after_plain = engine.step_plain(*chunk.get(keep).unwrap()).unwrap();
+                let mut next_logits_plain = vec![0.0_f32; engine.config().vocab_size];
+                engine.read_logits(&mut next_logits_plain).unwrap();
+                let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for (&a, &b) in next_logits_rew.iter().zip(&next_logits_plain) {
+                    let (a, b) = (f64::from(a), f64::from(b));
+                    dot += a * b;
+                    na += a * a;
+                    nb += b * b;
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt());
+                eprintln!(
+                    "TWIG REWIND CHECK (kept {keep} of {}): next_tok rew={next_after_rew} vs plain={next_after_plain}, logit_cos={cos:.6}",
+                    chunk.len() - 1
+                );
+                assert!(cos > 0.999, "rewind after Twig round drifted: cos={cos}");
+                rewind_checked = true;
+                break;
+            }
+            c = *chunk.last().unwrap();
+        }
+        assert!(
+            rewind_checked,
+            "did not observe a Twig round with >= 2 accepted tokens"
+        );
+
+        // 2. Sampled decode benchmark (T = 1.0, top_k = 20, top_p = 0.95, --sampled-draft):
+        //    Linear MTP vs Twig tree (exact without-replacement SpecInfer residual verification).
+        let sp = SampleParams {
+            temp: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+        };
+        let seed = 0x511B_570E_0403_u64;
+
+        engine.reset().unwrap();
+        engine.reset_mtp_stats();
+        engine.set_sampler(Some((sp, seed))).unwrap();
+        engine.set_sampled_draft(true);
+        engine.set_tree_draft(false);
+        let mut lin_samp_toks = Vec::with_capacity(n_bench + 16);
+        let mut cur = engine.prefill(&prompt).unwrap();
+        lin_samp_toks.push(cur);
+        let t_ls = Instant::now();
+        while lin_samp_toks.len() < n_bench {
+            let chunk = engine.step_mtp_until(cur, 7, None).unwrap();
+            lin_samp_toks.extend_from_slice(&chunk);
+            cur = *chunk.last().unwrap();
+        }
+        let lin_s_s = t_ls.elapsed().as_secs_f64();
+        let lin_s_stats = engine.mtp_stats();
+
+        engine.reset().unwrap();
+        engine.reset_mtp_stats();
+        engine.set_sampler(Some((sp, seed))).unwrap();
+        engine.set_sampled_draft(true);
+        engine.set_tree_draft(true);
+        let mut twig_samp_toks = Vec::with_capacity(n_bench + 16);
+        let mut cur = engine.prefill(&prompt).unwrap();
+        twig_samp_toks.push(cur);
+        let t_ts = Instant::now();
+        while twig_samp_toks.len() < n_bench {
+            let chunk = engine.step_mtp_until(cur, 7, None).unwrap();
+            twig_samp_toks.extend_from_slice(&chunk);
+            cur = *chunk.last().unwrap();
+        }
+        let twig_s_s = t_ts.elapsed().as_secs_f64();
+        let twig_s_stats = engine.mtp_stats();
+        let twig_s_alts = engine.tree_alt_branches();
+
+        eprintln!(
+            "TWIG SAMPLED (T=1.0, 192 tok): linear={:.2} tok/s ({:.2} tok/rd, {}/{} acc) | twig={:.2} tok/s ({:.2} tok/rd, {}/{} acc, alt_rescues={})",
+            (lin_samp_toks.len() - 1) as f64 / lin_s_s,
+            lin_s_stats.emitted as f64 / lin_s_stats.rounds.max(1) as f64,
+            lin_s_stats.accepted,
+            lin_s_stats.drafted,
+            (twig_samp_toks.len() - 1) as f64 / twig_s_s,
+            twig_s_stats.emitted as f64 / twig_s_stats.rounds.max(1) as f64,
+            twig_s_stats.accepted,
+            twig_s_stats.drafted,
+            twig_s_alts,
+        );
+        eprintln!(
+            "TWIG SAMPLED EXCERPT: {:?}",
+            tok.decode(twig_samp_toks.get(..twig_samp_toks.len().min(64)).unwrap())
+        );
+        assert!(
+            twig_g_alts > 0 || twig_s_alts > 0,
+            "expected Twig alt-branch rescues on real 27B decode"
+        );
+        assert_eq!(
+            lin_vs_twig_matches, n_parity,
+            "expected exact 96/96 greedy parity between linear B=8 and Twig-8A B=8 (both on mpp8)"
+        );
     }
 }
