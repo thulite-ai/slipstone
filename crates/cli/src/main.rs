@@ -129,8 +129,9 @@ bounded FIFO for waiting requests:
   --x402-amount N       x402 v2 flat atomic units per request
   --x402-amount-per-1k-tokens N  x402 v2 surcharge per 1,000 max_output_tokens
   --x402-scheme NAME    x402 v2 scheme (default exact)
-  --x402-timeout-s S    facilitator HTTP wall-clock timeout (1 to 30, default 5)
-  --x402-max-timeout-s S  advertised maxTimeoutSeconds (5 to 3600, default 60)
+  --x402-timeout-s S    facilitator /verify timeout (1 to 60, default 5)
+  --x402-settle-timeout-s S  facilitator /settle timeout (1 to 120, default 30)
+  --x402-max-timeout-s S  advertised maxTimeoutSeconds (5 to 3600, default 120)
   --stdin-shutdown      exit when stdin closes
 
 Reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`) is set per request

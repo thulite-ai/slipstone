@@ -631,6 +631,10 @@ fn rewrite<'a>(
     let mut request_rows = 0_usize;
     let mut fault = None;
     if let Json::Object(top) = &mut doc {
+        let uses_session = top.iter().any(|(k, v)| {
+            (k == "store" && matches!(v, Json::Bool(true)))
+                || (k == "previous_response_id" && !matches!(v, Json::Null))
+        });
         for (k, v) in top.iter_mut() {
             if k != "input" {
                 continue;
@@ -659,6 +663,16 @@ fn rewrite<'a>(
                         });
                         if !is_image || fault.is_some() {
                             continue;
+                        }
+                        // Reject session + image before sentinel rewrite so the
+                        // shared wire never sees plain sentinel text in place of
+                        // an image on a stored or resumed session (nor settles x402).
+                        if uses_session {
+                            return Err(http(
+                                400,
+                                "bad_request",
+                                "token sessions do not support input_image",
+                            ));
                         }
                         if item_role.as_deref() != Some("user") {
                             fault = Some(http(
@@ -1345,8 +1359,40 @@ mod tests {
         drop(f0);
     }
 
+    fn read_framed_request(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0_u8; 4096];
+        let head_end = loop {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0, "unexpected EOF while reading framed request head");
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+        let cl: usize = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while raw.len() < head_end + 4 + cl {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0, "unexpected EOF while reading framed request body");
+            raw.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
     #[test]
-    fn front_forwards_payment_signature_and_scope_headers_to_wire() {
+    fn front_forwards_payment_signature_scope_challenges_and_blocks_session_images() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let wire_side = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1377,41 +1423,107 @@ mod tests {
         .unwrap();
 
         let scope = "cd".repeat(32);
-        let pay_sig = "e30=";
+        let pay_sig_max = "A".repeat(slipstone_engine::x402::MAX_PAYMENT_HEADER_BYTES);
+        let upstream_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let upstream_seen_srv = Arc::clone(&upstream_seen);
         let srv = std::thread::spawn(move || {
-            let (mut up, _) = wire_side.accept().unwrap();
-            let mut buf = [0_u8; 4096];
-            let n = up.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nPAYMENT-RESPONSE: e30=\r\nX-Slipstone-Usage: prompt_tokens=5, completion_tokens=3, cached_tokens=0, total_tokens=8\r\nConnection: close\r\n\r\n{}";
-            up.write_all(resp.as_bytes()).unwrap();
-            req
+            let mut reqs = Vec::new();
+            for i in 0..3 {
+                let (mut up, _) = wire_side.accept().unwrap();
+                upstream_seen_srv.fetch_add(1, Ordering::SeqCst);
+                let req = read_framed_request(&mut up);
+                let resp = match i {
+                    0 => {
+                        "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: 2\r\nPAYMENT-REQUIRED: e30=\r\nConnection: close\r\n\r\n{}"
+                    }
+                    1 => {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nPAYMENT-RESPONSE: e30=\r\nX-Slipstone-Usage: prompt_tokens=5, completion_tokens=3, cached_tokens=0, total_tokens=8\r\nConnection: close\r\n\r\n{}"
+                    }
+                    2 => {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nPAYMENT-RESPONSE: e30=\r\nX-Slipstone-Usage: prompt_tokens=5, max_completion_tokens=20\r\nConnection: close\r\n\r\ne\r\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+                    }
+                    _ => unreachable!(),
+                };
+                up.write_all(resp.as_bytes()).unwrap();
+                reqs.push(req);
+            }
+            reqs
         });
 
+        let send = |raw_req: &str| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(raw_req.as_bytes()).unwrap();
+            let mut got = String::new();
+            s.read_to_string(&mut got).unwrap();
+            got
+        };
+
+        // 1. Image + store:true and image + previous_response_id must be rejected at the
+        //    front with 400 BEFORE sentinel rewrite and with ZERO upstream requests.
+        let img_store_body = r#"{"model":"m","stream":true,"store":true,"max_output_tokens":16,"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]}"#;
+        let got_store = send(&format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nPAYMENT-SIGNATURE: e30=\r\nContent-Length: {}\r\n\r\n{img_store_body}",
+            img_store_body.len()
+        ));
+        assert!(got_store.starts_with("HTTP/1.1 400 "), "{got_store}");
+        assert!(
+            got_store.contains("token sessions do not support input_image"),
+            "{got_store}"
+        );
+
+        let img_resume_body = r#"{"model":"m","stream":true,"store":false,"previous_response_id":"resp_1","max_output_tokens":16,"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]}"#;
+        let got_resume = send(&format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nPAYMENT-SIGNATURE: e30=\r\nContent-Length: {}\r\n\r\n{img_resume_body}",
+            img_resume_body.len()
+        ));
+        assert!(got_resume.starts_with("HTTP/1.1 400 "), "{got_resume}");
+        assert!(
+            got_resume.contains("token sessions do not support input_image"),
+            "{got_resume}"
+        );
+        assert_eq!(upstream_seen.load(Ordering::SeqCst), 0);
+
+        // 2. Unpaid request -> 402 PAYMENT-REQUIRED relayed unchanged.
         let body = r#"{"model":"m","stream":false,"messages":[]}"#;
-        let raw_req = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Slipstone-Scope: {scope}\r\nPAYMENT-SIGNATURE: {pay_sig}\r\nContent-Length: {}\r\n\r\n{body}",
+        let got402 = send(&format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
-        );
-        let mut s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        s.write_all(raw_req.as_bytes()).unwrap();
-        let mut got = String::new();
-        s.read_to_string(&mut got).unwrap();
-        let seen_up = srv.join().unwrap();
+        ));
+        assert!(got402.starts_with("HTTP/1.1 402 "), "{got402}");
+        assert!(got402.contains("PAYMENT-REQUIRED: e30=\r\n"), "{got402}");
+
+        // 3. Paid non-streaming 200 OK with X-Slipstone-Scope and PAYMENT-SIGNATURE.
+        let got200 = send(&format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Slipstone-Scope: {scope}\r\nPAYMENT-SIGNATURE: e30=\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(got200.contains("PAYMENT-RESPONSE: e30=\r\n"), "{got200}");
         assert!(
-            seen_up.contains(&format!("X-Slipstone-Scope: {scope}\r\n")),
-            "front dropped X-Slipstone-Scope: {seen_up}"
+            got200.contains("X-Slipstone-Usage: prompt_tokens=5, completion_tokens=3, cached_tokens=0, total_tokens=8\r\n"),
+            "{got200}"
         );
+
+        // 4. Paid streaming SSE 200 OK carrying a maximum-size (8,192 B) PAYMENT-SIGNATURE.
+        let stream_body =
+            r#"{"model":"m","stream":true,"store":false,"max_output_tokens":20,"input":"hi"}"#;
+        let got_sse = send(&format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nPAYMENT-SIGNATURE: {pay_sig_max}\r\nContent-Length: {}\r\n\r\n{stream_body}",
+            stream_body.len()
+        ));
+        assert!(got_sse.starts_with("HTTP/1.1 200 OK"), "{got_sse}");
+        assert!(got_sse.contains("PAYMENT-RESPONSE: e30=\r\n"), "{got_sse}");
         assert!(
-            seen_up.contains(&format!("PAYMENT-SIGNATURE: {pay_sig}\r\n")),
-            "front dropped PAYMENT-SIGNATURE: {seen_up}"
+            got_sse.contains("X-Slipstone-Usage: prompt_tokens=5, max_completion_tokens=20\r\n"),
+            "{got_sse}"
         );
-        assert!(got.contains("PAYMENT-RESPONSE: e30=\r\n"), "{got}");
-        assert!(
-            got.contains("X-Slipstone-Usage: prompt_tokens=5, completion_tokens=3, cached_tokens=0, total_tokens=8\r\n"),
-            "{got}"
-        );
+        assert!(got_sse.contains("data: [DONE]"), "{got_sse}");
+
+        let seen_reqs = srv.join().unwrap();
+        assert_eq!(seen_reqs.len(), 3);
+        assert!(seen_reqs[1].contains(&format!("X-Slipstone-Scope: {scope}\r\n")));
+        assert!(seen_reqs[1].contains("PAYMENT-SIGNATURE: e30=\r\n"));
+        assert!(seen_reqs[2].contains(&format!("PAYMENT-SIGNATURE: {pay_sig_max}\r\n")));
         drop(f);
     }
 }

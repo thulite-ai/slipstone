@@ -800,6 +800,54 @@ impl ParseGate {
     }
 }
 
+/// Maximum concurrent in-flight `x402` facilitator `/verify` calls so slow
+/// verification probes can never exhaust all connection slots and starve
+/// operational routes (`/health`, `/v1/models`, `/v1/stats`).
+const CONCURRENT_X402_VERIFIES_MAX: usize = 16;
+
+/// Non-blocking concurrency cap for outbound `x402` `/verify` calls.
+#[derive(Debug)]
+struct VerifyGate {
+    active: AtomicUsize,
+    max: usize,
+}
+
+#[derive(Debug)]
+struct VerifyPermit<'a>(&'a VerifyGate);
+
+impl Drop for VerifyPermit<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl VerifyGate {
+    const fn new(max: usize) -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    fn try_acquire(&self) -> Option<VerifyPermit<'_>> {
+        let mut cur = self.active.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(VerifyPermit(self)),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
 /// Answer a connection that found every place taken: `503` with a short
 /// write wait, nothing read.
 pub fn answer_overloaded(mut stream: TcpStream) {
@@ -4204,6 +4252,7 @@ fn accept_one(
     pre_auth: PreAuthSlot,
     gate: &ConnectionGate,
     parse_gate: &ParseGate,
+    verify_gate: &VerifyGate,
     cfg: &ServeConfig,
     queue: &Arc<ServeQueue>,
     tx: &mpsc::Sender<Control>,
@@ -4244,7 +4293,19 @@ fn accept_one(
         "/v1/stats" => {
             let _ = write_json(&mut stream, 200, &stats_json(cfg, queue, counts));
         }
-        _ => return submit_job(stream, slot, parse_gate, head, cfg, queue, tx, counts),
+        _ => {
+            return submit_job(
+                stream,
+                slot,
+                parse_gate,
+                verify_gate,
+                head,
+                cfg,
+                queue,
+                tx,
+                counts,
+            );
+        }
     }
     let _ = stream.shutdown(Shutdown::Both);
 }
@@ -4258,6 +4319,7 @@ fn submit_job(
     mut stream: TcpStream,
     slot: ConnectionSlot,
     parse_gate: &ParseGate,
+    verify_gate: &VerifyGate,
     head: RequestHead,
     cfg: &ServeConfig,
     queue: &Arc<ServeQueue>,
@@ -4362,12 +4424,34 @@ fn submit_job(
                 return;
             }
         };
+        let admission_budget_s = xcfg.admission_expiry_budget_s(cfg.queue_timeout);
+        if let Err(reason) = parsed_pay
+            .check_validity_window(crate::x402::current_unix_seconds(), admission_budget_s)
+        {
+            counts.x402.record_rejected();
+            counts.x402.record_challenge();
+            counts.refused.fetch_add(1, Ordering::Relaxed);
+            answer_payment_required(
+                &mut stream,
+                xcfg,
+                resource_path,
+                mime_type,
+                served_alias,
+                required_amount,
+                reason,
+            );
+            return;
+        }
+        let Some(verify_permit) = verify_gate.try_acquire() else {
+            return unavailable(&mut stream, AdmissionRefusal::Full);
+        };
         let reservation = match counts
             .x402_ledger
             .try_reserve(parsed_pay.payload_digest, parsed_pay.auth_claim_key)
         {
             Ok(r) => r,
-            Err(reason) => {
+            Err(crate::x402::ReserveError::Duplicate(reason)) => {
+                drop(verify_permit);
                 counts.x402.record_rejected();
                 counts.x402.record_challenge();
                 counts.refused.fetch_add(1, Ordering::Relaxed);
@@ -4382,9 +4466,19 @@ fn submit_job(
                 );
                 return;
             }
+            Err(crate::x402::ReserveError::CapacityExceeded) => {
+                drop(verify_permit);
+                return unavailable(&mut stream, AdmissionRefusal::Full);
+            }
         };
-        match crate::x402::verify_with_facilitator(xcfg, &parsed_pay, &|| queue.is_shutting_down())
-        {
+        let verify_res = crate::x402::verify_with_facilitator(
+            xcfg,
+            &parsed_pay,
+            &|| queue.is_shutting_down(),
+            &|| sys::peer_disconnected(&stream),
+        );
+        drop(verify_permit);
+        match verify_res {
             Ok(crate::x402::VerifyOutcome::Valid) => {
                 counts.x402.record_verified();
                 Some(crate::x402::VerifiedPayment {
@@ -4395,7 +4489,7 @@ fn submit_job(
                     reservation,
                 })
             }
-            Ok(crate::x402::VerifyOutcome::Invalid(reason)) => {
+            Ok(crate::x402::VerifyOutcome::Invalid) => {
                 reservation.release();
                 counts.x402.record_rejected();
                 counts.x402.record_challenge();
@@ -4407,8 +4501,13 @@ fn submit_job(
                     mime_type,
                     served_alias,
                     required_amount,
-                    &reason,
+                    crate::x402::REASON_VERIFY_REJECTED,
                 );
+                return;
+            }
+            Err(crate::x402::FacilitatorError::ClientDisconnected) => {
+                reservation.release();
+                counts.cancelled.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             Err(crate::x402::FacilitatorError::ShuttingDown) => {
@@ -4418,9 +4517,14 @@ fn submit_job(
             Err(e) => {
                 reservation.release();
                 counts.x402.record_facilitator_error();
+                eprintln!("x402 /verify failed: {e}");
                 return refuse(
                     &mut stream,
-                    &http_err(502, "x402_facilitator_error", e.to_string()),
+                    &http_err(
+                        502,
+                        "x402_facilitator_error",
+                        "local x402 facilitator unavailable or returned an invalid response",
+                    ),
                 );
             }
         }
@@ -4428,22 +4532,31 @@ fn submit_job(
         None
     };
     if sys::peer_disconnected(&stream) {
+        drop(payment);
         counts.cancelled.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let lease = match queue.admit() {
         QueueOutcome::Acquired(lease) => lease,
-        QueueOutcome::Refused(reason) => return unavailable(&mut stream, reason),
+        QueueOutcome::Refused(reason) => {
+            drop(payment);
+            return unavailable(&mut stream, reason);
+        }
         QueueOutcome::Queued(ticket, enqueued_at) => {
             counts.queued.fetch_add(1, Ordering::Relaxed);
             match queue.wait(ticket, enqueued_at, cfg.queue_timeout, &stream) {
                 Ok(lease) => lease,
-                Err(WaitError::ShuttingDown) => return refuse(&mut stream, &shutting_down_error()),
+                Err(WaitError::ShuttingDown) => {
+                    drop(payment);
+                    return refuse(&mut stream, &shutting_down_error());
+                }
                 Err(WaitError::Disconnected) => {
+                    drop(payment);
                     counts.cancelled.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
                 Err(WaitError::TimedOut) => {
+                    drop(payment);
                     counts.timed_out.fetch_add(1, Ordering::Relaxed);
                     return refuse(
                         &mut stream,
@@ -4717,7 +4830,7 @@ pub fn serve_shared<M: Model>(
     queue: &Arc<ServeQueue>,
 ) -> io::Result<ServeStats> {
     if let Some(ref xcfg) = cfg.x402 {
-        xcfg.validate()
+        xcfg.validate_with_queue_timeout(cfg.queue_timeout)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
     listener.set_nonblocking(true)?;
@@ -4801,8 +4914,10 @@ fn accept_connections(
 ) {
     let gate = ConnectionGate::new();
     let parse_gate = ParseGate::default();
+    let verify_gate = VerifyGate::new(CONCURRENT_X402_VERIFIES_MAX);
     let gate = &gate;
     let parse_gate = &parse_gate;
+    let verify_gate = &verify_gate;
     thread::scope(|scope| {
         while !queue.is_shutting_down() {
             let (stream, peer_addr) = match listener.accept() {
@@ -4827,7 +4942,17 @@ fn accept_connections(
                 .name("serve-conn".to_owned())
                 .spawn_scoped(scope, move || {
                     accept_one(
-                        stream, peer, slot, pre_auth, gate, parse_gate, cfg, queue, tx, counts,
+                        stream,
+                        peer,
+                        slot,
+                        pre_auth,
+                        gate,
+                        parse_gate,
+                        verify_gate,
+                        cfg,
+                        queue,
+                        tx,
+                        counts,
                     );
                 });
         }
@@ -4839,10 +4964,14 @@ fn refuse_job(job: Job, counts: &Counts) {
     counts.refused.fetch_add(1, Ordering::Relaxed);
     let Job {
         mut stream,
+        payment,
         lease,
         slot: _slot,
         ..
     } = job;
+    // Release any unsettled x402 reservation before writing the refusal so an
+    // immediate client retry never sees a transient duplicate-payment 402.
+    drop(payment);
     drop(lease);
     let e = shutting_down_error();
     let _ = write_json(&mut stream, e.status, &error_json(&e));
@@ -4925,6 +5054,7 @@ fn run_job<M: Model>(
         lease,
     } = job;
     if sys::peer_disconnected(&stream) {
+        drop(payment);
         return JobOutcome::Cancelled;
     }
     let t0 = Instant::now();
@@ -5075,6 +5205,7 @@ fn run_job<M: Model>(
         Ok((text, tokens))
     })();
     if sys::peer_disconnected(&stream) {
+        drop(payment);
         model.discard_images();
         return JobOutcome::Cancelled;
     }
@@ -5083,6 +5214,7 @@ fn run_job<M: Model>(
         match ids.try_session_id("resp") {
             Ok(id) => Some(id),
             Err(e) => {
+                drop(payment);
                 model.discard_images();
                 drop(lease);
                 answer_error(&mut stream, &e);
@@ -5097,6 +5229,7 @@ fn run_job<M: Model>(
     let (text, tokens, guide) = match prepared {
         Ok(p) => p,
         Err(e) => {
+            drop(payment);
             model.discard_images();
             drop(lease);
             answer_error(&mut stream, &e);
@@ -5104,17 +5237,47 @@ fn run_job<M: Model>(
         }
     };
     if sys::peer_disconnected(&stream) {
+        drop(payment);
         model.discard_images();
         return JobOutcome::Cancelled;
     }
     let payment_header = if let (Some(vp), Some(xcfg)) = (payment, cfg.x402.as_ref()) {
-        match crate::x402::settle_with_facilitator(xcfg, &vp.parsed, &|| queue.is_shutting_down()) {
+        if let Err(reason) = vp.parsed.check_validity_window(
+            crate::x402::current_unix_seconds(),
+            xcfg.settle_expiry_budget_s(),
+        ) {
+            vp.reservation.release();
+            counts.x402.record_rejected();
+            counts.x402.record_challenge();
+            model.discard_images();
+            drop(lease);
+            answer_payment_required(
+                &mut stream,
+                xcfg,
+                &vp.resource_path,
+                &vp.mime_type,
+                &vp.model_alias,
+                vp.parsed.amount,
+                reason,
+            );
+            return JobOutcome::Refused;
+        }
+        match crate::x402::settle_with_facilitator(
+            xcfg,
+            &vp.parsed,
+            &|| queue.is_shutting_down(),
+            &|| sys::peer_disconnected(&stream),
+        ) {
             Ok(crate::x402::SettleOutcome::Settled(receipt)) => {
                 vp.reservation.mark_settled();
                 counts.x402.record_settled(vp.parsed.amount);
+                if sys::peer_disconnected(&stream) {
+                    model.discard_images();
+                    return JobOutcome::Cancelled;
+                }
                 receipt.response_header_line
             }
-            Ok(crate::x402::SettleOutcome::Rejected(reason)) => {
+            Ok(crate::x402::SettleOutcome::Rejected) => {
                 vp.reservation.release();
                 counts.x402.record_rejected();
                 counts.x402.record_challenge();
@@ -5127,9 +5290,19 @@ fn run_job<M: Model>(
                     &vp.mime_type,
                     &vp.model_alias,
                     vp.parsed.amount,
-                    &reason,
+                    crate::x402::REASON_SETTLE_REJECTED,
                 );
                 return JobOutcome::Refused;
+            }
+            Err((crate::x402::FacilitatorError::ClientDisconnected, sent)) => {
+                if sent {
+                    vp.reservation.mark_ambiguous();
+                } else {
+                    vp.reservation.release();
+                }
+                model.discard_images();
+                drop(lease);
+                return JobOutcome::Cancelled;
             }
             Err((crate::x402::FacilitatorError::ShuttingDown, sent)) => {
                 if sent {
@@ -5149,12 +5322,15 @@ fn run_job<M: Model>(
                     vp.reservation.release();
                 }
                 counts.x402.record_facilitator_error();
+                eprintln!("x402 /settle failed (sent={sent}): {e}");
                 model.discard_images();
                 drop(lease);
-                answer_error(
-                    &mut stream,
-                    &http_err(502, "x402_facilitator_error", e.to_string()),
-                );
+                let msg = if sent {
+                    "local x402 facilitator settlement failed after transmission; payment outcome may be ambiguous"
+                } else {
+                    "local x402 facilitator unavailable before settlement"
+                };
+                answer_error(&mut stream, &http_err(502, "x402_facilitator_error", msg));
                 return JobOutcome::Refused;
             }
         }

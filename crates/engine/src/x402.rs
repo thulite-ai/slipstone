@@ -18,12 +18,15 @@
 //!   - Bounded in-process [`PaymentLedger`] atomically claiming both the
 //!     canonical payload digest and `(network, asset, payer, nonce)` before
 //!     verification/settlement to prevent concurrent TOCTOU races and nonce
-//!     reuse across changed requests or customers.
-//!   - Loopback-only (`127.0.0.1` or `[::1]`, port >= `1024`) HTTP/1.1 client
+//!     reuse across changed requests or customers, with separate caps for
+//!     in-flight reservations and terminal (`Settled` / `Ambiguous`) records so
+//!     rejected `/verify` probes can never evict settled or ambiguous entries.
+//!   - Loopback-only (`127.0.0.1` or `[::1]`, port `1..=65535`) HTTP/1.1 client
 //!     for external local facilitator / Portage adapters (`POST /verify` and
-//!     `POST /settle`) with hard wall-clock deadlines, shutdown polling, bounded
-//!     response reads, and HTTP response-smuggling refusal (no redirects, no DNS,
-//!     no remote plaintext hops).
+//!     `POST /settle`, with independent wall-clock timeouts) with shutdown and
+//!     client-disconnect polling, bounded response reads, and HTTP
+//!     response-smuggling refusal (no redirects, no DNS, no remote plaintext
+//!     hops).
 //!   - `200 OK` with canonical base64 `PAYMENT-RESPONSE` (`success`,
 //!     `transaction: 0x<64-hex>`, `network`, optional `payer: 0x<40-hex>`) and
 //!     `X-Slipstone-Usage` integer metering header.
@@ -35,7 +38,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use slipstone_text::go_json::{self, Json};
 
@@ -77,17 +80,26 @@ pub const MAX_FACILITATOR_HEAD_BYTES: usize = 16 << 10;
 /// Longest HTTP response body read from the local facilitator (64 KiB).
 pub const MAX_FACILITATOR_BODY_BYTES: usize = 64 << 10;
 
-/// Minimum loopback facilitator port (matches `serve::MIN_PORT`).
-pub const MIN_FACILITATOR_PORT: u16 = 1 << 10;
+/// Minimum loopback facilitator port (port `0` is refused; privileged ports
+/// `< 1024` are allowed so multi-user hosts can bind a root-owned facilitator).
+pub const MIN_FACILITATOR_PORT: u16 = 1;
 
-/// Default wall-clock timeout for facilitator `/verify` and `/settle` HTTP calls (seconds).
+/// Default wall-clock timeout for facilitator `/verify` HTTP calls (seconds).
 pub const DEFAULT_FACILITATOR_TIMEOUT_S: u64 = 5;
 
-/// Maximum allowed wall-clock timeout for facilitator HTTP calls (seconds).
-pub const MAX_FACILITATOR_TIMEOUT_S: u64 = 30;
+/// Maximum allowed wall-clock timeout for facilitator `/verify` HTTP calls (seconds).
+pub const MAX_FACILITATOR_TIMEOUT_S: u64 = 60;
+
+/// Default wall-clock timeout for facilitator `/settle` HTTP calls (seconds).
+/// Sized for on-chain transaction confirmation on slower L1/L2 RPCs.
+pub const DEFAULT_SETTLE_TIMEOUT_S: u64 = 30;
+
+/// Maximum allowed wall-clock timeout for facilitator `/settle` HTTP calls (seconds).
+pub const MAX_SETTLE_TIMEOUT_S: u64 = 120;
 
 /// Default advertised `maxTimeoutSeconds` in `PAYMENT-REQUIRED` requirements.
-pub const DEFAULT_MAX_TIMEOUT_S: u32 = 60;
+/// Sized to cover default `queue_timeout` (60s) + verify (5s) + settle (30s) + margin (10s).
+pub const DEFAULT_MAX_TIMEOUT_S: u32 = 120;
 
 /// Minimum advertised `maxTimeoutSeconds`.
 pub const MIN_MAX_TIMEOUT_S: u32 = 5;
@@ -95,14 +107,26 @@ pub const MIN_MAX_TIMEOUT_S: u32 = 5;
 /// Maximum advertised `maxTimeoutSeconds`.
 pub const MAX_MAX_TIMEOUT_S: u32 = 3600;
 
+/// Safety margin (seconds) added to authorization `validBefore` window checks.
+pub const EXPIRY_MARGIN_S: u64 = 10;
+
 /// Default EIP-712 token domain name for ERC-3009 USDC (`extra.name`).
 pub const DEFAULT_ASSET_NAME: &str = "USD Coin";
 
 /// Default EIP-712 token domain version for ERC-3009 USDC (`extra.version`).
 pub const DEFAULT_ASSET_VERSION: &str = "2";
 
-/// Maximum entries tracked in the in-process replay-protection [`PaymentLedger`].
+/// Maximum terminal (`Settled` / `Ambiguous`) reservations retained in [`PaymentLedger`].
 pub const LEDGER_MAX_ENTRIES: usize = 4096;
+
+/// Maximum concurrent `InFlight` reservations tracked in [`PaymentLedger`].
+/// Kept separate from terminal records so rejected `/verify` probes never evict
+/// `Settled` or `Ambiguous` entries.
+pub const LEDGER_MAX_INFLIGHT: usize = 128;
+
+/// Maximum hex characters accepted in `payload.signature` (2,048 raw bytes,
+/// covering EOA ECDSA as well as ERC-6492 / EIP-1271 / `WebAuthn` smart wallets).
+const MAX_SIGNATURE_HEX_LEN: usize = 4096;
 
 /// Shortest accepted facilitator bearer token (bytes).
 const TOKEN_MIN_BYTES: usize = 16;
@@ -110,10 +134,10 @@ const TOKEN_MIN_BYTES: usize = 16;
 /// Longest accepted facilitator bearer token (bytes).
 const TOKEN_MAX_BYTES: usize = 512;
 
-/// Per-poll socket I/O slice so shutdown is noticed promptly during facilitator waits.
+/// Per-poll socket I/O slice so shutdown and client disconnects are noticed promptly.
 const IO_POLL_SLICE: Duration = Duration::from_millis(250);
 
-/// Maximum sanitized diagnostic string length copied from facilitator responses.
+/// Maximum sanitized diagnostic string length for locally formatted labels.
 const MAX_REASON_BYTES: usize = 256;
 
 /// Forbidden transfer-method or extension substrings (Permit2 / approvals / prepaid).
@@ -122,7 +146,7 @@ const FORBIDDEN_EXTENSIONS: [&str; 4] = ["permit2", "approval", "approvals", "pr
 /// Configuration for the optional `x402` v2 payment seller middleware.
 #[derive(Clone, PartialEq, Eq)]
 pub struct X402Config {
-    /// Loopback facilitator address (`127.0.0.1:<port>` or `[::1]:<port>`, port >= 1024).
+    /// Loopback facilitator address (`127.0.0.1:<port>` or `[::1]:<port>`, port `1..=65535`).
     pub facilitator: SocketAddr,
     /// Optional base path prefix (empty or `/segment...`, no trailing `/`).
     pub facilitator_base_path: String,
@@ -144,8 +168,10 @@ pub struct X402Config {
     pub amount_per_1k_tokens: u64,
     /// Advertised `maxTimeoutSeconds` in `PAYMENT-REQUIRED`.
     pub max_timeout_seconds: u32,
-    /// Hard wall-clock deadline for each local facilitator HTTP call.
+    /// Hard wall-clock deadline for local facilitator `/verify` HTTP calls.
     pub facilitator_timeout: Duration,
+    /// Hard wall-clock deadline for local facilitator `/settle` HTTP calls.
+    pub settle_timeout: Duration,
     /// Optional bearer token sent to the local facilitator (redacted in `Debug`).
     facilitator_token: Option<String>,
 }
@@ -165,6 +191,7 @@ impl fmt::Debug for X402Config {
             .field("amount_per_1k_tokens", &self.amount_per_1k_tokens)
             .field("max_timeout_seconds", &self.max_timeout_seconds)
             .field("facilitator_timeout", &self.facilitator_timeout)
+            .field("settle_timeout", &self.settle_timeout)
             .field(
                 "facilitator_token",
                 &self.facilitator_token.as_ref().map(|_| "<redacted>"),
@@ -175,7 +202,8 @@ impl fmt::Debug for X402Config {
 
 impl X402Config {
     /// Construct an unvalidated `X402Config` with default ERC-3009 EIP-712
-    /// `extra` metadata (`USD Coin` / `2`). Call [`Self::validate`] or pass to
+    /// `extra` metadata (`USD Coin` / `2`) and default settlement timeout
+    /// ([`DEFAULT_SETTLE_TIMEOUT_S`]). Call [`Self::validate`] or pass to
     /// `serve`, which validates fail-closed at startup.
     #[must_use]
     #[allow(
@@ -207,8 +235,16 @@ impl X402Config {
             amount_per_1k_tokens,
             max_timeout_seconds,
             facilitator_timeout,
+            settle_timeout: Duration::from_secs(DEFAULT_SETTLE_TIMEOUT_S),
             facilitator_token: None,
         }
+    }
+
+    /// Override the wall-clock timeout for facilitator `/settle` HTTP calls.
+    #[must_use]
+    pub const fn with_settle_timeout(mut self, timeout: Duration) -> Self {
+        self.settle_timeout = timeout;
+        self
     }
 
     /// Override the EIP-712 domain `extra` tuple (`name`, `version`).
@@ -237,6 +273,22 @@ impl X402Config {
     #[must_use]
     pub fn facilitator_token(&self) -> Option<&str> {
         self.facilitator_token.as_deref()
+    }
+
+    /// Minimum remaining authorization validity (seconds) required at request
+    /// admission so a request can survive up to `queue_timeout` plus `/settle`.
+    #[must_use]
+    pub const fn admission_expiry_budget_s(&self, queue_timeout: Duration) -> u64 {
+        ceil_secs(queue_timeout)
+            .saturating_add(ceil_secs(self.settle_timeout))
+            .saturating_add(EXPIRY_MARGIN_S)
+    }
+
+    /// Minimum remaining authorization validity (seconds) required immediately
+    /// before transmitting `/settle`.
+    #[must_use]
+    pub const fn settle_expiry_budget_s(&self) -> u64 {
+        ceil_secs(self.settle_timeout).saturating_add(EXPIRY_MARGIN_S)
     }
 
     /// Validate every field of this configuration (fail-closed before serving).
@@ -292,8 +344,39 @@ impl X402Config {
                 "--x402-timeout-s: must be 1..={MAX_FACILITATOR_TIMEOUT_S} seconds"
             ));
         }
+        if self.settle_timeout < Duration::from_secs(1)
+            || self.settle_timeout > Duration::from_secs(MAX_SETTLE_TIMEOUT_S)
+        {
+            return Err(format!(
+                "--x402-settle-timeout-s: must be 1..={MAX_SETTLE_TIMEOUT_S} seconds"
+            ));
+        }
         if let Some(ref tok) = self.facilitator_token {
             validate_bearer_token(tok, FACILITATOR_TOKEN_ENV)?;
+        }
+        Ok(())
+    }
+
+    /// Validate [`Self::validate`] and ensure advertised `max_timeout_seconds`
+    /// is large enough to cover `queue_timeout + facilitator_timeout +
+    /// settle_timeout + EXPIRY_MARGIN_S` so queued paid authorizations do not
+    /// expire before settlement.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive refusal string when any field is invalid or
+    /// `max_timeout_seconds` is shorter than the queue + facilitator budget.
+    pub fn validate_with_queue_timeout(&self, queue_timeout: Duration) -> Result<(), String> {
+        self.validate()?;
+        let min_window = ceil_secs(queue_timeout)
+            .saturating_add(ceil_secs(self.facilitator_timeout))
+            .saturating_add(ceil_secs(self.settle_timeout))
+            .saturating_add(EXPIRY_MARGIN_S);
+        if u64::from(self.max_timeout_seconds) < min_window {
+            return Err(format!(
+                "--x402-max-timeout-s {} is shorter than --queue-timeout-s + --x402-timeout-s + --x402-settle-timeout-s + {EXPIRY_MARGIN_S}s margin (need >= {min_window})",
+                self.max_timeout_seconds
+            ));
         }
         Ok(())
     }
@@ -340,6 +423,7 @@ pub struct X402CliBuilder {
     amount_per_1k_tokens: Option<u64>,
     scheme: Option<String>,
     timeout_s: Option<u64>,
+    settle_timeout_s: Option<u64>,
     max_timeout_s: Option<u32>,
 }
 
@@ -384,6 +468,13 @@ impl X402CliBuilder {
                 })?;
                 self.timeout_s = Some(v);
             }
+            "--x402-settle-timeout-s" => {
+                let raw = next()?;
+                let v = raw.parse::<u64>().map_err(|_| {
+                    format!("--x402-settle-timeout-s {raw:?}: expected 1..={MAX_SETTLE_TIMEOUT_S}")
+                })?;
+                self.settle_timeout_s = Some(v);
+            }
             "--x402-max-timeout-s" => {
                 let raw = next()?;
                 let v = raw.parse::<u32>().map_err(|_| {
@@ -411,6 +502,7 @@ impl X402CliBuilder {
             || self.amount_per_1k_tokens.is_some()
             || self.scheme.is_some()
             || self.timeout_s.is_some()
+            || self.settle_timeout_s.is_some()
             || self.max_timeout_s.is_some()
     }
 
@@ -443,6 +535,12 @@ impl X402CliBuilder {
                 "--x402-timeout-s {timeout_s}: must be 1..={MAX_FACILITATOR_TIMEOUT_S}"
             ));
         }
+        let settle_timeout_s = self.settle_timeout_s.unwrap_or(DEFAULT_SETTLE_TIMEOUT_S);
+        if !(1..=MAX_SETTLE_TIMEOUT_S).contains(&settle_timeout_s) {
+            return Err(format!(
+                "--x402-settle-timeout-s {settle_timeout_s}: must be 1..={MAX_SETTLE_TIMEOUT_S}"
+            ));
+        }
         let token = env_token.filter(|s| !s.is_empty()).map(str::to_owned);
         let cfg = X402Config::new(
             facilitator,
@@ -456,6 +554,7 @@ impl X402CliBuilder {
             self.max_timeout_s.unwrap_or(DEFAULT_MAX_TIMEOUT_S),
             Duration::from_secs(timeout_s),
         )
+        .with_settle_timeout(Duration::from_secs(settle_timeout_s))
         .with_asset_domain(
             self.asset_name
                 .unwrap_or_else(|| DEFAULT_ASSET_NAME.to_owned()),
@@ -482,8 +581,10 @@ impl X402CliBuilder {
 /// `http://127.0.0.1:<port>[/base]` or `http://[::1]:<port>[/base]`.
 ///
 /// Refuses hostnames, remote IPs, `https://` (no TLS stack; use a local loopback
-/// proxy), ports `< 1024`, userinfo, queries, fragments, `..` traversal, and
-/// non-ASCII/control characters.
+/// proxy), port `0`, userinfo, queries, fragments, `..` traversal, and
+/// non-ASCII/control characters. Privileged ports (`< 1024`) are permitted so
+/// multi-user hosts can run a root-owned facilitator that unprivileged users
+/// cannot squat.
 ///
 /// # Errors
 ///
@@ -531,6 +632,22 @@ pub fn parse_facilitator_url(raw: &str) -> Result<(SocketAddr, String), String> 
     let trimmed = path_raw.strip_suffix('/').unwrap_or(path_raw);
     validate_base_path(trimmed)?;
     Ok((addr, trimmed.to_owned()))
+}
+
+const fn ceil_secs(d: Duration) -> u64 {
+    if d.subsec_nanos() > 0 {
+        d.as_secs().saturating_add(1)
+    } else {
+        d.as_secs()
+    }
+}
+
+/// Current wall-clock UNIX epoch timestamp in whole seconds.
+#[must_use]
+pub fn current_unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn is_loopback(ip: IpAddr) -> bool {
@@ -953,16 +1070,51 @@ pub struct ParsedPayment {
     pub requirements_json: String,
     /// Exact required atomic amount verified against `accepted.amount` and `authorization.value`.
     pub amount: u128,
+    /// Validated `payload.authorization.from` EVM address (`0x<40-hex>`).
+    pub payer: String,
+    /// ERC-3009 `payload.authorization.validAfter` UNIX timestamp (seconds).
+    pub valid_after: u128,
+    /// ERC-3009 `payload.authorization.validBefore` UNIX timestamp (seconds).
+    pub valid_before: u128,
     /// Domain-separated SHA-256 over canonical sorted `payload` + `accepted` terms.
     pub payload_digest: [u8; 32],
     /// Domain-separated SHA-256 over normalized `(network, asset, payer, nonce)`.
     pub auth_claim_key: [u8; 32],
 }
 
+impl ParsedPayment {
+    /// Verify the authorization is already active at `now_unix_s` and has at
+    /// least `required_remaining_s` seconds left before `validBefore`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a client-safe static diagnostic string (`402 Payment Required`).
+    pub fn check_validity_window(
+        &self,
+        now_unix_s: u64,
+        required_remaining_s: u64,
+    ) -> Result<(), &'static str> {
+        let now = u128::from(now_unix_s);
+        if self.valid_after > now {
+            return Err("PAYMENT-SIGNATURE authorization is not yet valid");
+        }
+        let min_before = now.saturating_add(u128::from(required_remaining_s));
+        if self.valid_before < min_before {
+            return Err(
+                "PAYMENT-SIGNATURE authorization expires too soon for queue and settlement window",
+            );
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Debug for ParsedPayment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ParsedPayment")
             .field("amount", &self.amount)
+            .field("payer", &self.payer)
+            .field("valid_after", &self.valid_after)
+            .field("valid_before", &self.valid_before)
             .field("payload_json", &"<redacted>")
             .finish_non_exhaustive()
     }
@@ -976,7 +1128,7 @@ impl fmt::Debug for ParsedPayment {
 /// - Strict UTF-8 JSON object, depth `<= 8`, zero duplicate keys, zero Permit2 /
 ///   approval / prepaid extensions.
 /// - `x402Version == 2`, exact `accepted` terms (`scheme`, `network`, `asset`,
-///   `payTo`, exact `amount`, and matching `extra.{name, version}` when given).
+///   `payTo`, exact `amount`, and exact required EIP-712 `extra: { name, version }`).
 /// - ERC-3009 `payload.signature` and `payload.authorization.{from, to, value,
 ///   validAfter, validBefore, nonce}` matching `cfg.pay_to` and `required_amount`.
 ///
@@ -1034,26 +1186,30 @@ pub fn parse_payment_signature(
     if paid_amount != required_amount {
         return Err("PAYMENT-SIGNATURE accepted.amount does not match required exact amount");
     }
-    if let Some(extra_val) = obj_get(accepted, "extra") {
-        let Json::Object(extra_obj) = extra_val else {
-            return Err("PAYMENT-SIGNATURE accepted.extra must be an object");
-        };
-        if let Some(name) = obj_str(extra_obj, "name")
-            && name != cfg.asset_name
-        {
-            return Err("PAYMENT-SIGNATURE accepted.extra.name mismatch");
-        }
-        if let Some(ver) = obj_str(extra_obj, "version")
-            && ver != cfg.asset_version
-        {
-            return Err("PAYMENT-SIGNATURE accepted.extra.version mismatch");
-        }
+    let Some(Json::Object(extra_obj)) = obj_get(accepted, "extra") else {
+        return Err("PAYMENT-SIGNATURE accepted.extra object with name and version is required");
+    };
+    let Some(name) = obj_str(extra_obj, "name") else {
+        return Err("PAYMENT-SIGNATURE accepted.extra.name string is required");
+    };
+    if name != cfg.asset_name {
+        return Err("PAYMENT-SIGNATURE accepted.extra.name mismatch");
+    }
+    let Some(ver) = obj_str(extra_obj, "version") else {
+        return Err("PAYMENT-SIGNATURE accepted.extra.version string is required");
+    };
+    if ver != cfg.asset_version {
+        return Err("PAYMENT-SIGNATURE accepted.extra.version mismatch");
+    }
+    if extra_obj.len() != 2 {
+        return Err("PAYMENT-SIGNATURE accepted.extra contains unexpected fields");
     }
 
     let Some(payload_val) = obj_get(top, "payload") else {
         return Err("PAYMENT-SIGNATURE must include a payload object");
     };
-    let (from_addr, nonce_hex) = validate_erc3009_payload(payload_val, cfg, required_amount)?;
+    let (from_addr, nonce_hex, valid_after, valid_before) =
+        validate_erc3009_payload(payload_val, cfg, required_amount)?;
     let (payload_digest, auth_claim_key) =
         compute_claim_keys(payload_val, cfg, required_amount, from_addr, nonce_hex);
 
@@ -1061,6 +1217,9 @@ pub fn parse_payment_signature(
         payload_json: go_json::write_json(&root),
         requirements_json: requirements_json(cfg, required_amount),
         amount: required_amount,
+        payer: from_addr.to_owned(),
+        valid_after,
+        valid_before,
         payload_digest,
         auth_claim_key,
     })
@@ -1070,7 +1229,7 @@ fn validate_erc3009_payload<'a>(
     payload_val: &'a Json,
     cfg: &X402Config,
     required_amount: u128,
-) -> Result<(&'a str, &'a str), &'static str> {
+) -> Result<(&'a str, &'a str, u128, u128), &'static str> {
     let Json::Object(payload_obj) = payload_val else {
         return Err("PAYMENT-SIGNATURE payload must be a JSON object");
     };
@@ -1079,7 +1238,7 @@ fn validate_erc3009_payload<'a>(
     };
     if !sig.strip_prefix("0x").is_some_and(|h| {
         !h.is_empty()
-            && h.len() <= 512
+            && h.len() <= MAX_SIGNATURE_HEX_LEN
             && h.len().is_multiple_of(2)
             && h.bytes().all(|b| b.is_ascii_hexdigit())
     }) {
@@ -1127,7 +1286,7 @@ fn validate_erc3009_payload<'a>(
     if !is_hex32_prefixed(nonce_hex) {
         return Err("PAYMENT-SIGNATURE authorization.nonce must be 0x<64-hex>");
     }
-    Ok((from_addr, nonce_hex))
+    Ok((from_addr, nonce_hex, valid_after, valid_before))
 }
 
 fn compute_claim_keys(
@@ -1170,21 +1329,39 @@ fn compute_claim_keys(
 // ---- Bounded atomic replay-protection ledger ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LedgerState {
-    InFlight,
+enum TerminalState {
     Settled,
     Ambiguous,
 }
 
+/// Refusal reason returned by [`PaymentLedger::try_reserve`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReserveError {
+    /// Either `payload_digest` or `auth_claim_key` is already in flight,
+    /// settled, or marked ambiguous (`402 Payment Required`).
+    Duplicate(&'static str),
+    /// Concurrent `InFlight` capacity ([`LEDGER_MAX_INFLIGHT`]) is exhausted (`503 busy`).
+    CapacityExceeded,
+}
+
 #[derive(Debug, Default)]
 struct LedgerInner {
-    entries: HashMap<[u8; 32], LedgerState>,
-    settled_order: VecDeque<[u8; 32]>,
+    /// Active unsettled reservations (strictly capped at `LEDGER_MAX_INFLIGHT * 2` keys).
+    in_flight: HashSet<[u8; 32]>,
+    /// Terminal settled / ambiguous records (strictly capped at `LEDGER_MAX_ENTRIES * 2` keys).
+    terminal: HashMap<[u8; 32], TerminalState>,
+    settled_order: VecDeque<[[u8; 32]; 2]>,
+    ambiguous_order: VecDeque<[[u8; 32]; 2]>,
 }
 
 /// Bounded in-process replay-protection ledger atomically claiming both
 /// `payload_digest` and normalized `(network, asset, payer, nonce)` across
 /// concurrent connections.
+///
+/// `InFlight` reservations and terminal (`Settled` / `Ambiguous`) records are
+/// bounded separately so unverified or rejected probes can never evict settled
+/// or ambiguous entries, and `Settled` entries are evicted before `Ambiguous`
+/// entries when the 4,096-entry terminal ring wraps.
 #[derive(Debug, Default)]
 pub struct PaymentLedger {
     inner: Mutex<LedgerInner>,
@@ -1204,22 +1381,34 @@ impl PaymentLedger {
     /// Atomically reserve both `payload_digest` and `auth_claim_key` as
     /// `InFlight`. Fails closed if either key is already in flight, settled, or
     /// ambiguous (blocking concurrent TOCTOU races and nonce reuse across
-    /// changed requests or customers).
+    /// changed requests or customers), or if [`LEDGER_MAX_INFLIGHT`] concurrent
+    /// reservations are already active.
     ///
     /// # Errors
     ///
-    /// Returns a client-safe rejection string on duplicate or replayed payment.
+    /// Returns [`ReserveError::Duplicate`] on replay/conflict or
+    /// [`ReserveError::CapacityExceeded`] when in-flight capacity is full.
     pub fn try_reserve(
         self: &Arc<Self>,
         payload_digest: [u8; 32],
         auth_claim_key: [u8; 32],
-    ) -> Result<PaymentReservation, &'static str> {
+    ) -> Result<PaymentReservation, ReserveError> {
         let mut g = lock_ledger(&self.inner);
-        if g.entries.contains_key(&payload_digest) || g.entries.contains_key(&auth_claim_key) {
-            return Err("payment authorization or nonce has already been used or is in flight");
+        if g.in_flight.contains(&payload_digest)
+            || g.in_flight.contains(&auth_claim_key)
+            || g.terminal.contains_key(&payload_digest)
+            || g.terminal.contains_key(&auth_claim_key)
+        {
+            return Err(ReserveError::Duplicate(
+                "payment authorization or nonce has already been used or is in flight",
+            ));
         }
-        g.entries.insert(payload_digest, LedgerState::InFlight);
-        g.entries.insert(auth_claim_key, LedgerState::InFlight);
+        let max_inflight_keys = LEDGER_MAX_INFLIGHT.saturating_mul(2);
+        if g.in_flight.len().saturating_add(2) > max_inflight_keys {
+            return Err(ReserveError::CapacityExceeded);
+        }
+        g.in_flight.insert(payload_digest);
+        g.in_flight.insert(auth_claim_key);
         drop(g);
         Ok(PaymentReservation {
             ledger: Arc::clone(self),
@@ -1228,32 +1417,42 @@ impl PaymentLedger {
         })
     }
 
-    fn finish_terminal(&self, keys: [[u8; 32]; 2], state: LedgerState) {
+    fn finish_terminal(&self, keys: [[u8; 32]; 2], state: TerminalState) {
         let mut g = lock_ledger(&self.inner);
         for key in keys {
-            g.entries.insert(key, state);
-            g.settled_order.push_back(key);
+            g.in_flight.remove(&key);
         }
-        let max_keys = LEDGER_MAX_ENTRIES.saturating_mul(2);
-        while g.entries.len() > max_keys {
-            let Some(oldest) = g.settled_order.pop_front() else {
+        let max_terminal_keys = LEDGER_MAX_ENTRIES.saturating_mul(2);
+        while g.terminal.len().saturating_add(2) > max_terminal_keys {
+            if let Some(pair) = g.settled_order.pop_front() {
+                for key in pair {
+                    if matches!(g.terminal.get(&key), Some(TerminalState::Settled)) {
+                        g.terminal.remove(&key);
+                    }
+                }
+            } else if let Some(pair) = g.ambiguous_order.pop_front() {
+                for key in pair {
+                    if matches!(g.terminal.get(&key), Some(TerminalState::Ambiguous)) {
+                        g.terminal.remove(&key);
+                    }
+                }
+            } else {
                 break;
-            };
-            if matches!(
-                g.entries.get(&oldest),
-                Some(LedgerState::Settled | LedgerState::Ambiguous)
-            ) {
-                g.entries.remove(&oldest);
             }
+        }
+        for key in keys {
+            g.terminal.insert(key, state);
+        }
+        match state {
+            TerminalState::Settled => g.settled_order.push_back(keys),
+            TerminalState::Ambiguous => g.ambiguous_order.push_back(keys),
         }
     }
 
     fn release_in_flight(&self, keys: [[u8; 32]; 2]) {
         let mut g = lock_ledger(&self.inner);
         for key in keys {
-            if matches!(g.entries.get(&key), Some(LedgerState::InFlight)) {
-                g.entries.remove(&key);
-            }
+            g.in_flight.remove(&key);
         }
     }
 }
@@ -1272,7 +1471,8 @@ impl PaymentReservation {
     /// Record definitive settlement; prevents future replay of payload or nonce.
     pub fn mark_settled(mut self) {
         self.armed = false;
-        self.ledger.finish_terminal(self.keys, LedgerState::Settled);
+        self.ledger
+            .finish_terminal(self.keys, TerminalState::Settled);
     }
 
     /// Record an ambiguous settlement attempt (network error / timeout after
@@ -1281,7 +1481,7 @@ impl PaymentReservation {
     pub fn mark_ambiguous(mut self) {
         self.armed = false;
         self.ledger
-            .finish_terminal(self.keys, LedgerState::Ambiguous);
+            .finish_terminal(self.keys, TerminalState::Ambiguous);
     }
 
     /// Explicitly release an unsettled `InFlight` reservation.
@@ -1318,14 +1518,15 @@ pub struct VerifiedPayment {
 // ---- Telemetry counters ----
 
 /// Atomic counters exposed under `"x402"` in `GET /v1/stats` when enabled.
+/// `settled` and `settled_amount` are updated and read under a single lock so
+/// concurrent `/v1/stats` snapshots never disagree between count and volume.
 #[derive(Debug, Default)]
 pub struct X402Stats {
     challenges: AtomicU64,
     verified: AtomicU64,
-    settled: AtomicU64,
     rejected: AtomicU64,
     facilitator_errors: AtomicU64,
-    settled_amount: Mutex<u128>,
+    settled_totals: Mutex<(u64, u128)>,
 }
 
 impl X402Stats {
@@ -1341,12 +1542,12 @@ impl X402Stats {
 
     /// Record one successful facilitator `/settle` for `amount` atomic units.
     pub fn record_settled(&self, amount: u128) {
-        self.settled.fetch_add(1, Ordering::Relaxed);
         let mut g = self
-            .settled_amount
+            .settled_totals
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *g = g.saturating_add(amount);
+        g.0 = g.0.saturating_add(1);
+        g.1 = g.1.saturating_add(amount);
     }
 
     /// Record one client payment rejection (`402` on malformed/invalid/replayed payload).
@@ -1363,19 +1564,18 @@ impl X402Stats {
     /// facilitator URL or bearer credentials).
     #[must_use]
     pub fn stats_json(&self, cfg: &X402Config) -> String {
-        let settled_amount = *self
-            .settled_amount
+        let (settled, settled_amount) = *self
+            .settled_totals
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         format!(
-            "{{\"enabled\":true,\"scheme\":{},\"network\":{},\"asset\":{},\"pay_to\":{},\"challenges\":{},\"verified\":{},\"settled\":{},\"rejected\":{},\"facilitator_errors\":{},\"settled_amount\":\"{settled_amount}\"}}",
+            "{{\"enabled\":true,\"scheme\":{},\"network\":{},\"asset\":{},\"pay_to\":{},\"challenges\":{},\"verified\":{},\"settled\":{settled},\"rejected\":{},\"facilitator_errors\":{},\"settled_amount\":\"{settled_amount}\"}}",
             go_json::quote(&cfg.scheme, false),
             go_json::quote(&cfg.network, false),
             go_json::quote(&cfg.asset, false),
             go_json::quote(&cfg.pay_to, false),
             self.challenges.load(Ordering::Relaxed),
             self.verified.load(Ordering::Relaxed),
-            self.settled.load(Ordering::Relaxed),
             self.rejected.load(Ordering::Relaxed),
             self.facilitator_errors.load(Ordering::Relaxed),
         )
@@ -1384,13 +1584,21 @@ impl X402Stats {
 
 // ---- Loopback HTTP/1.1 facilitator client (`/verify` and `/settle`) ----
 
+/// Fixed client-facing reason returned when facilitator `/verify` rejects a payment.
+/// Slipstone never reflects arbitrary facilitator diagnostic strings back to clients.
+pub const REASON_VERIFY_REJECTED: &str = "payment verification rejected by facilitator";
+
+/// Fixed client-facing reason returned when facilitator `/settle` rejects a payment.
+/// Slipstone never reflects arbitrary facilitator diagnostic strings back to clients.
+pub const REASON_SETTLE_REJECTED: &str = "payment settlement rejected by facilitator";
+
 /// Result of calling the local facilitator's `POST /verify` endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifyOutcome {
     /// Facilitator returned HTTP `200` with `{"isValid": true}`.
     Valid,
-    /// Facilitator returned HTTP `200` with `{"isValid": false}`.
-    Invalid(String),
+    /// Facilitator returned HTTP `200` or `4xx` with `{"isValid": false}`.
+    Invalid,
 }
 
 /// Verified settlement receipt returned by `POST /settle`.
@@ -1400,7 +1608,7 @@ pub struct SettlementReceipt {
     pub transaction: String,
     /// Network identifier (verified equal to `cfg.network`).
     pub network: String,
-    /// Optional resolved payer EVM address (`0x<40-hex>`).
+    /// Optional resolved payer EVM address (`0x<40-hex>`, verified against `authorization.from`).
     pub payer: Option<String>,
     /// Sanitized `PAYMENT-RESPONSE: <base64>\r\n` header line ready for HTTP `200`.
     pub response_header_line: String,
@@ -1411,18 +1619,20 @@ pub struct SettlementReceipt {
 pub enum SettleOutcome {
     /// Facilitator returned HTTP `200` with `{"success": true, ...}`.
     Settled(SettlementReceipt),
-    /// Facilitator returned HTTP `200` with `{"success": false, ...}`.
-    Rejected(String),
+    /// Facilitator returned HTTP `200` or `4xx` with `{"success": false, ...}`.
+    Rejected,
 }
 
 /// Failure communicating with or validating a response from the local facilitator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FacilitatorError {
-    /// Server is shutting down.
+    /// Server is shutting down before the request was committed.
     ShuttingDown,
+    /// Client disconnected before the request was committed.
+    ClientDisconnected,
     /// Failed to connect to the loopback facilitator or timed out.
     Transport(String),
-    /// Facilitator returned a non-200 HTTP status or malformed HTTP/JSON response.
+    /// Facilitator returned an unexpected HTTP status or malformed HTTP/JSON response.
     Protocol(String),
 }
 
@@ -1430,56 +1640,79 @@ impl fmt::Display for FacilitatorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ShuttingDown => f.write_str("server is shutting down"),
+            Self::ClientDisconnected => f.write_str("client disconnected"),
             Self::Transport(s) | Self::Protocol(s) => f.write_str(s),
         }
     }
 }
 
-/// Call `POST {base_path}/verify` on the configured loopback facilitator.
+/// Call `POST {base_path}/verify` on the configured loopback facilitator using
+/// `cfg.facilitator_timeout`. Aborts promptly if `is_shutting_down` or
+/// `is_client_gone` becomes true.
 ///
 /// # Errors
 ///
-/// Returns [`FacilitatorError`] on transport, timeout, shutdown, non-200 HTTP,
-/// or malformed JSON response.
+/// Returns [`FacilitatorError`] on transport, timeout, shutdown, client
+/// disconnect, unexpected HTTP status, or malformed JSON response.
 pub fn verify_with_facilitator(
     cfg: &X402Config,
     parsed: &ParsedPayment,
     is_shutting_down: &dyn Fn() -> bool,
+    is_client_gone: &dyn Fn() -> bool,
 ) -> Result<VerifyOutcome, FacilitatorError> {
     let body = facilitator_request_body(parsed);
-    let (status, resp_bytes) = http_post_loopback_json(cfg, "verify", &body, is_shutting_down)?;
-    if status != 200 {
+    let (status, resp_bytes) = http_post_loopback_json_tracked(
+        cfg,
+        "verify",
+        &body,
+        cfg.facilitator_timeout,
+        true,
+        is_shutting_down,
+        is_client_gone,
+    )
+    .map_err(|(e, _)| e)?;
+    parse_verify_response(status, &resp_bytes)
+}
+
+fn parse_verify_response(
+    status: u16,
+    resp_bytes: &[u8],
+) -> Result<VerifyOutcome, FacilitatorError> {
+    let is_4xx = (400..=499).contains(&status);
+    if status != 200 && !is_4xx {
         return Err(FacilitatorError::Protocol(format!(
             "facilitator /verify returned HTTP {status}"
         )));
     }
-    let root =
-        parse_strict_json_object(&resp_bytes, MAX_PAYMENT_JSON_NODES, MAX_PAYMENT_JSON_DEPTH)
-            .map_err(|e| {
-                FacilitatorError::Protocol(format!("facilitator /verify response: {e}"))
-            })?;
+    let root = parse_strict_json_object(resp_bytes, MAX_PAYMENT_JSON_NODES, MAX_PAYMENT_JSON_DEPTH)
+        .map_err(|e| FacilitatorError::Protocol(format!("facilitator /verify response: {e}")))?;
     let Json::Object(ref obj) = root else {
         return Err(FacilitatorError::Protocol(
             "facilitator /verify response must be a JSON object".to_owned(),
         ));
     };
     match obj_bool(obj, "isValid") {
-        Some(true) => Ok(VerifyOutcome::Valid),
-        Some(false) => {
-            let reason = obj_str(obj, "invalidReason")
-                .or_else(|| obj_str(obj, "invalidMessage"))
-                .map(|s| sanitize_ascii(s, MAX_REASON_BYTES))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "payment verification rejected by facilitator".to_owned());
-            Ok(VerifyOutcome::Invalid(reason))
-        }
-        None => Err(FacilitatorError::Protocol(
-            "facilitator /verify response missing boolean isValid".to_owned(),
-        )),
+        Some(true) if status == 200 => Ok(VerifyOutcome::Valid),
+        Some(false) => Ok(VerifyOutcome::Invalid),
+        Some(true) => Err(FacilitatorError::Protocol(format!(
+            "facilitator /verify returned HTTP {status} with isValid=true"
+        ))),
+        None => Err(FacilitatorError::Protocol(format!(
+            "facilitator /verify HTTP {status} response missing boolean isValid"
+        ))),
     }
 }
 
-/// Call `POST {base_path}/settle` on the configured loopback facilitator.
+/// Call `POST {base_path}/settle` on the configured loopback facilitator using
+/// `cfg.settle_timeout`.
+///
+/// Checks `is_shutting_down` and `is_client_gone` while connecting and
+/// immediately before transmitting the first byte (returning `sent_request =
+/// false` so the reservation can be released with zero charge). Once the first
+/// byte of `/settle` has been transmitted (`sent_request = true`), cancellation
+/// and graceful shutdown drain wait up to `cfg.settle_timeout` for the
+/// facilitator's definitive response rather than abandoning a live on-chain
+/// settlement into an ambiguous state.
 ///
 /// # Errors
 ///
@@ -1490,23 +1723,33 @@ pub fn settle_with_facilitator(
     cfg: &X402Config,
     parsed: &ParsedPayment,
     is_shutting_down: &dyn Fn() -> bool,
+    is_client_gone: &dyn Fn() -> bool,
 ) -> Result<SettleOutcome, (FacilitatorError, bool)> {
     let body = facilitator_request_body(parsed);
-    let (status, resp_bytes) =
-        http_post_loopback_json_tracked(cfg, "settle", &body, is_shutting_down)?;
-    if status != 200 {
-        return Err((
-            FacilitatorError::Protocol(format!("facilitator /settle returned HTTP {status}")),
-            true,
-        ));
-    }
-    parse_settle_response(cfg, &resp_bytes).map_err(|e| (e, true))
+    let (status, resp_bytes) = http_post_loopback_json_tracked(
+        cfg,
+        "settle",
+        &body,
+        cfg.settle_timeout,
+        false,
+        is_shutting_down,
+        is_client_gone,
+    )?;
+    parse_settle_response(cfg, &parsed.payer, status, &resp_bytes).map_err(|e| (e, true))
 }
 
 fn parse_settle_response(
     cfg: &X402Config,
+    expected_payer: &str,
+    status: u16,
     resp_bytes: &[u8],
 ) -> Result<SettleOutcome, FacilitatorError> {
+    let is_4xx = (400..=499).contains(&status);
+    if status != 200 && !is_4xx {
+        return Err(FacilitatorError::Protocol(format!(
+            "facilitator /settle returned HTTP {status}"
+        )));
+    }
     let root = parse_strict_json_object(resp_bytes, MAX_PAYMENT_JSON_NODES, MAX_PAYMENT_JSON_DEPTH)
         .map_err(|e| FacilitatorError::Protocol(format!("facilitator /settle response: {e}")))?;
     let Json::Object(ref obj) = root else {
@@ -1515,7 +1758,7 @@ fn parse_settle_response(
         ));
     };
     match obj_bool(obj, "success") {
-        Some(true) => {
+        Some(true) if status == 200 => {
             let tx_raw = obj_str(obj, "transaction").ok_or_else(|| {
                 FacilitatorError::Protocol(
                     "facilitator /settle success missing transaction".to_owned(),
@@ -1540,6 +1783,12 @@ fn parse_settle_response(
                     if !is_evm_address(s) {
                         return Err(FacilitatorError::Protocol(
                             "facilitator /settle payer must be 0x<40-hex>".to_owned(),
+                        ));
+                    }
+                    if !s.eq_ignore_ascii_case(expected_payer) {
+                        return Err(FacilitatorError::Protocol(
+                            "facilitator /settle payer does not match authorization.from"
+                                .to_owned(),
                         ));
                     }
                     Some(s.clone())
@@ -1570,17 +1819,13 @@ fn parse_settle_response(
                 response_header_line,
             }))
         }
-        Some(false) => {
-            let reason = obj_str(obj, "errorReason")
-                .or_else(|| obj_str(obj, "errorMessage"))
-                .map(|s| sanitize_ascii(s, MAX_REASON_BYTES))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "payment settlement rejected by facilitator".to_owned());
-            Ok(SettleOutcome::Rejected(reason))
-        }
-        None => Err(FacilitatorError::Protocol(
-            "facilitator /settle response missing boolean success".to_owned(),
-        )),
+        Some(false) => Ok(SettleOutcome::Rejected),
+        Some(true) => Err(FacilitatorError::Protocol(format!(
+            "facilitator /settle returned HTTP {status} with success=true"
+        ))),
+        None => Err(FacilitatorError::Protocol(format!(
+            "facilitator /settle HTTP {status} response missing boolean success"
+        ))),
     }
 }
 
@@ -1591,25 +1836,70 @@ fn facilitator_request_body(parsed: &ParsedPayment) -> String {
     )
 }
 
-fn http_post_loopback_json(
-    cfg: &X402Config,
-    endpoint: &str,
-    body: &str,
+fn check_pre_commit_cancel(
     is_shutting_down: &dyn Fn() -> bool,
-) -> Result<(u16, Vec<u8>), FacilitatorError> {
-    http_post_loopback_json_tracked(cfg, endpoint, body, is_shutting_down).map_err(|(e, _)| e)
+    is_client_gone: &dyn Fn() -> bool,
+) -> Result<(), FacilitatorError> {
+    if is_shutting_down() {
+        return Err(FacilitatorError::ShuttingDown);
+    }
+    if is_client_gone() {
+        return Err(FacilitatorError::ClientDisconnected);
+    }
+    Ok(())
+}
+
+fn connect_loopback_deadline(
+    addr: &SocketAddr,
+    deadline: Instant,
+    is_shutting_down: &dyn Fn() -> bool,
+    is_client_gone: &dyn Fn() -> bool,
+) -> Result<TcpStream, FacilitatorError> {
+    loop {
+        check_pre_commit_cancel(is_shutting_down, is_client_gone)?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(FacilitatorError::Transport(
+                "facilitator connect timed out".to_owned(),
+            ));
+        }
+        let slice = rem.min(IO_POLL_SLICE).max(Duration::from_millis(1));
+        match TcpStream::connect_timeout(addr, slice) {
+            Ok(stream) => {
+                if Instant::now() > deadline {
+                    return Err(FacilitatorError::Transport(
+                        "facilitator connect timed out".to_owned(),
+                    ));
+                }
+                return Ok(stream);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => {
+                return Err(FacilitatorError::Transport(format!(
+                    "facilitator connect failed: {e}"
+                )));
+            }
+        }
+    }
 }
 
 fn http_post_loopback_json_tracked(
     cfg: &X402Config,
     endpoint: &str,
     body: &str,
+    timeout: Duration,
+    abort_after_send: bool,
     is_shutting_down: &dyn Fn() -> bool,
+    is_client_gone: &dyn Fn() -> bool,
 ) -> Result<(u16, Vec<u8>), (FacilitatorError, bool)> {
-    if is_shutting_down() {
-        return Err((FacilitatorError::ShuttingDown, false));
-    }
-    // Defense-in-depth: re-verify loopback + port >= 1024 right before dialing.
+    check_pre_commit_cancel(is_shutting_down, is_client_gone).map_err(|e| (e, false))?;
+    // Defense-in-depth: re-verify loopback + non-zero port right before dialing.
     if !is_loopback(cfg.facilitator.ip()) || cfg.facilitator.port() < MIN_FACILITATOR_PORT {
         return Err((
             FacilitatorError::Protocol("refusing non-loopback facilitator dial".to_owned()),
@@ -1617,18 +1907,11 @@ fn http_post_loopback_json_tracked(
         ));
     }
     let deadline = Instant::now()
-        .checked_add(cfg.facilitator_timeout)
+        .checked_add(timeout)
         .unwrap_or_else(Instant::now);
-    let connect_timeout = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(1));
     let mut stream =
-        TcpStream::connect_timeout(&cfg.facilitator, connect_timeout).map_err(|e| {
-            (
-                FacilitatorError::Transport(format!("facilitator connect failed: {e}")),
-                false,
-            )
-        })?;
+        connect_loopback_deadline(&cfg.facilitator, deadline, is_shutting_down, is_client_gone)
+            .map_err(|e| (e, false))?;
     let _ = stream.set_nodelay(true);
 
     let mut req = String::with_capacity(body.len().saturating_add(256));
@@ -1650,23 +1933,34 @@ fn http_post_loopback_json_tracked(
         &mut stream,
         req.as_bytes(),
         deadline,
+        abort_after_send,
         is_shutting_down,
+        is_client_gone,
         &mut sent_any,
     )
     .map_err(|e| (e, sent_any))?;
-    read_http_response_deadline(&mut stream, deadline, is_shutting_down).map_err(|e| (e, true))
+    read_http_response_deadline(
+        &mut stream,
+        deadline,
+        abort_after_send,
+        is_shutting_down,
+        is_client_gone,
+    )
+    .map_err(|e| (e, true))
 }
 
 fn write_all_deadline(
     stream: &mut TcpStream,
     mut buf: &[u8],
     deadline: Instant,
+    abort_after_send: bool,
     is_shutting_down: &dyn Fn() -> bool,
+    is_client_gone: &dyn Fn() -> bool,
     sent_any: &mut bool,
 ) -> Result<(), FacilitatorError> {
     while !buf.is_empty() {
-        if is_shutting_down() {
-            return Err(FacilitatorError::ShuttingDown);
+        if !*sent_any || abort_after_send {
+            check_pre_commit_cancel(is_shutting_down, is_client_gone)?;
         }
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
@@ -1674,7 +1968,11 @@ fn write_all_deadline(
                 "facilitator write timed out".to_owned(),
             ));
         }
-        let _ = stream.set_write_timeout(Some(rem.min(IO_POLL_SLICE)));
+        stream
+            .set_write_timeout(Some(rem.min(IO_POLL_SLICE)))
+            .map_err(|e| {
+                FacilitatorError::Transport(format!("failed to set facilitator write timeout: {e}"))
+            })?;
         match stream.write(buf) {
             Ok(0) => {
                 return Err(FacilitatorError::Transport(
@@ -1684,6 +1982,11 @@ fn write_all_deadline(
             Ok(n) => {
                 *sent_any = true;
                 buf = buf.get(n..).unwrap_or(&[]);
+                if Instant::now() > deadline {
+                    return Err(FacilitatorError::Transport(
+                        "facilitator write timed out".to_owned(),
+                    ));
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e)
@@ -1706,11 +2009,13 @@ fn read_chunk_deadline(
     stream: &mut TcpStream,
     dst: &mut [u8],
     deadline: Instant,
+    abort_on_cancel: bool,
     is_shutting_down: &dyn Fn() -> bool,
+    is_client_gone: &dyn Fn() -> bool,
 ) -> Result<usize, FacilitatorError> {
     loop {
-        if is_shutting_down() {
-            return Err(FacilitatorError::ShuttingDown);
+        if abort_on_cancel {
+            check_pre_commit_cancel(is_shutting_down, is_client_gone)?;
         }
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
@@ -1718,9 +2023,20 @@ fn read_chunk_deadline(
                 "facilitator read timed out".to_owned(),
             ));
         }
-        let _ = stream.set_read_timeout(Some(rem.min(IO_POLL_SLICE)));
+        stream
+            .set_read_timeout(Some(rem.min(IO_POLL_SLICE)))
+            .map_err(|e| {
+                FacilitatorError::Transport(format!("failed to set facilitator read timeout: {e}"))
+            })?;
         match stream.read(dst) {
-            Ok(n) => return Ok(n),
+            Ok(n) => {
+                if Instant::now() > deadline {
+                    return Err(FacilitatorError::Transport(
+                        "facilitator read timed out".to_owned(),
+                    ));
+                }
+                return Ok(n);
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e)
                 if matches!(
@@ -1746,7 +2062,9 @@ enum RespFraming {
 fn read_http_response_deadline(
     stream: &mut TcpStream,
     deadline: Instant,
+    abort_on_cancel: bool,
     is_shutting_down: &dyn Fn() -> bool,
+    is_client_gone: &dyn Fn() -> bool,
 ) -> Result<(u16, Vec<u8>), FacilitatorError> {
     let mut raw: Vec<u8> = Vec::with_capacity(1024);
     let mut scratch = [0_u8; 4096];
@@ -1754,44 +2072,63 @@ fn read_http_response_deadline(
         if let Some(pos) = find_crlfcrlf(&raw) {
             break pos;
         }
-        if raw.len() >= MAX_FACILITATOR_HEAD_BYTES {
+        if raw.len() >= MAX_FACILITATOR_HEAD_BYTES.saturating_add(4) {
             return Err(FacilitatorError::Protocol(
                 "facilitator response headers exceed 16 KiB limit".to_owned(),
             ));
         }
-        let n = read_chunk_deadline(stream, &mut scratch, deadline, is_shutting_down)?;
+        let n = read_chunk_deadline(
+            stream,
+            &mut scratch,
+            deadline,
+            abort_on_cancel,
+            is_shutting_down,
+            is_client_gone,
+        )?;
         if n == 0 {
             return Err(FacilitatorError::Protocol(
                 "facilitator closed connection before sending headers".to_owned(),
             ));
         }
-        let take = MAX_FACILITATOR_HEAD_BYTES
-            .saturating_add(4)
-            .saturating_sub(raw.len())
-            .min(n);
-        if let Some(slice) = scratch.get(..take) {
+        // Retain the entire read so valid body bytes coalesced with the end of
+        // a large (<= 16 KiB) header block are never silently truncated.
+        if let Some(slice) = scratch.get(..n) {
             raw.extend_from_slice(slice);
         }
     };
-    let body_start = head_end.saturating_add(4);
-    if body_start > MAX_FACILITATOR_HEAD_BYTES {
+    if head_end > MAX_FACILITATOR_HEAD_BYTES {
         return Err(FacilitatorError::Protocol(
             "facilitator response headers exceed 16 KiB limit".to_owned(),
         ));
     }
+    let body_start = head_end.saturating_add(4);
     let head_bytes = raw.get(..head_end).unwrap_or(&[]);
     let (status, framing) = parse_response_head(head_bytes)?;
     let rest = raw.get(body_start..).unwrap_or(&[]).to_vec();
-    let body = read_http_body_deadline(stream, framing, rest, deadline, is_shutting_down)?;
+    let body = read_http_body_deadline(
+        stream,
+        framing,
+        rest,
+        deadline,
+        abort_on_cancel,
+        is_shutting_down,
+        is_client_gone,
+    )?;
     Ok((status, body))
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "three HTTP/1.1 body framing modes (Content-Length, chunked, EOF)"
+)]
 fn read_http_body_deadline(
     stream: &mut TcpStream,
     framing: RespFraming,
     mut rest: Vec<u8>,
     deadline: Instant,
+    abort_on_cancel: bool,
     is_shutting_down: &dyn Fn() -> bool,
+    is_client_gone: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, FacilitatorError> {
     let mut scratch = [0_u8; 4096];
     match framing {
@@ -1805,7 +2142,14 @@ fn read_http_body_deadline(
                 let need = len.saturating_sub(rest.len());
                 let to_read = need.min(scratch.len());
                 let buf = scratch.get_mut(..to_read).unwrap_or(&mut []);
-                let n = read_chunk_deadline(stream, buf, deadline, is_shutting_down)?;
+                let n = read_chunk_deadline(
+                    stream,
+                    buf,
+                    deadline,
+                    abort_on_cancel,
+                    is_shutting_down,
+                    is_client_gone,
+                )?;
                 if n == 0 {
                     return Err(FacilitatorError::Protocol(
                         "facilitator truncated response body".to_owned(),
@@ -1828,15 +2172,25 @@ fn read_http_body_deadline(
                                 "facilitator chunked body exceeds limit".to_owned(),
                             ));
                         }
-                        let n =
-                            read_chunk_deadline(stream, &mut scratch, deadline, is_shutting_down)?;
+                        let n = read_chunk_deadline(
+                            stream,
+                            &mut scratch,
+                            deadline,
+                            abort_on_cancel,
+                            is_shutting_down,
+                            is_client_gone,
+                        )?;
                         if n == 0 {
                             return Err(FacilitatorError::Protocol(
                                 "facilitator truncated chunked body".to_owned(),
                             ));
                         }
-                        let take = max_wire.saturating_sub(rest.len()).min(n);
-                        if let Some(slice) = scratch.get(..take) {
+                        if rest.len().saturating_add(n) > max_wire {
+                            return Err(FacilitatorError::Protocol(
+                                "facilitator chunked body exceeds limit".to_owned(),
+                            ));
+                        }
+                        if let Some(slice) = scratch.get(..n) {
                             rest.extend_from_slice(slice);
                         }
                     }
@@ -1855,7 +2209,14 @@ fn read_http_body_deadline(
                 ));
             }
             loop {
-                let n = read_chunk_deadline(stream, &mut scratch, deadline, is_shutting_down)?;
+                let n = read_chunk_deadline(
+                    stream,
+                    &mut scratch,
+                    deadline,
+                    abort_on_cancel,
+                    is_shutting_down,
+                    is_client_gone,
+                )?;
                 if n == 0 {
                     return Ok(rest);
                 }
@@ -2065,9 +2426,10 @@ mod tests {
             TEST_PAY_TO.to_owned(),
             1000,
             0,
-            60,
+            120,
             Duration::from_secs(2),
         )
+        .with_settle_timeout(Duration::from_secs(3))
     }
 
     fn valid_payment_header(cfg: &X402Config, amount: u128, nonce: &str) -> String {
@@ -2090,6 +2452,9 @@ mod tests {
         assert_eq!(addr.to_string(), "127.0.0.1:4020");
         assert_eq!(path, "");
 
+        let (addr_priv, _) = parse_facilitator_url("http://127.0.0.1:443").unwrap();
+        assert_eq!(addr_priv.port(), 443);
+
         let (addr6, path6) = parse_facilitator_url("http://[::1]:4020/x402/v2/").unwrap();
         assert_eq!(addr6.to_string(), "[::1]:4020");
         assert_eq!(path6, "/x402/v2");
@@ -2100,7 +2465,7 @@ mod tests {
             "http://192.168.1.10:4020",
             "http://127.0.0.2:4020",
             "http://0.0.0.0:4020",
-            "http://127.0.0.1:80",
+            "http://127.0.0.1:0",
             "http://user:pass@127.0.0.1:4020",
             "http://127.0.0.1:4020/a/../b",
             "http://127.0.0.1:4020/x?foo=1",
@@ -2116,7 +2481,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_builder_stays_off_by_default_validates_eip155_and_redacts_secrets() {
+    fn cli_builder_stays_off_by_default_validates_eip155_timeouts_and_redacts_secrets() {
         assert!(X402CliBuilder::default().build(None).unwrap().is_none());
 
         let mut b = X402CliBuilder::default();
@@ -2148,6 +2513,8 @@ mod tests {
             ("--x402-amount", "100"),
             ("--x402-amount-per-1k-tokens", "250"),
             ("--x402-timeout-s", "7"),
+            ("--x402-settle-timeout-s", "45"),
+            ("--x402-max-timeout-s", "150"),
         ];
         for (k, v) in pairs {
             let mut once = Some(v.to_owned());
@@ -2160,10 +2527,25 @@ mod tests {
         assert_eq!(cfg.facilitator_base_path, "/portage");
         assert_eq!(cfg.asset_name, "USD Coin");
         assert_eq!(cfg.asset_version, "2");
+        assert_eq!(cfg.facilitator_timeout, Duration::from_secs(7));
+        assert_eq!(cfg.settle_timeout, Duration::from_secs(45));
+        assert_eq!(cfg.max_timeout_seconds, 150);
         assert_eq!(cfg.required_amount(1).unwrap(), 101);
         assert_eq!(cfg.required_amount(1000).unwrap(), 350);
         assert_eq!(cfg.required_amount(1001).unwrap(), 351);
         assert!(!format!("{cfg:?}").contains("0123456789abcdef"));
+
+        // Queue timeout budget validation fails closed when max_timeout_seconds is too short.
+        // Need >= queue(60) + verify(7) + settle(45) + margin(10) = 122 <= 150 (ok).
+        assert!(
+            cfg.validate_with_queue_timeout(Duration::from_secs(60))
+                .is_ok()
+        );
+        // queue(100) + 7 + 45 + 10 = 162 > 150 (refused).
+        assert!(
+            cfg.validate_with_queue_timeout(Duration::from_secs(100))
+                .is_err()
+        );
     }
 
     #[test]
@@ -2193,19 +2575,58 @@ mod tests {
     }
 
     #[test]
-    fn payment_signature_rejects_duplicates_permit2_mismatches_and_claims_auth_nonce() {
+    fn strict_json_enforces_exact_depth_8_and_escaped_duplicate_keys() {
+        // Depth 8: root(1)->a(2)->b(3)->c(4)->d(5)->e(6)->f(7)->leaf(8) -> OK.
+        let depth8 = br#"{"a":{"b":{"c":{"d":{"e":{"f":{"g":1}}}}}}}"#;
+        assert!(parse_strict_json_object(depth8, 64, MAX_PAYMENT_JSON_DEPTH).is_ok());
+
+        // Depth 9: one more nesting -> rejected.
+        let depth9 = br#"{"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":1}}}}}}}}"#;
+        assert!(parse_strict_json_object(depth9, 64, MAX_PAYMENT_JSON_DEPTH).is_err());
+
+        // Escaped duplicate key (`\u0061mount` == `amount`) -> rejected.
+        let esc_dup = br#"{"amount":"1000","\u0061mount":"1"}"#;
+        assert!(parse_strict_json_object(esc_dup, 64, MAX_PAYMENT_JSON_DEPTH).is_err());
+    }
+
+    #[test]
+    fn payment_signature_enforces_mandatory_extra_domain_smart_wallet_sigs_and_window() {
         let cfg = sample_cfg("127.0.0.1:4020".parse().unwrap());
         let n1 = nonce_hex(0x42);
 
-        // Duplicate key differential attack refused.
+        // Missing `extra`, wrong types, missing subfields, mismatches, and unexpected fields
+        // in `accepted.extra` must all fail closed.
+        for bad_extra in [
+            String::new(),
+            r#","extra":null"#.to_owned(),
+            r#","extra":[]"#.to_owned(),
+            r#","extra":{}"#.to_owned(),
+            r#","extra":{"name":"USD Coin"}"#.to_owned(),
+            r#","extra":{"version":"2"}"#.to_owned(),
+            r#","extra":{"name":123,"version":"2"}"#.to_owned(),
+            r#","extra":{"name":"USD Coin","version":2}"#.to_owned(),
+            r#","extra":{"name":"Other Coin","version":"2"}"#.to_owned(),
+            r#","extra":{"name":"USD Coin","version":"1"}"#.to_owned(),
+            r#","extra":{"name":"USD Coin","version":"2","rogue":"x"}"#.to_owned(),
+        ] {
+            let j = format!(
+                "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"1000\",\"asset\":\"{TEST_ASSET}\",\"payTo\":\"{TEST_PAY_TO}\"{bad_extra}}},\"payload\":{{\"signature\":\"0xdeadbeef\",\"authorization\":{{\"from\":\"{TEST_PAYER}\",\"to\":\"{TEST_PAY_TO}\",\"value\":\"1000\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{n1}\"}}}}}}",
+            );
+            assert!(
+                parse_payment_signature(&encode_base64(j.as_bytes()), &cfg, 1000).is_err(),
+                "expected refusal for extra={bad_extra:?}"
+            );
+        }
+
+        // Duplicate key differential attack (including unicode-escaped key) refused.
         let dup_json = format!(
-            "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"1000\",\"amount\":\"1\",\"asset\":\"{TEST_ASSET}\",\"payTo\":\"{TEST_PAY_TO}\"}},\"payload\":{{\"signature\":\"0xdeadbeef\",\"authorization\":{{\"from\":\"{TEST_PAYER}\",\"to\":\"{TEST_PAY_TO}\",\"value\":\"1000\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{n1}\"}}}}}}",
+            "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"1000\",\"\\u0061mount\":\"1\",\"asset\":\"{TEST_ASSET}\",\"payTo\":\"{TEST_PAY_TO}\",\"extra\":{{\"name\":\"USD Coin\",\"version\":\"2\"}}}},\"payload\":{{\"signature\":\"0xdeadbeef\",\"authorization\":{{\"from\":\"{TEST_PAYER}\",\"to\":\"{TEST_PAY_TO}\",\"value\":\"1000\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{n1}\"}}}}}}",
         );
         assert!(parse_payment_signature(&encode_base64(dup_json.as_bytes()), &cfg, 1000).is_err());
 
         // Permit2 / approval / prepaid extensions refused.
         let permit2_json = format!(
-            "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"1000\",\"asset\":\"{TEST_ASSET}\",\"payTo\":\"{TEST_PAY_TO}\",\"extra\":{{\"assetTransferMethod\":\"permit2\"}}}},\"payload\":{{\"signature\":\"0xdeadbeef\",\"authorization\":{{\"from\":\"{TEST_PAYER}\",\"to\":\"{TEST_PAY_TO}\",\"value\":\"1000\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{n1}\"}}}}}}",
+            "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"1000\",\"asset\":\"{TEST_ASSET}\",\"payTo\":\"{TEST_PAY_TO}\",\"extra\":{{\"name\":\"USD Coin\",\"version\":\"2\"}}}},\"payload\":{{\"signature\":\"0xdeadbeef\",\"permit2\":{{}},\"authorization\":{{\"from\":\"{TEST_PAYER}\",\"to\":\"{TEST_PAY_TO}\",\"value\":\"1000\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{n1}\"}}}}}}",
         );
         assert!(
             parse_payment_signature(&encode_base64(permit2_json.as_bytes()), &cfg, 1000).is_err()
@@ -2215,12 +2636,11 @@ mod tests {
         let wrong_amt = valid_payment_header(&cfg, 999, &n1);
         assert!(parse_payment_signature(&wrong_amt, &cfg, 1000).is_err());
 
-        // Reordered keys + whitespace + outer junk produce identical payload_digest AND auth_claim_key,
-        // and changing signature bytes while reusing the same (network, asset, payer, nonce) STILL
-        // collides on auth_claim_key!
+        // Reordered keys + whitespace + identical commercial terms produce matching auth_claim_key,
+        // and changing signature bytes while reusing (network, asset, payer, nonce) STILL collides!
         let h1 = valid_payment_header(&cfg, 1000, &n1);
         let reordered_json = format!(
-            "  {{ \"extraJunk\": 123, \"payload\": {{ \"authorization\": {{ \"nonce\": \"0x{}\", \"validBefore\": \"9999999999\", \"validAfter\": \"0\", \"value\": \"1000\", \"to\": \"0x{}\", \"from\": \"0x{}\" }}, \"signature\": \"0xdeadbeef\" }}, \"accepted\": {{ \"payTo\": \"{TEST_PAY_TO}\", \"asset\": \"{TEST_ASSET}\", \"amount\": \"1000\", \"network\": \"eip155:8453\", \"scheme\": \"exact\" }}, \"x402Version\": 2 }} ",
+            "  {{ \"extraJunk\": 123, \"payload\": {{ \"authorization\": {{ \"nonce\": \"0x{}\", \"validBefore\": \"9999999999\", \"validAfter\": \"0\", \"value\": \"1000\", \"to\": \"0x{}\", \"from\": \"0x{}\" }}, \"signature\": \"0xdeadbeef\" }}, \"accepted\": {{ \"extra\": {{ \"version\": \"2\", \"name\": \"USD Coin\" }}, \"payTo\": \"{TEST_PAY_TO}\", \"asset\": \"{TEST_ASSET}\", \"amount\": \"1000\", \"network\": \"eip155:8453\", \"scheme\": \"exact\" }}, \"x402Version\": 2 }} ",
             n1[2..].to_ascii_uppercase(),
             TEST_PAY_TO[2..].to_ascii_uppercase(),
             TEST_PAYER[2..].to_ascii_uppercase(),
@@ -2233,16 +2653,33 @@ mod tests {
 
         // Different signature bytes with same (network, asset, payer, nonce) -> same auth_claim_key!
         let malleated_sig = format!(
-            "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"1000\",\"asset\":\"{TEST_ASSET}\",\"payTo\":\"{TEST_PAY_TO}\"}},\"payload\":{{\"signature\":\"0xcafebabe\",\"authorization\":{{\"from\":\"{TEST_PAYER}\",\"to\":\"{TEST_PAY_TO}\",\"value\":\"1000\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{n1}\"}}}}}}",
+            "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"1000\",\"asset\":\"{TEST_ASSET}\",\"payTo\":\"{TEST_PAY_TO}\",\"extra\":{{\"name\":\"USD Coin\",\"version\":\"2\"}}}},\"payload\":{{\"signature\":\"0xcafebabe\",\"authorization\":{{\"from\":\"{TEST_PAYER}\",\"to\":\"{TEST_PAY_TO}\",\"value\":\"1000\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{n1}\"}}}}}}",
         );
         let p3 =
             parse_payment_signature(&encode_base64(malleated_sig.as_bytes()), &cfg, 1000).unwrap();
         assert_ne!(p1.payload_digest, p3.payload_digest);
         assert_eq!(p1.auth_claim_key, p3.auth_claim_key);
+
+        // Smart-wallet ERC-6492 / EIP-1271 signature > 512 hex chars (e.g. 1024 hex chars) accepted;
+        // > MAX_SIGNATURE_HEX_LEN rejected.
+        let long_sig_ok = format!("0x{}", "ab".repeat(512));
+        let sw_json = format!(
+            "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"1000\",\"asset\":\"{TEST_ASSET}\",\"payTo\":\"{TEST_PAY_TO}\",\"extra\":{{\"name\":\"USD Coin\",\"version\":\"2\"}}}},\"payload\":{{\"signature\":\"{long_sig_ok}\",\"authorization\":{{\"from\":\"{TEST_PAYER}\",\"to\":\"{TEST_PAY_TO}\",\"value\":\"1000\",\"validAfter\":\"100\",\"validBefore\":\"200\",\"nonce\":\"{n1}\"}}}}}}",
+        );
+        let p_sw = parse_payment_signature(&encode_base64(sw_json.as_bytes()), &cfg, 1000).unwrap();
+        assert!(p_sw.check_validity_window(99, 10).is_err()); // not yet valid
+        assert!(p_sw.check_validity_window(100, 100).is_ok()); // exact boundary
+        assert!(p_sw.check_validity_window(100, 101).is_err()); // expires too soon
+
+        let too_long_sig = format!("0x{}", "ab".repeat((MAX_SIGNATURE_HEX_LEN >> 1) + 1));
+        let sw_bad = format!(
+            "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"1000\",\"asset\":\"{TEST_ASSET}\",\"payTo\":\"{TEST_PAY_TO}\",\"extra\":{{\"name\":\"USD Coin\",\"version\":\"2\"}}}},\"payload\":{{\"signature\":\"{too_long_sig}\",\"authorization\":{{\"from\":\"{TEST_PAYER}\",\"to\":\"{TEST_PAY_TO}\",\"value\":\"1000\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{n1}\"}}}}}}",
+        );
+        assert!(parse_payment_signature(&encode_base64(sw_bad.as_bytes()), &cfg, 1000).is_err());
     }
 
     #[test]
-    fn ledger_claims_both_payload_and_nonce_atomically_and_never_evicts_in_flight() {
+    fn ledger_enforces_strict_bounds_protects_ambiguous_and_blocks_probe_eviction() {
         let ledger = Arc::new(PaymentLedger::new());
         let p1 = [1_u8; 32];
         let a1 = [11_u8; 32];
@@ -2252,13 +2689,22 @@ mod tests {
 
         {
             let r1 = ledger.try_reserve(p1, a1).unwrap();
-            // Same auth_claim_key with a DIFFERENT payload_digest is blocked immediately!
-            assert!(ledger.try_reserve(p2, a1).is_err());
+            assert_eq!(
+                ledger.try_reserve(p2, a1).unwrap_err(),
+                ReserveError::Duplicate(
+                    "payment authorization or nonce has already been used or is in flight"
+                )
+            );
             drop(r1);
         }
-        ledger.try_reserve(p1, a1).unwrap().mark_settled();
-        assert!(ledger.try_reserve(p2, a1).is_err());
+        // Mark an Ambiguous entry early — it must survive Settled evictions!
+        ledger.try_reserve(p1, a1).unwrap().mark_ambiguous();
+        assert!(matches!(
+            ledger.try_reserve(p2, a1),
+            Err(ReserveError::Duplicate(_))
+        ));
 
+        // Active InFlight reservation survives full terminal wrap.
         let _r3_live = ledger.try_reserve(p3, a3).unwrap();
         for i in 0..(LEDGER_MAX_ENTRIES + 32) {
             let mut dp = [0_u8; 32];
@@ -2267,15 +2713,56 @@ mod tests {
             da[..8].copy_from_slice(&(i as u64 + 10).to_le_bytes());
             ledger.try_reserve(dp, da).unwrap().mark_settled();
         }
-        assert!(ledger.try_reserve(p3, [0x99; 32]).is_err());
-        assert!(ledger.try_reserve([0x88; 32], a3).is_err());
+        // InFlight still blocked AND Ambiguous (p1, a1) survived because Settled entries evicted first!
+        assert!(matches!(
+            ledger.try_reserve(p3, [0x99; 32]),
+            Err(ReserveError::Duplicate(_))
+        ));
+        assert!(matches!(
+            ledger.try_reserve([0x88; 32], a3),
+            Err(ReserveError::Duplicate(_))
+        ));
+        assert!(matches!(
+            ledger.try_reserve(p1, [0x77; 32]),
+            Err(ReserveError::Duplicate(_))
+        ));
+
+        // Verify strict hard cap on terminal entries and that rejected/released InFlight probes
+        // NEVER evict terminal entries.
+        let g = lock_ledger(&ledger.inner);
+        assert!(g.terminal.len() <= LEDGER_MAX_ENTRIES * 2);
+        drop(g);
+
+        // Exhaust InFlight capacity strictly at LEDGER_MAX_INFLIGHT (1 already held by `_r3_live`).
+        let mut held = Vec::new();
+        for i in 0..(LEDGER_MAX_INFLIGHT - 1) {
+            let mut dp = [0x50_u8; 32];
+            let mut da = [0x60_u8; 32];
+            dp[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            da[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            held.push(ledger.try_reserve(dp, da).unwrap());
+        }
+        assert_eq!(
+            ledger.try_reserve([0xAA; 32], [0xBB; 32]).unwrap_err(),
+            ReserveError::CapacityExceeded
+        );
+        drop(held);
+        // Dropping probes did not evict Ambiguous (p1, a1).
+        assert!(matches!(
+            ledger.try_reserve([0x66; 32], a1),
+            Err(ReserveError::Duplicate(_))
+        ));
     }
 
     #[test]
-    fn http_response_parser_supports_chunked_and_refuses_smuggling() {
+    fn http_response_parser_supports_chunked_trailers_and_refuses_smuggling() {
         assert_eq!(
             decode_chunked_strict(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", 1024).unwrap(),
             Some(b"hello world".to_vec())
+        );
+        assert_eq!(
+            decode_chunked_strict(b"5\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n", 1024).unwrap(),
+            Some(b"hello".to_vec())
         );
         assert!(
             parse_response_head(
@@ -2284,10 +2771,123 @@ mod tests {
             .is_err()
         );
         assert!(decode_chunked_strict(b"0\r\n\r\nextra", 1024).is_err());
+        assert!(decode_chunked_strict(b"0\r\nX-T: 1\r\n\r\nextra", 1024).is_err());
     }
 
     #[test]
-    fn loopback_facilitator_verify_and_settle_roundtrip_over_chunked_and_content_length() {
+    fn facilitator_reader_preserves_coalesced_and_fragmented_bodies_near_16k_header_limit() {
+        let receipt_body = format!(
+            r#"{{"success":true,"transaction":"{TEST_TX}","network":"eip155:8453","payer":"{TEST_PAYER}"}}"#
+        );
+
+        // Test all 3 framing modes (Content-Length, Chunked+trailer, EOF) with:
+        // (a) coalesced large header (~16,320 B) + body in single write, and
+        // (b) 1-byte fragmented delivery across the header/body boundary.
+        let modes = ["cl", "chunked", "eof"];
+        for &mode in &modes {
+            for &fragment_1b in &[false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let cfg = sample_cfg(addr);
+                let hdr = valid_payment_header(&cfg, 1000, &nonce_hex(7));
+                let parsed = parse_payment_signature(&hdr, &cfg, 1000).unwrap();
+                let body_clone = receipt_body.clone();
+
+                let srv = thread::spawn(move || {
+                    let (mut s, _) = listener.accept().unwrap();
+                    let mut req_buf = [0_u8; 4096];
+                    let _ = s.read(&mut req_buf).unwrap();
+
+                    let mut head = String::from(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n",
+                    );
+                    match mode {
+                        "cl" => {
+                            let _ = write!(head, "Content-Length: {}\r\n", body_clone.len());
+                        }
+                        "chunked" => head.push_str("Transfer-Encoding: chunked\r\n"),
+                        _ => {}
+                    }
+                    // Pad header close to 16,320 bytes so a 4,096-byte read crosses the 16 KiB mark
+                    // while coalescing `\r\n\r\n` and the full JSON body.
+                    let pad_prefix = "X-Pad: ";
+                    let pad_len = 16_320_usize.saturating_sub(head.len() + pad_prefix.len());
+                    head.push_str(pad_prefix);
+                    for _ in 0..pad_len {
+                        head.push('a');
+                    }
+                    assert!(head.len() <= MAX_FACILITATOR_HEAD_BYTES);
+                    head.push_str("\r\n\r\n");
+
+                    let mut resp = head.into_bytes();
+                    match mode {
+                        "cl" | "eof" => resp.extend_from_slice(body_clone.as_bytes()),
+                        "chunked" => {
+                            let chunk = format!(
+                                "{:x}\r\n{body_clone}\r\n0\r\nX-Check: 1\r\n\r\n",
+                                body_clone.len()
+                            );
+                            resp.extend_from_slice(chunk.as_bytes());
+                        }
+                        _ => unreachable!(),
+                    }
+                    if fragment_1b {
+                        // Fragment the critical boundary region (last 20 header bytes + full body)
+                        // 1 byte at a time after sending the bulk padding.
+                        let split = resp.len().saturating_sub(body_clone.len() + 64);
+                        s.write_all(&resp[..split]).unwrap();
+                        s.flush().unwrap();
+                        for b in &resp[split..] {
+                            s.write_all(&[*b]).unwrap();
+                        }
+                    } else {
+                        s.write_all(&resp).unwrap();
+                    }
+                    let _ = s.shutdown(std::net::Shutdown::Write);
+                });
+
+                let SettleOutcome::Settled(receipt) =
+                    settle_with_facilitator(&cfg, &parsed, &|| false, &|| false).unwrap()
+                else {
+                    panic!("expected Settled for mode={mode} fragment={fragment_1b}");
+                };
+                assert_eq!(receipt.transaction, TEST_TX);
+                assert_eq!(receipt.payer.as_deref(), Some(TEST_PAYER));
+                srv.join().unwrap();
+            }
+        }
+
+        // Oversized header (16,385 bytes before `\r\n\r\n`) must fail closed.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = sample_cfg(addr);
+        let parsed =
+            parse_payment_signature(&valid_payment_header(&cfg, 1000, &nonce_hex(8)), &cfg, 1000)
+                .unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 4096];
+            let _ = s.read(&mut buf);
+            let mut resp = String::from("HTTP/1.1 200 OK\r\nX-Big: ");
+            while resp.len() < MAX_FACILITATOR_HEAD_BYTES + 1 {
+                resp.push('z');
+            }
+            resp.push_str("\r\n\r\n{\"isValid\":true}");
+            let _ = s.write_all(resp.as_bytes());
+        });
+        assert!(matches!(
+            verify_with_facilitator(&cfg, &parsed, &|| false, &|| false),
+            Err(FacilitatorError::Protocol(_))
+        ));
+        srv.join().unwrap();
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "multi-scenario mock facilitator roundtrip covering 4xx, payer checks, shutdown drain, and deadline"
+    )]
+    fn facilitator_handles_4xx_rejections_payer_mismatch_deadlines_and_cancel_boundaries() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let cfg = sample_cfg(addr)
@@ -2296,52 +2896,105 @@ mod tests {
         let hdr = valid_payment_header(&cfg, 1000, &nonce_hex(1));
         let parsed = parse_payment_signature(&hdr, &cfg, 1000).unwrap();
 
+        // 1. Pre-transmit cancellation (client gone before settle) -> (ClientDisconnected, sent=false)
+        //    without ever connecting or sending bytes!
+        let err_pre = settle_with_facilitator(&cfg, &parsed, &|| false, &|| true).unwrap_err();
+        assert_eq!(err_pre, (FacilitatorError::ClientDisconnected, false));
+
+        // 2. Roundtrip covering:
+        //    - HTTP 200 chunked /verify -> Valid
+        //    - HTTP 400 structured {"isValid":false} /verify -> Invalid (not Protocol!)
+        //    - HTTP 400 structured {"success":false} /settle -> Rejected (not Ambiguous!)
+        //    - HTTP 200 /settle with wrong payer -> Protocol error
+        //    - HTTP 200 /settle that finishes even when shutdown flips AFTER request is received!
+        let shut_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shut_srv = Arc::clone(&shut_flag);
         let srv = thread::spawn(move || {
-            for i in 0..2 {
+            for i in 0..5 {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut buf = [0_u8; 4096];
                 let n = s.read(&mut buf).unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
                 assert!(req.contains("Authorization: Bearer secret-token-123456\r\n"));
-                if i == 0 {
-                    assert!(req.starts_with("POST /verify HTTP/1.1\r\n"));
-                    let body = r#"{"isValid":true}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
-                        body.len()
-                    );
-                    s.write_all(resp.as_bytes()).unwrap();
-                } else {
-                    assert!(req.starts_with("POST /settle HTTP/1.1\r\n"));
-                    let body = format!(
-                        r#"{{"success":true,"transaction":"{TEST_TX}","network":"eip155:8453","payer":"{TEST_PAYER}"}}"#
-                    );
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    s.write_all(resp.as_bytes()).unwrap();
-                }
+                let resp = match i {
+                    0 => {
+                        let body = r#"{"isValid":true}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                            body.len()
+                        )
+                    }
+                    1 => {
+                        let body = r#"{"isValid":false,"invalidReason":"secret_internal_detail"}"#;
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    2 => {
+                        let body = r#"{"success":false,"errorReason":"secret_settle_detail"}"#;
+                        format!(
+                            "HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    3 => {
+                        let wrong_payer = "0x3333333333333333333333333333333333333333";
+                        let body = format!(
+                            r#"{{"success":true,"transaction":"{TEST_TX}","network":"eip155:8453","payer":"{wrong_payer}"}}"#
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    4 => {
+                        // Signal shutdown AFTER the settle request has already arrived on the server:
+                        // the client must wait out the live settlement rather than abandoning it.
+                        shut_srv.store(true, Ordering::Release);
+                        thread::sleep(Duration::from_millis(80));
+                        let body = format!(
+                            r#"{{"success":true,"transaction":"{TEST_TX}","network":"eip155:8453","payer":"{TEST_PAYER}"}}"#
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    _ => unreachable!(),
+                };
+                s.write_all(resp.as_bytes()).unwrap();
             }
         });
 
         assert_eq!(
-            verify_with_facilitator(&cfg, &parsed, &|| false).unwrap(),
+            verify_with_facilitator(&cfg, &parsed, &|| false, &|| false).unwrap(),
             VerifyOutcome::Valid
         );
-        let SettleOutcome::Settled(receipt) =
-            settle_with_facilitator(&cfg, &parsed, &|| false).unwrap()
-        else {
-            panic!("expected settlement");
+        assert_eq!(
+            verify_with_facilitator(&cfg, &parsed, &|| false, &|| false).unwrap(),
+            VerifyOutcome::Invalid
+        );
+        assert_eq!(
+            settle_with_facilitator(&cfg, &parsed, &|| false, &|| false).unwrap(),
+            SettleOutcome::Rejected
+        );
+        assert!(matches!(
+            settle_with_facilitator(&cfg, &parsed, &|| false, &|| false),
+            Err((FacilitatorError::Protocol(_), true))
+        ));
+        let SettleOutcome::Settled(receipt) = settle_with_facilitator(
+            &cfg,
+            &parsed,
+            &|| shut_flag.load(Ordering::Acquire),
+            &|| false,
+        )
+        .unwrap() else {
+            panic!("post-transmit shutdown must still finish live settlement");
         };
         assert_eq!(receipt.transaction, TEST_TX);
         assert_eq!(receipt.network, "eip155:8453");
         assert_eq!(receipt.payer.as_deref(), Some(TEST_PAYER));
-        assert!(
-            receipt
-                .response_header_line
-                .starts_with("PAYMENT-RESPONSE: ")
-        );
         let b64 = receipt
             .response_header_line
             .trim_start_matches("PAYMENT-RESPONSE: ")
@@ -2350,5 +3003,21 @@ mod tests {
         assert!(decoded.contains("\"success\":true"));
         assert!(decoded.contains(TEST_TX));
         srv.join().unwrap();
+
+        // 3. Hard wall-clock deadline expiry returns Transport timeout with sent=true on settle.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_cfg = sample_cfg(slow_addr).with_settle_timeout(Duration::from_secs(1));
+        let slow_srv = thread::spawn(move || {
+            let (mut s, _) = slow_listener.accept().unwrap();
+            let mut buf = [0_u8; 4096];
+            let _ = s.read(&mut buf);
+            thread::sleep(Duration::from_millis(1300));
+        });
+        let t0 = Instant::now();
+        let res = settle_with_facilitator(&slow_cfg, &parsed, &|| false, &|| false);
+        assert!(matches!(res, Err((FacilitatorError::Transport(_), true))));
+        assert!(t0.elapsed() >= Duration::from_millis(900));
+        slow_srv.join().unwrap();
     }
 }
