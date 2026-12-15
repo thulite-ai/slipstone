@@ -360,6 +360,9 @@ pub struct Request {
     pub body: Vec<u8>,
     /// The `Authorization` field's value, if sent.
     pub authorization: Option<String>,
+    /// Opaque 32-byte isolation scope digest parsed from `X-Slipstone-Scope`
+    /// (`[0; 32]` when absent).
+    pub scope_digest: [u8; 32],
 }
 
 /// One request's head, read and checked before any byte of its body is
@@ -373,6 +376,9 @@ pub struct RequestHead {
     pub target: String,
     /// The `Authorization` field's value, if sent.
     pub authorization: Option<String>,
+    /// Opaque 32-byte isolation scope digest parsed from `X-Slipstone-Scope`
+    /// (`[0; 32]` when absent).
+    pub scope_digest: [u8; 32],
     /// The body's length (`Content-Length`, 0 without one), at most
     /// [`BODY_BYTES_MAX`].
     pub content_length: usize,
@@ -835,6 +841,7 @@ pub fn read_head<R: Read>(r: &mut R) -> Result<RequestHead, HttpError> {
     }
     let mut length: Option<usize> = None;
     let mut authorization: Option<String> = None;
+    let mut scope_digest: Option<[u8; 32]> = None;
     for field in lines {
         let Some((name, value)) = field.split_once(':') else {
             return Err(http_err(400, "bad_head", "a field with no colon"));
@@ -854,6 +861,19 @@ pub fn read_head<R: Read>(r: &mut R) -> Result<RequestHead, HttpError> {
                 return Err(http_err(400, "bad_head", "a repeated Authorization"));
             }
             authorization = Some(value.to_owned());
+        }
+        if name.eq_ignore_ascii_case("x-slipstone-scope") {
+            if scope_digest.is_some() {
+                return Err(http_err(400, "bad_head", "a repeated X-Slipstone-Scope"));
+            }
+            let parsed = crate::snapshot::parse_hex_32(value).ok_or_else(|| {
+                http_err(
+                    400,
+                    "bad_head",
+                    "X-Slipstone-Scope must be 64 hexadecimal characters",
+                )
+            })?;
+            scope_digest = Some(parsed);
         }
         if name.eq_ignore_ascii_case("content-length") {
             if length.is_some() {
@@ -882,6 +902,7 @@ pub fn read_head<R: Read>(r: &mut R) -> Result<RequestHead, HttpError> {
         method: method.to_owned(),
         target: target.to_owned(),
         authorization,
+        scope_digest: scope_digest.unwrap_or([0_u8; 32]),
         content_length: n,
         early,
     })
@@ -899,6 +920,7 @@ pub fn read_body<R: Read>(r: &mut R, head: RequestHead) -> Result<Request, HttpE
         method,
         target,
         authorization,
+        scope_digest,
         content_length: n,
         early: mut body,
     } = head;
@@ -915,6 +937,7 @@ pub fn read_body<R: Read>(r: &mut R, head: RequestHead) -> Result<Request, HttpE
         target,
         body,
         authorization,
+        scope_digest,
     })
 }
 
@@ -3206,6 +3229,10 @@ pub trait Model {
     /// Set the system prefix boundary for the upcoming generation.
     fn set_system_prefix_hint(&mut self, _prefix_len: Option<usize>) {}
 
+    /// Set the caller's opaque 32-byte isolation scope digest (`X-Slipstone-Scope`)
+    /// for prefix-cache and `.slipsnap` isolation on the upcoming generation.
+    fn set_scope_digest(&mut self, _scope_digest: [u8; 32]) {}
+
     /// Greedy generation after `prompt`, to `max` tokens or an end token,
     /// each token handed to `emit` once as it is chosen, with its bytes (an
     /// end token's none); `emit` returning `false` stops it. With a
@@ -3362,6 +3389,11 @@ pub trait Model {
 
     /// Optional GPU VRAM telemetry `(used_bytes, total_bytes)` for `GET /v1/stats`.
     fn gpu_memory(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Optional prefix-snapshot cache / `.slipsnap` telemetry for `GET /v1/stats`.
+    fn snapshot_stats(&self) -> Option<crate::snapshot::SnapshotCacheStats> {
         None
     }
 }
@@ -3523,6 +3555,7 @@ impl Default for ServeConfig {
 #[derive(Clone, Debug)]
 struct SessionEntry {
     id: String,
+    scope_digest: [u8; 32],
     fast_mode: bool,
     dialect: PromptDialect,
     tokens: Vec<u32>,
@@ -3826,6 +3859,7 @@ pub struct Job {
     stream: TcpStream,
     turn: Turn,
     wire: Wire,
+    scope_digest: [u8; 32],
     lease: Lease,
     /// The connection's place, kept until the generating connection
     /// closes, so admitted connections never pass [`CONNECTIONS_MAX`].
@@ -3886,6 +3920,33 @@ pub fn models_json(cfg: &ServeConfig) -> String {
             q(&cfg.alias)
         ),
     }
+}
+
+fn snapshot_stats_field(counts: &Counts) -> String {
+    counts
+        .snapshot_stats
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map_or_else(String::new, |s| {
+            #[allow(clippy::cast_precision_loss, reason = "telemetry ratio display")]
+            let ratio = if s.ram_bytes > 0 {
+                s.ram_uncompressed_bytes as f64 / s.ram_bytes as f64
+            } else {
+                1.0
+            };
+            format!(
+                ",\"snapshot_cache\":{{\"codec\":{},\"ram_entries\":{},\"ram_bytes\":{},\"ram_uncompressed_bytes\":{},\"compression_ratio\":{ratio:.2},\"ram_hits\":{},\"disk_entries\":{},\"disk_bytes\":{},\"disk_hits\":{}}}",
+                q(s.codec.as_str()),
+                s.ram_entries,
+                s.ram_bytes,
+                s.ram_uncompressed_bytes,
+                s.ram_hits,
+                s.disk_entries,
+                s.disk_bytes,
+                s.disk_hits
+            )
+        })
 }
 
 /// `/v1/stats`' operational telemetry snapshot (served without acquiring the
@@ -3970,8 +4031,10 @@ fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String 
         .as_deref()
         .map_or_else(String::new, |fa| format!(",\"fast_model\":{}", q(fa)));
 
+    let snap_field = snapshot_stats_field(counts);
+
     format!(
-        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field},\"memory\":{{{}}}}}",
+        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field},\"memory\":{{{}}}}}",
         q(env!("CARGO_PKG_VERSION")),
         q(&cfg.alias),
         cfg.ctx_size,
@@ -4127,6 +4190,7 @@ fn submit_job(
     let Some(parse_permit) = parse_gate.acquire(queue) else {
         return refuse(&mut stream, &shutting_down_error());
     };
+    let scope_digest = req.scope_digest;
     let parsed = if responses {
         parse_turn_for(&req.body, cfg).map(|t| (t, Wire::Responses))
     } else {
@@ -4168,6 +4232,7 @@ fn submit_job(
         stream,
         turn,
         wire,
+        scope_digest,
         lease,
         slot,
     });
@@ -4231,6 +4296,7 @@ struct Counts {
     spec_prev_rounds: AtomicU64,
     vram_used_bytes: AtomicU64,
     vram_total_bytes: AtomicU64,
+    snapshot_stats: Mutex<Option<crate::snapshot::SnapshotCacheStats>>,
 }
 
 impl Counts {
@@ -4257,6 +4323,7 @@ impl Counts {
             spec_prev_rounds: AtomicU64::new(0),
             vram_used_bytes: AtomicU64::new(0),
             vram_total_bytes: AtomicU64::new(0),
+            snapshot_stats: Mutex::new(None),
         }
     }
 
@@ -4264,6 +4331,12 @@ impl Counts {
         if let Some((used, total)) = vram {
             self.vram_used_bytes.store(used, Ordering::Relaxed);
             self.vram_total_bytes.store(total, Ordering::Relaxed);
+        }
+    }
+
+    fn update_snapshot_stats(&self, snap: Option<crate::snapshot::SnapshotCacheStats>) {
+        if let Ok(mut guard) = self.snapshot_stats.lock() {
+            *guard = snap;
         }
     }
 
@@ -4451,6 +4524,7 @@ pub fn serve_shared<M: Model>(
         let ids = Ids::default();
         let mut sessions = SessionStore::new(cfg.max_sessions);
         counts.update_gpu_memory(model.gpu_memory());
+        counts.update_snapshot_stats(model.snapshot_stats());
         let mut generations = 0;
         for job in ready {
             if queue.is_shutting_down() {
@@ -4610,6 +4684,7 @@ fn run_job<M: Model>(
         mut stream,
         mut turn,
         wire,
+        scope_digest,
         lease,
     } = job;
     if sys::peer_disconnected(&stream) {
@@ -4631,7 +4706,11 @@ fn run_job<M: Model>(
             ));
         }
         if let Some(prev_id) = turn.previous_response_id.clone() {
-            let Some(prev) = sessions.get(&prev_id).cloned() else {
+            let Some(prev) = sessions
+                .get(&prev_id)
+                .filter(|e| e.scope_digest == scope_digest)
+                .cloned()
+            else {
                 return Err(http_err(
                     404,
                     "previous_response_id_not_found",
@@ -4799,6 +4878,7 @@ fn run_job<M: Model>(
     };
     model.set_fast_mode(turn.fast_mode);
     model.set_sampling(&turn.sampling);
+    model.set_scope_digest(scope_digest);
     let StreamOutcome {
         alive,
         completed_session,
@@ -4820,6 +4900,7 @@ fn run_job<M: Model>(
         t0,
     );
     counts.update_gpu_memory(model.gpu_memory());
+    counts.update_snapshot_stats(model.snapshot_stats());
     if let Some(m) = metrics {
         counts.record_generation(
             tokens.len(),
@@ -4853,6 +4934,7 @@ fn run_job<M: Model>(
             }
             sessions.insert(SessionEntry {
                 id: done.id,
+                scope_digest,
                 fast_mode: turn.fast_mode,
                 dialect: model.dialect(),
                 tokens: full,

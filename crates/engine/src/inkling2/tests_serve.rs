@@ -5622,3 +5622,178 @@ fn malformed_closed_qwen_calls_immediate_eos_wrap_and_cancelled_prefill_stats() 
     stop.send(Control::Shutdown).unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn x_slipstone_scope_isolates_sessions_rejects_malformed_headers_and_reports_snapshot_stats() {
+    struct ScopedModel {
+        seen_scopes: Vec<[u8; 32]>,
+        last: Option<Vec<u32>>,
+    }
+    impl Model for ScopedModel {
+        fn dialect(&self) -> PromptDialect {
+            PromptDialect::Qwen35
+        }
+        fn render_turn(&self, turn: &Turn) -> Result<String, HttpError> {
+            Ok(format!("u:{}", turn.messages.len()))
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+        fn tokenize_turn(&self, _turn: &Turn, rendered: &str) -> Result<Vec<u32>, String> {
+            self.tokenize(rendered)
+        }
+        fn tokenize_delta(
+            &self,
+            _need_end_sampling: bool,
+            turn: &Turn,
+        ) -> Result<(String, Vec<u32>), HttpError> {
+            let s = format!("d:{}", turn.messages.len());
+            let toks = s.bytes().map(u32::from).collect();
+            Ok((s, toks))
+        }
+        fn supports_token_sessions(&self) -> bool {
+            true
+        }
+        fn last_generated_tokens(&self) -> Option<&[u32]> {
+            self.last.as_deref()
+        }
+        fn set_scope_digest(&mut self, scope: [u8; 32]) {
+            self.seen_scopes.push(scope);
+        }
+        fn snapshot_stats(&self) -> Option<crate::snapshot::SnapshotCacheStats> {
+            Some(crate::snapshot::SnapshotCacheStats {
+                codec: crate::snapshot::SnapshotCodec::Balanced,
+                ram_entries: 2,
+                ram_bytes: 50_000_000,
+                ram_uncompressed_bytes: 200_000_000,
+                ram_hits: 3,
+                disk_entries: 4,
+                disk_bytes: 120_000_000,
+                disk_hits: 1,
+            })
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!("wire calls generate_cancellable")
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            self.last = Some(vec![7, 8]);
+            assert!(sink(StreamSinkEvent::Token(b"ok", Some(false))));
+            assert!(sink(StreamSinkEvent::Token(b"", Some(true))));
+            Ok(Generated {
+                tokens: 2,
+                ended: true,
+                ..Generated::default()
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let mut cfg = config();
+    cfg.max_sessions = 4;
+    let server = thread::spawn(move || {
+        let mut m = ScopedModel {
+            seen_scopes: Vec::new(),
+            last: None,
+        };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+        m.seen_scopes
+    });
+
+    let scope_a = "a".repeat(64);
+    let scope_b = "b".repeat(64);
+    let post_with_headers = |extra_hdrs: &str, req_body: &str| -> (u16, String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let raw = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n{extra_hdrs}Content-Length: {}\r\n\r\n{req_body}",
+            req_body.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).unwrap();
+        let end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&resp[..end]).into_owned();
+        let status: u16 = head[9..12].parse().unwrap();
+        let payload = &resp[end + 4..];
+        let body = if head
+            .lines()
+            .any(|l| l.eq_ignore_ascii_case("transfer-encoding: chunked"))
+        {
+            dechunk(payload).unwrap()
+        } else {
+            payload.to_vec()
+        };
+        (status, head, body)
+    };
+
+    let stored_req = body("", USER).replace("\"store\":false", "\"store\":true");
+
+    // 1. Malformed and duplicate X-Slipstone-Scope headers fail closed with HTTP 400.
+    let (st_bad, head_bad, _) = post_with_headers("X-Slipstone-Scope: not-hex\r\n", &stored_req);
+    assert_eq!(st_bad, 400, "{head_bad}");
+    let (st_dup, head_dup, _) = post_with_headers(
+        &format!("X-Slipstone-Scope: {scope_a}\r\nX-Slipstone-Scope: {scope_a}\r\n"),
+        &stored_req,
+    );
+    assert_eq!(st_dup, 400, "{head_dup}");
+
+    // 2. Store a session under scope A.
+    let (st1, head1, body1) =
+        post_with_headers(&format!("X-Slipstone-Scope: {scope_a}\r\n"), &stored_req);
+    assert_eq!(st1, 200, "{head1}");
+    let id1 = at_str(&response_completed_json(&body1), &["id"])
+        .expect("response id")
+        .to_owned();
+
+    // 3. Attempting to resume scope A's session from scope B or unscoped fails closed (404).
+    let resume_body = body(&format!(r#","previous_response_id":"{id1}""#), USER)
+        .replace("\"store\":false", "\"store\":true");
+    let (st_b, _, _) =
+        post_with_headers(&format!("X-Slipstone-Scope: {scope_b}\r\n"), &resume_body);
+    assert_eq!(st_b, 404, "cross-scope resume must fail closed");
+    let (st_unscoped, _, _) = post_with_headers("", &resume_body);
+    assert_eq!(
+        st_unscoped, 404,
+        "unscoped resume of scoped session must fail closed"
+    );
+
+    // 4. Same-scope resume succeeds (200).
+    let (st_a, head_a, _) =
+        post_with_headers(&format!("X-Slipstone-Scope: {scope_a}\r\n"), &resume_body);
+    assert_eq!(st_a, 200, "{head_a}");
+
+    // 5. GET /v1/stats reports `"snapshot_cache"` telemetry cleanly.
+    let stats_raw = fetch(addr, "GET", "/v1/stats", None).unwrap();
+    assert_eq!(stats_raw.status, 200);
+    let stats_json = go_json::parse(&String::from_utf8_lossy(&stats_raw.body)).unwrap();
+    assert_eq!(
+        at_str(&stats_json, &["snapshot_cache", "codec"]),
+        Some("balanced")
+    );
+    let ratio_num = match at(&stats_json, &["snapshot_cache", "compression_ratio"]) {
+        Some(Json::Number(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    assert_eq!(ratio_num, Some("4.00"));
+
+    stop.send(Control::Shutdown).unwrap();
+    let seen = server.join().unwrap();
+    let expected_a = [0xAA_u8; 32];
+    assert_eq!(seen, vec![expected_a, expected_a]);
+}

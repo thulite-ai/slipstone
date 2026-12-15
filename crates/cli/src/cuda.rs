@@ -2852,7 +2852,36 @@ mod tests {
             )
             .is_ok()
         );
-        // Documented Bonsai CUDA 16 GB quickstart (with sampled MTP + prefix cache).
+        // Documented Bonsai CUDA 16 GB quickstart (with sampled MTP + prefix cache + .slipsnap).
+        let bonsai_ok = super::run::bonsai::parse_serve(
+            &s(&[
+                "--gguf",
+                "/tmp/bonsai.gguf",
+                "--alias",
+                "bonsai-2.5-27b",
+                "--sample",
+                "--sampled-draft",
+                "--prefix-slots",
+                "4",
+                "--prefix-codec",
+                "balanced",
+                "--snapshot-dir",
+                "/tmp/slipstone-snaps",
+                "--snapshot-dir-mib",
+                "1024",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            bonsai_ok.serve.prefix_codec,
+            slipstone_engine::snapshot::SnapshotCodec::Balanced
+        );
+        assert_eq!(
+            bonsai_ok.serve.snapshot_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/slipstone-snaps"))
+        );
+        assert_eq!(bonsai_ok.serve.snapshot_dir_mib, 1024);
         assert!(
             super::run::bonsai::parse_serve(
                 &s(&[
@@ -2860,14 +2889,12 @@ mod tests {
                     "/tmp/bonsai.gguf",
                     "--alias",
                     "bonsai-2.5-27b",
-                    "--sample",
-                    "--sampled-draft",
-                    "--prefix-slots",
-                    "4",
+                    "--prefix-codec",
+                    "invalid",
                 ]),
                 None,
             )
-            .is_ok()
+            .is_err()
         );
         // --reasoning-effort is an HTTP request field, not a serve CLI flag.
         assert!(

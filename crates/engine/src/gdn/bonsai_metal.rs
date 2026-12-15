@@ -465,6 +465,7 @@ pub struct BonsaiMetalEngine {
     kernels: GdnMetalKernels,
     cfg: BonsaiConfig,
     model_tag: u64,
+    model_fingerprint: [u8; 32],
     max_seq: usize,
     pos: usize,
     /// Active ping-pong bank (`0` or `1`) holding committed GDN recurrent states.
@@ -638,6 +639,7 @@ impl BonsaiMetalEngine {
         let signs_6144 = upload_f32_slice(&device, s6144, &mut gpu_bytes)?;
         let signs_17408 = upload_f32_slice(&device, s17408, &mut gpu_bytes)?;
 
+        let model_fingerprint = gguf.fingerprint_sha256(&mut f)?;
         // Compute a lightweight FNV-1a model identity tag over architecture, RoPE/norm
         // hyperparameters, Hadamard signs, and a slice of `output_norm` weights so
         // `restore_prefix` refuses snapshots taken from different checkpoints.
@@ -1213,6 +1215,7 @@ impl BonsaiMetalEngine {
             kernels,
             cfg,
             model_tag,
+            model_fingerprint,
             max_seq,
             pos: 0,
             gdn_bank: 0,
@@ -3480,11 +3483,136 @@ impl BonsaiMetalEngine {
         self.last_round = None;
         Ok(())
     }
+
+    /// Canonical 32-byte SHA-256 checkpoint fingerprint shared across Metal and CUDA.
+    #[must_use]
+    pub const fn model_fingerprint(&self) -> [u8; 32] {
+        self.model_fingerprint
+    }
+
+    /// Canonical `.slipsnap` layout descriptor for this engine.
+    #[must_use]
+    pub fn snapshot_layout(&self) -> crate::snapshot::SnapshotLayout {
+        let conv_keep = self.cfg.ssm_conv_kernel.saturating_sub(1);
+        let conv_dim = self
+            .cfg
+            .ssm_group_count
+            .saturating_mul(self.cfg.ssm_state_size)
+            .saturating_mul(2)
+            .saturating_add(self.cfg.ssm_inner_size);
+        crate::snapshot::SnapshotLayout {
+            hidden: u32::try_from(self.cfg.hidden).unwrap_or(u32::MAX),
+            num_gdn_layers: u32::try_from(self.gdn_states.len()).unwrap_or(u32::MAX),
+            gdn_conv_dim: u32::try_from(conv_dim).unwrap_or(u32::MAX),
+            gdn_conv_keep: u32::try_from(conv_keep).unwrap_or(u32::MAX),
+            gdn_num_v_heads: u32::try_from(self.cfg.ssm_time_step_rank).unwrap_or(u32::MAX),
+            gdn_head_dim: u32::try_from(self.cfg.ssm_state_size).unwrap_or(u32::MAX),
+            num_attn_layers: u32::try_from(self.attn_kv.len()).unwrap_or(u32::MAX),
+            num_kv_heads: u32::try_from(self.cfg.num_kv_heads).unwrap_or(u32::MAX),
+            attn_head_dim: u32::try_from(self.cfg.head_dim).unwrap_or(u32::MAX),
+            kv_dtype: crate::snapshot::KV_DTYPE_Q4_0,
+            has_mtp: self.mtp.is_some(),
+        }
+    }
+
+    /// Download the committed prefix `0..self.pos` into a backend-agnostic
+    /// [`crate::snapshot::RawBonsaiSnapshot`] ready for `.slipsnap` encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] if the engine is dirty, `tokens.len() != self.pos`,
+    /// or GPU readback fails.
+    pub fn snapshot_raw(
+        &self,
+        tokens: &[u32],
+        scope_digest: [u8; 32],
+    ) -> Result<crate::snapshot::RawBonsaiSnapshot, Refusal> {
+        if tokens.len() != self.pos {
+            return Err(shape(
+                "bonsai_metal_snapshot_raw",
+                "tokens length != engine pos",
+            ));
+        }
+        let snap = self.snapshot_prefix()?;
+        Ok(crate::snapshot::RawBonsaiSnapshot {
+            model_fingerprint_sha256: self.model_fingerprint,
+            scope_digest,
+            tokens: tokens.to_vec(),
+            layout: self.snapshot_layout(),
+            gdn_conv: snap.gdn_conv,
+            gdn_ssm: snap.gdn_ssm,
+            kv_k: snap.kv_k,
+            kv_v: snap.kv_v,
+            pending_h: snap.pending_h,
+            mtp_kv_k: snap.mtp_kv_k,
+            mtp_kv_v: snap.mtp_kv_v,
+        })
+    }
+
+    /// Restore a verified [`crate::snapshot::RawBonsaiSnapshot`] onto Metal GPU buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on fingerprint, layout, or length mismatch, or Metal upload error.
+    pub fn restore_raw(&mut self, raw: &crate::snapshot::RawBonsaiSnapshot) -> Result<(), Refusal> {
+        if raw.model_fingerprint_sha256 != self.model_fingerprint
+            || raw.layout != self.snapshot_layout()
+        {
+            return Err(shape(
+                "bonsai_metal_restore_raw",
+                "snapshot fingerprint or layout mismatch",
+            ));
+        }
+        let snap = BonsaiMetalSnapshot {
+            pos: raw.tokens.len(),
+            model_tag: self.model_tag,
+            hidden: self.cfg.hidden,
+            num_kv_heads: self.cfg.num_kv_heads,
+            has_mtp: self.mtp.is_some(),
+            gdn_conv: raw.gdn_conv.clone(),
+            gdn_ssm: raw.gdn_ssm.clone(),
+            kv_k: raw.kv_k.clone(),
+            kv_v: raw.kv_v.clone(),
+            pending_h: raw.pending_h.clone(),
+            mtp_kv_k: raw.mtp_kv_k.clone(),
+            mtp_kv_v: raw.mtp_kv_v.clone(),
+        };
+        self.restore_prefix(&snap)
+    }
+}
+
+enum CachedMetalPayload {
+    Raw(BonsaiMetalSnapshot),
+    Compressed(Box<crate::snapshot::CompressedSnapshot>),
+}
+
+impl CachedMetalPayload {
+    fn pos(&self) -> usize {
+        match self {
+            Self::Raw(s) => s.pos(),
+            Self::Compressed(c) => c.header.pos as usize,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Raw(s) => s.bytes(),
+            Self::Compressed(c) => c.bytes.len(),
+        }
+    }
+
+    fn uncompressed_bytes(&self) -> usize {
+        match self {
+            Self::Raw(s) => s.bytes(),
+            Self::Compressed(c) => c.uncompressed_bytes,
+        }
+    }
 }
 
 struct CachedMetalPrefix {
+    scope_digest: [u8; 32],
     tokens: Vec<u32>,
-    snap: BonsaiMetalSnapshot,
+    payload: CachedMetalPayload,
 }
 
 /// Choose the next token under optional sampler, history penalties, and
@@ -3587,6 +3715,14 @@ pub struct BonsaiMetalServeModel {
     opts: BonsaiServeOpts,
     prefix_cache: VecDeque<CachedMetalPrefix>,
     system_prefix_hint: Option<usize>,
+    /// Opaque 32-byte isolation scope digest for the upcoming request.
+    current_scope: [u8; 32],
+    /// Isolation scope digest owning `device_tokens` on GPU.
+    device_scope: [u8; 32],
+    /// Cumulative in-RAM prefix snapshot hits.
+    ram_hits: u64,
+    /// Optional fail-closed `.slipsnap` disk hibernation store (`--snapshot-dir`).
+    disk_store: Option<crate::snapshot::SnapshotDiskStore>,
     /// Tokens currently committed in the live Metal engine (for zero-restore continuation).
     device_tokens: Vec<u32>,
     plain_slot: RefCell<Option<String>>,
@@ -3633,6 +3769,18 @@ impl BonsaiMetalServeModel {
             .filter_map(|(id, _)| u32::try_from(id).ok())
             .collect();
         let turn_open = tok.encode("<|im_start|>assistant");
+        let disk_store = opts.snapshot_dir.clone().and_then(|dir| {
+            let cap = u64::try_from(opts.snapshot_dir_mib)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(1024 * 1024);
+            crate::snapshot::SnapshotDiskStore::open(
+                dir,
+                cap,
+                engine.model_fingerprint(),
+                engine.snapshot_layout(),
+            )
+            .ok()
+        });
         Self {
             logits_buf: vec![0.0_f32; engine.config().vocab_size],
             engine,
@@ -3644,6 +3792,10 @@ impl BonsaiMetalServeModel {
             opts,
             prefix_cache: VecDeque::new(),
             system_prefix_hint: None,
+            current_scope: [0_u8; 32],
+            device_scope: [0_u8; 32],
+            ram_hits: 0,
+            disk_store,
             device_tokens: Vec::new(),
             plain_slot: RefCell::new(None),
             calls_allowed: Cell::new(false),
@@ -3726,30 +3878,97 @@ impl BonsaiMetalServeModel {
         )
     }
 
-    fn save_prefix_snapshot(&mut self, prefix: &[u32], protect_len: Option<usize>) {
-        if self.opts.prefix_slots == 0 || prefix.len() < 16 {
+    fn save_prefix_snapshot(
+        &mut self,
+        scope_digest: [u8; 32],
+        prefix: &[u32],
+        protect_len: Option<usize>,
+    ) {
+        if (self.opts.prefix_slots == 0 && self.disk_store.is_none()) || prefix.len() < 16 {
             return;
         }
-        if self.prefix_cache.iter().any(|c| c.tokens == prefix) {
+        if self
+            .prefix_cache
+            .iter()
+            .any(|c| c.scope_digest == scope_digest && c.tokens == prefix)
+        {
             return;
         }
+
+        let use_compressed_ram = self.opts.prefix_codec != crate::snapshot::SnapshotCodec::None;
         let max_bytes = self.opts.prefix_ram_mib.saturating_mul(1024 * 1024);
-        if max_bytes == 0 {
+        let is_protected = |c: &CachedMetalPrefix| {
+            c.scope_digest == scope_digest
+                && protect_len
+                    .is_some_and(|plen| c.tokens.len() == plen && prefix.starts_with(&c.tokens))
+        };
+
+        if use_compressed_ram || self.disk_store.is_some() {
+            if let Ok(raw) = self.engine.snapshot_raw(prefix, scope_digest)
+                && let Ok(comp) =
+                    crate::snapshot::encode_slipsnap(&raw, self.opts.prefix_codec.wire_profile())
+            {
+                if let Some(store) = &mut self.disk_store {
+                    let _ = store.save(&comp);
+                }
+                if use_compressed_ram && self.opts.prefix_slots > 0 && max_bytes > 0 {
+                    let need_bytes = comp.bytes.len();
+                    if need_bytes > max_bytes {
+                        return;
+                    }
+                    let protected_count =
+                        self.prefix_cache.iter().filter(|c| is_protected(c)).count();
+                    let protected_bytes: usize = self
+                        .prefix_cache
+                        .iter()
+                        .filter(|c| is_protected(c))
+                        .map(|c| c.payload.bytes())
+                        .sum();
+                    if protected_count >= self.opts.prefix_slots
+                        || protected_bytes.saturating_add(need_bytes) > max_bytes
+                    {
+                        return;
+                    }
+                    while self.prefix_cache.len() >= self.opts.prefix_slots
+                        || self
+                            .prefix_cache
+                            .iter()
+                            .map(|c| c.payload.bytes())
+                            .sum::<usize>()
+                            .saturating_add(need_bytes)
+                            > max_bytes
+                    {
+                        let Some(victim) = self.prefix_cache.iter().position(|c| !is_protected(c))
+                        else {
+                            return;
+                        };
+                        let _ = self.prefix_cache.remove(victim);
+                    }
+                    self.prefix_cache.push_back(CachedMetalPrefix {
+                        scope_digest,
+                        tokens: prefix.to_vec(),
+                        payload: CachedMetalPayload::Compressed(Box::new(comp)),
+                    });
+                }
+            }
+            if use_compressed_ram {
+                return;
+            }
+        }
+
+        if self.opts.prefix_slots == 0 || max_bytes == 0 {
             return;
         }
         let need_bytes = self.engine.snapshot_bytes_for(self.engine.pos());
         if need_bytes > max_bytes {
             return;
         }
-        let is_protected = |c: &CachedMetalPrefix| {
-            protect_len.is_some_and(|plen| c.tokens.len() == plen && prefix.starts_with(&c.tokens))
-        };
         let protected_count = self.prefix_cache.iter().filter(|c| is_protected(c)).count();
         let protected_bytes: usize = self
             .prefix_cache
             .iter()
             .filter(|c| is_protected(c))
-            .map(|c| c.snap.bytes())
+            .map(|c| c.payload.bytes())
             .sum();
         // Never evict a system-prefix snapshot saved earlier in the same request
         // just to cache the full single-turn prompt; `device_tokens` already keeps
@@ -3764,7 +3983,7 @@ impl BonsaiMetalServeModel {
             || self
                 .prefix_cache
                 .iter()
-                .map(|c| c.snap.bytes())
+                .map(|c| c.payload.bytes())
                 .sum::<usize>()
                 .saturating_add(need_bytes)
                 > max_bytes
@@ -3776,8 +3995,9 @@ impl BonsaiMetalServeModel {
         }
         if let Ok(snap) = self.engine.snapshot_prefix() {
             self.prefix_cache.push_back(CachedMetalPrefix {
+                scope_digest,
                 tokens: prefix.to_vec(),
-                snap,
+                payload: CachedMetalPayload::Raw(snap),
             });
         }
     }
@@ -3816,6 +4036,10 @@ impl Model for BonsaiMetalServeModel {
         self.system_prefix_hint = len;
     }
 
+    fn set_scope_digest(&mut self, scope_digest: [u8; 32]) {
+        self.current_scope = scope_digest;
+    }
+
     fn set_sampling(&mut self, opts: &SamplingOptions) {
         self.sampling = *opts;
     }
@@ -3835,6 +4059,34 @@ impl Model for BonsaiMetalServeModel {
             drafted: u64::try_from(s.drafted).unwrap_or(u64::MAX),
             accepted: u64::try_from(s.accepted).unwrap_or(u64::MAX),
             rounds: u64::try_from(s.rounds).unwrap_or(u64::MAX),
+        })
+    }
+
+    fn snapshot_stats(&self) -> Option<crate::snapshot::SnapshotCacheStats> {
+        let ram_bytes: usize = self.prefix_cache.iter().map(|c| c.payload.bytes()).sum();
+        let ram_uncompressed: usize = self
+            .prefix_cache
+            .iter()
+            .map(|c| c.payload.uncompressed_bytes())
+            .sum();
+        Some(crate::snapshot::SnapshotCacheStats {
+            codec: self.opts.prefix_codec,
+            ram_entries: self.prefix_cache.len(),
+            ram_bytes: u64::try_from(ram_bytes).unwrap_or(u64::MAX),
+            ram_uncompressed_bytes: u64::try_from(ram_uncompressed).unwrap_or(u64::MAX),
+            ram_hits: self.ram_hits,
+            disk_entries: self
+                .disk_store
+                .as_ref()
+                .map_or(0, crate::snapshot::SnapshotDiskStore::entries),
+            disk_bytes: self
+                .disk_store
+                .as_ref()
+                .map_or(0, crate::snapshot::SnapshotDiskStore::total_bytes),
+            disk_hits: self
+                .disk_store
+                .as_ref()
+                .map_or(0, crate::snapshot::SnapshotDiskStore::hits),
         })
     }
 
@@ -3900,20 +4152,31 @@ impl Model for BonsaiMetalServeModel {
         let t0 = Instant::now();
 
         // 1. Live continuation when the engine already holds an exact prefix
-        //    strictly shorter than `prompt`; otherwise restore the longest
-        //    matching snapshot or reset.
+        //    within the caller's isolation scope (`req_scope`), otherwise restore
+        //    the longest matching RAM or `--snapshot-dir` `.slipsnap`, or reset.
+        let req_scope = self.current_scope;
+        let stable = self.stable_len(prompt);
         let live_reusable = !self.engine.dirty
+            && self.device_scope == req_scope
             && !self.device_tokens.is_empty()
             && self.device_tokens.len() == self.engine.pos()
             && self.device_tokens.len() < prompt.len()
             && prompt.starts_with(&self.device_tokens);
+        let live_len = if live_reusable {
+            self.device_tokens.len()
+        } else {
+            0
+        };
 
         let mut best_idx = None;
         let mut best_len = 0_usize;
         for (idx, entry) in self.prefix_cache.iter().enumerate() {
+            if entry.scope_digest != req_scope {
+                continue;
+            }
             let cp = Self::common_prefix_len(&entry.tokens, prompt);
             if cp == entry.tokens.len()
-                && cp == entry.snap.pos()
+                && cp == entry.payload.pos()
                 && cp < prompt.len()
                 && cp > best_len
             {
@@ -3922,31 +4185,74 @@ impl Model for BonsaiMetalServeModel {
             }
         }
 
-        let cached_tokens = if live_reusable && self.device_tokens.len() >= best_len {
-            self.device_tokens.len()
+        let best_in_mem = live_len.max(best_len);
+        let mut disk_hit: Option<(usize, crate::snapshot::RawBonsaiSnapshot)> = None;
+        if let Some(store) = &mut self.disk_store {
+            let mut candidates = [stable, system_prefix.unwrap_or(0)];
+            candidates.sort_unstable();
+            for cand in candidates.into_iter().rev() {
+                if cand > best_in_mem
+                    && cand < prompt.len()
+                    && cand >= 16
+                    && let Some(prefix_slice) = prompt.get(..cand)
+                    && let Some((_hdr, raw, _bytes)) =
+                        store.load_for_prefix(&req_scope, prefix_slice)
+                {
+                    disk_hit = Some((cand, raw));
+                    break;
+                }
+            }
+        }
+
+        let cached_tokens = if let Some((reused, raw)) = disk_hit {
+            self.engine
+                .restore_raw(&raw)
+                .map_err(|e| format!("restore_raw(disk): {e}"))?;
+            self.device_tokens.clear();
+            self.device_tokens.extend_from_slice(&raw.tokens);
+            self.device_scope = req_scope;
+            reused
+        } else if live_reusable && live_len >= best_len {
+            live_len
         } else if let Some(idx) = best_idx {
             let entry = self
                 .prefix_cache
                 .remove(idx)
                 .ok_or_else(|| "prefix cache index".to_owned())?;
-            self.engine
-                .restore_prefix(&entry.snap)
-                .map_err(|e| format!("restore_prefix: {e}"))?;
-            let reused = entry.snap.pos();
-            self.device_tokens.clear();
-            self.device_tokens.extend_from_slice(&entry.tokens);
+            let restore_res = match &entry.payload {
+                CachedMetalPayload::Raw(snap) => self.engine.restore_prefix(snap),
+                CachedMetalPayload::Compressed(comp) => crate::snapshot::decode_slipsnap(
+                    &comp.bytes,
+                    &self.engine.model_fingerprint(),
+                    self.engine.snapshot_layout(),
+                    &req_scope,
+                )
+                .map_err(|e| Refusal::Shape {
+                    kernel: "bonsai_metal_restore_compressed",
+                    detail: e.to_string(),
+                })
+                .and_then(|(_hdr, raw)| self.engine.restore_raw(&raw)),
+            };
+            let reused = entry.payload.pos();
             self.prefix_cache.push_back(entry);
+            restore_res.map_err(|e| format!("restore_prefix: {e}"))?;
+            self.ram_hits = self.ram_hits.saturating_add(1);
+            self.device_tokens.clear();
+            if let Some(last) = self.prefix_cache.back() {
+                self.device_tokens.extend_from_slice(&last.tokens);
+            }
+            self.device_scope = req_scope;
             reused
         } else {
             self.engine.reset().map_err(|e| format!("reset: {e}"))?;
             self.device_tokens.clear();
+            self.device_scope = req_scope;
             0
         };
 
-        // 2. Prefill the remaining prompt in batched B=8 chunks, saving the
+        // 2. Prefill the remaining prompt in batched B=32 chunks, saving the
         //    system-prefix boundary and the stable `<|im_start|>assistant`
         //    conversation boundary (polling disconnect between chunks).
-        let stable = self.stable_len(prompt);
         let mut marks = [system_prefix.unwrap_or(0), stable];
         marks.sort_unstable();
         let mut from = cached_tokens;
@@ -3980,7 +4286,7 @@ impl Model for BonsaiMetalServeModel {
             }
             self.device_tokens.extend_from_slice(head);
             let protect = system_prefix.filter(|&sp_len| mark != sp_len);
-            self.save_prefix_snapshot(prompt.get(..mark).unwrap_or(prompt), protect);
+            self.save_prefix_snapshot(req_scope, prompt.get(..mark).unwrap_or(prompt), protect);
             from = mark;
         }
         let sp = self.tok.special;
@@ -4038,7 +4344,7 @@ impl Model for BonsaiMetalServeModel {
         };
         self.device_tokens.extend_from_slice(suffix);
         if stable == prompt.len() {
-            self.save_prefix_snapshot(prompt, system_prefix);
+            self.save_prefix_snapshot(req_scope, prompt, system_prefix);
         }
         let first_token_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_dec = Instant::now();
@@ -4739,5 +5045,154 @@ mod tests {
             out.len() as f64 / dec_s.max(1e-6),
         );
         assert_ne!(text.trim(), "");
+    }
+
+    #[test]
+    #[ignore = "needs Apple Silicon Metal 4 GPU and SLIPSTONE_TEST_BONSAI_GGUF"]
+    fn metal4_bonsai25_slipsnap_sinkstate_kvtc_roundtrip_and_fidelity() {
+        use std::fmt::Write as _;
+        let Some(path) = std::env::var_os("SLIPSTONE_TEST_BONSAI_GGUF") else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        let dev = Device::open().unwrap();
+        let mut engine = BonsaiMetalEngine::load(dev, &path, 8192).unwrap();
+        let tok = BonsaiTokenizer::from_gguf(&path).unwrap();
+
+        // Build a ~4K-token haystack with a unique mid-context needle, split at a
+        // prefix boundary BEFORE the question so `.slipsnap` restores the whole haystack.
+        let needle_code = "THULITE-QUARTZ-7931";
+        let mut haystack = String::from(
+            "<|im_start|>system\nYou read logs and answer concisely.<|im_end>\n<|im_start|>user\n",
+        );
+        for i in 0..160 {
+            if i == 80 {
+                let _ = writeln!(
+                    haystack,
+                    "Log line {i:03}: audit override code is {needle_code} for vault 4."
+                );
+            } else {
+                let _ = writeln!(
+                    haystack,
+                    "Log line {i:03}: telemetry heartbeat nominal at station north-{i:03}, pressure 1013 hPa, drift 0.002 ms."
+                );
+            }
+        }
+        let prefix_tokens = tok.encode(&haystack);
+        let question_tokens = tok.encode(
+            "What is the exact audit override code mentioned in the logs? Reply with only the code.<|im_end>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        );
+
+        let t_pre = Instant::now();
+        let ok = engine
+            .prefill_no_logits_cancellable(&prefix_tokens, &mut || false)
+            .unwrap();
+        assert!(ok);
+        let pre_s = t_pre.elapsed().as_secs_f64();
+        let scope = crate::sha256::sha256(b"bonsai-metal-slipsnap-fidelity-test");
+        let raw = engine.snapshot_raw(&prefix_tokens, scope).unwrap();
+        let raw_bytes = raw.uncompressed_bytes();
+
+        // Baseline: finish question from live uncompressed GPU state.
+        let mut base_tok = engine.prefill(&question_tokens).unwrap();
+        let mut base_logits = vec![0.0_f32; engine.config().vocab_size];
+        engine.read_logits(&mut base_logits).unwrap();
+        let mut base_out = vec![base_tok];
+        for _ in 0..24 {
+            if base_tok == tok.special.im_end || base_tok == tok.special.endoftext {
+                break;
+            }
+            base_tok = engine.step_plain(base_tok).unwrap();
+            base_out.push(base_tok);
+        }
+        let base_text = tok.decode(&base_out);
+        assert!(
+            base_text.contains(needle_code),
+            "baseline uncompressed needle failed: {base_text:?}"
+        );
+
+        for profile in [
+            crate::snapshot::CodecProfile::Lossless,
+            crate::snapshot::CodecProfile::Balanced,
+            crate::snapshot::CodecProfile::Compact,
+        ] {
+            let t_enc = Instant::now();
+            let comp = crate::snapshot::encode_slipsnap(&raw, profile).unwrap();
+            let enc_ms = t_enc.elapsed().as_secs_f64() * 1e3;
+
+            let t_dec = Instant::now();
+            let (_hdr, restored_raw) = crate::snapshot::decode_slipsnap(
+                &comp.bytes,
+                &engine.model_fingerprint(),
+                engine.snapshot_layout(),
+                &scope,
+            )
+            .unwrap();
+            let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+
+            engine.reset().unwrap();
+            engine.restore_raw(&restored_raw).unwrap();
+            let mut next_tok = engine.prefill(&question_tokens).unwrap();
+            let mut got_logits = vec![0.0_f32; engine.config().vocab_size];
+            engine.read_logits(&mut got_logits).unwrap();
+            let mut out = vec![next_tok];
+            for _ in 0..24 {
+                if next_tok == tok.special.im_end || next_tok == tok.special.endoftext {
+                    break;
+                }
+                next_tok = engine.step_plain(next_tok).unwrap();
+                out.push(next_tok);
+            }
+            let text = tok.decode(&out);
+            let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for (&a, &b) in base_logits.iter().zip(&got_logits) {
+                let (a, b) = (f64::from(a), f64::from(b));
+                dot += a * b;
+                na += a * a;
+                nb += b * b;
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            let ratio = raw_bytes as f64 / comp.bytes.len() as f64;
+            let avg_rank = if comp.stats.sinkstate.low_rank_heads > 0 {
+                comp.stats.sinkstate.rank_sum as f64 / comp.stats.sinkstate.low_rank_heads as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "SLIPSNP1 [{profile:?}] pos={} (prefill {pre_s:.2}s): raw={:.2} MiB -> enc={:.2} MiB ({ratio:.2}x) | gdn={:.2} MiB (lr={} avg_r={avg_rank:.1} max_r={} int8={} zero={}) | kv={:.2} MiB (kvtc={} lz={}) | enc={enc_ms:.1}ms dec={dec_ms:.1}ms | logit_cos={cos:.6} | reply={text:?}",
+                prefix_tokens.len(),
+                raw_bytes as f64 / (1024.0 * 1024.0),
+                comp.bytes.len() as f64 / (1024.0 * 1024.0),
+                comp.stats.gdn_ssm_encoded_bytes as f64 / (1024.0 * 1024.0),
+                comp.stats.sinkstate.low_rank_heads,
+                comp.stats.sinkstate.max_rank,
+                comp.stats.sinkstate.dense_int8_heads,
+                comp.stats.sinkstate.zero_heads,
+                comp.stats.kv_encoded_bytes as f64 / (1024.0 * 1024.0),
+                comp.stats.kvtc.kvtc_heads,
+                comp.stats.kvtc.lossless_lz_heads,
+            );
+            if profile == crate::snapshot::CodecProfile::Lossless {
+                assert_eq!(
+                    got_logits, base_logits,
+                    "lossless restore must be bit-exact"
+                );
+                assert_eq!(out, base_out);
+            } else {
+                assert!(
+                    text.contains(needle_code),
+                    "{profile:?} restored needle recall failed: {text:?}"
+                );
+                let min_cos = if profile == crate::snapshot::CodecProfile::Balanced {
+                    0.97
+                } else {
+                    0.94
+                };
+                assert!(
+                    cos > min_cos,
+                    "{profile:?} logit cosine too low: {cos} (min {min_cos})"
+                );
+            }
+        }
     }
 }

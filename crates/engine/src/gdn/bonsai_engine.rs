@@ -636,6 +636,7 @@ pub struct BonsaiCudaEngine {
     /// The context the buffers live in (page-locked blocks for prefix snapshots).
     ctx: Context,
     cfg: BonsaiConfig,
+    model_fingerprint: [u8; 32],
     max_seq: usize,
     pos: usize,
     ptq1: Ptq1CudaKernels,
@@ -761,6 +762,7 @@ impl BonsaiCudaEngine {
         let attn = BonsaiAttnCudaKernels::load(ctx)?;
 
         let mut f = File::open(gguf_path).map_err(|_| shape("bonsai_load", "open gguf failed"))?;
+        let model_fingerprint = gguf.fingerprint_sha256(&mut f)?;
 
         let token_embd = upload_raw(ctx, &gguf, &mut f, "token_embd.weight", GGML_TYPE_PTQ1_0)?;
         let output_norm = upload_f32(ctx, &gguf, &mut f, "output_norm.weight")?;
@@ -1076,6 +1078,7 @@ impl BonsaiCudaEngine {
         Ok(Self {
             ctx: ctx.clone(),
             cfg,
+            model_fingerprint,
             max_seq,
             pos: 0,
             ptq1,
@@ -3705,6 +3708,251 @@ impl BonsaiCudaEngine {
         }
         self.pos = snap.pos;
         self.mtp_pos = snap.pos;
+        Ok(())
+    }
+
+    /// Canonical 32-byte SHA-256 checkpoint fingerprint shared across CUDA and Metal.
+    #[must_use]
+    pub const fn model_fingerprint(&self) -> [u8; 32] {
+        self.model_fingerprint
+    }
+
+    /// Canonical `.slipsnap` layout descriptor for this engine.
+    #[must_use]
+    pub fn snapshot_layout(&self) -> crate::snapshot::SnapshotLayout {
+        let conv_keep = self.cfg.ssm_conv_kernel.saturating_sub(1);
+        let conv_dim = self
+            .cfg
+            .ssm_group_count
+            .saturating_mul(self.cfg.ssm_state_size)
+            .saturating_mul(2)
+            .saturating_add(self.cfg.ssm_inner_size);
+        crate::snapshot::SnapshotLayout {
+            hidden: u32::try_from(self.cfg.hidden).unwrap_or(u32::MAX),
+            num_gdn_layers: u32::try_from(self.gdn_states.len()).unwrap_or(u32::MAX),
+            gdn_conv_dim: u32::try_from(conv_dim).unwrap_or(u32::MAX),
+            gdn_conv_keep: u32::try_from(conv_keep).unwrap_or(u32::MAX),
+            gdn_num_v_heads: u32::try_from(self.cfg.ssm_time_step_rank).unwrap_or(u32::MAX),
+            gdn_head_dim: u32::try_from(self.cfg.ssm_state_size).unwrap_or(u32::MAX),
+            num_attn_layers: u32::try_from(self.attn_kv.len()).unwrap_or(u32::MAX),
+            num_kv_heads: u32::try_from(self.cfg.num_kv_heads).unwrap_or(u32::MAX),
+            attn_head_dim: u32::try_from(self.cfg.head_dim).unwrap_or(u32::MAX),
+            kv_dtype: crate::snapshot::KV_DTYPE_Q4_0,
+            has_mtp: true,
+        }
+    }
+
+    /// Download the committed prefix `0..self.pos` into a backend-agnostic
+    /// [`crate::snapshot::RawBonsaiSnapshot`] ready for `.slipsnap` encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on token-length mismatch or CUDA copy error.
+    pub fn snapshot_raw(
+        &self,
+        stream: &Stream,
+        tokens: &[u32],
+        scope_digest: [u8; 32],
+    ) -> Result<crate::snapshot::RawBonsaiSnapshot, Refusal> {
+        if tokens.len() != self.pos {
+            return Err(shape("bonsai_snapshot_raw", "tokens length != engine pos"));
+        }
+        let snap = self.snapshot_prefix(stream, None, None, true)?;
+        snap.state.settle()?;
+        for run in &snap.runs {
+            run.bytes.settle()?;
+        }
+
+        let mut off = 0_usize;
+        let mut gdn_conv = Vec::with_capacity(self.gdn_states.len());
+        let mut gdn_ssm = Vec::with_capacity(self.gdn_states.len());
+        for st in &self.gdn_states {
+            let conv_b = st.conv_hist[0].len() * size_of::<f32>();
+            let mut c = vec![0_u8; conv_b];
+            snap.state.read(off, &mut c)?;
+            off += conv_b;
+            gdn_conv.push(c);
+
+            let ssm_b = st.ssm_state[0].len() * size_of::<f32>();
+            let mut s = vec![0_u8; ssm_b];
+            snap.state.read(off, &mut s)?;
+            off += ssm_b;
+            gdn_ssm.push(s);
+        }
+        let ph_b = self.scratch.pending_h.len() * size_of::<f32>();
+        let mut pending_h = vec![0_u8; ph_b];
+        snap.state.read(off, &mut pending_h)?;
+
+        let nkv = self.cfg.num_kv_heads;
+        let head_b = self.pos * BONSAI_KV_Q4_ROW_BYTES;
+        let layer_b = nkv * head_b;
+        let mut kv_k = Vec::with_capacity(self.attn_kv.len());
+        let mut kv_v = Vec::with_capacity(self.attn_kv.len());
+        let run_opt = snap.runs.first();
+        let mut slot = 0_usize;
+        for _ in 0..self.attn_kv.len() {
+            let mut kl = vec![0_u8; layer_b];
+            let mut vl = vec![0_u8; layer_b];
+            if let Some(run) = run_opt
+                && head_b > 0
+            {
+                for h in 0..nkv {
+                    let dst = kl
+                        .get_mut(h * head_b..(h + 1) * head_b)
+                        .ok_or(Refusal::Size)?;
+                    run.bytes.read(slot * head_b, dst)?;
+                    slot += 1;
+                }
+                for h in 0..nkv {
+                    let dst = vl
+                        .get_mut(h * head_b..(h + 1) * head_b)
+                        .ok_or(Refusal::Size)?;
+                    run.bytes.read(slot * head_b, dst)?;
+                    slot += 1;
+                }
+            } else {
+                slot += 2 * nkv;
+            }
+            kv_k.push(kl);
+            kv_v.push(vl);
+        }
+        let mut mtp_kv_k = vec![0_u8; layer_b];
+        let mut mtp_kv_v = vec![0_u8; layer_b];
+        if let Some(run) = run_opt
+            && head_b > 0
+        {
+            for h in 0..nkv {
+                let dst = mtp_kv_k
+                    .get_mut(h * head_b..(h + 1) * head_b)
+                    .ok_or(Refusal::Size)?;
+                run.bytes.read(slot * head_b, dst)?;
+                slot += 1;
+            }
+            for h in 0..nkv {
+                let dst = mtp_kv_v
+                    .get_mut(h * head_b..(h + 1) * head_b)
+                    .ok_or(Refusal::Size)?;
+                run.bytes.read(slot * head_b, dst)?;
+                slot += 1;
+            }
+        }
+
+        Ok(crate::snapshot::RawBonsaiSnapshot {
+            model_fingerprint_sha256: self.model_fingerprint,
+            scope_digest,
+            tokens: tokens.to_vec(),
+            layout: self.snapshot_layout(),
+            gdn_conv,
+            gdn_ssm,
+            kv_k,
+            kv_v,
+            pending_h,
+            mtp_kv_k,
+            mtp_kv_v,
+        })
+    }
+
+    /// Restore a verified [`crate::snapshot::RawBonsaiSnapshot`] onto the CUDA device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] on fingerprint/layout/size mismatch or CUDA copy failure.
+    pub fn restore_raw(
+        &mut self,
+        stream: &Stream,
+        raw: &crate::snapshot::RawBonsaiSnapshot,
+    ) -> Result<(), Refusal> {
+        let pos = raw.tokens.len();
+        if raw.model_fingerprint_sha256 != self.model_fingerprint
+            || raw.layout != self.snapshot_layout()
+            || pos > self.max_seq
+        {
+            return Err(shape(
+                "bonsai_restore_raw",
+                "snapshot incompatible with engine",
+            ));
+        }
+        let state = self.ctx.pinned(self.prefix_state_bytes())?;
+        let mut off = 0_usize;
+        for (i, st) in self.gdn_states.iter().enumerate() {
+            let c = raw.gdn_conv.get(i).ok_or(Refusal::Size)?;
+            let s = raw.gdn_ssm.get(i).ok_or(Refusal::Size)?;
+            let conv_b = st.conv_hist[0].len() * size_of::<f32>();
+            let ssm_b = st.ssm_state[0].len() * size_of::<f32>();
+            if c.len() != conv_b || s.len() != ssm_b {
+                return Err(shape(
+                    "bonsai_restore_raw",
+                    "gdn state byte length mismatch",
+                ));
+            }
+            state.write(off, c)?;
+            off += conv_b;
+            state.write(off, s)?;
+            off += ssm_b;
+        }
+        let ph_b = self.scratch.pending_h.len() * size_of::<f32>();
+        if raw.pending_h.len() != ph_b {
+            return Err(shape(
+                "bonsai_restore_raw",
+                "pending_h byte length mismatch",
+            ));
+        }
+        state.write(off, &raw.pending_h)?;
+
+        let mut runs = Vec::new();
+        if pos > 0 {
+            let nkv = self.cfg.num_kv_heads;
+            let head_b = pos * BONSAI_KV_Q4_ROW_BYTES;
+            let layer_b = nkv * head_b;
+            let kv_pinned = self.ctx.pinned(pos * self.prefix_row_bytes())?;
+            let mut slot = 0_usize;
+            for i in 0..self.attn_kv.len() {
+                let kl = raw.kv_k.get(i).ok_or(Refusal::Size)?;
+                let vl = raw.kv_v.get(i).ok_or(Refusal::Size)?;
+                if kl.len() != layer_b || vl.len() != layer_b {
+                    return Err(shape("bonsai_restore_raw", "kv layer byte length mismatch"));
+                }
+                for h in 0..nkv {
+                    let src = kl.get(h * head_b..(h + 1) * head_b).ok_or(Refusal::Size)?;
+                    kv_pinned.write(slot * head_b, src)?;
+                    slot += 1;
+                }
+                for h in 0..nkv {
+                    let src = vl.get(h * head_b..(h + 1) * head_b).ok_or(Refusal::Size)?;
+                    kv_pinned.write(slot * head_b, src)?;
+                    slot += 1;
+                }
+            }
+            if raw.mtp_kv_k.len() != layer_b || raw.mtp_kv_v.len() != layer_b {
+                return Err(shape("bonsai_restore_raw", "mtp kv byte length mismatch"));
+            }
+            for h in 0..nkv {
+                let src = raw
+                    .mtp_kv_k
+                    .get(h * head_b..(h + 1) * head_b)
+                    .ok_or(Refusal::Size)?;
+                kv_pinned.write(slot * head_b, src)?;
+                slot += 1;
+            }
+            for h in 0..nkv {
+                let src = raw
+                    .mtp_kv_v
+                    .get(h * head_b..(h + 1) * head_b)
+                    .ok_or(Refusal::Size)?;
+                kv_pinned.write(slot * head_b, src)?;
+                slot += 1;
+            }
+            runs.push(Rc::new(KvRun {
+                start: 0,
+                end: pos,
+                bytes: kv_pinned,
+            }));
+        }
+
+        let snap = BonsaiPrefixSnapshot { pos, state, runs };
+        self.restore_prefix(stream, &snap, 0)?;
+        // Wait for async H2D copies from temporary pinned blocks to complete before dropping them.
+        stream.synchronize()?;
         Ok(())
     }
 }

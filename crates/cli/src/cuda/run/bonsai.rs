@@ -324,6 +324,28 @@ pub(crate) fn parse_serve(
                     .map_err(|_| "--prefix-ram-mib: integer".to_owned())?;
                 i += 2;
             }
+            "--prefix-codec" => {
+                let raw = next()?;
+                serve.prefix_codec = slipstone_engine::snapshot::SnapshotCodec::parse(raw)
+                    .ok_or_else(|| {
+                        "--prefix-codec: must be none, lossless, balanced, or compact".to_owned()
+                    })?;
+                i += 2;
+            }
+            "--snapshot-dir" => {
+                let dir = next()?;
+                if dir.is_empty() {
+                    return Err("--snapshot-dir: empty path".to_owned());
+                }
+                serve.snapshot_dir = Some(PathBuf::from(dir));
+                i += 2;
+            }
+            "--snapshot-dir-mib" => {
+                serve.snapshot_dir_mib = next()?
+                    .parse()
+                    .map_err(|_| "--snapshot-dir-mib: integer".to_owned())?;
+                i += 2;
+            }
             "--prefill-batch" => {
                 serve.prefill_batch = next()?
                     .parse()

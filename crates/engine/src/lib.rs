@@ -49,6 +49,7 @@ pub mod param;
 pub mod recurloop;
 pub mod sampling;
 pub mod sha256;
+pub mod snapshot;
 pub mod trace;
 
 /// Why the device layer refused.

@@ -109,6 +109,10 @@ bounded FIFO for waiting requests:
   --prefix-slots N      Bonsai: host-pinned / unified KV prefix cache slots
   --prefix-ram-mib N    Bonsai: pinned host / unified RAM cap in MiB for prefix
                         snapshots (default 2048)
+  --prefix-codec MODE   Bonsai: .slipsnap prefix compression (`none`, `lossless`,
+                        `balanced`, `compact`; default `none`)
+  --snapshot-dir <dir>  Bonsai: optional directory for 0600 .slipsnap disk hibernation
+  --snapshot-dir-mib N  Bonsai: disk budget in MiB for --snapshot-dir (default 4096)
   --max-queue N         waiting requests allowed (0 to 32, default 8)
   --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)
   --max-sessions N      stored /v1/responses token-ID sessions (0 to 256, default 0)
@@ -555,6 +559,8 @@ mod tests {
         assert!(super::HELP_SERVE.contains("16 to 512 bytes"));
         assert!(super::HELP_SERVE.contains("--dflash2-softcap"));
         assert!(super::HELP_SERVE.contains("--max-sessions"));
+        assert!(super::HELP_SERVE.contains("--prefix-codec"));
+        assert!(super::HELP_SERVE.contains("--snapshot-dir"));
         assert!(super::HELP_DOCTOR.contains("SLIPSTONE_CUDA_DRIVER"));
     }
 }

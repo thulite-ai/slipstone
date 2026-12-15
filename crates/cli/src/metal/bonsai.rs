@@ -28,7 +28,7 @@ use slipstone_text::renderers::PromptSegment;
 
 const USAGE_RUN: &str = "slipstone run --model <gguf> --prompt \"...\" [--system \"...\"] [--think none|low|medium|high|xhigh] [--max-tokens 8192] [--ctx-size 32768] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--sampled-draft] [--seed N]";
 const USAGE_BENCH: &str = "slipstone bench --model <gguf> [--ctx-size 32768] [--max-tokens 64] [--draft-len 7] [--sampled-draft] [--no-mtp] [--out <json>]";
-const USAGE_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 65536] [--max-output-tokens 24576] [--thinking-cap 14336] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--sampled-draft] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--prefix-ram-mib 2048] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--stdin-shutdown]";
+const USAGE_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 65536] [--max-output-tokens 24576] [--thinking-cap 14336] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--sampled-draft] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--prefix-ram-mib 2048] [--prefix-codec none|lossless|balanced|compact] [--snapshot-dir <dir>] [--snapshot-dir-mib 4096] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--stdin-shutdown]";
 
 #[derive(Debug)]
 struct RunOpts {
@@ -311,6 +311,28 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
                 serve.prefix_ram_mib = next()?
                     .parse()
                     .map_err(|_| "--prefix-ram-mib: integer".to_owned())?;
+                i += 2;
+            }
+            "--prefix-codec" => {
+                let raw = next()?;
+                serve.prefix_codec = slipstone_engine::snapshot::SnapshotCodec::parse(raw)
+                    .ok_or_else(|| {
+                        "--prefix-codec: must be none, lossless, balanced, or compact".to_owned()
+                    })?;
+                i += 2;
+            }
+            "--snapshot-dir" => {
+                let dir = next()?;
+                if dir.is_empty() {
+                    return Err("--snapshot-dir: empty path".to_owned());
+                }
+                serve.snapshot_dir = Some(PathBuf::from(dir));
+                i += 2;
+            }
+            "--snapshot-dir-mib" => {
+                serve.snapshot_dir_mib = next()?
+                    .parse()
+                    .map_err(|_| "--snapshot-dir-mib: integer".to_owned())?;
                 i += 2;
             }
             "--plain-reply" => {

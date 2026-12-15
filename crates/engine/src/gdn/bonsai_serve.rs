@@ -107,6 +107,14 @@ pub struct BonsaiServeOpts {
     /// Debugging: a folder to write each request's prompt and reply token ids
     /// and its MTP rounds into (`None`, the default, writes nothing).
     pub trace_dir: Option<std::path::PathBuf>,
+    /// Prefix-snapshot compression codec (`None` = raw uncompressed in RAM;
+    /// `Lossless` / `Balanced` / `Compact` = `.slipsnap` with `SinkState` + `KVTC`).
+    pub prefix_codec: crate::snapshot::SnapshotCodec,
+    /// Optional directory for persistent `0600` `.slipsnap` disk hibernation
+    /// across multi-session workloads and server restarts.
+    pub snapshot_dir: Option<std::path::PathBuf>,
+    /// Disk budget in MiB for `--snapshot-dir` LRU eviction (default `4096`).
+    pub snapshot_dir_mib: usize,
 }
 
 impl Default for BonsaiServeOpts {
@@ -127,6 +135,9 @@ impl Default for BonsaiServeOpts {
             guided_drafts: true,
             effort_note: true,
             trace_dir: None,
+            prefix_codec: crate::snapshot::SnapshotCodec::None,
+            snapshot_dir: None,
+            snapshot_dir_mib: 4096,
         }
     }
 }
@@ -794,9 +805,31 @@ impl SlotWrap {
     }
 }
 
+enum CachedCudaPayload {
+    Raw(BonsaiPrefixSnapshot),
+    Compressed(Box<crate::snapshot::CompressedSnapshot>),
+}
+
+impl CachedCudaPayload {
+    fn pos(&self) -> usize {
+        match self {
+            Self::Raw(s) => s.pos(),
+            Self::Compressed(c) => c.header.pos as usize,
+        }
+    }
+
+    fn restorable(&self, device_valid: usize) -> bool {
+        match self {
+            Self::Raw(s) => s.restorable(device_valid),
+            Self::Compressed(_) => true,
+        }
+    }
+}
+
 struct CachedPrefix {
+    scope_digest: [u8; 32],
     tokens: Vec<u32>,
-    snap: BonsaiPrefixSnapshot,
+    payload: CachedCudaPayload,
 }
 
 /// A request drawn on the host: the device's top-k chain cannot make its
@@ -822,6 +855,14 @@ pub struct BonsaiServeModel<'a> {
     /// Held snapshots, least recently used first.
     prefix_cache: VecDeque<CachedPrefix>,
     system_prefix_hint: Option<usize>,
+    /// Opaque 32-byte isolation scope digest for the upcoming request.
+    current_scope: [u8; 32],
+    /// Isolation scope digest owning `device_tokens` on GPU.
+    device_scope: [u8; 32],
+    /// Cumulative in-RAM prefix cache hits.
+    ram_hits: u64,
+    /// Optional fail-closed `.slipsnap` disk hibernation store (`--snapshot-dir`).
+    disk_store: Option<crate::snapshot::SnapshotDiskStore>,
     /// The tokens whose KV rows the device holds at positions `0..len`; empty
     /// while unknown. Rows past a prompt's end are a reply's and count for nothing.
     device_tokens: Vec<u32>,
@@ -896,6 +937,18 @@ impl<'a> BonsaiServeModel<'a> {
             .filter_map(|(id, _)| u32::try_from(id).ok())
             .collect();
         let turn_open = tok.encode("<|im_start|>assistant");
+        let disk_store = opts.snapshot_dir.clone().and_then(|dir| {
+            let cap = u64::try_from(opts.snapshot_dir_mib)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(1024 * 1024);
+            crate::snapshot::SnapshotDiskStore::open(
+                dir,
+                cap,
+                engine.model_fingerprint(),
+                engine.snapshot_layout(),
+            )
+            .ok()
+        });
         Self {
             engine,
             stream,
@@ -906,6 +959,10 @@ impl<'a> BonsaiServeModel<'a> {
             opts,
             prefix_cache: VecDeque::new(),
             system_prefix_hint: None,
+            current_scope: [0_u8; 32],
+            device_scope: [0_u8; 32],
+            ram_hits: 0,
+            disk_store,
             device_tokens: Vec::new(),
             spare_state: None,
             turn_open,
@@ -959,15 +1016,23 @@ impl<'a> BonsaiServeModel<'a> {
     /// The held snapshot of the longest prefix of `prompt` that can be restored
     /// while the device rows `0..device_valid` are the prompt's: its slot and its
     /// length. It is strictly shorter than the prompt, so a token is left to prefill.
-    fn best_cached_prefix(&self, prompt: &[u32], device_valid: usize) -> Option<(usize, usize)> {
+    fn best_cached_prefix(
+        &self,
+        scope_digest: &[u8; 32],
+        prompt: &[u32],
+        device_valid: usize,
+    ) -> Option<(usize, usize)> {
         let mut best: Option<(usize, usize)> = None;
         for (idx, entry) in self.prefix_cache.iter().enumerate() {
+            if entry.scope_digest != *scope_digest {
+                continue;
+            }
             let cp = Self::common_prefix_len(&entry.tokens, prompt);
             if cp == entry.tokens.len()
-                && cp == entry.snap.pos()
+                && cp == entry.payload.pos()
                 && cp > 0
                 && cp < prompt.len()
-                && entry.snap.restorable(device_valid)
+                && entry.payload.restorable(device_valid)
                 && best.is_none_or(|(_, best_len)| cp > best_len)
             {
                 best = Some((idx, cp));
@@ -976,16 +1041,45 @@ impl<'a> BonsaiServeModel<'a> {
         best
     }
 
-    /// Page-locked bytes the held snapshots take, a shared row run counted once.
+    /// Host bytes held by cached snapshots (deduplicating shared CUDA pinned runs).
     fn held_bytes(&self) -> usize {
         let mut seen: Vec<usize> = Vec::new();
         let mut total = 0_usize;
         for entry in &self.prefix_cache {
-            total += entry.snap.state_bytes();
-            for (id, bytes) in entry.snap.row_runs() {
-                if !seen.contains(&id) {
-                    seen.push(id);
-                    total += bytes;
+            match &entry.payload {
+                CachedCudaPayload::Raw(snap) => {
+                    total = total.saturating_add(snap.state_bytes());
+                    for (id, bytes) in snap.row_runs() {
+                        if !seen.contains(&id) {
+                            seen.push(id);
+                            total = total.saturating_add(bytes);
+                        }
+                    }
+                }
+                CachedCudaPayload::Compressed(comp) => {
+                    total = total.saturating_add(comp.bytes.len());
+                }
+            }
+        }
+        total
+    }
+
+    fn held_uncompressed_bytes(&self) -> usize {
+        let mut seen: Vec<usize> = Vec::new();
+        let mut total = 0_usize;
+        for entry in &self.prefix_cache {
+            match &entry.payload {
+                CachedCudaPayload::Raw(snap) => {
+                    total = total.saturating_add(snap.state_bytes());
+                    for (id, bytes) in snap.row_runs() {
+                        if !seen.contains(&id) {
+                            seen.push(id);
+                            total = total.saturating_add(bytes);
+                        }
+                    }
+                }
+                CachedCudaPayload::Compressed(comp) => {
+                    total = total.saturating_add(comp.uncompressed_bytes);
                 }
             }
         }
@@ -994,21 +1088,70 @@ impl<'a> BonsaiServeModel<'a> {
 
     /// Drop the least recently used snapshot, keeping its state block for reuse.
     fn drop_oldest(&mut self) {
-        if let Some(old) = self.prefix_cache.pop_front() {
-            self.spare_state = Some(old.snap.into_state_block());
+        if let Some(old) = self.prefix_cache.pop_front()
+            && let CachedCudaPayload::Raw(snap) = old.payload
+        {
+            self.spare_state = Some(snap.into_state_block());
         }
     }
 
     /// Queue a snapshot of the engine's position, which is the end of `tokens`.
     /// A failure only costs the later reuse, so it is not an error of the request.
-    fn save_prefix_snapshot(&mut self, tokens: &[u32]) {
-        if self.opts.prefix_slots == 0 || tokens.len() < 16 || self.engine.pos() != tokens.len() {
+    fn save_prefix_snapshot(&mut self, scope_digest: [u8; 32], tokens: &[u32]) {
+        if (self.opts.prefix_slots == 0 && self.disk_store.is_none())
+            || tokens.len() < 16
+            || self.engine.pos() != tokens.len()
+        {
             return;
         }
-        if let Some(i) = self.prefix_cache.iter().position(|e| e.tokens == tokens) {
+        if let Some(i) = self
+            .prefix_cache
+            .iter()
+            .position(|e| e.scope_digest == scope_digest && e.tokens == tokens)
+        {
             if let Some(entry) = self.prefix_cache.remove(i) {
                 self.prefix_cache.push_back(entry);
             }
+            return;
+        }
+
+        let use_compressed_ram = self.opts.prefix_codec != crate::snapshot::SnapshotCodec::None;
+        if use_compressed_ram || self.disk_store.is_some() {
+            if let Ok(raw) = self.engine.snapshot_raw(self.stream, tokens, scope_digest)
+                && let Ok(comp) =
+                    crate::snapshot::encode_slipsnap(&raw, self.opts.prefix_codec.wire_profile())
+            {
+                if let Some(store) = &mut self.disk_store {
+                    let _ = store.save(&comp);
+                }
+                if use_compressed_ram && self.opts.prefix_slots > 0 {
+                    let budget = self.opts.prefix_ram_mib.saturating_mul(1 << 20);
+                    if comp.bytes.len() <= budget {
+                        while self.prefix_cache.len() >= self.opts.prefix_slots
+                            || self.held_bytes().saturating_add(comp.bytes.len()) > budget
+                        {
+                            if self.prefix_cache.is_empty() {
+                                break;
+                            }
+                            self.drop_oldest();
+                        }
+                        if self.held_bytes().saturating_add(comp.bytes.len()) <= budget {
+                            self.prefix_cache.push_back(CachedPrefix {
+                                scope_digest,
+                                tokens: tokens.to_vec(),
+                                payload: CachedCudaPayload::Compressed(Box::new(comp)),
+                            });
+                        }
+                    }
+                    return;
+                }
+            }
+            if use_compressed_ram {
+                return;
+            }
+        }
+
+        if self.opts.prefix_slots == 0 {
             return;
         }
         while self.prefix_cache.len() >= self.opts.prefix_slots {
@@ -1018,7 +1161,13 @@ impl<'a> BonsaiServeModel<'a> {
         let share = self
             .prefix_cache
             .iter()
-            .map(|e| (&e.snap, Self::common_prefix_len(&e.tokens, tokens)))
+            .filter(|e| e.scope_digest == scope_digest)
+            .filter_map(|e| match &e.payload {
+                CachedCudaPayload::Raw(snap) => {
+                    Some((snap, Self::common_prefix_len(&e.tokens, tokens)))
+                }
+                CachedCudaPayload::Compressed(_) => None,
+            })
             .max_by_key(|&(_, common)| common);
         let rows = self.engine.prefix_state_bytes() + tokens.len() * self.engine.prefix_row_bytes()
             <= budget;
@@ -1027,16 +1176,18 @@ impl<'a> BonsaiServeModel<'a> {
             return;
         };
         self.prefix_cache.push_back(CachedPrefix {
+            scope_digest,
             tokens: tokens.to_vec(),
-            snap,
+            payload: CachedCudaPayload::Raw(snap),
         });
         while self.prefix_cache.len() > 1 && self.held_bytes() > budget {
             self.drop_oldest();
         }
         if self.held_bytes() > budget
             && let Some(only) = self.prefix_cache.back_mut()
+            && let CachedCudaPayload::Raw(snap) = &mut only.payload
         {
-            only.snap.drop_rows();
+            snap.drop_rows();
         }
     }
 }
@@ -1069,6 +1220,10 @@ impl Model for BonsaiServeModel<'_> {
 
     fn set_system_prefix_hint(&mut self, prefix_len: Option<usize>) {
         self.system_prefix_hint = prefix_len;
+    }
+
+    fn set_scope_digest(&mut self, scope_digest: [u8; 32]) {
+        self.current_scope = scope_digest;
     }
 
     fn set_sampling(&mut self, sampling: &SamplingOptions) {
@@ -1108,6 +1263,29 @@ impl Model for BonsaiServeModel<'_> {
 
     fn gpu_memory(&self) -> Option<(u64, u64)> {
         self.engine.vram_memory()
+    }
+
+    fn snapshot_stats(&self) -> Option<crate::snapshot::SnapshotCacheStats> {
+        Some(crate::snapshot::SnapshotCacheStats {
+            codec: self.opts.prefix_codec,
+            ram_entries: self.prefix_cache.len(),
+            ram_bytes: u64::try_from(self.held_bytes()).unwrap_or(u64::MAX),
+            ram_uncompressed_bytes: u64::try_from(self.held_uncompressed_bytes())
+                .unwrap_or(u64::MAX),
+            ram_hits: self.ram_hits,
+            disk_entries: self
+                .disk_store
+                .as_ref()
+                .map_or(0, crate::snapshot::SnapshotDiskStore::entries),
+            disk_bytes: self
+                .disk_store
+                .as_ref()
+                .map_or(0, crate::snapshot::SnapshotDiskStore::total_bytes),
+            disk_hits: self
+                .disk_store
+                .as_ref()
+                .map_or(0, crate::snapshot::SnapshotDiskStore::hits),
+        })
     }
 
     fn generate(
@@ -1247,7 +1425,7 @@ impl BonsaiServeModel<'_> {
         let system_prefix = self
             .system_prefix_hint
             .take()
-            .filter(|_| self.opts.prefix_slots > 1);
+            .filter(|_| self.opts.prefix_slots > 1 || self.disk_store.is_some());
         if prompt.is_empty() {
             return Err("empty prompt".to_owned());
         }
@@ -1287,19 +1465,68 @@ impl BonsaiServeModel<'_> {
             .set_sampler(drawn)
             .map_err(|e| format!("set_sampler: {e}"))?;
 
-        // 1. Return to the longest held prefix of the prompt, else start over. The
-        //    device rows are unknown from here until the prompt is prefilled.
-        let device_valid = Self::common_prefix_len(&self.device_tokens, prompt);
+        // 1. Return to the longest held prefix of the prompt within the caller's
+        //    scope (`req_scope`), else hydrate from `--snapshot-dir`, else reset.
+        let req_scope = self.current_scope;
+        let stable = self.stable_len(prompt);
+        let device_valid = if self.device_scope == req_scope {
+            Self::common_prefix_len(&self.device_tokens, prompt)
+        } else {
+            0
+        };
         self.device_tokens.clear();
+        self.device_scope = req_scope;
+
+        let ram_best = self.best_cached_prefix(&req_scope, prompt, device_valid);
+        let ram_len = ram_best.map_or(0, |(_, cp)| cp);
         let mut cached_tokens = 0_usize;
-        if let Some((slot, cp)) = self.best_cached_prefix(prompt, device_valid)
+
+        // Check `--snapshot-dir` for longer candidate prefixes (`stable`, `system_prefix`).
+        let mut disk_hit: Option<(usize, crate::snapshot::RawBonsaiSnapshot)> = None;
+        if let Some(store) = &mut self.disk_store {
+            let mut candidates = [stable, system_prefix.unwrap_or(0)];
+            candidates.sort_unstable();
+            for cand in candidates.into_iter().rev() {
+                if cand > ram_len
+                    && cand < prompt.len()
+                    && cand >= 16
+                    && let Some(prefix_slice) = prompt.get(..cand)
+                    && let Some((_hdr, raw, _bytes)) =
+                        store.load_for_prefix(&req_scope, prefix_slice)
+                {
+                    disk_hit = Some((cand, raw));
+                    break;
+                }
+            }
+        }
+
+        if let Some((cp, raw)) = disk_hit {
+            self.engine
+                .restore_raw(self.stream, &raw)
+                .map_err(|e| format!("restore_raw(disk): {e}"))?;
+            cached_tokens = cp;
+        } else if let Some((slot, cp)) = ram_best
             && let Some(entry) = self.prefix_cache.remove(slot)
         {
-            let restored = self
-                .engine
-                .restore_prefix(self.stream, &entry.snap, device_valid);
+            let restored = match &entry.payload {
+                CachedCudaPayload::Raw(snap) => {
+                    self.engine.restore_prefix(self.stream, snap, device_valid)
+                }
+                CachedCudaPayload::Compressed(comp) => crate::snapshot::decode_slipsnap(
+                    &comp.bytes,
+                    &self.engine.model_fingerprint(),
+                    self.engine.snapshot_layout(),
+                    &req_scope,
+                )
+                .map_err(|e| crate::Refusal::Shape {
+                    kernel: "bonsai_restore_compressed",
+                    detail: e.to_string(),
+                })
+                .and_then(|(_hdr, raw)| self.engine.restore_raw(self.stream, &raw)),
+            };
             self.prefix_cache.push_back(entry);
             restored.map_err(|e| format!("restore_prefix: {e}"))?;
+            self.ram_hits = self.ram_hits.saturating_add(1);
             cached_tokens = cp;
         } else {
             self.engine
@@ -1309,7 +1536,6 @@ impl BonsaiServeModel<'_> {
 
         // 2. Prefill the rest, saving the system boundary and the stable
         //    conversation boundary before the final prompt token runs.
-        let stable = self.stable_len(prompt);
         let mut marks = [system_prefix.unwrap_or(0), stable];
         marks.sort_unstable();
         let mut from = cached_tokens;
@@ -1324,7 +1550,7 @@ impl BonsaiServeModel<'_> {
                 .engine
                 .prefill(self.stream, head)
                 .map_err(|e| format!("prefill: {e}"))?;
-            self.save_prefix_snapshot(prompt.get(..mark).unwrap_or(prompt));
+            self.save_prefix_snapshot(req_scope, prompt.get(..mark).unwrap_or(prompt));
             from = mark;
         }
         let suffix = prompt
@@ -1335,7 +1561,7 @@ impl BonsaiServeModel<'_> {
             .prefill(self.stream, suffix)
             .map_err(|e| format!("prefill: {e}"))?;
         if stable == prompt.len() {
-            self.save_prefix_snapshot(prompt);
+            self.save_prefix_snapshot(req_scope, prompt);
         }
         self.device_tokens.extend_from_slice(prompt);
         if let Some(h) = &host {

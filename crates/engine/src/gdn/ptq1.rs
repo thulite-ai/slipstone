@@ -916,6 +916,85 @@ impl BonsaiGguf {
             .map_err(|_| shape("gguf", "read tensor failed"))?;
         Ok(buf)
     }
+
+    /// Compute a canonical 32-byte SHA-256 checkpoint fingerprint shared by CUDA
+    /// and Metal backends for fail-closed `.slipsnap` (`SLIPSNP1`) validation.
+    ///
+    /// Covers hyperparameters, Hadamard sign tables, the full sorted tensor
+    /// directory (names, dtypes, shapes, offsets, byte lengths), file length,
+    /// and weight samples across embeddings, layer norms, and sampled tensors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal`] if file metadata or tensor weight samples cannot be read.
+    pub fn fingerprint_sha256(&self, f: &mut File) -> Result<[u8; 32], Refusal> {
+        let mut h = crate::sha256::Sha256::new();
+        h.update(b"SLIPSNP1-MODEL\0");
+        let file_len = f
+            .metadata()
+            .map_err(|_| shape("gguf", "stat failed during fingerprint"))?
+            .len();
+        h.update(&file_len.to_le_bytes());
+        h.update(&self.data_offset.to_le_bytes());
+        for v in [
+            self.cfg.vocab_size,
+            self.cfg.trunk_layers,
+            self.cfg.mtp_layers,
+            self.cfg.hidden,
+            self.cfg.ffn_dim,
+            self.cfg.num_q_heads,
+            self.cfg.num_kv_heads,
+            self.cfg.head_dim,
+            self.cfg.rope_dim,
+            self.cfg.ssm_conv_kernel,
+            self.cfg.ssm_state_size,
+            self.cfg.ssm_group_count,
+            self.cfg.ssm_time_step_rank,
+            self.cfg.ssm_inner_size,
+            self.cfg.full_attn_interval,
+        ] {
+            h.update(&(v as u64).to_le_bytes());
+        }
+        h.update(&self.cfg.rope_freq_base.to_bits().to_le_bytes());
+        h.update(&self.cfg.rms_norm_eps.to_bits().to_le_bytes());
+        for (&w, signs) in &self.cfg.signs_by_width {
+            h.update(&(w as u64).to_le_bytes());
+            h.update(&(signs.len() as u64).to_le_bytes());
+            for &s in signs {
+                h.update(&s.to_bits().to_le_bytes());
+            }
+        }
+        h.update(&(self.tensors.len() as u64).to_le_bytes());
+        let mut sample = [0_u8; 4096];
+        for (idx, (name, entry)) in self.tensors.iter().enumerate() {
+            h.update(&(name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+            h.update(&entry.ggml_type.to_le_bytes());
+            h.update(&(entry.dims.len() as u64).to_le_bytes());
+            for &d in &entry.dims {
+                h.update(&(d as u64).to_le_bytes());
+            }
+            h.update(&entry.offset.to_le_bytes());
+            h.update(&(entry.byte_len as u64).to_le_bytes());
+            if name == "token_embd.weight" || name == "output_norm.weight" || idx.is_multiple_of(16)
+            {
+                let take = entry.byte_len.min(sample.len());
+                if take > 0 {
+                    let abs_off = self
+                        .data_offset
+                        .checked_add(entry.offset)
+                        .ok_or(Refusal::Size)?;
+                    f.seek(SeekFrom::Start(abs_off))
+                        .map_err(|_| shape("gguf", "seek sample failed"))?;
+                    let dst = sample.get_mut(..take).ok_or(Refusal::Size)?;
+                    f.read_exact(dst)
+                        .map_err(|_| shape("gguf", "read sample failed"))?;
+                    h.update(dst);
+                }
+            }
+        }
+        Ok(h.finalize())
+    }
 }
 
 /// Which of a block's 128 input values stands at byte `byte` (`0..4`) of word

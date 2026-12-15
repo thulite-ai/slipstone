@@ -17,12 +17,14 @@ Three strict rules catch OpenAI SDK users on their first request:
 | Method & Path | Auth (`--api-key`) | Description |
 |---|---|---|
 | `GET /health` | Always open | Returns `{"status":"ok","model":"<alias>","ctx_size":...,"speculative":...,"busy":...,"queued":...,"max_queue":...}`. |
-| `GET /v1/stats` | Required if key set | Returns a live telemetry snapshot without acquiring the generation lock: uptime, queue/request/session counters, prompt cache hit ratio, mean TTFT / decode tok/s, speculative acceptance stats, and process/GPU memory (`rss_bytes`, `phys_footprint_bytes` on macOS, `vram_used_bytes` / `vram_total_bytes` on Bonsai CUDA). |
+| `GET /v1/stats` | Required if key set | Returns a live telemetry snapshot without acquiring the generation lock: uptime, queue/request/session counters, prompt cache hit ratio, mean TTFT / decode tok/s, speculative acceptance stats, optional `.slipsnap` `snapshot_cache` compression/disk counters, and process/GPU memory (`rss_bytes`, `phys_footprint_bytes` on macOS, `vram_used_bytes` / `vram_total_bytes` on Bonsai CUDA). |
 | `GET /v1/models` | Required if key set | Lists the active model alias (and optional `--fast-alias`). |
 | `POST /v1/chat/completions` | Required if key set | OpenAI Chat Completions (`stream: false` JSON or `stream: true` SSE). |
 | `POST /v1/responses` | Required if key set | OpenAI Responses API (`stream: true`, `max_output_tokens` required; `store: true` / `previous_response_id` require `--max-sessions`). |
 
 When `--api-key` or `SLIPSTONE_API_KEY` is configured (`16` to `512` bytes of printable ASCII, no spaces), send `Authorization: Bearer <key>`. Auth is checked on the request head before reading the body.
+
+Optional isolation header: send `X-Slipstone-Scope: <64-hex-chars>` (an opaque 32-byte digest; defaults to all-zero when omitted) to strictly isolate live GPU prefix reuse, in-RAM prefix snapshots, `.slipsnap` disk hibernation (`--snapshot-dir`), and `/v1/responses` `previous_response_id` sessions across caller scopes. Malformed or repeated `X-Slipstone-Scope` headers return `400 bad_head`, and cross-scope `previous_response_id` lookups return `404 previous_response_id_not_found`.
 
 ---
 
