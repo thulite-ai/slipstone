@@ -771,12 +771,12 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
         } else {
             0.0
         };
-        let sampled_tok_per_round = if d_rounds > 0 {
-            d_emitted as f64 / d_rounds as f64
+        sampled_mtp = if d_rounds > 0 {
+            let sampled_tok_per_round = d_emitted as f64 / d_rounds as f64;
+            Some((sampled_mtp_tps, sampled_accept_rate, sampled_tok_per_round))
         } else {
-            1.0
+            None
         };
-        sampled_mtp = Some((sampled_mtp_tps, sampled_accept_rate, sampled_tok_per_round));
         engine.set_sampler(None)?;
         engine.set_sampled_draft(false);
     }

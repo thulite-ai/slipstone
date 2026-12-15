@@ -90,7 +90,7 @@ Binding outside `127.0.0.1` / `[::1]` requires both `--allow-remote` and an API 
 Set `"model"` to the exact alias returned by `GET /v1/models` (`bonsai-2.5-27b` or `inkling-2-mini` by default).
 
 ### `400 bad_request` on `/v1/responses` (`stream: only true`, `store: only false`, or unknown field)
-`/v1/responses` enforces a strict 21-field allowlist and requires `stream: true`, `max_output_tokens`, and a boolean `store` (`store: false` by default; `store: true` and `previous_response_id` require starting the server with `--max-sessions <1..=256>`). See [docs/api.md](api.md) and [examples/responses.sh](../examples/responses.sh), or use `/v1/chat/completions` for non-streaming / general OpenAI clients.
+`/v1/responses` enforces a strict 21-field allowlist and requires `stream: true`, `max_output_tokens`, and an explicit boolean `store` (`false`, or `true` only when the server starts with `--max-sessions <1..=256>`). See [docs/api.md](api.md) and [examples/responses.sh](../examples/responses.sh), or use `/v1/chat/completions` for non-streaming / general OpenAI clients.
 
 ### Collecting a safe bug report
 Run `slipstone doctor --out doctor.json` and review `doctor.json` before attaching it to an issue. Never include `SLIPSTONE_API_KEY`, private prompts, or local credentials.

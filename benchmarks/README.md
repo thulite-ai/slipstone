@@ -99,7 +99,7 @@ slipstone serve \
   --draft-len 7 --draft-adapt --sample --sampled-draft \
   --prefix-slots 4 --prefix-ram-mib 512 --max-sessions 4
 ```
-(For the plain non-speculative baseline, replace `--draft-len 7 --draft-adapt --sampled-draft` with `--no-mtp`.)
+(For the plain non-speculative baseline in [results/slipstone-bonsai-metal-plain-sampled.json](results/slipstone-bonsai-metal-plain-sampled.json), replace `--draft-len 7 --draft-adapt --sampled-draft` with `--no-mtp`, and run `run_public_bench.py` with `--label slipstone-bonsai-metal-plain-sampled --needle-depths --skip-prefix-cache --out /tmp/slipstone-bonsai-metal-plain-sampled.json`.)
 
 Run the harness in a second terminal (use `--needle-depths 4096 16384` at `64K` ctx since the `64K` needle prompt exceeds `65,536` tokens):
 ```sh

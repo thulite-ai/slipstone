@@ -1012,3 +1012,25 @@ fn every_range_is_checked() {
         assert!(e.starts_with(name), "{bad:?}: {e}");
     }
 }
+
+#[test]
+fn full_vocab_min_p_uses_f64_gap_on_large_finite_logits() {
+    let sampler = Sampler {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.2,
+        repeat_penalty: 1.0,
+        frequency_penalty: 0.0,
+        presence_penalty: 0.0,
+        seed: 7,
+    };
+    let logits = [16_777_218.0_f32, 16_777_216.0_f32];
+    for pos in 0..32 {
+        assert_eq!(
+            sampler.pick(&logits, pos),
+            0,
+            "logit gap of -2.0 is below ln(0.2) even when f32 addition would collapse it"
+        );
+    }
+}

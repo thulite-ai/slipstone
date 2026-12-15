@@ -5366,3 +5366,259 @@ fn wrap_bytes_do_not_inflate_usage_and_dropped_qwen_tool_frames_do_not_store_ses
     stop.send(Control::Shutdown).unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn malformed_closed_qwen_calls_immediate_eos_wrap_and_cancelled_prefill_stats() {
+    struct EdgeCaseModel {
+        turn: usize,
+        last: Option<Vec<u32>>,
+        prefill_started: Option<mpsc::Sender<()>>,
+    }
+    impl Model for EdgeCaseModel {
+        fn dialect(&self) -> PromptDialect {
+            PromptDialect::Qwen35
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+        fn supports_token_sessions(&self) -> bool {
+            true
+        }
+        fn last_generated_tokens(&self) -> Option<&[u32]> {
+            self.last.as_deref()
+        }
+        fn tokenize_delta(
+            &self,
+            _need_end_sampling: bool,
+            turn: &Turn,
+        ) -> Result<(String, Vec<u32>), HttpError> {
+            let text = self.render_turn(turn)?;
+            let toks = text.bytes().map(u32::from).collect();
+            Ok((text, toks))
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!("wire calls generate_cancellable")
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            self.turn += 1;
+            match self.turn {
+                1 => {
+                    // Properly closed JSON `<tool_call>` with non-object `arguments: []`:
+                    // must NOT emit a function_call and must NOT persist a session.
+                    self.last = Some(vec![10, 20, 30]);
+                    assert!(sink(StreamSinkEvent::Token(b"<tool_call>", Some(true))));
+                    assert!(sink(StreamSinkEvent::Token(
+                        br#"{"name":"get_temp","arguments":[]}"#,
+                        Some(false)
+                    )));
+                    assert!(sink(StreamSinkEvent::Token(b"</tool_call>", Some(true))));
+                    Ok(Generated {
+                        tokens: 3,
+                        ended: true,
+                        ..Generated::default()
+                    })
+                }
+                2 => {
+                    // Properly closed XML `<tool_call>` with unconsumed trailing text
+                    // inside `<function=...>...</function>`: must NOT execute or persist.
+                    self.last = Some(vec![11, 21, 31]);
+                    assert!(sink(StreamSinkEvent::Token(b"<tool_call>", Some(true))));
+                    assert!(sink(StreamSinkEvent::Token(
+                        b"<function=get_temp><parameter=city>Oslo</parameter>trailing</function>",
+                        Some(false)
+                    )));
+                    assert!(sink(StreamSinkEvent::Token(b"</tool_call>", Some(true))));
+                    Ok(Generated {
+                        tokens: 3,
+                        ended: true,
+                        ..Generated::default()
+                    })
+                }
+                3 => {
+                    // Properly closed XML `<tool_call>` with an embedded opening `<` inside a
+                    // parameter key (`<parameter=broken<parameter=city>Oslo</parameter>`):
+                    // must NOT execute or persist.
+                    self.last = Some(vec![12, 22, 32]);
+                    assert!(sink(StreamSinkEvent::Token(b"<tool_call>", Some(true))));
+                    assert!(sink(StreamSinkEvent::Token(
+                        b"<function=get_temp>\n<parameter=broken<parameter=city>Oslo</parameter>\n</function>",
+                        Some(false)
+                    )));
+                    assert!(sink(StreamSinkEvent::Token(b"</tool_call>", Some(true))));
+                    Ok(Generated {
+                        tokens: 3,
+                        ended: true,
+                        ..Generated::default()
+                    })
+                }
+                4 => {
+                    // Immediate EOS under `--plain-reply` wrapping: 0 generated tokens,
+                    // `WrapBytes` closes the empty slot, and `last_generated_tokens()` is `None`
+                    // so `0 == 0` cannot smuggle a prompt-only session into storage.
+                    self.last = None;
+                    assert!(sink(StreamSinkEvent::WrapBytes(b"{\"slot_0\":\"\"}")));
+                    Ok(Generated {
+                        tokens: 0,
+                        ended: true,
+                        ..Generated::default()
+                    })
+                }
+                _ => {
+                    // Prefill disconnect before any token is emitted: signal the client once
+                    // inside `generate_cancellable`, then poll until disconnect is detected.
+                    self.last = None;
+                    if let Some(started) = self.prefill_started.take() {
+                        let _ = started.send(());
+                    }
+                    for _ in 0..200 {
+                        if !sink(StreamSinkEvent::Poll) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(Generated {
+                        tokens: 0,
+                        ended: false,
+                        first_token_ms: 999.0,
+                        ..Generated::default()
+                    })
+                }
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let (prefill_tx, prefill_rx) = mpsc::channel();
+    let mut cfg = config();
+    cfg.max_sessions = 4;
+    let server = thread::spawn(move || {
+        let mut m = EdgeCaseModel {
+            turn: 0,
+            last: None,
+            prefill_started: Some(prefill_tx),
+        };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    let tools_extra = r#","tools":[{"type":"function","name":"get_temp","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]"#;
+    let stored = |extra: &str| {
+        body(&format!("{tools_extra}{extra}"), USER).replace("\"store\":false", "\"store\":true")
+    };
+
+    // 1-3. All three malformed-but-closed Qwen tool frames with declared tools must emit
+    //      zero `function_call` events and return 404 when resumed via `previous_response_id`.
+    for label in [
+        "non-object JSON arguments",
+        "unconsumed XML trailing text",
+        "embedded < in XML parameter name",
+    ] {
+        let r = fetch(addr, "POST", "/v1/responses", Some(&stored(""))).unwrap();
+        assert_eq!(r.status, 200, "{label}: {}", r.head);
+        let body_text = String::from_utf8_lossy(&r.body);
+        assert!(
+            !body_text.contains("function_call"),
+            "{label} must not emit function_call: {body_text}"
+        );
+        let id = at_str(&response_completed_json(&r.body), &["id"])
+            .expect("response id")
+            .to_owned();
+        let resumed = fetch(
+            addr,
+            "POST",
+            "/v1/responses",
+            Some(&stored(&format!(r#","previous_response_id":"{id}""#))),
+        )
+        .unwrap();
+        assert_eq!(
+            resumed.status, 404,
+            "{label} must not store a resumable session: {}",
+            resumed.head
+        );
+    }
+
+    let json_u64 = |doc: &Json, path: &[&str]| {
+        at(doc, path).and_then(|v| match v {
+            Json::Number(s) => s.parse::<u64>().ok(),
+            _ => None,
+        })
+    };
+
+    // 4. Immediate EOS with `--plain-reply` WrapBytes + store:true: 0 output_tokens, 404 on resume.
+    let r4 = fetch(addr, "POST", "/v1/responses", Some(&stored(""))).unwrap();
+    assert_eq!(r4.status, 200, "{}", r4.head);
+    let resp4 = response_completed_json(&r4.body);
+    assert_eq!(json_u64(&resp4, &["usage", "output_tokens"]), Some(0));
+    let id4 = at_str(&resp4, &["id"]).expect("id4").to_owned();
+    let resume4 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&stored(&format!(r#","previous_response_id":"{id4}""#))),
+    )
+    .unwrap();
+    assert_eq!(
+        resume4.status, 404,
+        "immediate-EOS wrapped reply must not store a prompt-only session"
+    );
+
+    // 5. Snapshot `/v1/stats` before and after a synchronized mid-prefill disconnect:
+    //    `queue.cancelled` increments by 1 while `requests.generations` stays unchanged.
+    let s_before = go_json::parse(&String::from_utf8_lossy(
+        &fetch(addr, "GET", "/v1/stats", None).unwrap().body,
+    ))
+    .unwrap();
+    let gen_before = json_u64(&s_before, &["requests", "generations"]);
+    let cancel_before = json_u64(&s_before, &["queue", "cancelled"]);
+    {
+        let req_body = body("", USER);
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{req_body}",
+            req_body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        prefill_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected server to enter prefill before disconnect");
+        drop(s);
+    }
+    let mut observed_cancel = false;
+    for _ in 0..40 {
+        let s_after = go_json::parse(&String::from_utf8_lossy(
+            &fetch(addr, "GET", "/v1/stats", None).unwrap().body,
+        ))
+        .unwrap();
+        let cancel_after = json_u64(&s_after, &["queue", "cancelled"]);
+        if cancel_after == cancel_before.map(|n| n + 1) {
+            assert_eq!(
+                json_u64(&s_after, &["requests", "generations"]),
+                gen_before,
+                "zero-token cancelled prefill must not increment requests.generations"
+            );
+            observed_cancel = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(observed_cancel, "expected queue.cancelled to increment");
+
+    stop.send(Control::Shutdown).unwrap();
+    server.join().unwrap();
+}

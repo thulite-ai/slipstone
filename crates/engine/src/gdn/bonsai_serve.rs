@@ -849,6 +849,7 @@ pub struct BonsaiServeModel<'a> {
     /// Exact emitted token IDs from the most recent generation (empty if a
     /// [`SlotWrap`] wrapper rewrote the stream into JSON).
     last_tokens: Vec<u32>,
+    last_tokens_valid: bool,
 }
 
 impl core::fmt::Debug for BonsaiServeModel<'_> {
@@ -916,6 +917,7 @@ impl<'a> BonsaiServeModel<'a> {
             calls_allowed: Cell::new(false),
             sampling: SamplingOptions::default(),
             last_tokens: Vec::new(),
+            last_tokens_valid: false,
         }
     }
 
@@ -1078,7 +1080,8 @@ impl Model for BonsaiServeModel<'_> {
     }
 
     fn last_generated_tokens(&self) -> Option<&[u32]> {
-        Some(&self.last_tokens)
+        self.last_tokens_valid
+            .then_some(self.last_tokens.as_slice())
     }
 
     fn tokenize_delta(
@@ -1240,6 +1243,7 @@ impl BonsaiServeModel<'_> {
         mut ids: Option<&mut Vec<u32>>,
     ) -> Result<Generated, String> {
         self.last_tokens.clear();
+        self.last_tokens_valid = false;
         let system_prefix = self
             .system_prefix_hint
             .take()
@@ -1354,6 +1358,7 @@ impl BonsaiServeModel<'_> {
             _ => None,
         };
         let used_wrap = wrap.is_some();
+        self.last_tokens_valid = !used_wrap;
         let mut wrapped: Vec<u8> = Vec::new();
         let mut guide = if wrap.is_some() { None } else { guide };
 
@@ -1685,6 +1690,7 @@ impl BonsaiServeModel<'_> {
                     )) {
                         if used_wrap {
                             self.last_tokens.clear();
+                            self.last_tokens_valid = false;
                         }
                         return Ok(Generated {
                             tokens: emitted,
@@ -1769,6 +1775,7 @@ impl BonsaiServeModel<'_> {
         // a raw token-ID session prefix.
         if used_wrap {
             self.last_tokens.clear();
+            self.last_tokens_valid = false;
         }
         Ok(Generated {
             tokens: emitted,

@@ -857,8 +857,9 @@ fn chain(
     let heat = f64::from(cfg.temp);
     let cut_p = cfg.top_p < 1.0;
     let cut_min = cfg.min_p > 0.0;
-    // The first allowed candidate's value and the floor `min_p` sets under it.
-    let mut first: Option<(f32, f32)> = None;
+    // The first allowed candidate's value and the relative `min_p` gap in f64
+    // (promoted before subtraction so large finite logits keep sub-ULP precision).
+    let mut first: Option<(f32, f64)> = None;
     // Mass (temperature one, and `temp`) ranked after the first allowed one,
     // and how much of it is examined so far.
     let (mut rest1, mut rest_t, mut seen1, mut seen_t) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
@@ -877,12 +878,12 @@ fn chain(
             }
             if legal(id) {
                 if first.is_none() {
-                    let floor = if cut_min {
-                        value + cfg.min_p.ln()
+                    let min_gap = if cut_min {
+                        f64::from(cfg.min_p).ln()
                     } else {
-                        f32::NEG_INFINITY
+                        f64::NEG_INFINITY
                     };
-                    first = Some((value, floor));
+                    first = Some((value, min_gap));
                     rest1 = ranked.sum_after(seen, |x| weight(x, value, 1.0));
                     if !cut_p && !cut_min {
                         rest_t = ranked.sum_after(seen, |x| weight(x, value, heat));
@@ -900,12 +901,13 @@ fn chain(
         }
         batch = batch.saturating_mul(2);
         let exhausted = seen >= total;
-        let Some((_, floor)) = first else {
+        let Some((top, min_gap)) = first else {
             if exhausted {
                 return None;
             }
             continue;
         };
+        let below_min_p = |x: f32| cut_min && (f64::from(x) - f64::from(top)) < min_gap;
         // What is left unexamined may hold this much allowed mass: all of it
         // without a mask, from none to all of it under one; widened by the
         // slack either way, since the rest was summed in another order than
@@ -923,11 +925,13 @@ fn chain(
                 (0.0, left + pad)
             }
         };
-        let next_below_floor =
-            exhausted || ranked.at(seen).is_some_and(|id| ranked.value(id) < floor);
+        let next_below_floor = exhausted
+            || ranked
+                .at(seen)
+                .is_some_and(|id| below_min_p(ranked.value(id)));
         // Allowed candidates at or over the floor, among those known; all of
         // them once the floor is passed.
-        let over_floor = vals.iter().take_while(|&&x| x >= floor).count();
+        let over_floor = vals.iter().take_while(|&&x| !below_min_p(x)).count();
         let kept: Option<usize> = if cut_p {
             let (lo, hi) = left(rest1, seen1);
             let mass = cum1.last().copied().unwrap_or(0.0);

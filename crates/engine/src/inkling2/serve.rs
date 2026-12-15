@@ -4917,18 +4917,22 @@ impl Qwen35Parser {
         if trimmed.starts_with('{') {
             if let Ok(Json::Object(ref map)) = go_json::parse(trimmed) {
                 let name = map.iter().find(|(k, _)| k == "name").and_then(|(_, v)| {
-                    if let Json::String(s) = v {
+                    if let Json::String(s) = v
+                        && !s.trim().is_empty()
+                    {
                         Some(s.clone())
                     } else {
                         None
                     }
                 })?;
                 let mut args = ToolCallFunctionArguments::new();
-                if let Some((_, Json::Object(am))) = map.iter().find(|(k, _)| k == "arguments") {
+                if let Some((_, val)) = map.iter().find(|(k, _)| k == "arguments") {
+                    let Json::Object(am) = val else {
+                        return None;
+                    };
                     for (k, v) in am {
-                        if let Ok(a) = go_json::to_any(v, false) {
-                            args.set(k, a);
-                        }
+                        let a = go_json::to_any(v, false).ok()?;
+                        args.set(k, a);
                     }
                 }
                 return Some(ToolCall {
@@ -4943,23 +4947,40 @@ impl Qwen35Parser {
             return None;
         }
         let fn_start = trimmed.find("<function=")?;
+        if !trimmed[..fn_start].trim().is_empty() {
+            return None;
+        }
         let after_eq = &trimmed[fn_start + "<function=".len()..];
         let fn_end = after_eq.find('>')?;
         let name = after_eq[..fn_end].trim().to_owned();
-        if name.is_empty() {
+        if name.is_empty()
+            || name.contains('<')
+            || name.contains('>')
+            || name.chars().any(char::is_whitespace)
+        {
             return None;
         }
         let after_open = &after_eq[fn_end + 1..];
-        // Require a complete closing `</function>` tag so a generation cut off
-        // mid-call can never become an executable tool invocation.
+        // Require a complete closing `</function>` tag with no unconsumed trailing
+        // framing so a truncated or malformed call never executes or enters sessions.
         let close = after_open.find("</function>")?;
+        if !after_open[close + "</function>".len()..].trim().is_empty() {
+            return None;
+        }
         let mut body = &after_open[..close];
         let mut args = ToolCallFunctionArguments::new();
         while let Some(ps) = body.find("<parameter=") {
+            if !body[..ps].trim().is_empty() {
+                return None;
+            }
             let after_p = &body[ps + "<parameter=".len()..];
             let pe = after_p.find('>')?;
             let key = after_p[..pe].trim().to_owned();
-            if key.is_empty() {
+            if key.is_empty()
+                || key.contains('<')
+                || key.contains('>')
+                || key.chars().any(char::is_whitespace)
+            {
                 return None;
             }
             let val_rest = &after_p[pe + 1..];
@@ -4976,10 +4997,12 @@ impl Qwen35Parser {
                 let raw_val = written.trim();
                 go_json::parse(raw_val).unwrap_or_else(|_| Json::String(raw_val.to_owned()))
             };
-            if let Ok(a) = go_json::to_any(&json_val, false) {
-                args.set(&key, a);
-            }
+            let a = go_json::to_any(&json_val, false).ok()?;
+            args.set(&key, a);
             body = &val_rest[vc + "</parameter>".len()..];
+        }
+        if !body.trim().is_empty() {
+            return None;
         }
         Some(ToolCall {
             id: String::new(),
@@ -5782,17 +5805,16 @@ fn stream_generation<M: Model>(
             );
             // Cancelled before producing a first token: count as cancellation only
             // rather than polluting TTFT and generation totals.
-            (!alive && emitted == 0).then_some(()).map_or_else(
-                || {
-                    Some(GenMetrics {
-                        cached_tokens: g.cached_tokens,
-                        emitted,
-                        first_token_ms: g.first_token_ms,
-                        decode_ms: g.decode_ms,
-                    })
-                },
-                |()| None,
-            )
+            if !alive && emitted == 0 {
+                None
+            } else {
+                Some(GenMetrics {
+                    cached_tokens: g.cached_tokens,
+                    emitted,
+                    first_token_ms: g.first_token_ms,
+                    decode_ms: g.decode_ms,
+                })
+            }
         }
         Err(e) => {
             eprintln!(

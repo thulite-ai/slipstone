@@ -107,7 +107,7 @@ bounded FIFO for waiting requests:
                         (per-request sampling fields apply either way)
   --sampled-draft       Bonsai: Leviathan/Chen sampled MTP verification
   --prefix-slots N      Bonsai: host-pinned / unified KV prefix cache slots
-  --prefix-ram-mib N    Bonsai (Metal): unified RAM cap in MiB for prefix
+  --prefix-ram-mib N    Bonsai: pinned host / unified RAM cap in MiB for prefix
                         snapshots (default 2048)
   --max-queue N         waiting requests allowed (0 to 32, default 8)
   --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)

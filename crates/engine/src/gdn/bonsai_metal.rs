@@ -3594,6 +3594,7 @@ pub struct BonsaiMetalServeModel {
     sampling: SamplingOptions,
     logits_buf: Vec<f32>,
     last_tokens: Vec<u32>,
+    last_tokens_valid: bool,
 }
 
 impl core::fmt::Debug for BonsaiMetalServeModel {
@@ -3648,6 +3649,7 @@ impl BonsaiMetalServeModel {
             calls_allowed: Cell::new(false),
             sampling: SamplingOptions::default(),
             last_tokens: Vec::new(),
+            last_tokens_valid: false,
         }
     }
 
@@ -3823,7 +3825,8 @@ impl Model for BonsaiMetalServeModel {
     }
 
     fn last_generated_tokens(&self) -> Option<&[u32]> {
-        Some(&self.last_tokens)
+        self.last_tokens_valid
+            .then_some(self.last_tokens.as_slice())
     }
 
     fn speculative_stats(&self) -> Option<SpeculativeStats> {
@@ -3882,6 +3885,7 @@ impl Model for BonsaiMetalServeModel {
         sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
     ) -> Result<Generated, String> {
         self.last_tokens.clear();
+        self.last_tokens_valid = false;
         let system_prefix = self.system_prefix_hint.take();
         if prompt.is_empty() {
             return Err("empty prompt".to_owned());
@@ -4000,6 +4004,7 @@ impl Model for BonsaiMetalServeModel {
             _ => None,
         };
         let used_wrap = wrap.is_some();
+        self.last_tokens_valid = !used_wrap;
         let mut wrapped = Vec::new();
         let mut guide = if wrap.is_some() { None } else { guide };
         let first_guide_active = guide.is_some() && !in_think;
@@ -4131,6 +4136,7 @@ impl Model for BonsaiMetalServeModel {
                     )) {
                         if used_wrap {
                             self.last_tokens.clear();
+                            self.last_tokens_valid = false;
                         }
                         return Ok(Generated {
                             tokens: emitted,
@@ -4315,6 +4321,7 @@ impl Model for BonsaiMetalServeModel {
         }
         if used_wrap {
             self.last_tokens.clear();
+            self.last_tokens_valid = false;
         }
         Ok(Generated {
             tokens: emitted,

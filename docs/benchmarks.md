@@ -2,7 +2,7 @@
 
 All numbers below were measured using the stdlib-only runner in [benchmarks/run_public_bench.py](../benchmarks/run_public_bench.py) and [benchmarks/public_prompts.json](../benchmarks/public_prompts.json). Every primary metric (`decode_tps`, `prefill_tps`, `wall_tps`, `ttft_ms`) uses the **identical client wall clock** across every server. Server-internal `timings`, when present, are stored separately and never mixed into comparisons. Raw sanitized reports are checked into [benchmarks/results/](../benchmarks/results/).
 
-CUDA and Inkling reports are from `0.2.1`; Ternary-Bonsai-2.5-27B Metal 4 reports were measured on the `0.3.0` (`3.41 MiB`) macOS arm64 release binary. See [benchmarks/README.md](../benchmarks/README.md) for the exact paired server and client commands to reproduce each run.
+CUDA and Inkling reports are from `0.2.1`; Ternary-Bonsai-2.5-27B Metal 4 reports were measured on the `0.3.0` release-candidate (`3.41 MiB`) macOS arm64 binary. See [benchmarks/README.md](../benchmarks/README.md) for the exact paired server and client commands to reproduce each run.
 
 ---
 
@@ -51,7 +51,7 @@ Notes on the Bonsai comparison:
 
 ## Ternary-Bonsai-2.5-27B on Apple M6 (32 GiB), Metal 4, 64K ctx (`q4_0` KV)
 
-Measured on the `3,578,992`-byte (`3.41 MiB`) macOS arm64 release binary on an Apple M6 Mac mini (`32 GiB` unified memory, `Apple 11, Metal 4`, `working set: 28,672 MiB`, running alongside a live local server so `--ctx-size 65536 --prefix-ram-mib 512` was used) on `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` using the same sampled public suite (`temp=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.05`, `seed=42`, `reasoning_effort=none`). Full reports: [slipstone-bonsai-metal-mtp-sampled.json](../benchmarks/results/slipstone-bonsai-metal-mtp-sampled.json), [slipstone-bonsai-metal-plain-sampled.json](../benchmarks/results/slipstone-bonsai-metal-plain-sampled.json).
+Measured on the `3,578,992`-byte (`3.41 MiB`) macOS arm64 release-candidate binary on an Apple M6 Mac mini (`32 GiB` unified memory, `Apple 11, Metal 4`, `working set: 28,672 MiB`, running alongside a live local server so `--ctx-size 65536 --prefix-ram-mib 512` was used) on `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` using the same sampled public suite (`temp=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.05`, `seed=42`, `reasoning_effort=none`). Full reports: [slipstone-bonsai-metal-mtp-sampled.json](../benchmarks/results/slipstone-bonsai-metal-mtp-sampled.json), [slipstone-bonsai-metal-plain-sampled.json](../benchmarks/results/slipstone-bonsai-metal-plain-sampled.json).
 
 | Measurement (equal client wall clock) | slipstone Metal 4 MTP (`d=7`) | slipstone Metal 4 plain (`--no-mtp`) | Notes |
 |---|---|---|---|
@@ -63,7 +63,7 @@ Measured on the `3,578,992`-byte (`3.41 MiB`) macOS arm64 release binary on an A
 | Prefill & needle @ `16,499` tok | **36.0 tok/s** (`458.99 s`, found) | — | Exact needle recall (`found: true`; 64K needle omitted since `66,243 > 65,536` ctx) |
 | System-prompt prefix cache (`5,869` tok) | `75,573.3 ms` → **`686.2 ms`** (**110.14x**) | — | `5,844 / 5,869` tokens reused across independent turns (`--prefix-ram-mib 512`) |
 | GPU buffers (`gpu_bytes`) & process footprint | **`7.36 GiB`** buffers / `7.82–7.96 GiB` `phys_footprint` | **`7.04 GiB`** buffers / `7.40 GiB` initial `phys_footprint` | `--no-mtp` skips `blk.64` weights & KV (`335 MiB` saved) |
-| Checks (`12/12` visible, JSON schema, `stop`, FIFO) | **All pass** | **All pass** | `seed` strictly deterministic under `--no-mtp`; `3/3` FIFO `200 OK`; `0` `X-Slipstone-Ignored` |
+| Checks (`12/12` visible, JSON schema, `stop`, FIFO) | **All pass** (`seed` deterministic under `--no-mtp`) | **All pass** | `3/3` FIFO `200 OK`; `0` `X-Slipstone-Ignored`; adaptive MTP shifts per-seed draws as noted below |
 
 Built-in 64K `slipstone bench` (`slipstone bench --model Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf --ctx-size 65536 --max-tokens 128 --draft-len 7 --sampled-draft`, `123` generated tokens on Apple M6):
 - **Greedy MTP (`d=7`):** **`50.18 tok/s`** (`6.58 tok/rd`, `79.70%` accept, `123/123` empirical greedy parity) vs **`16.38 tok/s`** plain (**`3.06x`**).
