@@ -3332,7 +3332,10 @@ kernel void gdn_step_tree(
         float p3 = total_g * s3;
         const uint d = uint(sm_d[i]);
         const uint a_off = i * 16u;
-        for (uint t = 0u; t < d; ++t) {
+        // Traverse ancestors oldest-first (root -> parent) to match sequential
+        // replay's FP32 accumulation order even under catastrophic cancellation.
+        for (uint step = 0u; step < d; ++step) {
+            const uint t = d - 1u - step;
             const uint anc = uint(sm_anc[a_off + t]);
             const float w = sm_cum_g[a_off + t] * sm_deltas[sg][anc];
             const uint k_off = anc * 128u;
@@ -3384,6 +3387,9 @@ kernel void gdn_conv_silu_path(
     uint tid [[thread_position_in_grid]])
 {
     if (tid >= p.channels || p.keep > 3u || p.path_len == 0u || p.path_len > 16u) return;
+    for (uint s = 0u; s < p.path_len; ++s) {
+        if (p.win_nodes[s] >= 16u) return;
+    }
     const uint ksize = p.keep + 1u;
     const ulong wbase = ulong(tid) * ulong(ksize);
     const float w0 = weights[wbase];
@@ -3396,7 +3402,6 @@ kernel void gdn_conv_silu_path(
 
     for (uint s = 0u; s < p.path_len; ++s) {
         const uint node = p.win_nodes[s];
-        if (node >= 16u) return;
         const float cur = qkv_in[ulong(node) * ulong(p.channels) + tid];
         float acc;
         if (p.keep == 3u) {
@@ -3436,6 +3441,9 @@ kernel void gdn_step_path(
     const uint row = tg.x * 4u + sg;
     const uint hv = tg.y;
     if (p.nk == 0u || p.nv == 0u || (p.nv % p.nk) != 0u || hv >= p.nv || row >= 128u || p.head_dim != 128u || p.path_len == 0u || p.path_len > 16u) return;
+    for (uint s = 0u; s < p.path_len; ++s) {
+        if (p.win_nodes[s] >= 16u) return;
+    }
     const uint hk = (p.tiled_hk != 0u) ? (hv % p.nk) : (hv / (p.nv / p.nk));
     const ulong sbase = ulong(hv * 128u + row) * 128ul;
     const ulong qk_row_stride = ulong(p.nk) * 128ul;
@@ -3447,7 +3455,6 @@ kernel void gdn_step_path(
 
     for (uint s = 0u; s < p.path_len; ++s) {
         const uint node = p.win_nodes[s];
-        if (node >= 16u) return;
         const float g = decay_tree[ulong(node) * ulong(p.nv) + hv];
         const float b = beta_tree[ulong(node) * ulong(p.nv) + hv];
         const float v_val = conv_v_packed[ulong(s) * ulong(p.conv_c) + ulong(p.v_offset) + ulong(hv) * 128ul + row];
@@ -3652,14 +3659,17 @@ kernel void bonsai_kv_compact_q4(
 {
     const uint hkv = tg;
     if (hkv >= p.n_kv_heads || p.row_bytes == 0u || p.path_len <= 1u || p.path_len > 16u) return;
-    const ulong head_off = ulong(hkv) * ulong(p.max_seq) * ulong(p.row_bytes);
     for (uint k = 1u; k < p.path_len; ++k) {
         const uint src_node = p.win_nodes[k];
         if (src_node < k || ulong(p.pos0) + ulong(src_node) >= ulong(p.max_seq)) return;
+    }
+    const ulong head_off = ulong(hkv) * ulong(p.max_seq) * ulong(p.row_bytes);
+    for (uint k = 1u; k < p.path_len; ++k) {
+        const uint src_node = p.win_nodes[k];
         if (src_node != k) {
             const ulong src_row = head_off + ulong(p.pos0 + src_node) * ulong(p.row_bytes);
             const ulong dst_row = head_off + ulong(p.pos0 + k) * ulong(p.row_bytes);
-            for (uint b = tid; b < p.row_bytes; b += 256u) {
+            for (ulong b = ulong(tid); b < ulong(p.row_bytes); b += 256ul) {
                 k_cache[dst_row + b] = k_cache[src_row + b];
                 v_cache[dst_row + b] = v_cache[src_row + b];
             }
@@ -3839,6 +3849,7 @@ kernel void bonsai_draft_tree_select_b(
             out_id[base1 + j] = top_i[j];
             prev1 = cur;
         }
+        // Stride 32 is collision-free for all child slots c1, c2 in 1..MAX_TWIG_NODES (16 < 31).
         ulong z1 = (seed ^ 0x2468ACE013579BDFul)
             ^ (ulong(p.base_pos) * 32ul + ulong(c1) + 1ul) * 0x9e3779b97f4a7c15ul;
         z1 = (z1 ^ (z1 >> 30ul)) * 0xbf58476d1ce4e5b9ul;

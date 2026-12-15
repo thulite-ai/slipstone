@@ -614,13 +614,17 @@ fn do_run(o: &RunOpts) -> Result<(), Refusal> {
     if ms.rounds > 0 {
         let acc_pct = 100.0 * ms.accepted as f64 / ms.drafted.max(1) as f64;
         let tok_rd = ms.emitted as f64 / ms.rounds as f64;
-        let tree_note = if o.tree_draft {
-            format!(", twig_alt={}", engine.tree_alt_branches())
+        let tree_active = o.tree_draft && use_mtp;
+        let (acc_label, tree_note) = if tree_active {
+            (
+                "walked-level accept",
+                format!(", twig_alt={}", engine.tree_alt_branches()),
+            )
         } else {
-            String::new()
+            ("accept", String::new())
         };
         eprintln!(
-            "bonsai-metal: prefill {} tok in {:.2}s ({:.1} tok/s) | decode {} tok in {:.2}s ({:.2} tok/s, MTP {tok_rd:.2} tok/rd, {acc_pct:.1}% accept{tree_note})",
+            "bonsai-metal: prefill {} tok in {:.2}s ({:.1} tok/s) | decode {} tok in {:.2}s ({:.2} tok/s, MTP {tok_rd:.2} tok/rd, {acc_pct:.1}% {acc_label}{tree_note})",
             prompt_ids.len(),
             pre_s,
             prompt_ids.len() as f64 / pre_s.max(1e-6),
@@ -854,8 +858,11 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
     } else {
         String::new()
     };
-    let tree_fields = if o.tree_draft {
+    let tree_active = o.tree_draft && mtp_enabled;
+    let tree_fields = if tree_active {
         format!(",\"tree_draft\":true,\"tree_alt_branches\":{tree_alt_branches}")
+    } else if o.tree_draft {
+        ",\"tree_draft\":false".to_owned()
     } else {
         String::new()
     };

@@ -65,7 +65,7 @@ stderr.
   --no-mtp          Bonsai (Metal): skip loading blk.64 MTP weights and KV cache
   --sample          Bonsai: enable model-recommended sampling
   --sampled-draft   Bonsai (Metal): Leviathan/Chen sampled MTP verification
-  --tree-draft      Bonsai (Metal): Twig factorized tree speculative verification
+  --tree-draft      Bonsai (Metal): Twig-8A tree verification (8 nodes, depth <= 4)
   --out <json>      Inkling: also write the result as JSON
 ";
 
@@ -107,7 +107,7 @@ bounded FIFO for waiting requests:
                         sampling when a request omits sampling fields
                         (per-request sampling fields apply either way)
   --sampled-draft       Bonsai: Leviathan/Chen sampled MTP verification
-  --tree-draft          Bonsai (Metal): Twig factorized tree speculative verification
+  --tree-draft          Bonsai (Metal): Twig-8A tree verification (8 nodes, depth <= 4)
   --prefix-slots N      Bonsai: host-pinned / unified KV prefix cache slots
   --prefix-ram-mib N    Bonsai: pinned host / unified RAM cap in MiB for prefix
                         snapshots (default 2048)
@@ -140,7 +140,7 @@ the timings and checks. `--out` writes the full JSON. Exit 0 when every
 check passed, 1 when one failed, 2 when the run was refused.
 
   Bonsai (CUDA/Metal): prefill and decode speed, parity checks, and
-    speculative MTP acceptance.
+    speculative MTP acceptance (`--sampled-draft`, and `--tree-draft` on Metal).
   Inkling (CUDA): the three-prompt suite; --speculative-suite with
     --draft-gguf for the drafter.
   Inkling (Metal): prompts, long-prompt prefill and needle recall; --profile

@@ -3739,8 +3739,11 @@ impl GdnMetalKernels {
         let (win_words, max_node) = Self::validate_win_nodes(kn, win_nodes)?;
         let path_len = win_nodes.len();
         let end_slot = pos0.checked_add(max_node).ok_or(Refusal::Size)?;
-        if n_kv_heads == 0 || row_bytes == 0 || end_slot >= max_seq {
-            return Err(shape(kn, "invalid KV compaction bounds"));
+        if n_kv_heads == 0 || row_bytes != BONSAI_KV_Q4_ROW_BYTES || end_slot >= max_seq {
+            return Err(shape(
+                kn,
+                "invalid KV compaction bounds (requires 144-byte Q4_0 rows)",
+            ));
         }
         let cache_need = n_kv_heads
             .checked_mul(max_seq)
@@ -3791,6 +3794,9 @@ impl GdnMetalKernels {
         src_idx: &[usize],
     ) -> Result<(), Refusal> {
         let kn = "bonsai_gather_rows_f32";
+        if core::ptr::eq(dst, src) {
+            return Err(shape(kn, "dst and src buffers must not alias"));
+        }
         let n_rows = src_idx.len();
         if row_len == 0 || n_rows == 0 || n_rows > 16 || max_src_rows == 0 {
             return Err(shape(kn, "invalid gather row parameters"));
@@ -5889,7 +5895,7 @@ mod tests {
         };
 
         let tree = TwigTree::bonsai_wide(7, 16);
-        let n = tree.n_nodes;
+        let n = tree.n_nodes();
         let (nk, nv, hd, keep) = (2_usize, 6_usize, 128_usize, 3_usize);
         let conv_c = 2 * nk * hd + nv * hd;
         let v_off = 2 * nk * hd;
@@ -5960,7 +5966,7 @@ mod tests {
             &b_conv_out,
             conv_c,
             keep,
-            &tree.parents[..n],
+            tree.parents(),
         )
         .unwrap();
         k.encode_qk_l2norm_pair_b(
@@ -5990,7 +5996,7 @@ mod tests {
             nk,
             nv,
             hd,
-            &tree.parents[..n],
+            tree.parents(),
             true,
         )
         .unwrap();
@@ -6078,6 +6084,87 @@ mod tests {
                 "gdn_step_path node {target_node} ({path:?}) state err {s_err}"
             );
         }
+
+        // Exact FP32 catastrophic-cancellation regression (3-node chain 0 -> 1 -> 2):
+        // S_0 = 2^25 on coord 0, g = 1, k_0 = k_1 = [1, 0, ...], beta_0 = beta_1 = 1,
+        // v_0 = 0 (delta_0 = -2^25), v_1 = 1 (delta_1 = +1), k_2 = 0, q_2 = [1, 0, ...].
+        // Sequential replay retains `(2^25 - 2^25) + 1 = 1.0`, whereas newest-first
+        // accumulation would collapse `(2^25 + 1) - 2^25 = 0.0` in FP32.
+        {
+            let chain = TwigTree::linear(2);
+            let cn = chain.n_nodes();
+            let (cnk, cnv) = (1_usize, 1_usize);
+            let c_conv_c = 2 * cnk * hd + cnv * hd;
+            let c_v_off = 2 * cnk * hd;
+            let mut s0 = vec![0.0_f32; cnv * hd * hd];
+            s0[0] = 33_554_432.0_f32; // 2^25
+            let mut q_c = vec![0.0_f32; cn * cnk * hd];
+            let mut k_c = vec![0.0_f32; cn * cnk * hd];
+            let mut cv_c = vec![0.0_f32; cn * c_conv_c];
+            k_c[0] = 1.0;
+            k_c[hd] = 1.0;
+            q_c[2 * hd] = 1.0;
+            cv_c[c_conv_c + c_v_off] = 1.0; // v_0 = 0, v_1 = 1, v_2 = 0
+            let dec_c = vec![1.0_f32; cn * cnv];
+            let beta_c = vec![1.0_f32; cn * cnv];
+
+            let b_s0 = upload_f32(&dev, &s0);
+            let b_s_out = dev.buffer(s0.len() * 4).unwrap();
+            let b_qc = upload_f32(&dev, &q_c);
+            let b_kc = upload_f32(&dev, &k_c);
+            let b_cvc = upload_f32(&dev, &cv_c);
+            let b_dc = upload_f32(&dev, &dec_c);
+            let b_bc = upload_f32(&dev, &beta_c);
+            let b_yc = dev.buffer(cn * cnv * hd * 4).unwrap();
+            b_yc.upload(&vec![0xFF_u8; b_yc.bytes()]).unwrap();
+
+            let mut batch = dev.batch().unwrap();
+            k.encode_gdn_step_tree(
+                &mut batch,
+                &b_s0,
+                &b_qc,
+                &b_kc,
+                &b_cvc,
+                c_conv_c,
+                c_v_off,
+                &b_dc,
+                &b_bc,
+                &b_yc,
+                cnk,
+                cnv,
+                hd,
+                chain.parents(),
+                true,
+            )
+            .unwrap();
+            k.encode_gdn_step_path(
+                &mut batch,
+                &b_s0,
+                &b_s_out,
+                &b_kc,
+                &b_cvc,
+                c_conv_c,
+                c_v_off,
+                &b_dc,
+                &b_bc,
+                cnk,
+                cnv,
+                hd,
+                &[0, 1, 2],
+                true,
+            )
+            .unwrap();
+            batch.finish().unwrap();
+
+            let y_c = download_f32(&b_yc, cn * cnv * hd);
+            let s_c = download_f32(&b_s_out, cnv * hd * hd);
+            assert_eq!(
+                y_c[2 * hd],
+                1.0_f32,
+                "gdn_step_tree oldest-first accumulation must match sequential replay under 2^25 cancellation"
+            );
+            assert_eq!(s_c[0], 1.0_f32);
+        }
     }
 
     #[test]
@@ -6092,7 +6179,7 @@ mod tests {
         };
 
         let tree = TwigTree::bonsai_wide(7, 16);
-        let n = tree.n_nodes;
+        let n = tree.n_nodes();
         let (nh, nkv, hd, rdim, pos0, max_seq, n_splits) = (
             24_usize, 4_usize, 256_usize, 64_usize, 37_usize, 80_usize, 4_usize,
         );
@@ -6137,7 +6224,7 @@ mod tests {
         }
 
         // Write 16 tree KV rows at slots [pos0..pos0+n] using per-node depth RoPE positions!
-        let tree_positions: Vec<usize> = (0..n).map(|i| pos0 + tree.depths[i] as usize).collect();
+        let tree_positions: Vec<usize> = tree.depths().iter().map(|&d| pos0 + d as usize).collect();
         let tree_cs = rope_cos_sin_positions_bytes(rdim, &tree_positions, freq_base);
         let kr_tree = det_vec(n * nkv * hd, 7204);
         let vr_tree = det_vec(n * nkv * hd, 7205);
@@ -6178,7 +6265,7 @@ mod tests {
         b_po.upload(&vec![0xFF_u8; b_po.bytes()]).unwrap();
         b_ao.upload(&vec![0xFF_u8; b_ao.bytes()]).unwrap();
 
-        let anc_masks: Vec<u32> = tree.anc_masks[..n].to_vec();
+        let anc_masks: Vec<u32> = tree.anc_masks().to_vec();
         let mut ao_ref = vec![0.0_f32; n * nh * hd];
         for bi in 0..n {
             let mask = anc_masks[bi];
@@ -6300,6 +6387,29 @@ mod tests {
                 &src_rows[si * row_len..(si + 1) * row_len]
             );
         }
+
+        // Verify wrapper fail-closed guards: aliased gather buffers & non-144 KV compact row_bytes.
+        let mut guard_batch = dev.batch().unwrap();
+        assert!(
+            k.encode_gather_rows_f32(&mut guard_batch, &b_src, &b_src, row_len, 16, &[0, 1])
+                .is_err(),
+            "encode_gather_rows_f32 must reject aliased dst/src buffers"
+        );
+        assert!(
+            k.encode_kv_compact_q4(
+                &mut guard_batch,
+                &b_kc,
+                &b_vc,
+                nkv,
+                148,
+                pos0,
+                max_seq,
+                &win_path
+            )
+            .is_err(),
+            "encode_kv_compact_q4 must reject non-144-byte rows"
+        );
+        guard_batch.finish().unwrap();
     }
 
     #[test]

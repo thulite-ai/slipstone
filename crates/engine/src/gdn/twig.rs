@@ -33,6 +33,20 @@ use super::reference::{GdnState, gdn_conv_silu_step, gdn_qk_l2norm, silu_f64};
 /// Fits comfortably inside one `BM = 16/32` Metal 4 MPP tile and uses `u32` ancestor bitmasks.
 pub const MAX_TWIG_NODES: usize = 16;
 
+// Draft RNG keys use `base_pos * 32 + child_slot + 1` in `bonsai_draft_tree_select_b`,
+// which stays collision-free across consecutive positions iff `MAX_TWIG_NODES < 31`.
+const _: () = assert!(MAX_TWIG_NODES < 31);
+
+/// Mix a monotonic rewind-retry epoch into a sampled round seed so retrying at
+/// the same absolute sequence position after `rewind_round` never correlates its
+/// acceptance/residual uniforms with proposal changes from the discarded round.
+///
+/// Identity when `retry_epoch == 0` so non-rewound runs remain unchanged.
+#[must_use]
+pub const fn sampled_retry_seed(seed: u64, retry_epoch: u64) -> u64 {
+    seed ^ retry_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 /// Default node budget for `Twig` speculative verification on Apple Silicon Metal 4
 /// (matches `ptq1_0_gemm_mpp8`'s `BM = 8` matrix tile with zero extra trunk GEMM cost).
 pub const DEFAULT_TWIG_NODES: usize = 8;
@@ -77,22 +91,18 @@ pub struct TwigDraftLevel {
 }
 
 /// Validated, topologically ordered speculative draft tree (`1 <= n_nodes <= MAX_TWIG_NODES`).
+///
+/// Fields are private so callers can only construct valid acyclic trees via
+/// [`Self::from_parents`], [`Self::bonsai_default`], [`Self::bonsai_wide`], or [`Self::linear`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TwigTree {
-    /// Total nodes including root (`node 0`).
-    pub n_nodes: usize,
-    /// Maximum depth (`max_i depths[i]`).
-    pub max_depth: usize,
-    /// Parent of each node (`parents[0] == -1`, `0 <= parents[i] < i` for `i > 0`).
-    pub parents: [i32; MAX_TWIG_NODES],
-    /// Logical depth of each node (`depths[0] == 0`, `depths[i] == depths[parent] + 1`).
-    pub depths: [u32; MAX_TWIG_NODES],
-    /// Inclusive root-to-node ancestor bitmask (`bit j == 1` iff `j` is on path `0..=i`).
-    pub anc_masks: [u32; MAX_TWIG_NODES],
-    /// Ordered children of each node (primary first, optional secondary second).
-    pub children: Vec<Vec<usize>>,
-    /// Batched `blk.64` drafting levels (`0..max_depth`).
-    pub draft_levels: Vec<TwigDraftLevel>,
+    n_nodes: usize,
+    max_depth: usize,
+    parents: [i32; MAX_TWIG_NODES],
+    depths: [u32; MAX_TWIG_NODES],
+    anc_masks: [u32; MAX_TWIG_NODES],
+    children: Vec<Vec<usize>>,
+    draft_levels: Vec<TwigDraftLevel>,
 }
 
 /// Outcome of verifying one `Twig` draft tree against the 64-layer trunk.
@@ -112,6 +122,48 @@ pub struct TwigVerifyResult {
 }
 
 impl TwigTree {
+    /// Total nodes including root (`node 0`).
+    #[must_use]
+    pub const fn n_nodes(&self) -> usize {
+        self.n_nodes
+    }
+
+    /// Maximum logical depth (`max_i depths[i]`).
+    #[must_use]
+    pub const fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    /// Parent index of each node (`0..n_nodes`; `parents[0] == -1`, `0 <= parents[i] < i`).
+    #[must_use]
+    pub fn parents(&self) -> &[i32] {
+        self.parents.get(..self.n_nodes).unwrap_or(&[])
+    }
+
+    /// Logical depth of each node (`0..n_nodes`; `depths[0] == 0`).
+    #[must_use]
+    pub fn depths(&self) -> &[u32] {
+        self.depths.get(..self.n_nodes).unwrap_or(&[])
+    }
+
+    /// Inclusive root-to-node ancestor bitmasks (`0..n_nodes`).
+    #[must_use]
+    pub fn anc_masks(&self) -> &[u32] {
+        self.anc_masks.get(..self.n_nodes).unwrap_or(&[])
+    }
+
+    /// Ordered children of `node` (primary first, optional secondary second).
+    #[must_use]
+    pub fn children(&self, node: usize) -> &[usize] {
+        self.children.get(node).map_or(&[], Vec::as_slice)
+    }
+
+    /// Batched `blk.64` drafting levels (`0..max_depth`).
+    #[must_use]
+    pub fn draft_levels(&self) -> &[TwigDraftLevel] {
+        &self.draft_levels
+    }
+
     /// Construct and validate a [`TwigTree`] from a topological parent slice
     /// (`parents[0] == -1`, `0 <= parents[i] < i` for `i > 0`, `len in 1..=MAX_TWIG_NODES`).
     ///
@@ -422,14 +474,16 @@ impl TwigTree {
 /// Deterministic tree verification for greedy (`sampler == None`) or fixed-seed
 /// greedy-drafted sampling (`!sampled_draft`).
 ///
-/// Given `chosen[u]` (the verifier's target token at every node `u in 0..tree.n_nodes`,
+/// Given `chosen[u]` (the verifier's target token at every node `u in 0..tree.n_nodes()`,
 /// where `chosen[u]` depends only on `P_u` and `(seed, base_pos + 1 + depth[u])`) and
-/// `draft_tokens[0..tree.n_nodes]`:
+/// `draft_tokens[0..tree.n_nodes()]`:
 /// walks down from root `0`, accepting any child `c` whose `draft_tokens[c] == chosen[u]`,
 /// and stops immediately on mismatch, leaf, or `stop_tok`.
 ///
-/// Guarantees **exact bit-for-bit sequence parity** with plain decode while accepting
-/// alternate top-2 branches whenever the primary draft misses!
+/// Preserves the batched verifier's exact chosen token sequence while accepting
+/// alternate top-2 branches whenever the primary draft misses (on Metal, batched
+/// FP16-staged verify and factorized GDN can still differ from plain FP32 decode
+/// at floating-point near-ties).
 #[must_use]
 pub fn verify_twig_deterministic(
     tree: &TwigTree,
@@ -445,7 +499,10 @@ pub fn verify_twig_deterministic(
     let mut path_drafted = 0_usize;
     let mut took_alt_branch = false;
 
-    while let Some(&v_tok) = chosen.get(cur) {
+    for _ in 0..=tree.n_nodes {
+        let Some(&v_tok) = chosen.get(cur) else {
+            break;
+        };
         emitted.push(v_tok);
         if stop_tok == Some(v_tok) {
             break;
@@ -544,7 +601,7 @@ pub fn verify_twig_sampled(
     let mut path_drafted = 0_usize;
     let mut took_alt_branch = false;
 
-    loop {
+    for _ in 0..=tree.n_nodes {
         let depth = usize::try_from(tree.depths.get(cur).copied().unwrap_or(0)).unwrap_or(0);
         let abs_pos = u64::try_from(base_pos.saturating_add(1).saturating_add(depth)).unwrap_or(0);
         let t_start = cur.saturating_mul(target_k);
@@ -1315,5 +1372,106 @@ mod tests {
         assert_eq!(res_stop.n_accept, 1);
         assert_eq!(res_stop.win_nodes, vec![0, 2]);
         assert_eq!(res_stop.emitted, vec![20, 30]);
+    }
+
+    #[test]
+    fn twig_sampled_rewind_retry_epoch_eliminates_shortlist_mutation_bias() {
+        // Two-round distribution regression:
+        // Target P is exact 50/50 over tokens {A=10, B=20}.
+        // Round 1 proposes Q1 concentrated on A (1.0 on A, 0.0 on B), modeling B missing
+        // from DraftHead; if Round 1 rejects A and draws B, B is added to DraftHead so after
+        // rewind, Round 2 proposes Q2 concentrated on B (0.0 on A, 1.0 on B) at the exact
+        // same absolute position `abs_pos`.
+        // Reusing the same RNG seed biases Round 2 to ~100% A; advancing `retry_epoch` via
+        // `sampled_retry_seed` restores an exact unbiased 50/50 distribution.
+        let tree = TwigTree::linear(1);
+        let params = SampleParams {
+            temp: 1.0,
+            top_k: 2,
+            top_p: 1.0,
+            min_p: 0.0,
+        };
+        let target_vals = [0.0_f32, 0.0, 0.0, 0.0];
+        let target_ids = [10_u32, 20, 10, 20];
+        let drafts_first = [999_u32, 10];
+        let drafts_second = [999_u32, 20];
+        let prop_first = [0.0_f32, 0.0, 1.0, 0.0];
+        let prop_second = [0.0_f32, 0.0, 0.0, 1.0];
+        let q_ids = [10_u32, 20, 10, 20];
+
+        let n_trials = 20_000_usize;
+        let mut reused_a = 0_usize;
+        let mut epoch_a = 0_usize;
+        for trial in 0..n_trials {
+            let seed = 0x511B_CAFE_0000_0000_u64.wrapping_add(trial as u64);
+            let r1 = verify_twig_sampled(
+                &tree,
+                &params,
+                &drafts_first,
+                &target_vals,
+                &target_ids,
+                2,
+                &prop_first,
+                &q_ids,
+                2,
+                seed,
+                77,
+                None,
+            );
+            // Round 1 introduces B into shortlist iff A was rejected (r1 emitted B=20).
+            let (r2_drafts, r2_q) = if r1.emitted[0] == 20 {
+                (&drafts_second, &prop_second)
+            } else {
+                (&drafts_first, &prop_first)
+            };
+
+            // Control: reusing the identical seed collapses to ~100% A!
+            let r2_reused = verify_twig_sampled(
+                &tree,
+                &params,
+                r2_drafts,
+                &target_vals,
+                &target_ids,
+                2,
+                r2_q,
+                &q_ids,
+                2,
+                seed,
+                77,
+                None,
+            );
+            if r2_reused.emitted[0] == 10 {
+                reused_a += 1;
+            }
+
+            // Fix: advancing retry epoch via `sampled_retry_seed(seed, 1)` stays 50/50!
+            let r2_epoch = verify_twig_sampled(
+                &tree,
+                &params,
+                r2_drafts,
+                &target_vals,
+                &target_ids,
+                2,
+                r2_q,
+                &q_ids,
+                2,
+                sampled_retry_seed(seed, 1),
+                77,
+                None,
+            );
+            if r2_epoch.emitted[0] == 10 {
+                epoch_a += 1;
+            }
+        }
+        // Control proves the bug would collapse to ~100% A without retry_epoch isolation.
+        assert_eq!(reused_a, n_trials);
+        // With `sampled_retry_seed(seed, 1)`, 20K trials of 50/50 (std = 70.7) pass chi2 < 15.1 (99.99%).
+        let expected = (n_trials as f64) * 0.5;
+        let diff = (epoch_a as f64) - expected;
+        let chi2 = (diff * diff) / expected + (diff * diff) / expected;
+        assert!(
+            chi2 < 15.1,
+            "sampled_retry_seed drifted from exact 50/50 after rewind: epoch_a={epoch_a}/{n_trials}, chi2={chi2:.2}"
+        );
     }
 }

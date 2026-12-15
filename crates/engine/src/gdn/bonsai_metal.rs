@@ -43,8 +43,8 @@ use super::ptq1::{
     QK_PTQ1_0,
 };
 use super::twig::{
-    DEFAULT_TWIG_NODES, MAX_TWIG_LEVEL_WIDTH, MAX_TWIG_NODES, NO_CHILD, TwigDraftLevel, TwigTree,
-    verify_twig_deterministic, verify_twig_sampled,
+    DEFAULT_TWIG_NODES, MAX_TWIG_LEVEL_WIDTH, NO_CHILD, TwigDraftLevel, TwigTree,
+    sampled_retry_seed, verify_twig_deterministic, verify_twig_sampled,
 };
 use crate::Refusal;
 use crate::ffi::metal::{Buffer, CommandBatch, Device};
@@ -65,8 +65,10 @@ const MAX_GQA_SPLITS_BATCH: usize = 8;
 /// Maximum native `blk.64` MTP drafts per speculative round on Metal (`B = 1 + 7 = 8`).
 pub const MAX_METAL_DRAFT_LEN: usize = 7;
 
-/// Maximum verify batch width (`Twig` tree up to `MAX_TWIG_NODES = 16` nodes).
-const MAX_VERIFY_BATCH: usize = MAX_TWIG_NODES;
+/// Maximum verify batch width (`1` target + `MAX_METAL_DRAFT_LEN` drafts = `8`,
+/// matching both linear `k <= 7` and the default Metal 4 `Twig-8A` tree with zero
+/// extra trunk scratch overhead).
+const MAX_VERIFY_BATCH: usize = 1 + MAX_METAL_DRAFT_LEN;
 
 /// Metadata for rewinding the most recent speculative round (linear or `Twig` tree).
 #[derive(Clone, Debug)]
@@ -418,7 +420,7 @@ struct Scratch {
     mtp_concat: Buffer,   // [MAX_METAL_BATCH, 10240] f32
     mtp_h: Buffer,        // [MAX_METAL_BATCH, 5120] f32
     mtp_h_out: Buffer,    // [5120] f32
-    mtp_h_tree: Buffer,   // [MAX_TWIG_NODES, 5120] f32
+    mtp_h_tree: Buffer,   // [MAX_VERIFY_BATCH, 5120] f32
     logits: Buffer,       // [MAX_VERIFY_BATCH, vocab] f32
     am_val: Buffer,       // [MAX_VERIFY_BATCH * ARGMAX_STAGE1_BLOCKS] f32
     am_idx: Buffer,       // [MAX_VERIFY_BATCH * ARGMAX_STAGE1_BLOCKS] u32
@@ -427,8 +429,8 @@ struct Scratch {
     topk_cand_i: Buffer,  // [MAX_VERIFY_BATCH * topk_blocks * MAX_TOP_K] u32
     topk_val: Buffer,     // [MAX_VERIFY_BATCH * MAX_TOP_K] f32
     topk_id: Buffer,      // [MAX_VERIFY_BATCH * MAX_TOP_K] u32
-    draft_q_prob: Buffer, // [MAX_TWIG_NODES * MAX_TOP_K] f32
-    draft_q_id: Buffer,   // [MAX_TWIG_NODES * MAX_TOP_K] u32
+    draft_q_prob: Buffer, // [MAX_VERIFY_BATCH * MAX_TOP_K] f32
+    draft_q_id: Buffer,   // [MAX_VERIFY_BATCH * MAX_TOP_K] u32
     logits_raw: RefCell<Vec<u8>>,
 }
 
@@ -500,6 +502,7 @@ pub struct BonsaiMetalEngine {
     draft_policy: MetalDraftPolicy,
     sampler: Option<(SampleParams, u64)>,
     sampled_draft: bool,
+    sampled_retry_epoch: u64,
     tree_draft: bool,
     tree_alt_branches: usize,
     last_row: usize,
@@ -1197,7 +1200,7 @@ impl BonsaiMetalEngine {
             mtp_concat: alloc_buf(&device, mb * 2 * hid * 4, &mut gpu_bytes)?,
             mtp_h: alloc_buf(&device, mb * hid * 4, &mut gpu_bytes)?,
             mtp_h_out: alloc_buf(&device, hid * 4, &mut gpu_bytes)?,
-            mtp_h_tree: alloc_buf(&device, MAX_TWIG_NODES * hid * 4, &mut gpu_bytes)?,
+            mtp_h_tree: alloc_buf(&device, MAX_VERIFY_BATCH * hid * 4, &mut gpu_bytes)?,
             logits: alloc_buf(&device, MAX_VERIFY_BATCH * vocab * 4, &mut gpu_bytes)?,
             am_val: alloc_buf(
                 &device,
@@ -1222,8 +1225,8 @@ impl BonsaiMetalEngine {
             )?,
             topk_val: alloc_buf(&device, MAX_VERIFY_BATCH * MAX_TOP_K * 4, &mut gpu_bytes)?,
             topk_id: alloc_buf(&device, MAX_VERIFY_BATCH * MAX_TOP_K * 4, &mut gpu_bytes)?,
-            draft_q_prob: alloc_buf(&device, MAX_TWIG_NODES * MAX_TOP_K * 4, &mut gpu_bytes)?,
-            draft_q_id: alloc_buf(&device, MAX_TWIG_NODES * MAX_TOP_K * 4, &mut gpu_bytes)?,
+            draft_q_prob: alloc_buf(&device, MAX_VERIFY_BATCH * MAX_TOP_K * 4, &mut gpu_bytes)?,
+            draft_q_id: alloc_buf(&device, MAX_VERIFY_BATCH * MAX_TOP_K * 4, &mut gpu_bytes)?,
             logits_raw: RefCell::new(vec![0_u8; vocab * 4]),
         };
 
@@ -1253,6 +1256,7 @@ impl BonsaiMetalEngine {
             draft_policy: MetalDraftPolicy::for_backend(has_mpp),
             sampler: None,
             sampled_draft: false,
+            sampled_retry_epoch: 0,
             tree_draft: false,
             tree_alt_branches: 0,
             last_row: 0,
@@ -1406,6 +1410,7 @@ impl BonsaiMetalEngine {
         self.last_row = 0;
         self.valid_logits_rows = 0;
         self.last_round = None;
+        self.sampled_retry_epoch = 0;
         Ok(())
     }
 
@@ -2186,6 +2191,7 @@ impl BonsaiMetalEngine {
             // Calibrated open-support proposal Q: matches CUDA (0.80x temp, top_p=1, min_p=0);
             // exact target distribution P is preserved identically by `verify_speculative_step`.
             let q_temp = (params.temp * 0.80).max(1e-4);
+            let round_seed = sampled_retry_seed(seed, self.sampled_retry_epoch);
             self.kernels.encode_draft_topk_sample_chain(
                 batch,
                 &mtp.head.logits,
@@ -2199,7 +2205,7 @@ impl BonsaiMetalEngine {
                 params.top_k.min(n_head),
                 step + 1,
                 base_pos,
-                seed,
+                round_seed,
                 q_temp,
             )
         } else {
@@ -2279,7 +2285,7 @@ impl BonsaiMetalEngine {
                 &self.scratch.mtp_h_in,
                 &self.scratch.mtp_h_tree,
                 hid,
-                MAX_TWIG_NODES,
+                MAX_VERIFY_BATCH,
                 &gp_idx,
             )?;
             &self.scratch.mtp_h_in
@@ -2507,6 +2513,7 @@ impl BonsaiMetalEngine {
             && let Some((params, seed)) = self.sampler
         {
             let q_temp = (params.temp * 0.80).max(1e-4);
+            let round_seed = sampled_retry_seed(seed, self.sampled_retry_epoch);
             self.kernels.encode_draft_tree_select_b(
                 batch,
                 &mtp.head.logits,
@@ -2520,7 +2527,7 @@ impl BonsaiMetalEngine {
                 params.top_k.min(n_head),
                 &children,
                 base_pos,
-                seed,
+                round_seed,
                 true,
                 q_temp,
             )
@@ -2568,9 +2575,9 @@ impl BonsaiMetalEngine {
         let ssm_hd = self.cfg.ssm_state_size;
         let q_scale = 1.0_f32 / (ssm_hd as f32).sqrt();
         let keep = self.cfg.ssm_conv_kernel - 1;
-        let bs = tree.n_nodes;
-        let parents = tree.parents.get(..bs).ok_or(Refusal::Size)?;
-        let anc_masks = tree.anc_masks.get(..bs).ok_or(Refusal::Size)?;
+        let bs = tree.n_nodes();
+        let parents = tree.parents();
+        let anc_masks = tree.anc_masks();
         let rope_buf = &self.scratch.rope_cs;
         let kv_end = base_pos.checked_add(bs).ok_or(Refusal::Size)?;
         let n_splits = kv_end.div_ceil(64).clamp(1, MAX_GQA_SPLITS_BATCH);
@@ -3824,7 +3831,13 @@ impl BonsaiMetalEngine {
         max_draft: usize,
         stop_tok: Option<u32>,
     ) -> Result<Vec<u32>, Refusal> {
-        let k = self.draft_policy.pick(max_draft.min(MAX_METAL_DRAFT_LEN));
+        let cap = if self.tree_draft {
+            // `TwigTree::bonsai_default` (`Twig-8A`) has maximum depth 4.
+            max_draft.min(4)
+        } else {
+            max_draft.min(MAX_METAL_DRAFT_LEN)
+        };
+        let k = self.draft_policy.pick(cap);
         let before = self.mtp_stats;
         let out = self.step_mtp_until(tok, k, stop_tok)?;
         let drafted = self.mtp_stats.drafted - before.drafted;
@@ -3868,10 +3881,9 @@ impl BonsaiMetalEngine {
             return Ok(vec![self.step_plain(tok)?]);
         }
         if self.tree_draft
-            && self
-                .mtp
-                .as_ref()
-                .is_some_and(|m| self.sampled_draft || m.head.rows.tok_of.len() >= 2)
+            && self.mtp.as_ref().is_some_and(|m| {
+                (self.sampled_draft && self.sampler.is_some()) || m.head.rows.tok_of.len() >= 2
+            })
         {
             return self.step_mtp_twig_until(tok, k_draft, stop_tok);
         }
@@ -3910,6 +3922,7 @@ impl BonsaiMetalEngine {
         if self.sampled_draft
             && let Some((params, seed)) = self.sampler
         {
+            let round_seed = sampled_retry_seed(seed, self.sampled_retry_epoch);
             let k = params.top_k;
             let draft_k = self
                 .mtp
@@ -3949,7 +3962,7 @@ impl BonsaiMetalEngine {
                     (t_vals, t_ids),
                     d_tok,
                     (q_p, q_i),
-                    seed,
+                    round_seed,
                     pos_u,
                 );
                 emitted.push(v_tok);
@@ -3971,7 +3984,7 @@ impl BonsaiMetalEngine {
                     .get(k_draft * k..(k_draft + 1) * k)
                     .ok_or(Refusal::Size)?;
                 let pos_u = u64::try_from(base_pos + 1 + k_draft).map_err(|_| Refusal::Size)?;
-                let at = pick(&params, t_vals, uniform(seed, pos_u));
+                let at = pick(&params, t_vals, uniform(round_seed, pos_u));
                 emitted.push(*t_ids.get(at).ok_or(Refusal::Size)?);
             }
         } else {
@@ -4073,18 +4086,26 @@ impl BonsaiMetalEngine {
         stop_tok: Option<u32>,
     ) -> Result<Vec<u32>, Refusal> {
         let base_pos = self.pos;
-        if tree.n_nodes <= 1 || tree.draft_levels.is_empty() {
+        if tree.n_nodes() <= 1 || tree.draft_levels().is_empty() {
             return Ok(vec![self.step_plain(tok)?]);
+        }
+        if tree.n_nodes() > MAX_VERIFY_BATCH {
+            return Err(shape(
+                "bonsai_metal_twig",
+                format!(
+                    "tree has {} nodes, exceeds MAX_VERIFY_BATCH={MAX_VERIFY_BATCH}",
+                    tree.n_nodes()
+                ),
+            ));
         }
 
         let hid = self.cfg.hidden;
-        let n_nodes = tree.n_nodes;
+        let n_nodes = tree.n_nodes();
         let bank = self.gdn_bank;
 
         let tree_positions: Vec<usize> = tree
-            .depths
+            .depths()
             .iter()
-            .take(n_nodes)
             .map(|&d| base_pos + d as usize)
             .collect();
         let tree_rope = rope_cos_sin_positions_bytes(
@@ -4101,7 +4122,7 @@ impl BonsaiMetalEngine {
         // Phase 1+2: batched `blk.64` tree levels + single-pass `B = n_nodes`
         // factorized GDN + tree-masked Q4 Flash-SDPA trunk + LM head in ONE batch.
         let mut batch = self.device.batch()?;
-        for level in &tree.draft_levels {
+        for level in tree.draft_levels() {
             self.encode_mtp_draft_tree_level(&mut batch, level, base_pos)?;
         }
         self.encode_tree_trunk(&mut batch, tree, base_pos)?;
@@ -4125,6 +4146,7 @@ impl BonsaiMetalEngine {
         let res = if self.sampled_draft
             && let Some((params, seed)) = self.sampler
         {
+            let round_seed = sampled_retry_seed(seed, self.sampled_retry_epoch);
             let k = params.top_k;
             let draft_k = self
                 .mtp
@@ -4158,7 +4180,7 @@ impl BonsaiMetalEngine {
                 &dq_probs,
                 &dq_ids,
                 draft_k,
-                seed,
+                round_seed,
                 base_pos,
                 stop_tok,
             )
@@ -4167,7 +4189,7 @@ impl BonsaiMetalEngine {
                 let k = params.top_k;
                 let (all_vals, all_ids) = self.read_topk_rows(n_nodes, k)?;
                 let mut out = Vec::with_capacity(n_nodes);
-                for (u, &d_u32) in tree.depths.iter().enumerate().take(n_nodes) {
+                for (u, &d_u32) in tree.depths().iter().enumerate() {
                     let vals = all_vals.get(u * k..(u + 1) * k).ok_or(Refusal::Size)?;
                     let ids = all_ids.get(u * k..(u + 1) * k).ok_or(Refusal::Size)?;
                     let depth = d_u32 as usize;
@@ -4310,6 +4332,7 @@ impl BonsaiMetalEngine {
             self.pos = lr.base_pos + 1 + keep;
             self.mtp_stats.accepted = self.mtp_stats.accepted.saturating_sub(kept - keep);
             self.mtp_stats.emitted = self.mtp_stats.emitted.saturating_sub(kept - keep);
+            self.sampled_retry_epoch = self.sampled_retry_epoch.wrapping_add(1);
             self.last_round = Some(LastRound {
                 base_pos: lr.base_pos,
                 win_nodes: keep_path.to_vec(),
@@ -4557,6 +4580,7 @@ impl BonsaiMetalEngine {
         self.last_row = 0;
         self.valid_logits_rows = 0;
         self.last_round = None;
+        self.sampled_retry_epoch = 0;
         Ok(())
     }
 
@@ -5623,12 +5647,18 @@ impl Model for BonsaiMetalServeModel {
                 0
             };
             if max_k > 0 {
-                let stop_tok =
-                    if in_think && (guide.is_some() || (greedy_answer && dev_sampler.is_some())) {
-                        Some(sp.think_close)
+                // Halt speculative verification immediately at any thinking boundary so
+                // neither `DraftHead` nor sampled RNG draws ever speculate past a flip.
+                let answering_now = wrap.as_ref().is_some_and(SlotWrap::started);
+                let stop_tok = if answering_now {
+                    None
+                } else {
+                    Some(if in_think {
+                        sp.think_close
                     } else {
-                        None
-                    };
+                        sp.think_open
+                    })
+                };
                 let chunk = if self.opts.draft_adapt {
                     self.engine
                         .step_mtp_auto(cur_tok, max_k, stop_tok)
@@ -6384,7 +6414,7 @@ mod tests {
         let mut engine = BonsaiMetalEngine::load(dev, path, 2048).unwrap();
         assert!(engine.has_mtp(), "Bonsai GGUF must contain blk.64 MTP");
 
-        let prompt_str = "<|im_start|>user\nWrite a concise, well-commented Rust implementation of a lock-free ring buffer (SPSC) and explain the Acquire/Release memory orderings.<|im_end>\n<|im_start|>assistant\n<think>\n";
+        let prompt_str = "<|im_start|>user\nWrite a concise, well-commented Rust implementation of a lock-free ring buffer (SPSC) and explain the Acquire/Release memory orderings.<|im_end|>\n<|im_start|>assistant\n<think>\n";
         let prompt = tok.encode(prompt_str);
 
         // 1. Greedy parity & rewind verification over 96 tokens (plain vs Twig tree).
@@ -6464,28 +6494,78 @@ mod tests {
             plain_vs_twig_matches,
             n_parity,
         );
-        // Check exact rewind_round alignment after a Twig tree round with n_accept >= 1.
+        // Check exact rewind_round alignment (including double rewind 2 -> 1 -> 0,
+        // retained logits row checks, and an alternate-branch rescue round!).
         engine.reset().unwrap();
         engine.set_tree_draft(true);
         let mut c = engine.prefill(&prompt).unwrap();
         let mut rewind_checked = false;
-        for _ in 0..16 {
+        let mut alt_rewind_checked = false;
+        for _ in 0..48 {
             let snap_before = engine.snapshot_prefix().unwrap();
             let pre_tok = c;
+            let alts_before = engine.tree_alt_branches();
             let chunk = engine.step_mtp_until(c, 7, None).unwrap();
-            if chunk.len() >= 3 {
-                let keep = 1_usize;
+            let took_alt = engine.tree_alt_branches() > alts_before;
+            if !rewind_checked && chunk.len() >= 4 {
+                // Double rewind: keep 2 -> verify retained rows 0..=2 -> rewind to 0 -> verify row 0!
+                let mut row_logits = vec![0.0_f32; engine.config().vocab_size];
+                engine.rewind_round(2).unwrap();
+                for r in 0..=2 {
+                    engine.read_logits_row(r, &mut row_logits).unwrap();
+                }
+                assert!(engine.read_logits_row(3, &mut row_logits).is_err());
+
+                engine.rewind_round(0).unwrap();
+                engine.read_logits(&mut row_logits).unwrap();
+                assert!(engine.read_logits_row(1, &mut row_logits).is_err());
+                let next_after_rew = engine.step_plain(*chunk.first().unwrap()).unwrap();
+                let mut next_logits_rew = vec![0.0_f32; engine.config().vocab_size];
+                engine.read_logits(&mut next_logits_rew).unwrap();
+
+                engine.restore_prefix(&snap_before).unwrap();
+                let _ = engine.step_plain(pre_tok).unwrap();
+                let next_after_plain = engine.step_plain(*chunk.first().unwrap()).unwrap();
+                let mut next_logits_plain = vec![0.0_f32; engine.config().vocab_size];
+                engine.read_logits(&mut next_logits_plain).unwrap();
+                let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for (&a, &b) in next_logits_rew.iter().zip(&next_logits_plain) {
+                    let (a, b) = (f64::from(a), f64::from(b));
+                    dot += a * b;
+                    na += a * a;
+                    nb += b * b;
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt());
+                eprintln!(
+                    "TWIG DOUBLE-REWIND CHECK (kept {} -> 2 -> 0): next_tok rew={next_after_rew} vs plain={next_after_plain}, logit_cos={cos:.6}",
+                    chunk.len() - 1
+                );
+                assert!(
+                    cos > 0.999,
+                    "double rewind after Twig round drifted: cos={cos}"
+                );
+                rewind_checked = true;
+                // Resume from pre-round snapshot to keep searching for an alt-branch round too.
+                engine.restore_prefix(&snap_before).unwrap();
+                let _ = engine.step_mtp_until(pre_tok, 7, None).unwrap();
+            } else if !alt_rewind_checked && took_alt && chunk.len() >= 2 {
+                // Rewind on a genuine alternate-branch winning path (`win_nodes` non-identity)!
+                let keep = (chunk.len() - 2).min(1);
+                let mut row_logits = vec![0.0_f32; engine.config().vocab_size];
                 engine.rewind_round(keep).unwrap();
-                let mut rew_logits = vec![0.0_f32; engine.config().vocab_size];
-                engine.read_logits(&mut rew_logits).unwrap();
-                assert!(engine.read_logits_row(keep + 1, &mut rew_logits).is_err());
+                for r in 0..=keep {
+                    engine.read_logits_row(r, &mut row_logits).unwrap();
+                }
+                assert!(engine.read_logits_row(keep + 1, &mut row_logits).is_err());
                 let next_after_rew = engine.step_plain(*chunk.get(keep).unwrap()).unwrap();
                 let mut next_logits_rew = vec![0.0_f32; engine.config().vocab_size];
                 engine.read_logits(&mut next_logits_rew).unwrap();
 
                 engine.restore_prefix(&snap_before).unwrap();
                 let _ = engine.step_plain(pre_tok).unwrap();
-                let _ = engine.step_plain(*chunk.first().unwrap()).unwrap();
+                for &t in chunk.iter().take(keep) {
+                    let _ = engine.step_plain(t).unwrap();
+                }
                 let next_after_plain = engine.step_plain(*chunk.get(keep).unwrap()).unwrap();
                 let mut next_logits_plain = vec![0.0_f32; engine.config().vocab_size];
                 engine.read_logits(&mut next_logits_plain).unwrap();
@@ -6498,18 +6578,27 @@ mod tests {
                 }
                 let cos = dot / (na.sqrt() * nb.sqrt());
                 eprintln!(
-                    "TWIG REWIND CHECK (kept {keep} of {}): next_tok rew={next_after_rew} vs plain={next_after_plain}, logit_cos={cos:.6}",
+                    "TWIG ALT-BRANCH REWIND CHECK (kept {keep} of {}): next_tok rew={next_after_rew} vs plain={next_after_plain}, logit_cos={cos:.6}",
                     chunk.len() - 1
                 );
-                assert!(cos > 0.999, "rewind after Twig round drifted: cos={cos}");
-                rewind_checked = true;
+                assert!(
+                    cos > 0.999,
+                    "alt-branch rewind after Twig round drifted: cos={cos}"
+                );
+                alt_rewind_checked = true;
+            }
+            if rewind_checked && alt_rewind_checked {
                 break;
             }
             c = *chunk.last().unwrap();
         }
         assert!(
             rewind_checked,
-            "did not observe a Twig round with >= 2 accepted tokens"
+            "did not observe a Twig round with >= 3 accepted tokens for double-rewind check"
+        );
+        assert!(
+            alt_rewind_checked,
+            "did not observe an alt-branch Twig round with >= 2 accepted tokens"
         );
 
         // 2. Sampled decode benchmark (T = 1.0, top_k = 20, top_p = 0.95, --sampled-draft):
@@ -6576,6 +6665,10 @@ mod tests {
         assert!(
             twig_g_alts > 0 || twig_s_alts > 0,
             "expected Twig alt-branch rescues on real 27B decode"
+        );
+        assert!(
+            plain_vs_twig_matches >= 32,
+            "plain vs Twig-8A leading greedy parity below floor: {plain_vs_twig_matches}/{n_parity}"
         );
         assert_eq!(
             lin_vs_twig_matches, n_parity,
