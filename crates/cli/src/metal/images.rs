@@ -619,7 +619,9 @@ fn rewrite<'a>(
     spec: &VisionSpec,
     body: &[u8],
 ) -> Result<Option<Rewritten<'a>>, HttpError> {
-    if !body.windows(11).any(|w| w == b"input_image") {
+    let maybe_image =
+        body.windows(11).any(|w| w == b"input_image") || body.windows(2).any(|w| w == b"\\u");
+    if !maybe_image {
         return Ok(None);
     }
     let text = core::str::from_utf8(body)
@@ -755,6 +757,9 @@ fn rewrite<'a>(
     if let Some(e) = fault {
         return Err(e);
     }
+    if image_count == 0 {
+        return Ok(None);
+    }
     Ok(Some((go_json::write_json(&doc).into_bytes(), tickets)))
 }
 
@@ -838,6 +843,16 @@ fn one(
             return Ok(());
         }
         let mut up = TcpStream::connect(wire_addr)?;
+        // Register the live public client socket before transmitting the request
+        // to the inner wire so `ServeQueue::peer_disconnected` observes public
+        // disconnects directly (0 ms delay) at pre-settlement commitment checks.
+        let _proxy_client_guard = if generation {
+            let up_local = up.local_addr()?;
+            let client_probe = client.try_clone()?;
+            Some(queue.register_proxy_client(up_local, client_probe))
+        } else {
+            None
+        };
         up.set_write_timeout(Some(CLIENT_WRITE_WAIT))?;
         up.set_read_timeout(Some(if generation {
             CLIENT_POLL
@@ -1482,6 +1497,18 @@ mod tests {
             got_resume.contains("token sessions do not support input_image"),
             "{got_resume}"
         );
+
+        // Unicode-escaped `"input_\u0069mage"` + `"store":true` must NOT bypass the front check.
+        let img_escaped_body = r#"{"model":"m","stream":true,"store":true,"max_output_tokens":16,"input":[{"role":"user","content":[{"type":"input_\u0069mage","image_url":"data:image/png;base64,AA=="}]}]}"#;
+        let got_escaped = send(&format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nPAYMENT-SIGNATURE: e30=\r\nContent-Length: {}\r\n\r\n{img_escaped_body}",
+            img_escaped_body.len()
+        ));
+        assert!(got_escaped.starts_with("HTTP/1.1 400 "), "{got_escaped}");
+        assert!(
+            got_escaped.contains("token sessions do not support input_image"),
+            "{got_escaped}"
+        );
         assert_eq!(upstream_seen.load(Ordering::SeqCst), 0);
 
         // 2. Unpaid request -> 402 PAYMENT-REQUIRED relayed unchanged.
@@ -1525,5 +1552,227 @@ mod tests {
         assert!(seen_reqs[1].contains("PAYMENT-SIGNATURE: e30=\r\n"));
         assert!(seen_reqs[2].contains(&format!("PAYMENT-SIGNATURE: {pay_sig_max}\r\n")));
         drop(f);
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end Metal front + inner wire + mock facilitator synchronized disconnect test"
+    )]
+    fn front_propagates_live_public_disconnect_before_wire_settlement() {
+        use slipstone_engine::inkling2::schema::AnswerGuide;
+        use slipstone_engine::inkling2::serve::{
+            Control, Generated, Model, ServeConfig, serve_shared,
+        };
+        use slipstone_engine::x402::{X402Config, encode_base64};
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::mpsc;
+
+        struct BarrierModel {
+            entered: Mutex<Option<mpsc::Sender<()>>>,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl Model for BarrierModel {
+            fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+                // One-shot barrier on the first request right before `run_job`
+                // reaches its pre-settlement commitment check.
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                Ok(text.bytes().map(u32::from).collect())
+            }
+
+            fn generate(
+                &mut self,
+                _prompt: &[u32],
+                _max: usize,
+                _guide: Option<&mut AnswerGuide>,
+                emit: &mut dyn FnMut(&[u8]) -> bool,
+            ) -> Result<Generated, String> {
+                let ans = b"<|message_model|><|content_text|>OK<|end_message|>";
+                for &b in ans {
+                    if !emit(&[b]) {
+                        break;
+                    }
+                }
+                let _ = emit(&[]);
+                Ok(Generated {
+                    cached_tokens: 0,
+                    first_token_ms: 0.0,
+                    tokens: ans.len(),
+                    decode_ms: 0.0,
+                    ended: true,
+                })
+            }
+        }
+
+        const ASSET: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+        const PAY_TO: &str = "0x1111111111111111111111111111111111111111";
+        const PAYER: &str = "0x2222222222222222222222222222222222222222";
+        let nonce = format!("0x44{}", "cc".repeat(31));
+        let tx_hash = format!("0x{}", "56".repeat(32));
+
+        let fac_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fac_addr = fac_listener.local_addr().unwrap();
+        let fac_stop = Arc::new(AtomicBool::new(false));
+        let fac_stop_srv = Arc::clone(&fac_stop);
+        let settle_calls = Arc::new(AtomicUsize::new(0));
+        let settle_calls_srv = Arc::clone(&settle_calls);
+        let tx_srv = tx_hash.clone();
+        fac_listener.set_nonblocking(true).unwrap();
+        let fac_thread = std::thread::spawn(move || {
+            while !fac_stop_srv.load(Ordering::Acquire) {
+                let (mut s, _) = match fac_listener.accept() {
+                    Ok(p) => p,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                s.set_nonblocking(false).unwrap();
+                let req = read_framed_request(&mut s);
+                let body = if req.starts_with("POST /verify ") {
+                    r#"{"isValid":true}"#.to_owned()
+                } else {
+                    settle_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    format!(
+                        r#"{{"success":true,"transaction":"{tx_srv}","network":"eip155:8453","payer":"{PAYER}"}}"#
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let queue = Arc::new(ServeQueue::new(4));
+        let inner = TcpListener::bind("127.0.0.1:0").unwrap();
+        let wire_addr = inner.local_addr().unwrap();
+        let public = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pub_addr = public.local_addr().unwrap();
+
+        let spec = VisionSpec {
+            projection_dim: 8,
+            image_size: 40,
+            patch_size: 20,
+            embed_dim: 8,
+            ffn_dim: 8,
+            blocks: 1,
+            heads: 1,
+            spatial_merge: 2,
+            layer_norm_eps: 1e-5,
+            image_mean: [0.5; 3],
+            image_std: [0.5; 3],
+        };
+        let f = front(
+            public,
+            wire_addr,
+            Arc::new(Images::new(4)),
+            spec,
+            None,
+            Arc::clone(&queue),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel();
+        let stop = ctrl_tx.clone();
+        let queue_wire = Arc::clone(&queue);
+        let cfg = ServeConfig {
+            alias: "m".to_owned(),
+            ctx_size: 512,
+            max_output_tokens: 64,
+            max_queue: 4,
+            queue_timeout: Duration::from_secs(5),
+            x402: Some(
+                X402Config::new(
+                    fac_addr,
+                    String::new(),
+                    "exact".to_owned(),
+                    "eip155:8453".to_owned(),
+                    ASSET.to_owned(),
+                    PAY_TO.to_owned(),
+                    100,
+                    0,
+                    60,
+                    Duration::from_secs(3),
+                )
+                .with_settle_timeout(Duration::from_secs(5)),
+            ),
+            ..ServeConfig::default()
+        };
+        let wire_thread = std::thread::spawn(move || {
+            let mut m = BarrierModel {
+                entered: Mutex::new(Some(entered_tx)),
+                release: Mutex::new(Some(release_rx)),
+            };
+            serve_shared(inner, &cfg, &mut m, (ctrl_tx, ctrl_rx), &queue_wire).unwrap()
+        });
+
+        let sig = encode_base64(
+            format!(
+                "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"100\",\"asset\":\"{ASSET}\",\"payTo\":\"{PAY_TO}\",\"extra\":{{\"name\":\"USD Coin\",\"version\":\"2\"}}}},\"payload\":{{\"signature\":\"0xdeadbeef\",\"authorization\":{{\"from\":\"{PAYER}\",\"to\":\"{PAY_TO}\",\"value\":\"100\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{nonce}\"}}}}}}",
+            )
+            .as_bytes(),
+        );
+        let req_body = r#"{"model":"m","stream":true,"store":false,"max_output_tokens":32,"input":[{"role":"user","content":"hi"}]}"#;
+        let raw_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nPAYMENT-SIGNATURE: {sig}\r\nContent-Length: {}\r\n\r\n{req_body}",
+            req_body.len()
+        );
+
+        // 1. Send paid request through Metal front; wait until inner wire enters `tokenize`
+        //    (past `/verify`, right before `/settle`).
+        let mut client1 = TcpStream::connect(pub_addr).unwrap();
+        client1.write_all(raw_req.as_bytes()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // 2. Close public client socket and IMMEDIATELY release the wire (no 50 ms wait!).
+        //    `ServeQueue::peer_disconnected` observes the public FIN directly -> 0 settlements.
+        let _ = client1.shutdown(std::net::Shutdown::Both);
+        drop(client1);
+        release_tx.send(()).unwrap();
+
+        // 3. Retry the exact same payment authorization through the front: once request 1
+        //    cancels cleanly, the reservation is released and request 2 settles once (200 OK).
+        let mut got2 = String::new();
+        for _ in 0..40 {
+            let mut client2 = TcpStream::connect(pub_addr).unwrap();
+            client2
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client2.write_all(raw_req.as_bytes()).unwrap();
+            got2.clear();
+            client2.read_to_string(&mut got2).unwrap();
+            if got2.starts_with("HTTP/1.1 200 ") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            got2.starts_with("HTTP/1.1 200 OK"),
+            "retry after pre-settlement public disconnect must succeed: {got2}"
+        );
+        assert!(got2.contains("PAYMENT-RESPONSE: "), "{got2}");
+        assert_eq!(
+            settle_calls.load(Ordering::SeqCst),
+            1,
+            "disconnected request 1 must have triggered zero /settle calls"
+        );
+
+        stop.send(Control::Shutdown).unwrap();
+        let _ = wire_thread.join().unwrap();
+        drop(f);
+        fac_stop.store(true, Ordering::Release);
+        fac_thread.join().unwrap();
     }
 }

@@ -6725,7 +6725,7 @@ fn x402_immediate_retry_sessions_post_settle_500_and_stalled_settle() {
     cfg.max_output_tokens = 200;
     cfg.max_sessions = 4;
     cfg.max_queue = 2;
-    cfg.queue_timeout = Duration::from_secs(1);
+    cfg.queue_timeout = Duration::from_secs(2);
     cfg.x402 = Some(xcfg);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6869,22 +6869,66 @@ fn x402_immediate_retry_sessions_post_settle_500_and_stalled_settle() {
     // Operational routes remain instant while /settle is stalled.
     assert_eq!(fetch(addr, "GET", "/health", None).unwrap().status, 200);
     assert_eq!(fetch(addr, "GET", "/v1/models", None).unwrap().status, 200);
-    assert_eq!(fetch(addr, "GET", "/v1/stats", None).unwrap().status, 200);
+    let read_stats = || -> (u64, u64) {
+        let st = fetch(addr, "GET", "/v1/stats", None).unwrap();
+        assert_eq!(st.status, 200);
+        let j = go_json::parse(&String::from_utf8_lossy(&st.body)).unwrap();
+        let q = match at(&j, &["queue", "queued"]) {
+            Some(Json::Number(s)) => s.parse::<u64>().unwrap(),
+            other => panic!("missing queue.queued: {other:?}"),
+        };
+        let c = match at(&j, &["queue", "cancelled"]) {
+            Some(Json::Number(s)) => s.parse::<u64>().unwrap(),
+            other => panic!("missing queue.cancelled: {other:?}"),
+        };
+        (q, c)
+    };
+    let (_, cancelled_before) = read_stats();
 
-    // Queue waiter C disconnects before reaching settlement -> never settled.
+    // Queue waiter C: prove admission into FIFO (`queued == 1`), disconnect, observe
+    // deterministic cancellation well before the 2s `queue_timeout`, and later retry
+    // the exact same authorization (`n_disc`) cleanly!
+    let sig_disc = make_sig(&n_disc);
     {
         let mut s_disc = TcpStream::connect(addr).unwrap();
         let req_disc = format!(
-            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nPAYMENT-SIGNATURE: {}\r\nContent-Length: {}\r\n\r\n{short_resp}",
-            make_sig(&n_disc),
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nPAYMENT-SIGNATURE: {sig_disc}\r\nContent-Length: {}\r\n\r\n{short_resp}",
             short_resp.len()
         );
         s_disc.write_all(req_disc.as_bytes()).unwrap();
-        thread::sleep(Duration::from_millis(80));
+        let admit_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let (q, _) = read_stats();
+            if q == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < admit_deadline,
+                "waiter C was never admitted to queue"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = s_disc.shutdown(Shutdown::Both);
         drop(s_disc);
     }
+    let cancel_t0 = Instant::now();
+    loop {
+        let (q, c) = read_stats();
+        if q == 0 && c > cancelled_before {
+            break;
+        }
+        assert!(
+            cancel_t0.elapsed() < Duration::from_millis(1200),
+            "waiter C disconnect must cancel before the 2s queue_timeout (q={q}, c={c})"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !settled_nonces.lock().unwrap().iter().any(|n| n == &n_disc),
+        "disconnected waiter must never reach /settle"
+    );
 
-    // Queue waiter B hits 1s queue_timeout -> 503 and releases reservation cleanly.
+    // Queue waiter B hits 2s queue_timeout -> 503 and releases reservation cleanly.
     let sig_qto = make_sig(&n_qto);
     let (s_qto, _, _) = post_raw(
         "/v1/responses",
@@ -6893,18 +6937,226 @@ fn x402_immediate_retry_sessions_post_settle_500_and_stalled_settle() {
     );
     assert_eq!(s_qto, 503);
 
-    // Release stalled /settle -> Request A finishes 200, then retry of n_qto succeeds 200!
+    // Release stalled /settle -> Request A finishes 200, then retries of BOTH n_disc and
+    // n_qto succeed with 200 OK!
     stall_release_tx.send(()).unwrap();
     assert_eq!(t_stall.join().unwrap(), 200);
+    let (s_disc_retry, _, _) = post_raw(
+        "/v1/responses",
+        &format!("PAYMENT-SIGNATURE: {sig_disc}\r\n"),
+        &short_resp,
+    );
+    assert_eq!(s_disc_retry, 200);
     let (s_qto_retry, _, _) = post_raw(
         "/v1/responses",
         &format!("PAYMENT-SIGNATURE: {sig_qto}\r\n"),
         &short_resp,
     );
     assert_eq!(s_qto_retry, 200);
+
+    stop.send(Control::Shutdown).unwrap();
+    let _ = server.join().unwrap();
+    fac_stop.store(true, Ordering::Release);
+    fac_thread.join().unwrap();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "synchronized 16-permit VerifyGate saturation, operational-route liveness, and permit recovery test"
+)]
+fn x402_verify_gate_saturation_returns_503_verify_busy_keeps_ops_live_and_recovers() {
+    use crate::x402::{X402Config, encode_base64};
+
+    const ASSET: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+    const PAY_TO: &str = "0x1111111111111111111111111111111111111111";
+    const PAYER: &str = "0x2222222222222222222222222222222222222222";
+    let expected_tx = format!("0x{}", "78".repeat(32));
+
+    let fac_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fac_addr = fac_listener.local_addr().unwrap();
+    let fac_stop = Arc::new(AtomicBool::new(false));
+    let fac_stop_srv = Arc::clone(&fac_stop);
+    let in_verify = Arc::new(AtomicUsize::new(0));
+    let in_verify_srv = Arc::clone(&in_verify);
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_srv = Arc::clone(&gate);
+    let tx_srv = expected_tx.clone();
+
+    fac_listener.set_nonblocking(true).unwrap();
+    let fac_thread = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !fac_stop_srv.load(Ordering::Acquire) {
+            let (mut s, _) = match fac_listener.accept() {
+                Ok(p) => p,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let in_v = Arc::clone(&in_verify_srv);
+            let gate_w = Arc::clone(&gate_srv);
+            let tx_w = tx_srv.clone();
+            workers.push(thread::spawn(move || {
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0_u8; 4096];
+                let head_end = loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let head_str = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                let cl: usize = head_str
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < head_end + 4 + cl {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let req_line = head_str.lines().next().unwrap_or("");
+                let resp_body = if req_line.starts_with("POST /verify ") {
+                    in_v.fetch_add(1, Ordering::SeqCst);
+                    let (lock, cv) = &*gate_w;
+                    let mut open = lock.lock().unwrap();
+                    while !*open {
+                        open = cv.wait(open).unwrap();
+                    }
+                    r#"{"isValid":true}"#.to_owned()
+                } else {
+                    format!(
+                        r#"{{"success":true,"transaction":"{tx_w}","network":"eip155:8453","payer":"{PAYER}"}}"#
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let xcfg = X402Config::new(
+        fac_addr,
+        String::new(),
+        "exact".to_owned(),
+        "eip155:8453".to_owned(),
+        ASSET.to_owned(),
+        PAY_TO.to_owned(),
+        100,
+        0,
+        120,
+        Duration::from_secs(10),
+    )
+    .with_settle_timeout(Duration::from_secs(10));
+
+    let mut cfg = config();
+    cfg.ctx_size = 512;
+    cfg.max_output_tokens = 200;
+    cfg.max_queue = 24;
+    cfg.queue_timeout = Duration::from_secs(30);
+    cfg.x402 = Some(xcfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let server = thread::spawn(move || {
+        let mut m = Fake::new(None);
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap()
+    });
+
+    let make_req = |tag: u8| -> Vec<u8> {
+        let nonce = format!("0x{tag:02x}{}", "ee".repeat(31));
+        let sig = encode_base64(
+            format!(
+                "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"100\",\"asset\":\"{ASSET}\",\"payTo\":\"{PAY_TO}\",\"extra\":{{\"name\":\"USD Coin\",\"version\":\"2\"}}}},\"payload\":{{\"signature\":\"0xdeadbeef\",\"authorization\":{{\"from\":\"{PAYER}\",\"to\":\"{PAY_TO}\",\"value\":\"100\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{nonce}\"}}}}}}",
+            )
+            .as_bytes(),
+        );
+        let body = format!(
+            r#"{{"model":"{ALIAS}","stream":true,"store":false,"max_output_tokens":20,"input":{USER}}}"#
+        );
+        format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nPAYMENT-SIGNATURE: {sig}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    };
+
+    // Saturate all 16 VerifyGate permits concurrently.
+    let mut handles = Vec::with_capacity(CONCURRENT_X402_VERIFIES_MAX);
+    for i in 0..CONCURRENT_X402_VERIFIES_MAX {
+        let raw = make_req(u8::try_from(i + 1).unwrap());
+        handles.push(thread::spawn(move || raw_exchange(addr, &raw).0));
+    }
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while in_verify.load(Ordering::SeqCst) < CONCURRENT_X402_VERIFIES_MAX {
+        assert!(
+            Instant::now() < wait_deadline,
+            "expected all 16 verify permits held, saw {}",
+            in_verify.load(Ordering::SeqCst)
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // 17th paid request receives dedicated 503 x402_verify_busy + Retry-After: 1
+    // (NOT 429 queue_full, and queue_full counter stays 0!).
+    let raw17 = make_req(99);
+    let (s17, h17, b17) = raw_exchange(addr, &raw17);
+    assert_eq!(s17, 503, "{h17}");
+    assert!(h17.contains("Retry-After: 1\r\n"), "{h17}");
     assert!(
-        !settled_nonces.lock().unwrap().iter().any(|n| n == &n_disc),
-        "disconnected waiter must never reach /settle"
+        String::from_utf8_lossy(&b17).contains("\"code\":\"x402_verify_busy\""),
+        "{}",
+        String::from_utf8_lossy(&b17)
+    );
+
+    // Operational routes remain immediately responsive while all 16 verify permits are held,
+    // and generation queue_full remains 0!
+    assert_eq!(fetch(addr, "GET", "/health", None).unwrap().status, 200);
+    assert_eq!(fetch(addr, "GET", "/v1/models", None).unwrap().status, 200);
+    let st_sat = fetch(addr, "GET", "/v1/stats", None).unwrap();
+    assert_eq!(st_sat.status, 200);
+    let st_sat_j = go_json::parse(&String::from_utf8_lossy(&st_sat.body)).unwrap();
+    assert!(matches!(
+        at(&st_sat_j, &["queue", "queue_full"]),
+        Some(Json::Number(n)) if n == "0"
+    ));
+
+    // Release all 16 held /verify calls -> all 16 succeed and permit #17 recovers cleanly!
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    for h in handles {
+        assert_eq!(h.join().unwrap(), 200);
+    }
+    let (s17_retry, h17_retry, _) = raw_exchange(addr, &raw17);
+    assert_eq!(
+        s17_retry, 200,
+        "VerifyGate permit must recover cleanly: {h17_retry}"
     );
 
     stop.send(Control::Shutdown).unwrap();

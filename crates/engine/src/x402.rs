@@ -276,10 +276,12 @@ impl X402Config {
     }
 
     /// Minimum remaining authorization validity (seconds) required at request
-    /// admission so a request can survive up to `queue_timeout` plus `/settle`.
+    /// admission so a request can survive `/verify`, up to `queue_timeout`, and
+    /// `/settle` (matching [`Self::validate_with_queue_timeout`]).
     #[must_use]
     pub const fn admission_expiry_budget_s(&self, queue_timeout: Duration) -> u64 {
         ceil_secs(queue_timeout)
+            .saturating_add(ceil_secs(self.facilitator_timeout))
             .saturating_add(ceil_secs(self.settle_timeout))
             .saturating_add(EXPIRY_MARGIN_S)
     }
@@ -1819,7 +1821,23 @@ fn parse_settle_response(
                 response_header_line,
             }))
         }
-        Some(false) => Ok(SettleOutcome::Rejected),
+        Some(false) => {
+            // If a facilitator reports `success: false` alongside a non-empty
+            // transaction hash, treat the outcome as ambiguous rather than a
+            // clean rejection so the authorization cannot be blindly replayed.
+            let has_tx = match obj_get(obj, "transaction") {
+                None | Some(Json::Null) => false,
+                Some(Json::String(s)) => !s.trim().is_empty(),
+                Some(_) => true,
+            };
+            if has_tx {
+                Err(FacilitatorError::Protocol(
+                    "facilitator /settle returned success=false with a transaction hash".to_owned(),
+                ))
+            } else {
+                Ok(SettleOutcome::Rejected)
+            }
+        }
         Some(true) => Err(FacilitatorError::Protocol(format!(
             "facilitator /settle returned HTTP {status} with success=true"
         ))),
@@ -2066,6 +2084,22 @@ fn read_http_response_deadline(
     is_shutting_down: &dyn Fn() -> bool,
     is_client_gone: &dyn Fn() -> bool,
 ) -> Result<(u16, Vec<u8>), FacilitatorError> {
+    read_http_response_with(|dst| {
+        read_chunk_deadline(
+            stream,
+            dst,
+            deadline,
+            abort_on_cancel,
+            is_shutting_down,
+            is_client_gone,
+        )
+    })
+}
+
+fn read_http_response_with<F>(mut read_chunk: F) -> Result<(u16, Vec<u8>), FacilitatorError>
+where
+    F: FnMut(&mut [u8]) -> Result<usize, FacilitatorError>,
+{
     let mut raw: Vec<u8> = Vec::with_capacity(1024);
     let mut scratch = [0_u8; 4096];
     let head_end = loop {
@@ -2077,14 +2111,7 @@ fn read_http_response_deadline(
                 "facilitator response headers exceed 16 KiB limit".to_owned(),
             ));
         }
-        let n = read_chunk_deadline(
-            stream,
-            &mut scratch,
-            deadline,
-            abort_on_cancel,
-            is_shutting_down,
-            is_client_gone,
-        )?;
+        let n = read_chunk(&mut scratch)?;
         if n == 0 {
             return Err(FacilitatorError::Protocol(
                 "facilitator closed connection before sending headers".to_owned(),
@@ -2105,31 +2132,18 @@ fn read_http_response_deadline(
     let head_bytes = raw.get(..head_end).unwrap_or(&[]);
     let (status, framing) = parse_response_head(head_bytes)?;
     let rest = raw.get(body_start..).unwrap_or(&[]).to_vec();
-    let body = read_http_body_deadline(
-        stream,
-        framing,
-        rest,
-        deadline,
-        abort_on_cancel,
-        is_shutting_down,
-        is_client_gone,
-    )?;
+    let body = read_http_body_with(framing, rest, &mut read_chunk)?;
     Ok((status, body))
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "three HTTP/1.1 body framing modes (Content-Length, chunked, EOF)"
-)]
-fn read_http_body_deadline(
-    stream: &mut TcpStream,
+fn read_http_body_with<F>(
     framing: RespFraming,
     mut rest: Vec<u8>,
-    deadline: Instant,
-    abort_on_cancel: bool,
-    is_shutting_down: &dyn Fn() -> bool,
-    is_client_gone: &dyn Fn() -> bool,
-) -> Result<Vec<u8>, FacilitatorError> {
+    read_chunk: &mut F,
+) -> Result<Vec<u8>, FacilitatorError>
+where
+    F: FnMut(&mut [u8]) -> Result<usize, FacilitatorError>,
+{
     let mut scratch = [0_u8; 4096];
     match framing {
         RespFraming::ContentLength(len) => {
@@ -2142,14 +2156,7 @@ fn read_http_body_deadline(
                 let need = len.saturating_sub(rest.len());
                 let to_read = need.min(scratch.len());
                 let buf = scratch.get_mut(..to_read).unwrap_or(&mut []);
-                let n = read_chunk_deadline(
-                    stream,
-                    buf,
-                    deadline,
-                    abort_on_cancel,
-                    is_shutting_down,
-                    is_client_gone,
-                )?;
+                let n = read_chunk(buf)?;
                 if n == 0 {
                     return Err(FacilitatorError::Protocol(
                         "facilitator truncated response body".to_owned(),
@@ -2172,14 +2179,7 @@ fn read_http_body_deadline(
                                 "facilitator chunked body exceeds limit".to_owned(),
                             ));
                         }
-                        let n = read_chunk_deadline(
-                            stream,
-                            &mut scratch,
-                            deadline,
-                            abort_on_cancel,
-                            is_shutting_down,
-                            is_client_gone,
-                        )?;
+                        let n = read_chunk(&mut scratch)?;
                         if n == 0 {
                             return Err(FacilitatorError::Protocol(
                                 "facilitator truncated chunked body".to_owned(),
@@ -2209,14 +2209,7 @@ fn read_http_body_deadline(
                 ));
             }
             loop {
-                let n = read_chunk_deadline(
-                    stream,
-                    &mut scratch,
-                    deadline,
-                    abort_on_cancel,
-                    is_shutting_down,
-                    is_client_gone,
-                )?;
+                let n = read_chunk(&mut scratch)?;
                 if n == 0 {
                     return Ok(rest);
                 }
@@ -3019,5 +3012,109 @@ mod tests {
         assert!(matches!(res, Err((FacilitatorError::Transport(_), true))));
         assert!(t0.elapsed() >= Duration::from_millis(900));
         slow_srv.join().unwrap();
+
+        // 4. `success: false` carrying a non-empty `transaction` hash fails closed as
+        //    Protocol (Ambiguous) rather than releasing the reservation cleanly.
+        let ambig_body = format!(r#"{{"success":false,"transaction":"{TEST_TX}"}}"#);
+        assert!(matches!(
+            parse_settle_response(&cfg, TEST_PAYER, 200, ambig_body.as_bytes()),
+            Err(FacilitatorError::Protocol(_))
+        ));
+        // Empty or null `transaction` on `success: false` remains a clean Rejected.
+        assert_eq!(
+            parse_settle_response(
+                &cfg,
+                TEST_PAYER,
+                200,
+                br#"{"success":false,"transaction":""}"#,
+            )
+            .unwrap(),
+            SettleOutcome::Rejected
+        );
+    }
+
+    #[test]
+    fn scripted_read_schedule_reproduces_exact_16320_plus_coalesced_body_across_all_framings() {
+        let receipt_body = format!(
+            r#"{{"success":true,"transaction":"{TEST_TX}","network":"eip155:8453","payer":"{TEST_PAYER}"}}"#
+        );
+        for mode in ["cl", "chunked", "eof"] {
+            let mut head = String::from(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n",
+            );
+            match mode {
+                "cl" => {
+                    let _ = write!(head, "Content-Length: {}\r\n", receipt_body.len());
+                }
+                "chunked" => head.push_str("Transfer-Encoding: chunked\r\n"),
+                _ => {}
+            }
+            // Build an exact 16,384-byte head (`MAX_FACILITATOR_HEAD_BYTES`) so that:
+            //   - 4 reads of 4,080 bytes deliver exactly 16,320 header bytes, and
+            //   - Read 5 delivers the remaining 64 header bytes + `\r\n\r\n` (4 bytes)
+            //     + the entire body in ONE single read crossing the 16 KiB boundary!
+            let pad_prefix = "X-Pad: ";
+            let pad_len = MAX_FACILITATOR_HEAD_BYTES - head.len() - pad_prefix.len();
+            head.push_str(pad_prefix);
+            for _ in 0..pad_len {
+                head.push('a');
+            }
+            assert_eq!(head.len(), MAX_FACILITATOR_HEAD_BYTES);
+            head.push_str("\r\n\r\n");
+
+            let mut wire = head.into_bytes();
+            match mode {
+                "cl" | "eof" => wire.extend_from_slice(receipt_body.as_bytes()),
+                "chunked" => {
+                    let c = format!(
+                        "{:x}\r\n{receipt_body}\r\n0\r\nX-Trailer: 1\r\n\r\n",
+                        receipt_body.len()
+                    );
+                    wire.extend_from_slice(c.as_bytes());
+                }
+                _ => unreachable!(),
+            }
+            let schedule: &[usize] = &[4080, 4080, 4080, 4080, wire.len() - 16_320];
+            let mut off = 0_usize;
+            let mut step = 0_usize;
+            let (status, got_body) = read_http_response_with(|dst| {
+                if off >= wire.len() {
+                    return Ok(0);
+                }
+                let want = schedule
+                    .get(step)
+                    .copied()
+                    .unwrap_or(wire.len() - off)
+                    .min(dst.len())
+                    .min(wire.len() - off);
+                dst[..want].copy_from_slice(&wire[off..off + want]);
+                off += want;
+                step += 1;
+                Ok(want)
+            })
+            .unwrap();
+            assert_eq!(status, 200, "mode={mode}");
+            assert_eq!(got_body, receipt_body.as_bytes(), "mode={mode}");
+        }
+
+        // Exact 16,385-byte head + `\r\n\r\n` + body in a single crossing read must be refused.
+        let mut over = String::from("HTTP/1.1 200 OK\r\nX-Pad: ");
+        while over.len() < MAX_FACILITATOR_HEAD_BYTES + 1 {
+            over.push('z');
+        }
+        over.push_str("\r\n\r\n{\"isValid\":true}");
+        let over_bytes = over.into_bytes();
+        let mut off = 0_usize;
+        let err = read_http_response_with(|dst| {
+            if off >= over_bytes.len() {
+                return Ok(0);
+            }
+            let want = 4080_usize.min(dst.len()).min(over_bytes.len() - off);
+            dst[..want].copy_from_slice(&over_bytes[off..off + want]);
+            off += want;
+            Ok(want)
+        })
+        .unwrap_err();
+        assert!(matches!(err, FacilitatorError::Protocol(_)));
     }
 }

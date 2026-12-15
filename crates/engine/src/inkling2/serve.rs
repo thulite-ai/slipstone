@@ -3784,11 +3784,39 @@ impl QueueState {
     }
 }
 
-/// One model lease and a bounded FIFO of validated requests.
+/// One model lease and a bounded FIFO of validated requests, plus optional
+/// in-process front-proxy public-client liveness probes (used by the Metal
+/// `--mmproj` vision front so pre-settlement disconnect checks observe the
+/// public client socket directly with zero polling delay).
 #[derive(Debug)]
 pub struct ServeQueue {
     state: Mutex<QueueState>,
     ready: Condvar,
+    proxy_clients: Mutex<HashMap<SocketAddr, TcpStream>>,
+    proxy_client_count: AtomicUsize,
+}
+
+/// RAII registration of an in-process front proxy's public client socket
+/// keyed by the loopback upstream socket's local address.
+#[derive(Debug)]
+pub struct ProxyClientGuard<'a> {
+    queue: &'a ServeQueue,
+    upstream_local: SocketAddr,
+}
+
+impl Drop for ProxyClientGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .queue
+            .proxy_clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.remove(&self.upstream_local).is_some() {
+            self.queue
+                .proxy_client_count
+                .fetch_sub(1, Ordering::Release);
+        }
+    }
 }
 
 enum QueueOutcome {
@@ -3819,7 +3847,52 @@ impl ServeQueue {
                 ..QueueState::default()
             }),
             ready: Condvar::new(),
+            proxy_clients: Mutex::new(HashMap::new()),
+            proxy_client_count: AtomicUsize::new(0),
         }
+    }
+
+    /// Register the public client socket behind an in-process loopback front
+    /// proxy so [`Self::peer_disconnected`] checks live public-client
+    /// disconnection directly without waiting on the proxy's relay poll loop.
+    #[must_use]
+    pub fn register_proxy_client(
+        &self,
+        upstream_local: SocketAddr,
+        public_client: TcpStream,
+    ) -> ProxyClientGuard<'_> {
+        let mut map = self
+            .proxy_clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.insert(upstream_local, public_client).is_none() {
+            self.proxy_client_count.fetch_add(1, Ordering::Release);
+        }
+        drop(map);
+        ProxyClientGuard {
+            queue: self,
+            upstream_local,
+        }
+    }
+
+    /// Whether `stream` or, for an in-process proxied loopback connection, its
+    /// registered public client socket has disconnected.
+    #[must_use]
+    pub fn peer_disconnected(&self, stream: &TcpStream) -> bool {
+        if sys::peer_disconnected(stream) {
+            return true;
+        }
+        if self.proxy_client_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let Ok(peer) = stream.peer_addr() else {
+            return false;
+        };
+        let map = self
+            .proxy_clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.get(&peer).is_some_and(sys::peer_disconnected)
     }
 
     fn lock(&self) -> MutexGuard<'_, QueueState> {
@@ -3885,7 +3958,7 @@ impl ServeQueue {
             if state.shutting_down {
                 break WaitError::ShuttingDown;
             }
-            if sys::peer_disconnected(stream) {
+            if self.peer_disconnected(stream) {
                 break WaitError::Disconnected;
             }
             let left = timeout.saturating_sub(enqueued_at.elapsed());
@@ -4338,6 +4411,16 @@ fn submit_job(
         .fetch_add(1, Ordering::Relaxed);
         queue.answer_unavailable(stream, reason);
     };
+    let refuse_verify_busy = |stream: &mut TcpStream| {
+        counts.refused.fetch_add(1, Ordering::Relaxed);
+        let e = http_err(
+            503,
+            "x402_verify_busy",
+            "too many concurrent x402 payment verifications; try again",
+        );
+        let _ = write_json_with(stream, e.status, &error_json(&e), "Retry-After: 1\r\n");
+        linger_close(stream);
+    };
     if let Some(reason) = queue.unavailable() {
         return unavailable(&mut stream, reason);
     }
@@ -4366,7 +4449,7 @@ fn submit_job(
         Ok(p) => p,
         Err(e) => return refuse(&mut stream, &e),
     };
-    if sys::peer_disconnected(&stream) {
+    if queue.peer_disconnected(&stream) {
         counts.cancelled.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -4443,7 +4526,7 @@ fn submit_job(
             return;
         }
         let Some(verify_permit) = verify_gate.try_acquire() else {
-            return unavailable(&mut stream, AdmissionRefusal::Full);
+            return refuse_verify_busy(&mut stream);
         };
         let reservation = match counts
             .x402_ledger
@@ -4468,14 +4551,14 @@ fn submit_job(
             }
             Err(crate::x402::ReserveError::CapacityExceeded) => {
                 drop(verify_permit);
-                return unavailable(&mut stream, AdmissionRefusal::Full);
+                return refuse_verify_busy(&mut stream);
             }
         };
         let verify_res = crate::x402::verify_with_facilitator(
             xcfg,
             &parsed_pay,
             &|| queue.is_shutting_down(),
-            &|| sys::peer_disconnected(&stream),
+            &|| queue.peer_disconnected(&stream),
         );
         drop(verify_permit);
         match verify_res {
@@ -4531,7 +4614,7 @@ fn submit_job(
     } else {
         None
     };
-    if sys::peer_disconnected(&stream) {
+    if queue.peer_disconnected(&stream) {
         drop(payment);
         counts.cancelled.fetch_add(1, Ordering::Relaxed);
         return;
@@ -5053,7 +5136,7 @@ fn run_job<M: Model>(
         payment,
         lease,
     } = job;
-    if sys::peer_disconnected(&stream) {
+    if queue.peer_disconnected(&stream) {
         drop(payment);
         return JobOutcome::Cancelled;
     }
@@ -5204,7 +5287,7 @@ fn run_job<M: Model>(
         }
         Ok((text, tokens))
     })();
-    if sys::peer_disconnected(&stream) {
+    if queue.peer_disconnected(&stream) {
         drop(payment);
         model.discard_images();
         return JobOutcome::Cancelled;
@@ -5236,7 +5319,7 @@ fn run_job<M: Model>(
             return JobOutcome::Refused;
         }
     };
-    if sys::peer_disconnected(&stream) {
+    if queue.peer_disconnected(&stream) {
         drop(payment);
         model.discard_images();
         return JobOutcome::Cancelled;
@@ -5266,12 +5349,12 @@ fn run_job<M: Model>(
             xcfg,
             &vp.parsed,
             &|| queue.is_shutting_down(),
-            &|| sys::peer_disconnected(&stream),
+            &|| queue.peer_disconnected(&stream),
         ) {
             Ok(crate::x402::SettleOutcome::Settled(receipt)) => {
                 vp.reservation.mark_settled();
                 counts.x402.record_settled(vp.parsed.amount);
-                if sys::peer_disconnected(&stream) {
+                if queue.peer_disconnected(&stream) {
                     model.discard_images();
                     return JobOutcome::Cancelled;
                 }
