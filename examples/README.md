@@ -1,6 +1,6 @@
 # API Examples
 
-Zero-dependency shell scripts demonstrating every route and feature of `slipstone serve`. Each script verifies `GET /health` first and uses `curl -fsS` so errors are never hidden silently.
+Zero-dependency shell scripts demonstrating the core HTTP API routes of `slipstone serve`. Each script verifies `GET /health` first and uses `curl -fsS` so errors are never hidden silently.
 
 ## Common environment variables
 
@@ -27,4 +27,4 @@ Example targeting an Inkling server on another port:
 SLIPSTONE_URL=http://127.0.0.1:8080 SLIPSTONE_MODEL=inkling-2-mini sh examples/stream.sh
 ```
 
-See [docs/api.md](../docs/api.md) for the full parameter reference and OpenAI Python SDK snippet.
+See [docs/api.md](../docs/api.md) for the full parameter reference, `GET /v1/stats` telemetry, opt-in `--max-sessions` (`store: true` / `previous_response_id`) session resume, and the OpenAI Python SDK snippet.

@@ -16,15 +16,16 @@ Run `slipstone doctor` first to verify whether your GPU and driver meet the mini
 
 ---
 
-## Verified memory footprints (measured on `0.2.1`)
+## Verified memory footprints
 
-Always size `--ctx-size` to your available memory. CUDA `serve` and Inkling Metal `serve` default to `--ctx-size 262144` (Bonsai Metal `serve` defaults to `65536`), which fits Bonsai on 16 GB VRAM and Inkling on 24–32 GiB unified memory; **Inkling on a 16 GB CUDA GPU should pass `--ctx-size 196608` (or lower)**.
+Always size `--ctx-size` to your available memory. CUDA `serve` and Inkling Metal `serve` default to `--ctx-size 262144` (Bonsai Metal `serve` defaults to `65536`), which fits Bonsai on 16 GB VRAM and Inkling on 24–32 GiB unified memory; **Inkling on a 16 GB CUDA GPU should pass `--ctx-size 196608` (or lower)**. CUDA and Inkling measurements below are from `0.2.1`; Bonsai Metal 4 measurements are from Apple M6 (32 GiB).
 
 | Model | Backend | `--ctx-size` | Extras | Observed memory | Tested hardware |
 |---|---|---:|---|---:|---|
 | **Ternary-Bonsai-2.5-27B** | CUDA (`q4_0` KV) | `262,144` | MTP `d=7`, `--prefix-slots 4` | **`13.46 GiB`** peak VRAM (`13,783 MiB`) | RTX 5070 Ti 16 GB, driver `620.85.02` |
 | **Ternary-Bonsai-2.5-27B** | CUDA (`q4_0` KV) | `262,144` | Plain (`--draft-len 0`), `--prefix-slots 4` | **`13.53 GiB`** peak VRAM (`13,855 MiB`) | RTX 5070 Ti 16 GB |
-| **Ternary-Bonsai-2.5-27B** | Metal 4 (`q4_0` KV) | `4,096`–`65,536` | Native `PTQ1_0` + Metal 4 MPP + `blk.64` MTP (`d=7`) | **`6.24 GiB`** GPU buffers at 4K (`~7.4 GiB` at 64K) | Apple M6 Mac mini 32 GiB (`50.16 tok/s` greedy MTP, `45.50 tok/s` Leviathan/Chen sampled MTP preserving the batched verifier distribution, `16.38 tok/s` plain, `149.8 tok/s` `B=32` prefill; exact greedy match on the 123-token benchmark vs plain Metal & CUDA) |
+| **Ternary-Bonsai-2.5-27B** | Metal 4 (`q4_0` KV) | `65,536` | Native `PTQ1_0` + Metal 4 MPP + `blk.64` MTP (`d=7`), `--prefix-ram-mib 512` | **`7.36 GiB`** GPU buffers (`7.82–7.96 GiB` `phys_footprint`; `19,584 B/tok` KV) | Apple M6 Mac mini 32 GiB (pre-M5 `Apple 7–9` Macs fall back to MSL 3.2 `simdgroup_half8x8`, unbenchmarked) |
+| **Ternary-Bonsai-2.5-27B** | Metal 4 (`q4_0` KV) | `65,536` | Plain (`--no-mtp`, skips `blk.64` weights & KV) | **`7.04 GiB`** GPU buffers (`7.40 GiB` initial `phys_footprint`) | Apple M6 Mac mini 32 GiB |
 | **Inkling 2 Mini** (`q3`/`q8`) | CUDA | `196,608` | `dspark Q8_0` drafter | **`15.02 GiB`** peak VRAM (`15,376 MiB`) | RTX 5070 Ti 16 GB |
 | **Inkling 2 Mini** (`q3`/`q8`) | Metal 4 | `1,048,576` | `DFlash2` drafter (`--max-rows 128`) | `~21 GiB` GPU buffers, **no swap growth** | Apple M6 Mac mini 32 GiB |
 
@@ -34,9 +35,9 @@ Always size `--ctx-size` to your available memory. CUDA `serve` and Inkling Meta
 |---|---|---|---|---|
 | **16 GB NVIDIA GPU** | `262144` (measured) | — | `196608` (measured; use `131072` if sharing GPU with a desktop) | — |
 | **24 GB+ NVIDIA GPU** | `262144` | — | `262144` (default) | — |
-| **16 GiB Apple Silicon** | — | `32768`–`65536` (`~6.3`–`6.9 GiB`) | — | — |
-| **24 GiB Apple Silicon** | — | `65536`–`131072` | — | `131072`–`262144` (conservative) |
-| **32 GiB+ Apple Silicon** | — | `65536` default / `262144` (`~10.5 GiB`) | — | `1048576` (measured, needles tested to 67K) |
+| **16 GiB Apple Silicon** | — | `32768`–`65536` (`~6.8`–`7.4 GiB` GPU buffers; estimated, plus up to `--prefix-ram-mib 2048`) | — | — |
+| **24 GiB Apple Silicon** | — | `65536`–`131072` (`~7.4`–`8.5 GiB` GPU buffers; estimated) | — | `131072`–`262144` (conservative) |
+| **32 GiB+ Apple Silicon** | — | `65536` default (`7.36 GiB` measured) / `262144` (`~10.9 GiB` estimated) | — | `1048576` (measured, needles tested to 67K) |
 
 ### CLI default context windows (when `--ctx-size` is omitted)
 

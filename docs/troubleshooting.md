@@ -37,7 +37,7 @@ Update your NVIDIA driver to one supporting CUDA 11.8 or newer.
 slipstone's PTX kernels target `sm_80` (NVIDIA Ampere RTX 30-series / A100 and newer). Older Turing/Volta/Pascal GPUs are not supported.
 
 ### `GPU family: Apple ..., Metal 3 (Metal 4 needed)`
-Inkling's Metal backend requires Metal 4 (supported Apple Silicon + macOS with Metal 4).
+Inkling's Metal backend requires Metal 4 (supported Apple Silicon + macOS with Metal 4). Bonsai's Metal backend enables Metal 4 MPP matrix-unit kernels on Apple 10+ / Metal 4 GPUs (M5/M6+) and falls back to MSL 3.2 `simdgroup_half8x8` on earlier Apple Silicon GPUs (pre-M5 hardware has not yet been continuously benchmarked).
 
 ---
 
@@ -90,7 +90,7 @@ Binding outside `127.0.0.1` / `[::1]` requires both `--allow-remote` and an API 
 Set `"model"` to the exact alias returned by `GET /v1/models` (`bonsai-2.5-27b` or `inkling-2-mini` by default).
 
 ### `400 bad_request` on `/v1/responses` (`stream: only true`, `store: only false`, or unknown field)
-`/v1/responses` enforces a strict 20-field allowlist and requires `stream: true`, `store: false`, and `max_output_tokens`. See [docs/api.md](api.md) and [examples/responses.sh](../examples/responses.sh), or use `/v1/chat/completions` for non-streaming / general OpenAI clients.
+`/v1/responses` enforces a strict 21-field allowlist and requires `stream: true`, `max_output_tokens`, and a boolean `store` (`store: false` by default; `store: true` and `previous_response_id` require starting the server with `--max-sessions <1..=256>`). See [docs/api.md](api.md) and [examples/responses.sh](../examples/responses.sh), or use `/v1/chat/completions` for non-streaming / general OpenAI clients.
 
 ### Collecting a safe bug report
 Run `slipstone doctor --out doctor.json` and review `doctor.json` before attaching it to an issue. Never include `SLIPSTONE_API_KEY`, private prompts, or local credentials.

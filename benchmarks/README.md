@@ -7,11 +7,11 @@
 3. **Independent-turn KV prefix cache**: cold vs warm TTFT across two unrelated user turns sharing a `~5.6K–5.9K`-token system prompt.
 4. **Serving checks**: `seed` determinism and divergence, zero `X-Slipstone-Ignored` header on sampling parameters, 3-way concurrent FIFO `200 OK`, and continuous `0.5 s` `nvidia-smi` peak VRAM sampling on Linux.
 
-Checked-in `0.2.1` sanitized reports live in [results/](results/). Pass `--sanitize` when generating reports intended for public sharing (omits host platform details and full reply text while keeping `output_sha256` and all checks), and pass `--strict` to exit `1` if any schema, stop, needle, or queue check fails.
+Checked-in sanitized reports live in [results/](results/) (`0.2.1` CUDA/Inkling reports plus Apple M6 Bonsai Metal 4 reports). Pass `--sanitize` when generating reports intended for public sharing (omits host platform details and full reply text while keeping `output_sha256` and all checks), and pass `--strict` to exit `1` if any schema, stop, needle, or queue check fails.
 
 ---
 
-## Reproducing the published `0.2.1` runs
+## Reproducing the published runs
 
 ### 1. Ternary-Bonsai-2.5-27B on NVIDIA CUDA (`262K` ctx, sampled, reasoning off)
 
@@ -86,6 +86,40 @@ python3 benchmarks/run_public_bench.py \
   --prefix-tokens 4096 \
   --sanitize --strict \
   --out /tmp/slipstone-inkling-cuda.json
+```
+
+### 4. Ternary-Bonsai-2.5-27B on Apple Silicon Metal 4 (`64K` ctx, sampled, reasoning off)
+
+Start the server (MTP, `q4_0` KV):
+```sh
+slipstone serve \
+  --model models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
+  --alias bonsai-2.5-27b \
+  --bind 127.0.0.1:8080 --ctx-size 65536 \
+  --draft-len 7 --draft-adapt --sample --sampled-draft \
+  --prefix-slots 4 --prefix-ram-mib 512 --max-sessions 4
+```
+(For the plain non-speculative baseline, replace `--draft-len 7 --draft-adapt --sampled-draft` with `--no-mtp`.)
+
+Run the harness in a second terminal (use `--needle-depths 4096 16384` at `64K` ctx since the `64K` needle prompt exceeds `65,536` tokens):
+```sh
+python3 benchmarks/run_public_bench.py \
+  --base-url http://127.0.0.1:8080 \
+  --model bonsai-2.5-27b \
+  --label slipstone-bonsai-metal-mtp-sampled \
+  --mode sampled --reasoning-effort none \
+  --needle-depths 4096 16384 \
+  --prefix-tokens 4096 \
+  --sanitize --strict \
+  --out /tmp/slipstone-bonsai-metal-mtp-sampled.json
+```
+
+For the built-in 64K single-process greedy + sampled MTP benchmark:
+```sh
+slipstone bench \
+  --model models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
+  --ctx-size 65536 --max-tokens 128 --draft-len 7 --sampled-draft \
+  --out /tmp/slipstone-bonsai-metal-bench-64k.json
 ```
 
 If your server uses `--api-key`, set `SLIPSTONE_API_KEY` in your environment before running `run_public_bench.py`.

@@ -2,7 +2,7 @@
 
 **slipstone** is a standalone GPU inference engine written in pure Rust for **NVIDIA CUDA** (Linux x86_64, `sm_80+`, driver CUDA 11.8+) and **Apple Silicon Metal 4** (macOS arm64). One `cargo build --release` produces a single binary with zero crates.io dependencies, zero `build.rs` scripts, no Python runtime, no C/C++ wrapper, and no CUDA toolkit or Xcode project.
 
-`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health`) with per-request sampling, token-ID control framing, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, a bounded FIFO queue with immediate disconnect cancellation, independent-turn system-prompt KV prefix caching, opt-in token-ID session resume (`--max-sessions`), and graceful `SIGINT`/`SIGTERM` shutdown.
+`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health`) with per-request sampling, token-ID control framing, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, a bounded FIFO queue with client disconnect cancellation (between prefill chunks on Metal and between decode steps), independent-turn system-prompt KV prefix caching, opt-in token-ID session resume (`--max-sessions`), and graceful `SIGINT`/`SIGTERM` shutdown.
 
 ## 1. Install and verify (no GPU required)
 
@@ -47,7 +47,7 @@ Exits `0` when a supported NVIDIA (`sm_80+`) or Apple Metal 4 GPU is usable, or 
 
 | Model | Backends | Download | Disk | Recommended `--ctx-size` | Measured memory |
 |---|---|---:|---:|---:|---:|
-| **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.8 GiB` GGUF | `5.8 GiB` | `262144` CUDA / `65536` Metal | `13.46 GiB` CUDA (262K) / `6.24 GiB` Metal (4K, MTP) |
+| **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.8 GiB` GGUF | `5.8 GiB` | `262144` CUDA / `65536` Metal | `13.46 GiB` CUDA (262K) / `7.36 GiB` Metal GPU buffers (64K, MTP) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | NVIDIA CUDA (`sm_80+`) | `18.8 GiB` raw | `~12 GiB` repacked | `196608` on 16 GB GPU | `15.02 GiB` peak VRAM (with `dspark`) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | Apple Silicon Metal 4 | `18.8 GiB` raw | `~12 GiB` repacked | `262144` default / `1048576` on 32 GiB | `~21 GiB` GPU buffers, no swap growth |
 
@@ -124,7 +124,7 @@ Runnable scripts for **streaming**, **`/v1/responses`**, **tool calling**, **JSO
 | [examples/](examples/) | Six zero-dependency runnable `curl` scripts covering every server feature |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptom-to-fix table keyed to `slipstone doctor`, repack, auth, OOM, and API errors |
 | [docs/deploy.md](docs/deploy.md) | Loopback TLS proxy ([contrib/Caddyfile](contrib/Caddyfile)), `systemd`, `launchd`, and `--stdin-shutdown` |
-| [docs/benchmarks.md](docs/benchmarks.md) | Full `0.2.1` equal-client-clock benchmark tables and [reproduction guide](benchmarks/README.md) |
+| [docs/benchmarks.md](docs/benchmarks.md) | Full equal-client-clock benchmark tables and [reproduction guide](benchmarks/README.md) |
 | [SECURITY.md](SECURITY.md) | Threat model, hardened `libcuda.so.1` loader, fail-closed readers, vulnerability reporting |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Zero-dep rules, `unsafe` boundary lint, cross-platform checks, and GPU test env vars |
 
@@ -158,11 +158,12 @@ Run `slipstone help <command>` for flags (passing an unknown flag prints the bac
 
 ---
 
-## Benchmarks & numerical parity (`0.2.1`)
+## Benchmarks & numerical parity
 
-All throughput numbers use the identical client wall clock via [benchmarks/run_public_bench.py](benchmarks/run_public_bench.py). Full tables, caveats, and raw JSON reports live in [docs/benchmarks.md](docs/benchmarks.md) and [benchmarks/results/](benchmarks/results/).
+All throughput numbers use the identical client wall clock via [benchmarks/run_public_bench.py](benchmarks/run_public_bench.py) (CUDA and Inkling reports from `0.2.1`; Bonsai Metal 4 measured on Apple M6). Full tables, caveats, and raw JSON reports live in [docs/benchmarks.md](docs/benchmarks.md) and [benchmarks/results/](benchmarks/results/).
 
 - **Ternary-Bonsai-2.5-27B on RTX 5070 Ti 16 GB (CUDA, 262K ctx, `q4_0` KV, sampled):** **298.3 tok/s** median decode with MTP (`d=7`) vs **103.2 tok/s** slipstone plain (`d=0`) vs **99.1 tok/s** Prism ML `llama-server` (`prism-b12232`, no MTP); `3,081 tok/s` 4K prefill (`1.50x`); `3/3` needles to 66K; **`793 MiB` less peak VRAM** (`13.46` vs `14.23 GiB`).
+- **Ternary-Bonsai-2.5-27B on Apple M6 32 GiB (Metal 4, 64K ctx, `q4_0` KV):** **30.3 tok/s** median sampled decode (`T=1.0`, peak `41.7`) with MTP (`d=7`) vs **16.3 tok/s** plain (`--no-mtp`, `1.86x`) on the 12-prompt public suite (`110.1x` system-prompt prefix cache speedup `75.6 s -> 686 ms`, `2/2` needles to 16K, `7.36 GiB` GPU buffers / `7.82–7.96 GiB` `phys_footprint`); **`50.2 tok/s`** greedy MTP (`3.06x`, `123/123` parity) and **`44.6 tok/s`** sampled MTP (`2.72x`) on built-in 64K `slipstone bench`.
 
 <p align="center"><img src="docs/assets/bench-bonsai-5070ti-1600x900.png" alt="slipstone 0.2.1 Bonsai-2.5-27B on RTX 5070 Ti CUDA (equal client wall clock): 298.3 tok/s MTP median vs 103.2 plain vs 99.1 llama.cpp, 3,081 tok/s 4K prefill, 793 MiB less peak VRAM" width="760"></p>
 
@@ -197,7 +198,7 @@ crates/
     sampling.rs  f64-validated sampling, penalties, and guided draw
     trace.rs     streaming .sliptrace (SLIPTRC1) writer, reader, and CPU comparator
     gdn/         Ternary-Bonsai-2.5-27B (GGUF/PTQ1_0, Gated DeltaNet, CUDA graphs + MTP,
-                 parallel BPE, native Metal 4 engine and 21-kernel MSL suite)
+                 parallel BPE, native Metal 4 engine, 41 base + 5 optional MPP MSL kernels)
     inkling2/    Inkling 2 Mini (CUDA + metal/ Metal 4, PNG/JPEG vision, dspark/DFlash2,
                  repacker, JSON-schema grammar guide, shared HTTP/FIFO/stop server)
     recurloop/   Synthetic-weight two-stream recurrent reference (CPU FP32, CUDA PTX, Metal 4 MSL)
@@ -205,7 +206,7 @@ crates/
 docs/            models, hardware, API, troubleshooting, deploy, benchmarks, and assets
 examples/        runnable zero-dependency curl scripts for every HTTP feature
 contrib/         Caddy TLS proxy, systemd service, and macOS launchd plist templates
-benchmarks/      stdlib-only benchmark harness, guide, and sanitized 0.2.1 JSON reports
+benchmarks/      stdlib-only benchmark harness, guide, and sanitized JSON reports
 scripts/         smoke.sh, check-zero-deps.sh, leak-scan.sh, build-release.sh
 ```
 

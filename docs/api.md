@@ -65,7 +65,7 @@ Strict 21-field top-level allowlist:
 Required fields on every `/v1/responses` call:
 - `"model": "<alias>"`
 - `"stream": true`
-- `"store"`: `false` by default; `true` is accepted only when the server starts with `--max-sessions <1..=256>`
+- `"store"`: required boolean (`false` by default; `true` is accepted only when the server starts with `--max-sessions <1..=256>`)
 - `"max_output_tokens": <1..=ceiling>`
 - `"input"`: non-empty JSON array of message / function-call / function-call-output items (bare string `"input"` is rejected; inline `input_image` `data:` URLs are accepted when `--mmproj` is loaded).
 

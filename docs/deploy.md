@@ -46,5 +46,5 @@ If another local process launches `slipstone serve` as a managed child, pass `--
 
 ## 5. Monitoring and stateful sessions
 
-- **Health vs telemetry:** `GET /health` stays unauthenticated for reverse-proxy and supervisor liveness probes. `GET /v1/stats` returns lock-free operational metrics (queue depth, request/token/prefix-cache counters, mean TTFT, decode tok/s, speculative acceptance rate, active sessions, and process RSS / macOS `phys_footprint`) and requires `Authorization: Bearer <key>` whenever `SLIPSTONE_API_KEY` is configured.
+- **Health vs telemetry:** `GET /health` stays unauthenticated for reverse-proxy and supervisor liveness probes. `GET /v1/stats` returns operational metrics without waiting on the active generation lock (queue depth, request/token/prefix-cache counters, mean TTFT, decode tok/s, speculative acceptance rate, active sessions, and process RSS / macOS `phys_footprint` / CUDA VRAM) and requires `Authorization: Bearer <key>` whenever `SLIPSTONE_API_KEY` is configured.
 - **Opt-in session resume (`--max-sessions`):** Stateless by default (`--max-sessions 0`). Pass `--max-sessions <1..=256>` to allow `/v1/responses` clients to use `"store": true` and `"previous_response_id"` for bounded in-memory token-ID continuation without re-tokenizing prior assistant turns.
