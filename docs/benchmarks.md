@@ -51,6 +51,8 @@ Notes on the Bonsai comparison:
 
 ## Ternary-Bonsai-2.5-27B on Apple M6 (32 GiB), Metal 4, 64K ctx (`q4_0` KV)
 
+<p align="center"><img src="assets/bench-bonsai-metal-1600x900.png" alt="slipstone Bonsai-2.5-27B on Apple M6 Metal 4: 30.3 tok/s MTP median vs 16.3 plain (1.86x) on 12-prompt suite, plus 0.4.0 158.3 tok/s 16K MPP Flash-SDPA prefill (4.40x), 3.91x-4.29x .slipsnap compression, and Twig +8.3% greedy / +5.3% sampled reasoning" width="760"></p>
+
 Measured on the `3,578,992`-byte (`3.41 MiB`) macOS arm64 release-candidate binary on an Apple M6 Mac mini (`32 GiB` unified memory, `Apple 11, Metal 4`, `working set: 28,672 MiB`, running alongside a live local server so `--ctx-size 65536 --prefix-ram-mib 512` was used) on `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` using the same sampled public suite (`temp=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.05`, `seed=42`, `reasoning_effort=none`). Full reports: [slipstone-bonsai-metal-mtp-sampled.json](../benchmarks/results/slipstone-bonsai-metal-mtp-sampled.json), [slipstone-bonsai-metal-plain-sampled.json](../benchmarks/results/slipstone-bonsai-metal-plain-sampled.json).
 
 | Measurement (equal client wall clock) | slipstone Metal 4 MTP (`d=7`) | slipstone Metal 4 plain (`--no-mtp`) | Notes |

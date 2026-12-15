@@ -29,6 +29,8 @@ Always size `--ctx-size` to your available memory. CUDA `serve` and Inkling Meta
 | **Inkling 2 Mini** (`q3`/`q8`) | CUDA | `196,608` | `dspark Q8_0` drafter | **`15.02 GiB`** peak VRAM (`15,376 MiB`) | RTX 5070 Ti 16 GB |
 | **Inkling 2 Mini** (`q3`/`q8`) | Metal 4 | `1,048,576` | `DFlash2` drafter (`--max-rows 128`) | `~21 GiB` GPU buffers, **no swap growth** | Apple M6 Mac mini 32 GiB |
 
+In `0.4.0` on Apple M6, Metal 4 MPP Flash-SDPA and opt-in `--tree-draft` (`Twig`) add `0` extra GPU bytes (`6,705,328,192` bytes at 4K ctx; `7.36 GiB` at 64K ctx), while `.slipsnap` (`--prefix-codec balanced` or `compact`) compresses RAM and disk prefix snapshots `3.91x`–`4.29x`.
+
 ### Recommended starting `--ctx-size` by memory tier
 
 | Hardware | Bonsai 2.5-27B (CUDA) | Bonsai 2.5-27B (Metal 4) | Inkling 2 Mini (CUDA) | Inkling 2 Mini (Metal 4) |

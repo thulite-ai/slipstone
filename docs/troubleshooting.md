@@ -90,7 +90,19 @@ Binding outside `127.0.0.1` / `[::1]` requires both `--allow-remote` and an API 
 Set `"model"` to the exact alias returned by `GET /v1/models` (`bonsai-2.5-27b` or `inkling-2-mini` by default).
 
 ### `400 bad_request` on `/v1/responses` (`stream: only true`, `store: only false`, or unknown field)
-`/v1/responses` enforces a strict 21-field allowlist and requires `stream: true`, `max_output_tokens`, and an explicit boolean `store` (`false`, or `true` only when the server starts with `--max-sessions <1..=256>`). See [docs/api.md](api.md) and [examples/responses.sh](../examples/responses.sh), or use `/v1/chat/completions` for non-streaming / general OpenAI clients.
+`/v1/responses` enforces a strict 21-field allowlist and requires `stream: true`, `max_output_tokens`, and an explicit boolean `store` (`false`, or `true` only when the server starts with `--max-sessions <1..=256>`). On Metal `--mmproj`, requests that combine inline images with `store: true` or `previous_response_id` are also rejected with `400`. See [docs/api.md](api.md) and [examples/responses.sh](../examples/responses.sh), or use `/v1/chat/completions` for non-streaming / general OpenAI clients.
+
+### `--snapshot-dir` refused at startup (`0700`, symlink, or non-owner)
+`--snapshot-dir` requires a regular directory owned by the server UID with no group/other permissions (`mode & 0o077 == 0`) and refuses symlinks. Create or fix it with `install -d -m 700 /path/to/snaps` (or `chmod 700 /path/to/snaps`).
+
+### `501 scope_unsupported` when sending `X-Slipstone-Scope`
+Scope-isolated prefix caching and session partitioning are implemented on Ternary-Bonsai-2.5-27B (CUDA and Metal 4). Non-zero `X-Slipstone-Scope` headers fail closed with `501 scope_unsupported` on Inkling 2 Mini servers so scopes are never silently merged.
+
+### `x402` startup refusal, `402 payment_required`, `502 x402_facilitator_error`, or `503 x402_verify_busy`
+- `--x402-facilitator` accepts loopback URLs only (`http://127.0.0.1:<port>[/base]` or `http://[::1]:<port>[/base]`; put a local loopback TLS/Portage adapter in front of remote facilitators).
+- `--x402-max-timeout-s` must be at least `queue_timeout + verify_timeout + settle_timeout + 10s` so payment authorizations do not expire while queued.
+- `402` indicates a missing, malformed, out-of-window, replayed, or rejected `PAYMENT-SIGNATURE` header (decode `PAYMENT-REQUIRED` for the exact requirement).
+- `502 x402_facilitator_error` means the local facilitator was unreachable, timed out, or returned a malformed/mismatched response; `503 x402_verify_busy` (`Retry-After: 1`) means all 16 concurrent `/verify` slots or 128 in-flight payment reservations are saturated. See [docs/api.md](api.md).
 
 ### Collecting a safe bug report
 Run `slipstone doctor --out doctor.json` and review `doctor.json` before attaching it to an issue. Never include `SLIPSTONE_API_KEY`, private prompts, or local credentials.

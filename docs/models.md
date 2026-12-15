@@ -62,6 +62,11 @@ slipstone serve \
   --sample --sampled-draft --prefix-slots 4
 ```
 
+Optional Bonsai `serve` flags (CUDA and Metal 4):
+- `--prefix-codec <none|lossless|balanced|compact>` compresses RAM and disk prefix snapshots with `.slipsnap` (`SinkState` + `KVTC`, `3.91x`–`4.29x` on long prefixes; `none` keeps raw uncompressed RAM snapshots).
+- `--snapshot-dir <dir>` (and `--snapshot-dir-mib <N>`) persists `.slipsnap` prefix snapshots across restarts in an owner-only `0700` directory (`0600` atomic files, full-file GGUF SHA-256 bound, scope-isolated via `X-Slipstone-Scope`).
+- `--tree-draft` (Metal 4 only, default off) enables `Twig` factorized token-level tree speculation over Gated DeltaNet (`0` extra GPU bytes); prefer `--tree-draft` for lower-acceptance reasoning and `T=1.0` sampled decode, and default linear `d=7` for high-acceptance boilerplate.
+
 ---
 
 ## 2. Inkling 2 Mini (Apple Metal 4 and NVIDIA CUDA)

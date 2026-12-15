@@ -122,10 +122,10 @@ Runnable scripts for **streaming**, **`/v1/responses`**, **tool calling**, **JSO
 |---|---|
 | [docs/models.md](docs/models.md) | Model, `dspark`, `DFlash2`, and `mmproj` download URLs, disk budgets, and repack options |
 | [docs/hardware.md](docs/hardware.md) | Minimum GPU/driver/Metal 4 specs, measured memory footprints, and `--ctx-size` table |
-| [docs/api.md](docs/api.md) | Strict `/v1/responses` vs lenient `/v1/chat/completions`, sampling, errors, and OpenAI SDK snippet |
+| [docs/api.md](docs/api.md) | Strict `/v1/responses` vs lenient `/v1/chat/completions`, sampling, `X-Slipstone-Scope`, `X-Slipstone-Usage`, optional `x402` v2, errors, and OpenAI SDK snippet |
 | [examples/](examples/) | Six zero-dependency runnable `curl` scripts covering every server feature |
-| [docs/troubleshooting.md](docs/troubleshooting.md) | Symptom-to-fix table keyed to `slipstone doctor`, repack, auth, OOM, and API errors |
-| [docs/deploy.md](docs/deploy.md) | Loopback TLS proxy ([contrib/Caddyfile](contrib/Caddyfile)), `systemd`, `launchd`, and `--stdin-shutdown` |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | Symptom-to-fix table keyed to `slipstone doctor`, repack, auth, `.slipsnap`, `x402`, OOM, and API errors |
+| [docs/deploy.md](docs/deploy.md) | Loopback TLS proxy ([contrib/Caddyfile](contrib/Caddyfile)), `systemd`, `launchd`, `.slipsnap` / `x402` ops, and `--stdin-shutdown` |
 | [docs/benchmarks.md](docs/benchmarks.md) | Full equal-client-clock benchmark tables and [reproduction guide](benchmarks/README.md) |
 | [SECURITY.md](SECURITY.md) | Threat model, hardened `libcuda.so.1` loader, fail-closed readers, vulnerability reporting |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Zero-dep rules, `unsafe` boundary lint, cross-platform checks, and GPU test env vars |
@@ -134,7 +134,7 @@ Runnable scripts for **streaming**, **`/v1/responses`**, **tool calling**, **JSO
 
 ## Architecture
 
-<p align="center"><img src="docs/assets/architecture-schematic-1600x1080.png" alt="slipstone single-binary Rust architecture: safe Rust HTTP, text/sampling/KV, direct PTX and Metal 4 MSL engines, isolated ffi/ unsafe boundary, runtime GPU drivers, and offline slipstone trace channel" width="800"></p>
+<p align="center"><img src="docs/assets/architecture-schematic-1600x1080.png" alt="slipstone 0.4.0 single-binary Rust architecture: safe Rust HTTP/FIFO/metering/optional x402, text/sampling/.slipsnap prefix cache/vision, direct PTX and Metal 4 MSL engines (Bonsai, Inkling, Recurloop), isolated ffi/ unsafe boundary, runtime GPU drivers, and offline slipstone trace channel" width="800"></p>
 
 | Property | How it is enforced |
 |---|---|
@@ -148,7 +148,7 @@ Runnable scripts for **streaming**, **`/v1/responses`**, **tool calling**, **JSO
 
 | Command | Purpose |
 |---|---|
-| `slipstone serve --model <path>` | Serve `/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health` with bounded FIFO queueing, `--max-sessions`, `--bind`, `--allow-remote`, and `--api-key` (`SLIPSTONE_API_KEY`). |
+| `slipstone serve --model <path>` | Serve `/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health` with bounded FIFO queueing, `.slipsnap` prefix compression/hibernation (`--prefix-codec`, `--snapshot-dir`), `--tree-draft` (Metal Bonsai), `--max-sessions`, `X-Slipstone-Scope`, `X-Slipstone-Usage`, optional `--x402-*`, `--bind`, `--allow-remote`, and `--api-key` (`SLIPSTONE_API_KEY`). |
 | `slipstone run --model <path> --prompt "..."` | Single-shot inference; answer to stdout, thinking and timings to stderr. |
 | `slipstone bench --model <path> [--out r.json]` | Built-in prefill, decode, speculative parity, and needle recall benchmark. |
 | `slipstone check --model <dir>` | End-to-end HTTP, streaming, tool-call, structured-output, and needle check against an unauthenticated local Inkling server. |
@@ -165,9 +165,12 @@ Run `slipstone help <command>` for flags (passing an unknown flag prints the bac
 All throughput numbers use the identical client wall clock via [benchmarks/run_public_bench.py](benchmarks/run_public_bench.py) (CUDA and Inkling reports from `0.2.1`; Bonsai Metal 4 measured on Apple M6). Full tables, caveats, and raw JSON reports live in [docs/benchmarks.md](docs/benchmarks.md) and [benchmarks/results/](benchmarks/results/).
 
 - **Ternary-Bonsai-2.5-27B on RTX 5070 Ti 16 GB (CUDA, 262K ctx, `q4_0` KV, sampled):** **298.3 tok/s** median decode with MTP (`d=7`) vs **103.2 tok/s** slipstone plain (`d=0`) vs **99.1 tok/s** Prism ML `llama-server` (`prism-b12232`, no MTP); `3,081 tok/s` 4K prefill (`1.50x`); `3/3` needles to 66K; **`793 MiB` less peak VRAM** (`13.46` vs `14.23 GiB`).
-- **Ternary-Bonsai-2.5-27B on Apple M6 32 GiB (Metal 4, 64K ctx, `q4_0` KV):** **30.3 tok/s** median sampled decode (`T=1.0`, peak `41.7`) with MTP (`d=7`) vs **16.3 tok/s** plain (`--no-mtp`, `1.86x`) on the 12-prompt public suite (`110.1x` system-prompt prefix cache speedup `75.6 s -> 686 ms`, `2/2` needles to 16K, `7.36 GiB` GPU buffers / `7.82–7.96 GiB` `phys_footprint`); **`55.7 tok/s`** greedy MTP on 64K `slipstone bench` (`50.2 tok/s` / `3.06x` / `123/123` parity in `0.3.0`, `44.6 tok/s` sampled). In `0.4.0` on the same M6 (`0` extra GPU bytes): Metal 4 MPP Flash-SDPA lifts 16K needle prefill to **`158.3 tok/s`** (`4.40x` over `36.0 tok/s`) and 4K prefill to **`167.2 tok/s`** (`1.96x`); `.slipsnap` (`SinkState` + `KVTC`) compresses a 5.9K-token prefix **`3.91x`–`4.29x`** (`260.4 -> 66.7 / 60.7 MiB`, `79x`–`92x` faster than cold prefill); and opt-in `--tree-draft` (`Twig`) adds **`+8.3%`** greedy (`25.1` vs `23.1 tok/s`) / **`+5.3%`** sampled (`26.4` vs `25.1 tok/s`) on harder 192-token reasoning decode.
 
 <p align="center"><img src="docs/assets/bench-bonsai-5070ti-1600x900.png" alt="slipstone 0.2.1 Bonsai-2.5-27B on RTX 5070 Ti CUDA (equal client wall clock): 298.3 tok/s MTP median vs 103.2 plain vs 99.1 llama.cpp, 3,081 tok/s 4K prefill, 793 MiB less peak VRAM" width="760"></p>
+
+- **Ternary-Bonsai-2.5-27B on Apple M6 32 GiB (Metal 4, 64K ctx, `q4_0` KV):** **30.3 tok/s** median sampled decode (`T=1.0`, peak `41.7`) with MTP (`d=7`) vs **16.3 tok/s** plain (`--no-mtp`, `1.86x`) on the 12-prompt public suite (`110.1x` system-prompt prefix cache speedup `75.6 s -> 686 ms`, `2/2` needles to 16K, `7.36 GiB` GPU buffers / `7.82–7.96 GiB` `phys_footprint`); **`55.7 tok/s`** greedy MTP on 64K `slipstone bench` (`50.2 tok/s` / `3.06x` / `123/123` parity in `0.3.0`, `44.6 tok/s` sampled). In `0.4.0` on the same M6 (`0` extra GPU bytes): Metal 4 MPP Flash-SDPA lifts 16K needle prefill to **`158.3 tok/s`** (`4.40x` over `36.0 tok/s`) and 4K prefill to **`167.2 tok/s`** (`1.96x`); `.slipsnap` (`SinkState` + `KVTC`) compresses a 5.9K-token prefix **`3.91x`–`4.29x`** (`260.4 -> 66.7 / 60.7 MiB`, `79x`–`92x` faster than cold prefill); and opt-in `--tree-draft` (`Twig`) adds **`+8.3%`** greedy (`25.1` vs `23.1 tok/s`) / **`+5.3%`** sampled (`26.4` vs `25.1 tok/s`) on harder 192-token reasoning decode.
+
+<p align="center"><img src="docs/assets/bench-bonsai-metal-1600x900.png" alt="slipstone Bonsai-2.5-27B on Apple M6 Metal 4: 30.3 tok/s MTP median vs 16.3 plain (1.86x) on 12-prompt suite, plus 0.4.0 158.3 tok/s 16K MPP Flash-SDPA prefill (4.40x), 3.91x-4.29x .slipsnap compression, and Twig +8.3% greedy / +5.3% sampled reasoning" width="760"></p>
 
 - **Inkling 2 Mini on Apple M6 32 GiB (Metal 4, 1M window allocated, needles tested to 67K):** **56.1 tok/s** median decode with DFlash2 (peak `68.8`) vs **34.6 tok/s** plain (`1.62x`); **12/12 identical `output_sha256`**; `53.5x` system-prompt KV prefix cache speedup (`13.58 s -> 254 ms`); no swap growth.
 - **Inkling 2 Mini on RTX 5070 Ti 16 GB (CUDA, 196K ctx, `dspark Q8_0`):** **165.4 tok/s** median decode (peak `194.6`), `3/3` needles to 67K (`1,971–2,231 tok/s` prefill), `24.1x` prefix cache speedup, `15.02 GiB` peak VRAM.

@@ -106,3 +106,21 @@ Transformers via Speculative Decoding. ICML 2023.
 Charlie Chen, Sebastian Borgeaud, Geoffrey Irving, Jean-Baptiste Lespiau,
 Laurent Sifre, John Jumper. Accelerating Large Language Model Decoding with
 Speculative Sampling. 2023.
+
+Xupeng Miao, Gabriele Oliaro, Zhihao Zhang, Xinhao Cheng, Zeyu Wang, Zhengxin
+Zhang, Rae Ying Yee Wong, Alan Zhu, Lijie Yang, Xiaoxiang Shi, Chunan Shi,
+Zhuoming Chen, Daiyaan Arfeen, Reyna Abhyankar, Zhihao Jia. SpecInfer:
+Accelerating Large Language Model Serving with Tree-based Speculative Inference
+and Verification. ASPLOS 2024. (Multi-branch residual tree verification in
+crates/engine/src/gdn/twig.rs.)
+
+Nathan Halko, Per-Gunnar Martinsson, Joel A. Tropp. Finding Structure with
+Randomness: Probabilistic Algorithms for Constructing Approximate Matrix
+Decompositions. SIAM Review, 53(2), 2011. (Normalized subspace iteration in
+crates/engine/src/snapshot/sinkstate.rs.)
+
+KVTC: KV-Cache Transform Coding. ICLR 2026. (PCA + DP bit-allocation KV prefix
+compression in crates/engine/src/snapshot/kvtc.rs.)
+
+x402 v2 and EIP-3009 (Transfer With Authorization). (Optional HTTP payment
+protocol wire contract in crates/engine/src/x402.rs.)

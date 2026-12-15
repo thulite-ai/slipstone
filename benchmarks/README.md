@@ -122,4 +122,6 @@ slipstone bench \
   --out /tmp/slipstone-bonsai-metal-bench-64k.json
 ```
 
+To compare opt-in `Twig` tree speculation on Metal 4, add `--tree-draft` to `slipstone bench` or `slipstone serve`. To test `.slipsnap` (`SinkState` + `KVTC`) prefix compression and disk hibernation on Bonsai (Metal 4 or CUDA), add `--prefix-codec balanced --snapshot-dir /tmp/slipstone-snaps` (after `mkdir -m 700 /tmp/slipstone-snaps`) and inspect `"snapshot_cache"` in `GET /v1/stats`.
+
 If your server uses `--api-key`, set `SLIPSTONE_API_KEY` in your environment before running `run_public_bench.py`.
