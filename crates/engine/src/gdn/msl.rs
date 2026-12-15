@@ -1103,8 +1103,8 @@ kernel void bonsai_gqa_q4_splitk(
     if (h >= p.n_heads || split >= p.n_splits || p.head_dim != 256u) return;
 
     const uint part_idx = h * p.n_splits + split;
-    const uint t_start = (p.seq_len * split) / p.n_splits;
-    const uint t_end = (p.seq_len * (split + 1u)) / p.n_splits;
+    const uint t_start = uint((ulong(p.seq_len) * ulong(split)) / ulong(p.n_splits));
+    const uint t_end = uint((ulong(p.seq_len) * ulong(split + 1u)) / ulong(p.n_splits));
     if (t_start >= t_end) {
         if (tid == 0u) {
             part_m[part_idx] = -INFINITY;
@@ -1835,8 +1835,8 @@ kernel void bonsai_gqa_q4_splitk_b(
 
     const uint seq_len = p.pos0 + bi + 1u;
     const uint part_idx = (bi * p.n_heads + h) * p.n_splits + split;
-    const uint t_start = (seq_len * split) / p.n_splits;
-    const uint t_end = (seq_len * (split + 1u)) / p.n_splits;
+    const uint t_start = uint((ulong(seq_len) * ulong(split)) / ulong(p.n_splits));
+    const uint t_end = uint((ulong(seq_len) * ulong(split + 1u)) / ulong(p.n_splits));
     if (t_start >= t_end) {
         if (tid == 0u) {
             part_m[part_idx] = -INFINITY;
@@ -2788,9 +2788,10 @@ kernel void bonsai_draft_topk_sample_chain(
 
 // Fused GQA-grouped compressed-domain Q4_0 decode attention (B = 1, head_dim == 256).
 // Each threadgroup serves all `group = n_heads / n_kv_heads` (1..=8) query heads sharing
-// one KV head `hkv`: cooperatively stages TK=16 compressed Q4_0 K/V tokens (4.5 KiB) behind
-// one barrier per 16 tokens, unpacks 4-bit nibbles strictly in registers, and reduces each
-// 256-dim Q.K dot product via a single zero-barrier `simd_sum`.
+// one KV head `hkv`: cooperatively stages TK=16 compressed Q4_0 K/V tokens (4.5 KiB) with
+// 2 barriers per 16-token tile (8x fewer per threadgroup on full tiles), unpacks 4-bit
+// nibbles strictly in registers, and reduces each 256-dim Q.K dot product via a single
+// zero-barrier `simd_sum`.
 // Grid: (n_kv_heads, n_splits, 1), Block: (group * 32, 1, 1).
 kernel void bonsai_gqa_q4_grouped(
     device const float* q [[buffer(0)]],
@@ -2813,8 +2814,8 @@ kernel void bonsai_gqa_q4_grouped(
 
     const uint h = hkv * group + sg;
     const uint part_idx = h * p.n_splits + split;
-    const uint t_start = (p.seq_len * split) / p.n_splits;
-    const uint t_end = (p.seq_len * (split + 1u)) / p.n_splits;
+    const uint t_start = uint((ulong(p.seq_len) * ulong(split)) / ulong(p.n_splits));
+    const uint t_end = uint((ulong(p.seq_len) * ulong(split + 1u)) / ulong(p.n_splits));
     if (t_start >= t_end) {
         if (lane == 0u) {
             part_m[part_idx] = -INFINITY;
@@ -2933,9 +2934,13 @@ kernel void bonsai_gqa_q4_flash_b(
     const uint c_base = q_tile * 16u;
     if (hkv >= p.n_kv_heads || split >= p.n_splits || c_base >= npairs) return;
 
+    constexpr uint TK = 16u;
+    threadgroup uint sk_u32[TK * 36u];
+    threadgroup uint sv_u32[TK * 36u];
+
     const uint max_seq_b = p.pos0 + p.batch;
-    const uint t_start = (max_seq_b * split) / p.n_splits;
-    const uint t_end = (max_seq_b * (split + 1u)) / p.n_splits;
+    const uint t_start = uint((ulong(max_seq_b) * ulong(split)) / ulong(p.n_splits));
+    const uint t_end = uint((ulong(max_seq_b) * ulong(split + 1u)) / ulong(p.n_splits));
     const uint c_last = min(npairs - 1u, c_base + 15u);
     const uint tg_max_rpos = p.pos0 + (c_last / group);
     const uint t_end_eff = min(t_end, tg_max_rpos + 1u);
@@ -2975,9 +2980,6 @@ kernel void bonsai_gqa_q4_flash_b(
             q1[b] = v1 ? (q[qb1 + b * 32u + lane] * p.scale) : 0.0f;
         }
 
-        constexpr uint TK = 16u;
-        threadgroup uint sk_u32[TK * 36u];
-        threadgroup uint sv_u32[TK * 36u];
         threadgroup const uchar* sm_k = reinterpret_cast<threadgroup const uchar*>(sk_u32);
         threadgroup const uchar* sm_v = reinterpret_cast<threadgroup const uchar*>(sv_u32);
 
@@ -3515,16 +3517,38 @@ kernel void q4_0_gemm_mpp8(
 }
 
 constexpr constant auto bonsai_gqa_dot_shape = mpp::tensor_ops::matmul2d_descriptor(
-    16, 16, 128, false, true, true);
+    16, 16, 128, false, true, false);
 constexpr constant auto bonsai_gqa_val_shape = mpp::tensor_ops::matmul2d_descriptor(
-    16, 64, 16, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    16, 64, 16, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+
+// Overflow-safe Q4_0 -> half unpack scaled by 1/8 (`0.125h`):
+// since `(q - 8) * 0.125` lies in `[-1.0, 0.875]`, multiplying by any finite half
+// block scale `d` is guaranteed finite (eliminating `0 * inf = NaN` contamination on
+// causally masked rows for values up to `8 * 65504 = 524032`). The exact power-of-two
+// factor of 8 is restored in FP32 inside softmax (for K) and the epilogue (for V).
+inline void q4_unpack_block_half_div8(
+    device const uchar* blk,
+    threadgroup half4* dst4)
+{
+    device const ushort* b16 = reinterpret_cast<device const ushort*>(blk);
+    const half d = as_type<half>(b16[0]);
+    #pragma unroll
+    for (uint g = 0u; g < 4u; ++g) {
+        const uchar2 u0 = as_type<uchar2>(b16[1u + 2u * g]);
+        const uchar2 u1 = as_type<uchar2>(b16[2u + 2u * g]);
+        const uchar4 q = uchar4(u0.x, u0.y, u1.x, u1.y);
+        dst4[g] = (half4(short4(q & uchar(0x0Fu)) - short4(8)) * half(0.125h)) * d;
+        dst4[4u + g] = (half4(short4(q >> 4u) - short4(8)) * half(0.125h)) * d;
+    }
+}
 
 // Metal 4 Dual Neural Accelerator causal Q4_0 Flash-SDPA for B = 2..=32 (head_dim == 256).
 // 128 threads (4 SGs) per threadgroup own 1 KV head `hkv` and up to TQ=32 `(bi, h_in_group)`
 // queries split 2x2 across `q_sg = sg >> 1` (rows 0..16, 16..32) and `half_id = sg & 1`
-// (dims 0..128, 128..256). Each BK=16 Q4_0 tile (128 blocks = 1 block/thread) unpacks
-// bit-exactly into FP16 threadgroup SRAM (29.4 KiB total) and executes Q.K^T and P.V on the
-// M5/M6 matrix units with FP32 online softmax and FP32 cooperative output accumulators.
+// (dims 0..128, 128..256). Each BK=16 Q4_0 tile (128 blocks = 1 block/thread) unpacks into
+// overflow-safe 1/8-scaled FP16 threadgroup SRAM (29.4 KiB total, 8-byte aligned) and
+// executes Q.K^T and P.V on the M5/M6 matrix units with FP32 online softmax and FP32
+// cooperative output accumulators.
 // Grid: (n_kv_heads, ceil(batch * group / 32), n_splits), Block: (128, 1, 1).
 kernel void bonsai_gqa_q4_mpp_b(
     device const float* q [[buffer(0)]],
@@ -3550,10 +3574,10 @@ kernel void bonsai_gqa_q4_mpp_b(
     const uint c_base = q_tile * 32u;
     if (hkv >= p.n_kv_heads || split >= p.n_splits || c_base >= npairs) return;
 
-    // 4-byte aligned 16 KiB slab: holds qs[32 * 256] (half) during loop,
+    // 8-byte aligned 16 KiB slab: holds qs[32 * 256] (half4) during loop,
     // then reused as out_sm[4 * 16 * 64] (float) in the epilogue.
-    threadgroup uint qs_raw[4096];
-    threadgroup half kv[16 * 256];
+    alignas(8) threadgroup uint qs_raw[4096];
+    alignas(8) threadgroup half kv[16 * 256];
     threadgroup float scores_h0[32 * 16];
     threadgroup float scores_h1[32 * 16];
     threadgroup half probs[32 * 16];
@@ -3572,8 +3596,8 @@ kernel void bonsai_gqa_q4_mpp_b(
     }
 
     const uint max_seq_b = p.pos0 + p.batch;
-    const uint t_start = (max_seq_b * split) / p.n_splits;
-    const uint t_end = (max_seq_b * (split + 1u)) / p.n_splits;
+    const uint t_start = uint((ulong(max_seq_b) * ulong(split)) / ulong(p.n_splits));
+    const uint t_end = uint((ulong(max_seq_b) * ulong(split + 1u)) / ulong(p.n_splits));
     const uint c_last = min(npairs - 1u, c_base + 31u);
     const uint tg_max_rpos = p.pos0 + (c_last / group);
     const uint t_end_eff = min(t_end, tg_max_rpos + 1u);
@@ -3595,7 +3619,9 @@ kernel void bonsai_gqa_q4_mpp_b(
     }
 
     if (t_start < t_end_eff) {
-        // Stage up to 32 unscaled FP16 queries (scale applied in FP32 softmax to preserve precision).
+        // Pre-scale Q by p.scale (1/16) and clamp to finite half range so dot products
+        // stay overflow-free even on large queries; K is unpacked at 1/8 so softmax
+        // restores the exact factor of 8.0f in FP32.
         for (uint i = tid; i < 2048u; i += 128u) {
             const uint r = i >> 6;
             const uint d4 = i & 63u;
@@ -3604,8 +3630,9 @@ kernel void bonsai_gqa_q4_mpp_b(
             if (c < npairs) {
                 const uint bi = c / group;
                 const uint h = hkv * group + (c % group);
-                qh = half4(*reinterpret_cast<device const float4*>(
-                    q + (ulong(bi) * ulong(p.n_heads) + ulong(h)) * 256ul + d4 * 4u));
+                const float4 qf = *reinterpret_cast<device const float4*>(
+                    q + (ulong(bi) * ulong(p.n_heads) + ulong(h)) * 256ul + d4 * 4u);
+                qh = half4(metal::clamp(qf * p.scale, -65504.0f, 65504.0f));
             }
             qs4[i] = qh;
         }
@@ -3646,7 +3673,7 @@ kernel void bonsai_gqa_q4_mpp_b(
         for (uint k0 = t_start; k0 < t_end_eff; k0 += 16u) {
             const uint pp_blk = k0 + tok_i;
             if (pp_blk < t_end_eff) {
-                q4_unpack_block_half(
+                q4_unpack_block_half_div8(
                     k_cache + kv_head_base + ulong(pp_blk) * 144ul + ulong(blk_i) * 18ul,
                     kv_dst4);
             } else {
@@ -3660,9 +3687,9 @@ kernel void bonsai_gqa_q4_mpp_b(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Unpack V tile into kv while computing FP32 online softmax (disjoint buffers, 1 barrier).
+            // Unpack V tile (1/8-scaled, guaranteed finite) into kv while computing FP32 softmax.
             if (pp_blk < t_end_eff) {
-                q4_unpack_block_half(
+                q4_unpack_block_half_div8(
                     v_cache + kv_head_base + ulong(pp_blk) * 144ul + ulong(blk_i) * 18ul,
                     kv_dst4);
             } else {
@@ -3678,7 +3705,7 @@ kernel void bonsai_gqa_q4_mpp_b(
                 const uint bi = valid_r ? (c / group) : 0u;
                 const uint rpos = p.pos0 + bi;
                 const float v = (valid_r && pp_col <= rpos && pp_col < t_end_eff)
-                    ? (p.scale * (scores_h0[r * 16u + col] + scores_h1[r * 16u + col]))
+                    ? (8.0f * (scores_h0[r * 16u + col] + scores_h1[r * 16u + col]))
                     : -INFINITY;
                 // Uniform 16-lane butterfly reductions across both rows in the simdgroup.
                 float rm = v;
@@ -3692,8 +3719,9 @@ kernel void bonsai_gqa_q4_mpp_b(
                     ? 1.0f
                     : metal::exp(pk_old - pk_new);
                 const float wv = (!valid_r || v == -INFINITY) ? 0.0f : metal::exp(v - pk_new);
-                probs[r * 16u + col] = half(wv);
-                float ds = wv;
+                const half wh = half(wv);
+                probs[r * 16u + col] = wh;
+                float ds = float(wh);
                 ds += simd_shuffle_xor(ds, 8u);
                 ds += simd_shuffle_xor(ds, 4u);
                 ds += simd_shuffle_xor(ds, 2u);
@@ -3744,8 +3772,9 @@ kernel void bonsai_gqa_q4_mpp_b(
             const uint h = hkv * group + (c % group);
             const uint part_idx = (bi * p.n_heads + h) * p.n_splits + split;
             const ulong o_base = ulong(part_idx) * 256ul + d_off;
-            part_o[o_base + lane] = out_sm[r * 64u + lane];
-            part_o[o_base + 32u + lane] = out_sm[r * 64u + 32u + lane];
+            // Restore the exact 8.0f factor from `q4_unpack_block_half_div8`.
+            part_o[o_base + lane] = out_sm[r * 64u + lane] * 8.0f;
+            part_o[o_base + 32u + lane] = out_sm[r * 64u + 32u + lane] * 8.0f;
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
