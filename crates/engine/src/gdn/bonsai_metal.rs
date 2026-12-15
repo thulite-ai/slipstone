@@ -502,6 +502,9 @@ pub struct BonsaiMetalEngine {
     draft_policy: MetalDraftPolicy,
     sampler: Option<(SampleParams, u64)>,
     sampled_draft: bool,
+    /// Strictly monotonic retry epoch incremented on `rewind_round`, `reset`, and
+    /// `restore_raw` so a persisting `DraftHead` never shares sampled RNG streams
+    /// across revisited sequence positions with the same request seed.
     sampled_retry_epoch: u64,
     tree_draft: bool,
     tree_alt_branches: usize,
@@ -1410,7 +1413,7 @@ impl BonsaiMetalEngine {
         self.last_row = 0;
         self.valid_logits_rows = 0;
         self.last_round = None;
-        self.sampled_retry_epoch = 0;
+        self.sampled_retry_epoch = self.sampled_retry_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -4580,7 +4583,7 @@ impl BonsaiMetalEngine {
         self.last_row = 0;
         self.valid_logits_rows = 0;
         self.last_round = None;
-        self.sampled_retry_epoch = 0;
+        self.sampled_retry_epoch = self.sampled_retry_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -6495,28 +6498,49 @@ mod tests {
             n_parity,
         );
         // Check exact rewind_round alignment (including double rewind 2 -> 1 -> 0,
-        // retained logits row checks, and an alternate-branch rescue round!).
+        // retained logits row checks, monotonic retry epoch across rewind/restore/reset,
+        // and an alternate-branch rescue round retaining a non-identity node!).
+        let ep_before_reset = engine.sampled_retry_epoch;
         engine.reset().unwrap();
+        assert!(
+            engine.sampled_retry_epoch > ep_before_reset,
+            "reset() must advance sampled_retry_epoch monotonically"
+        );
         engine.set_tree_draft(true);
         let mut c = engine.prefill(&prompt).unwrap();
         let mut rewind_checked = false;
         let mut alt_rewind_checked = false;
-        for _ in 0..48 {
+        for _ in 0..80 {
             let snap_before = engine.snapshot_prefix().unwrap();
             let pre_tok = c;
             let alts_before = engine.tree_alt_branches();
             let chunk = engine.step_mtp_until(c, 7, None).unwrap();
             let took_alt = engine.tree_alt_branches() > alts_before;
+            let alt_keep = engine.last_round.as_ref().and_then(|lr| {
+                lr.win_nodes
+                    .iter()
+                    .enumerate()
+                    .position(|(i, &w)| w != i)
+                    .filter(|&idx| idx + 1 < lr.win_nodes.len())
+            });
             if !rewind_checked && chunk.len() >= 4 {
                 // Double rewind: keep 2 -> verify retained rows 0..=2 -> rewind to 0 -> verify row 0!
                 let mut row_logits = vec![0.0_f32; engine.config().vocab_size];
+                let ep0 = engine.sampled_retry_epoch;
                 engine.rewind_round(2).unwrap();
+                let ep1 = engine.sampled_retry_epoch;
+                assert!(ep1 > ep0, "rewind_round must advance sampled_retry_epoch");
                 for r in 0..=2 {
                     engine.read_logits_row(r, &mut row_logits).unwrap();
                 }
                 assert!(engine.read_logits_row(3, &mut row_logits).is_err());
 
                 engine.rewind_round(0).unwrap();
+                let ep2 = engine.sampled_retry_epoch;
+                assert!(
+                    ep2 > ep1,
+                    "second rewind_round must advance sampled_retry_epoch"
+                );
                 engine.read_logits(&mut row_logits).unwrap();
                 assert!(engine.read_logits_row(1, &mut row_logits).is_err());
                 let next_after_rew = engine.step_plain(*chunk.first().unwrap()).unwrap();
@@ -6524,6 +6548,8 @@ mod tests {
                 engine.read_logits(&mut next_logits_rew).unwrap();
 
                 engine.restore_prefix(&snap_before).unwrap();
+                let ep3 = engine.sampled_retry_epoch;
+                assert!(ep3 > ep2, "restore_prefix must advance sampled_retry_epoch");
                 let _ = engine.step_plain(pre_tok).unwrap();
                 let next_after_plain = engine.step_plain(*chunk.first().unwrap()).unwrap();
                 let mut next_logits_plain = vec![0.0_f32; engine.config().vocab_size];
@@ -6548,15 +6574,30 @@ mod tests {
                 // Resume from pre-round snapshot to keep searching for an alt-branch round too.
                 engine.restore_prefix(&snap_before).unwrap();
                 let _ = engine.step_mtp_until(pre_tok, 7, None).unwrap();
-            } else if !alt_rewind_checked && took_alt && chunk.len() >= 2 {
-                // Rewind on a genuine alternate-branch winning path (`win_nodes` non-identity)!
-                let keep = (chunk.len() - 2).min(1);
-                let mut row_logits = vec![0.0_f32; engine.config().vocab_size];
+            } else if !alt_rewind_checked
+                && took_alt
+                && let Some(keep) = alt_keep
+            {
+                // Rewind on a genuine alternate-branch winning path, keeping a
+                // non-identity node (`win_nodes[keep] != keep`) while discarding its tail!
+                let win_node = *engine
+                    .last_round
+                    .as_ref()
+                    .unwrap()
+                    .win_nodes
+                    .get(keep)
+                    .unwrap();
+                assert_ne!(win_node, keep);
+                let mut retained_logits = vec![0.0_f32; engine.config().vocab_size];
                 engine.rewind_round(keep).unwrap();
                 for r in 0..=keep {
-                    engine.read_logits_row(r, &mut row_logits).unwrap();
+                    engine.read_logits_row(r, &mut retained_logits).unwrap();
                 }
-                assert!(engine.read_logits_row(keep + 1, &mut row_logits).is_err());
+                assert!(
+                    engine
+                        .read_logits_row(keep + 1, &mut vec![0.0_f32; engine.config().vocab_size])
+                        .is_err()
+                );
                 let next_after_rew = engine.step_plain(*chunk.get(keep).unwrap()).unwrap();
                 let mut next_logits_rew = vec![0.0_f32; engine.config().vocab_size];
                 engine.read_logits(&mut next_logits_rew).unwrap();
@@ -6566,20 +6607,31 @@ mod tests {
                 for &t in chunk.iter().take(keep) {
                     let _ = engine.step_plain(t).unwrap();
                 }
+                let mut plain_retained_logits = vec![0.0_f32; engine.config().vocab_size];
+                engine.read_logits(&mut plain_retained_logits).unwrap();
                 let next_after_plain = engine.step_plain(*chunk.get(keep).unwrap()).unwrap();
                 let mut next_logits_plain = vec![0.0_f32; engine.config().vocab_size];
                 engine.read_logits(&mut next_logits_plain).unwrap();
-                let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
-                for (&a, &b) in next_logits_rew.iter().zip(&next_logits_plain) {
-                    let (a, b) = (f64::from(a), f64::from(b));
-                    dot += a * b;
-                    na += a * a;
-                    nb += b * b;
-                }
-                let cos = dot / (na.sqrt() * nb.sqrt());
+
+                let cosine = |xs: &[f32], ys: &[f32]| -> f64 {
+                    let (mut d, mut a2, mut b2) = (0.0_f64, 0.0_f64, 0.0_f64);
+                    for (&x, &y) in xs.iter().zip(ys) {
+                        let (x, y) = (f64::from(x), f64::from(y));
+                        d += x * y;
+                        a2 += x * x;
+                        b2 += y * y;
+                    }
+                    d / (a2.sqrt() * b2.sqrt())
+                };
+                let ret_cos = cosine(&retained_logits, &plain_retained_logits);
+                let cos = cosine(&next_logits_rew, &next_logits_plain);
                 eprintln!(
-                    "TWIG ALT-BRANCH REWIND CHECK (kept {keep} of {}): next_tok rew={next_after_rew} vs plain={next_after_plain}, logit_cos={cos:.6}",
+                    "TWIG ALT-BRANCH REWIND CHECK (kept {keep} of {}, win_node={win_node}): retained_cos={ret_cos:.6}, next_tok rew={next_after_rew} vs plain={next_after_plain}, next_cos={cos:.6}",
                     chunk.len() - 1
+                );
+                assert!(
+                    ret_cos > 0.999,
+                    "retained non-identity alt-branch logits drifted: ret_cos={ret_cos}"
                 );
                 assert!(
                     cos > 0.999,
@@ -6598,7 +6650,7 @@ mod tests {
         );
         assert!(
             alt_rewind_checked,
-            "did not observe an alt-branch Twig round with >= 2 accepted tokens"
+            "did not observe an alt-branch Twig round with a retained non-identity node before tail"
         );
 
         // 2. Sampled decode benchmark (T = 1.0, top_k = 20, top_p = 0.95, --sampled-draft):

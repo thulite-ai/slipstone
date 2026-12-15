@@ -37,14 +37,24 @@ pub const MAX_TWIG_NODES: usize = 16;
 // which stays collision-free across consecutive positions iff `MAX_TWIG_NODES < 31`.
 const _: () = assert!(MAX_TWIG_NODES < 31);
 
-/// Mix a monotonic rewind-retry epoch into a sampled round seed so retrying at
-/// the same absolute sequence position after `rewind_round` never correlates its
-/// acceptance/residual uniforms with proposal changes from the discarded round.
+/// Mix a monotonic retry epoch into a sampled round seed so retrying at a
+/// previously visited absolute sequence position (after `rewind_round`,
+/// `restore_prefix`, or `reset` with a mutated `DraftHead`) never correlates its
+/// acceptance/residual uniforms with discarded proposal draws or sibling indices.
 ///
-/// Identity when `retry_epoch == 0` so non-rewound runs remain unchanged.
+/// Identity when `retry_epoch == 0` so fresh un-rewound runs remain unchanged;
+/// for `retry_epoch >= 1`, applies a full non-linear SplitMix64 avalanche with an
+/// independent domain constant so retry epochs cannot cancel linearly against
+/// `pos * C` in `uniform` or sibling indices in [`verify_twig_sampled`].
 #[must_use]
 pub const fn sampled_retry_seed(seed: u64, retry_epoch: u64) -> u64 {
-    seed ^ retry_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    if retry_epoch == 0 {
+        return seed;
+    }
+    let mut z = seed ^ retry_epoch.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x94D0_49BB_1331_11EB;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// Default node budget for `Twig` speculative verification on Apple Silicon Metal 4
@@ -683,10 +693,15 @@ pub fn verify_twig_sampled(
                 .and_then(|i| p_cur.get(i).copied())
                 .unwrap_or(0.0);
             let q_d = q_norm(d_tok);
-            let ci_mix = u64::try_from(ci)
-                .unwrap_or(0)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let r = uniform(seed ^ TWIG_ACCEPT_SEED_MASK ^ ci_mix, abs_pos);
+            let mut z = (seed ^ TWIG_ACCEPT_SEED_MASK).wrapping_add(
+                u64::try_from(ci)
+                    .unwrap_or(0)
+                    .wrapping_mul(0x6C62_272E_07BB_0143),
+            );
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let accept_seed = z ^ (z >> 31);
+            let r = uniform(accept_seed, abs_pos);
             if q_d > 0.0 && r * q_d < p_d {
                 accepted_child = Some((ci, child_idx, d_tok));
                 break;
@@ -1472,6 +1487,86 @@ mod tests {
         assert!(
             chi2 < 15.1,
             "sampled_retry_seed drifted from exact 50/50 after rewind: epoch_a={epoch_a}/{n_trials}, chi2={chi2:.2}"
+        );
+    }
+
+    #[test]
+    fn twig_sampled_two_child_rewind_has_no_sibling_uniform_collision() {
+        // Two-child tree (`parents = [-1, 0, 0]`) shortlist-mutation regression:
+        // Target P is exact 50/50 over {B=20, C=30} with P(A=10) = 0.
+        // Round 0 proposes ordered siblings [A, B] (Q^(0)=1 on A, Q^(1)=1 on B).
+        // When B is rejected and C is emitted via residual, C enters the shortlist as
+        // primary child so Round 1 proposes ordered siblings [C, A].
+        // If epoch=1 collided with sibling=1's uniform, C would always be rejected and
+        // marginal P(B) would inflate toward 75/25; with domain-separated SplitMix64
+        // `sampled_retry_seed` and non-linear sibling mixing, Round 1 stays exact 50/50.
+        let tree = TwigTree::from_parents(&[-1, 0, 0]).unwrap();
+        let params = SampleParams {
+            temp: 1.0,
+            top_k: 2,
+            top_p: 1.0,
+            min_p: 0.0,
+        };
+        // 3 nodes, topk = 2: node 0 target is 50/50 over {B=20, C=30}.
+        let target_vals = [0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let target_ids = [20_u32, 30, 20, 30, 20, 30];
+        let drafts_r0 = [999_u32, 10, 20]; // child0=A, child1=B
+        let drafts_r1 = [999_u32, 30, 10]; // child0=C, child1=A
+        // Proposal slices per node (n_nodes=3, q_topk=2):
+        // r0: node 1 has Q^(0)=1.0 on A(10), node 2 has Q^(1)=1.0 on B(20).
+        let q_probs_r0 = [0.0_f32, 0.0, 1.0, 0.0, 1.0, 0.0];
+        let q_ids_r0 = [10_u32, 20, 10, 20, 20, 10];
+        // r1: node 1 has Q^(0)=1.0 on C(30), node 2 has Q^(1)=1.0 on A(10).
+        let q_probs_r1 = [0.0_f32, 0.0, 1.0, 0.0, 1.0, 0.0];
+        let q_ids_r1 = [30_u32, 10, 30, 10, 10, 30];
+
+        let n_trials = 20_000_usize;
+        let mut epoch_b = 0_usize;
+        for trial in 0..n_trials {
+            let seed = 0x7A11_BEEF_0000_0000_u64.wrapping_add(trial as u64);
+            let r0 = verify_twig_sampled(
+                &tree,
+                &params,
+                &drafts_r0,
+                &target_vals,
+                &target_ids,
+                2,
+                &q_probs_r0,
+                &q_ids_r0,
+                2,
+                seed,
+                113,
+                None,
+            );
+            let (d1, qp1, qi1) = if r0.emitted[0] == 30 {
+                (&drafts_r1, &q_probs_r1, &q_ids_r1)
+            } else {
+                (&drafts_r0, &q_probs_r0, &q_ids_r0)
+            };
+            let r1 = verify_twig_sampled(
+                &tree,
+                &params,
+                d1,
+                &target_vals,
+                &target_ids,
+                2,
+                qp1,
+                qi1,
+                2,
+                sampled_retry_seed(seed, 1),
+                113,
+                None,
+            );
+            if r1.emitted[0] == 20 {
+                epoch_b += 1;
+            }
+        }
+        let expected = (n_trials as f64) * 0.5;
+        let diff = (epoch_b as f64) - expected;
+        let chi2 = 2.0 * (diff * diff) / expected;
+        assert!(
+            chi2 < 15.1,
+            "two-child rewind collided with sibling uniform: epoch_b={epoch_b}/{n_trials}, chi2={chi2:.2}"
         );
     }
 }

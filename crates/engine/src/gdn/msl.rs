@@ -3286,8 +3286,6 @@ kernel void gdn_step_tree(
     threadgroup float sm_b[16];
     threadgroup uchar sm_anc[16 * 16];
     threadgroup uchar sm_d[16];
-    threadgroup float sm_cum_g[16 * 16];
-    threadgroup float sm_total_g[16];
     threadgroup float sm_deltas[4][16];
 
     for (uint i = 0u; i < p.n_nodes; ++i) {
@@ -3300,7 +3298,6 @@ kernel void gdn_step_tree(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < p.n_nodes) {
-        float prod = sm_g[tid];
         uint cnt = 0u;
         uint cur_u = tid;
         int par = (tid == 0u) ? -1 : p.parents[tid];
@@ -3308,14 +3305,11 @@ kernel void gdn_step_tree(
             if (par < 0 || uint(par) >= cur_u) break;
             const uint anc = uint(par);
             sm_anc[tid * 16u + cnt] = uchar(anc);
-            sm_cum_g[tid * 16u + cnt] = prod;
-            prod *= sm_g[anc];
             cnt++;
             cur_u = anc;
             par = (anc == 0u) ? -1 : p.parents[anc];
         }
         sm_d[tid] = uchar(cnt);
-        sm_total_g[tid] = prod;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3325,25 +3319,35 @@ kernel void gdn_step_tree(
     const float s3 = state_in[sbase + lane + 96u];
 
     for (uint i = 0u; i < p.n_nodes; ++i) {
-        const float total_g = sm_total_g[i];
-        float p0 = total_g * s0;
-        float p1 = total_g * s1;
-        float p2 = total_g * s2;
-        float p3 = total_g * s3;
+        float p0 = s0;
+        float p1 = s1;
+        float p2 = s2;
+        float p3 = s3;
         const uint d = uint(sm_d[i]);
         const uint a_off = i * 16u;
-        // Traverse ancestors oldest-first (root -> parent) to match sequential
-        // replay's FP32 accumulation order even under catastrophic cancellation.
+        // Replay each ancestor's sequential FP32 decay and FMA chronologically
+        // (root -> parent) so `gdn_step_tree` is bit-for-bit identical to
+        // `gdn_step_path` / `gdn_step` even under catastrophic cancellation
+        // with non-unit decays.
         for (uint step = 0u; step < d; ++step) {
-            const uint t = d - 1u - step;
-            const uint anc = uint(sm_anc[a_off + t]);
-            const float w = sm_cum_g[a_off + t] * sm_deltas[sg][anc];
+            const uint anc = uint(sm_anc[a_off + (d - 1u - step)]);
+            const float ga = sm_g[anc];
+            const float da = sm_deltas[sg][anc];
             const uint k_off = anc * 128u;
-            p0 = fma(w, sm_k[k_off + lane], p0);
-            p1 = fma(w, sm_k[k_off + lane + 32u], p1);
-            p2 = fma(w, sm_k[k_off + lane + 64u], p2);
-            p3 = fma(w, sm_k[k_off + lane + 96u], p3);
+            p0 *= ga;
+            p1 *= ga;
+            p2 *= ga;
+            p3 *= ga;
+            p0 = fma(sm_k[k_off + lane], da, p0);
+            p1 = fma(sm_k[k_off + lane + 32u], da, p1);
+            p2 = fma(sm_k[k_off + lane + 64u], da, p2);
+            p3 = fma(sm_k[k_off + lane + 96u], da, p3);
         }
+        const float gi = sm_g[i];
+        p0 *= gi;
+        p1 *= gi;
+        p2 *= gi;
+        p3 *= gi;
 
         const uint ki_off = i * 128u;
         const float k0 = sm_k[ki_off + lane];

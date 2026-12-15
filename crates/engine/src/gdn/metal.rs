@@ -6085,19 +6085,22 @@ mod tests {
             );
         }
 
-        // Exact FP32 catastrophic-cancellation regression (3-node chain 0 -> 1 -> 2):
-        // S_0 = 2^25 on coord 0, g = 1, k_0 = k_1 = [1, 0, ...], beta_0 = beta_1 = 1,
-        // v_0 = 0 (delta_0 = -2^25), v_1 = 1 (delta_1 = +1), k_2 = 0, q_2 = [1, 0, ...].
-        // Sequential replay retains `(2^25 - 2^25) + 1 = 1.0`, whereas newest-first
-        // accumulation would collapse `(2^25 + 1) - 2^25 = 0.0` in FP32.
-        {
+        // Exact FP32 catastrophic-cancellation regressions (3-node chain 0 -> 1 -> 2):
+        // Case A (unit decay): S_0 = 2^25, g = [1, 1, 1] -> sequential retains 1.0.
+        // Case B (non-unit decay): S_0 = 33,554,436, g = [0.75, 1.0, 0.75] -> sequential
+        // cancels root to 0 then decays 1.0 -> 0.75, whereas pre-multiplying cumulative
+        // decays would round 0.5625 * S_0 and 0.75 * delta_0 differently to -1.25.
+        for (s0_val, decays, expected) in [
+            (33_554_432.0_f32, [1.0_f32, 1.0, 1.0], 1.0_f32),
+            (33_554_436.0_f32, [0.75_f32, 1.0, 0.75], 0.75_f32),
+        ] {
             let chain = TwigTree::linear(2);
             let cn = chain.n_nodes();
             let (cnk, cnv) = (1_usize, 1_usize);
             let c_conv_c = 2 * cnk * hd + cnv * hd;
             let c_v_off = 2 * cnk * hd;
             let mut s0 = vec![0.0_f32; cnv * hd * hd];
-            s0[0] = 33_554_432.0_f32; // 2^25
+            s0[0] = s0_val;
             let mut q_c = vec![0.0_f32; cn * cnk * hd];
             let mut k_c = vec![0.0_f32; cn * cnk * hd];
             let mut cv_c = vec![0.0_f32; cn * c_conv_c];
@@ -6105,7 +6108,7 @@ mod tests {
             k_c[hd] = 1.0;
             q_c[2 * hd] = 1.0;
             cv_c[c_conv_c + c_v_off] = 1.0; // v_0 = 0, v_1 = 1, v_2 = 0
-            let dec_c = vec![1.0_f32; cn * cnv];
+            let dec_c = decays.to_vec();
             let beta_c = vec![1.0_f32; cn * cnv];
 
             let b_s0 = upload_f32(&dev, &s0);
@@ -6159,11 +6162,11 @@ mod tests {
             let y_c = download_f32(&b_yc, cn * cnv * hd);
             let s_c = download_f32(&b_s_out, cnv * hd * hd);
             assert_eq!(
-                y_c[2 * hd],
-                1.0_f32,
-                "gdn_step_tree oldest-first accumulation must match sequential replay under 2^25 cancellation"
+                y_c[2 * hd].to_bits(),
+                expected.to_bits(),
+                "gdn_step_tree chronological replay must match sequential FP32 bit-for-bit (s0={s0_val}, decays={decays:?})"
             );
-            assert_eq!(s_c[0], 1.0_f32);
+            assert_eq!(s_c[0].to_bits(), expected.to_bits());
         }
     }
 
@@ -6395,13 +6398,15 @@ mod tests {
                 .is_err(),
             "encode_gather_rows_f32 must reject aliased dst/src buffers"
         );
+        // Use 140 (< BONSAI_KV_Q4_ROW_BYTES = 144) so the buffer-size check passes
+        // and the dedicated `row_bytes == BONSAI_KV_Q4_ROW_BYTES` guard is isolated.
         assert!(
             k.encode_kv_compact_q4(
                 &mut guard_batch,
                 &b_kc,
                 &b_vc,
                 nkv,
-                148,
+                140,
                 pos0,
                 max_seq,
                 &win_path
