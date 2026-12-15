@@ -28,7 +28,7 @@ use slipstone_text::renderers::PromptSegment;
 
 const USAGE_RUN: &str = "slipstone run --model <gguf> --prompt \"...\" [--system \"...\"] [--think none|low|medium|high|xhigh] [--max-tokens 8192] [--ctx-size 32768] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--sampled-draft] [--seed N]";
 const USAGE_BENCH: &str = "slipstone bench --model <gguf> [--ctx-size 32768] [--max-tokens 64] [--draft-len 7] [--sampled-draft] [--no-mtp] [--out <json>]";
-const USAGE_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 65536] [--max-output-tokens 24576] [--thinking-cap 14336] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--sampled-draft] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--stdin-shutdown]";
+const USAGE_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 65536] [--max-output-tokens 24576] [--thinking-cap 14336] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--sampled-draft] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--prefix-ram-mib 2048] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--stdin-shutdown]";
 
 #[derive(Debug)]
 struct RunOpts {
@@ -638,14 +638,15 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
         0.0
     };
 
-    // 2. Native blk.64 MTP speculative run + token-for-token parity check vs plain.
+    // 2. Native blk.64 MTP speculative run + empirical token comparison vs plain.
     let mut mtp_rounds = 0_usize;
     let mut mtp_tps: Option<f64> = None;
     let mut mtp_parity: Option<bool> = None;
     let mut mtp_match_prefix: Option<usize> = None;
     let mut mtp_accept_rate: Option<f64> = None;
     let mut mtp_tok_per_round: Option<f64> = None;
-    if engine.has_mtp() && o.draft_len > 0 {
+    let mtp_enabled = engine.has_mtp() && o.draft_len > 0;
+    if mtp_enabled {
         engine.reset()?;
         engine.reset_mtp_stats();
         let mut cur = engine.prefill(&prompt_ids)?;
@@ -688,29 +689,27 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
         let mtp_s = t_mtp.elapsed().as_secs_f64();
         let ms = engine.mtp_stats();
         mtp_rounds = ms.rounds;
-        mtp_tps = Some(if mtp_steps > 0 {
-            mtp_steps as f64 / mtp_s.max(1e-6)
-        } else {
-            0.0
-        });
-        mtp_accept_rate = Some(if ms.drafted > 0 {
-            ms.accepted as f64 / ms.drafted as f64
-        } else {
-            0.0
-        });
-        mtp_tok_per_round = Some(if ms.rounds > 0 {
-            ms.emitted as f64 / ms.rounds as f64
-        } else {
-            1.0
-        });
-        mtp_match_prefix = Some(
-            mtp_ids
-                .iter()
-                .zip(&plain_ids)
-                .take_while(|(a, b)| a == b)
-                .count(),
-        );
-        mtp_parity = Some(mtp_ids == plain_ids);
+        if ms.rounds > 0 {
+            mtp_tps = Some(if mtp_steps > 0 {
+                mtp_steps as f64 / mtp_s.max(1e-6)
+            } else {
+                0.0
+            });
+            mtp_accept_rate = Some(if ms.drafted > 0 {
+                ms.accepted as f64 / ms.drafted as f64
+            } else {
+                0.0
+            });
+            mtp_tok_per_round = Some(ms.emitted as f64 / ms.rounds as f64);
+            mtp_match_prefix = Some(
+                mtp_ids
+                    .iter()
+                    .zip(&plain_ids)
+                    .take_while(|(a, b)| a == b)
+                    .count(),
+            );
+            mtp_parity = Some(mtp_ids == plain_ids);
+        }
     }
 
     let mut sampled_mtp: Option<(f64, f64, f64)> = None;
@@ -783,10 +782,14 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
     }
 
     let text = tok.decode(&plain_ids);
-    // Batched FP16-staged verify can differ from plain FP32 at near-ties, so
-    // `mtp_parity` and `mtp_match_prefix` are reported as telemetry rather than
-    // failing `pass`.
-    let pass = !text.trim().is_empty();
+    // Batched FP16-staged verify can differ from plain FP32 at near-ties late in
+    // long generations, so full `mtp_parity` is informative while a leading-prefix
+    // floor still catches rollback or MTP state regressions.
+    let min_prefix = plain_ids.len().min(16);
+    let mtp_ok = !mtp_enabled
+        || plain_ids.len() < 4
+        || (mtp_rounds > 0 && mtp_match_prefix.unwrap_or(0) >= min_prefix);
+    let pass = !text.trim().is_empty() && mtp_ok;
     let fmt_opt_f2 = |v: Option<f64>| v.map_or_else(|| "null".to_owned(), |x| format!("{x:.2}"));
     let fmt_opt_f4 = |v: Option<f64>| v.map_or_else(|| "null".to_owned(), |x| format!("{x:.4}"));
     let fmt_opt_bool = |v: Option<bool>| v.map_or_else(|| "null".to_owned(), |b| b.to_string());

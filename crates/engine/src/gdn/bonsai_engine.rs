@@ -698,7 +698,9 @@ pub struct BonsaiCudaEngine {
     graph_rollback: [[Option<GraphExec>; MAX_DRAFT_LEN]; 2],
     /// Total VRAM allocated by weights + caches + scratch (bytes).
     vram_bytes: usize,
-    /// Cumulative MTP statistics since last reset.
+    /// Cumulative MTP statistics since engine load (preserved across [`Self::reset`]
+    /// so server telemetry stays cumulative across cold turns; call
+    /// [`Self::reset_mtp_stats`] to zero explicitly).
     pub mtp_stats: MtpStats,
     /// Lab timing of MTP rounds; `None` (the default) measures nothing.
     pub round_timing: Option<MtpRoundTiming>,
@@ -1183,6 +1185,11 @@ impl BonsaiCudaEngine {
         self.vram_bytes
     }
 
+    /// Zero the cumulative MTP statistics.
+    pub fn reset_mtp_stats(&mut self) {
+        self.mtp_stats = MtpStats::default();
+    }
+
     /// Reset sequence position and zero all 48 GDN recurrent states on GPU.
     ///
     /// # Errors
@@ -1201,7 +1208,6 @@ impl BonsaiCudaEngine {
         self.gdn_bank = 0;
         self.pos = 0;
         self.mtp_pos = 0;
-        self.mtp_stats = MtpStats::default();
         self.last_round = None;
         Ok(())
     }

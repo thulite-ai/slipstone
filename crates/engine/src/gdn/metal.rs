@@ -166,39 +166,49 @@ pub struct GdnMetalKernels {
 
 impl GdnMetalKernels {
     /// Compile [`msl::SOURCE`] + [`msl::MPP_SOURCE`] once at MSL 4.0 (safe math)
-    /// when the device supports Metal 4 tensor operations (Apple M5/M6 Neural
-    /// Accelerators), falling back to [`msl::SOURCE`] at MSL 3.2 otherwise.
+    /// when the device is Apple 10+ with Metal 4 Neural Accelerators (M5/M6+),
+    /// falling back to [`msl::SOURCE`] at MSL 3.2 (`simdgroup_half8x8`) on
+    /// earlier Apple Silicon GPUs.
     ///
     /// # Errors
     ///
     /// `Metal` if base compilation or pipeline creation fails.
     pub fn compile(device: &Device) -> Result<Self, Refusal> {
-        let mpp_src = [msl::SOURCE, msl::MPP_SOURCE].concat();
-        let (lib, mpp) = match device.library(&mpp_src, (4, 0)) {
-            Ok(ml) => {
-                let mpp = (|| {
-                    let p_mpp8 = ml.raw_pipeline("ptq1_0_gemm_mpp8").ok()?;
-                    let p_sg8 = ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp8").ok()?;
-                    let p_mpp32 = ml.raw_pipeline("ptq1_0_gemm_mpp32").ok()?;
-                    let p_sg32 = ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp32").ok()?;
-                    let p_q4 = ml.raw_pipeline("q4_0_gemm_mpp8").ok()?;
-                    if [&p_mpp8, &p_sg8, &p_mpp32, &p_sg32, &p_q4]
-                        .iter()
-                        .any(|p| p.execution_width != 32)
-                    {
-                        return None;
-                    }
-                    Some(MppPipelines {
-                        ptq1_gemm_mpp8: p_mpp8,
-                        ptq1_gemm_swiglu_mpp8: p_sg8,
-                        ptq1_gemm_mpp32: p_mpp32,
-                        ptq1_gemm_swiglu_mpp32: p_sg32,
-                        q4_gemm_mpp8: p_q4,
-                    })
-                })();
-                (ml, mpp)
+        let supports_mpp = device
+            .words()
+            .is_ok_and(|w| w.metal_family >= 4 && w.apple_family >= 10);
+        let (lib, mpp) = if supports_mpp {
+            let mpp_src = [msl::SOURCE, msl::MPP_SOURCE].concat();
+            match device.library(&mpp_src, (4, 0)) {
+                Ok(ml) => {
+                    let mpp = (|| {
+                        let p_mpp8 = ml.raw_pipeline("ptq1_0_gemm_mpp8").ok()?;
+                        let p_sg8 = ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp8").ok()?;
+                        let p_mpp32 = ml.raw_pipeline("ptq1_0_gemm_mpp32").ok()?;
+                        let p_sg32 = ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp32").ok()?;
+                        let p_q4 = ml.raw_pipeline("q4_0_gemm_mpp8").ok()?;
+                        if [&p_mpp8, &p_sg8, &p_mpp32, &p_sg32]
+                            .iter()
+                            .any(|p| p.execution_width != 32 || p.max_threads < 256)
+                            || p_q4.execution_width != 32
+                            || p_q4.max_threads < 128
+                        {
+                            return None;
+                        }
+                        Some(MppPipelines {
+                            ptq1_gemm_mpp8: p_mpp8,
+                            ptq1_gemm_swiglu_mpp8: p_sg8,
+                            ptq1_gemm_mpp32: p_mpp32,
+                            ptq1_gemm_swiglu_mpp32: p_sg32,
+                            q4_gemm_mpp8: p_q4,
+                        })
+                    })();
+                    (ml, mpp)
+                }
+                Err(_) => (device.library(msl::SOURCE, (3, 2))?, None),
             }
-            Err(_) => (device.library(msl::SOURCE, (3, 2))?, None),
+        } else {
+            (device.library(msl::SOURCE, (3, 2))?, None)
         };
         let pipes = msl::ENTRIES
             .iter()
@@ -2117,9 +2127,9 @@ impl GdnMetalKernels {
         })
     }
 
-    /// Encode Stage-1 + Stage-2 draft top-`k` open-support proposal `Q` softmax,
-    /// 64-bit SplitMix64 draw, `DraftHead` row-to-vocab map, and zero-sync chain write
-    /// into `tok_ids[slot]` for lossless Leviathan/Chen sampled MTP.
+    /// Encode Stage-1 + Stage-2 draft top-`k` open-support proposal `Q` (exact 24-bit
+    /// integer CDF), 64-bit SplitMix64 draw, `DraftHead` row-to-vocab map, and zero-sync
+    /// chain write into `tok_ids[slot]` for Leviathan/Chen sampled MTP verification.
     ///
     /// # Errors
     ///
@@ -3190,8 +3200,17 @@ mod tests {
     }
 
     fn open_or_skip() -> Option<(Device, GdnMetalKernels)> {
-        let Ok(dev) = Device::open() else {
-            return None;
+        let required =
+            std::env::var_os("SLIPSTONE_REQUIRE_METAL").is_some_and(|value| value == "1");
+        let dev = match Device::open() {
+            Ok(d) => d,
+            Err(err) => {
+                assert!(
+                    !required,
+                    "SLIPSTONE_REQUIRE_METAL=1 but no Metal device ({err})"
+                );
+                return None;
+            }
         };
         let kernels = GdnMetalKernels::compile(&dev).unwrap();
         Some((dev, kernels))

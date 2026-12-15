@@ -56,14 +56,15 @@ stderr.
   --model <path>    Bonsai .gguf (CUDA or Metal) or Inkling checkpoint directory
   --prompt \"...\"    the user message
   --max-tokens N    longest answer, in tokens
-  --think LEVEL     none, low, medium, high or xhigh
+  --think LEVEL     none, low, medium, high or xhigh (Metal Bonsai `run`
+                    toggles thinking off for `none` and on otherwise)
   --ctx-size N      context window (default 32768 Bonsai, 131072 Inkling CUDA,
                     262144 Inkling Metal)
   --draft-len N     Bonsai: speculative MTP draft length (0..=7, default 7)
-  --no-draft-adapt  Bonsai: keep fixed --draft-len instead of adapting
+  --no-draft-adapt  Bonsai (Metal): keep fixed --draft-len instead of adapting
   --no-mtp          Bonsai (Metal): skip loading blk.64 MTP weights and KV cache
   --sample          Bonsai: enable model-recommended sampling
-  --sampled-draft   Bonsai: Leviathan/Chen sampled MTP verification
+  --sampled-draft   Bonsai (Metal): Leviathan/Chen sampled MTP verification
   --out <json>      Inkling: also write the result as JSON
 ";
 

@@ -78,7 +78,7 @@ pub fn probs(params: &SampleParams, vals: &[f32]) -> Vec<f64> {
         return Vec::new();
     };
     if top.is_infinite() && top.is_sign_positive() {
-        let pos_inf: Vec<f64> = vals
+        let mut pos_inf: Vec<f64> = vals
             .iter()
             .take(kept)
             .map(|&v| {
@@ -90,7 +90,18 @@ pub fn probs(params: &SampleParams, vals: &[f32]) -> Vec<f64> {
             })
             .collect();
         let sum: f64 = pos_inf.iter().sum();
-        return pos_inf.into_iter().map(|x| x / sum).collect();
+        if params.top_p < 1.0 {
+            let goal = f64::from(params.top_p) * sum;
+            let mut run = 0.0_f64;
+            let short = pos_inf.iter().take_while(|&&x| {
+                run += x;
+                run < goal
+            });
+            kept = short.count().saturating_add(1).min(kept);
+            pos_inf.truncate(kept);
+        }
+        let kept_sum: f64 = pos_inf.iter().sum();
+        return pos_inf.into_iter().map(|x| x / kept_sum).collect();
     }
     if !top.is_finite() {
         #[allow(
@@ -100,12 +111,13 @@ pub fn probs(params: &SampleParams, vals: &[f32]) -> Vec<f64> {
         let inv = 1.0 / (kept as f64);
         return vec![inv; kept];
     }
+    let top_f64 = f64::from(top);
     let weights = |n: usize, heat: f64| -> Vec<f64> {
         vals.iter()
             .take(n)
             .map(|&v| {
                 if v.is_finite() {
-                    (f64::from(v - top) / heat).exp()
+                    ((f64::from(v) - top_f64) / heat).exp()
                 } else {
                     0.0
                 }
@@ -123,11 +135,11 @@ pub fn probs(params: &SampleParams, vals: &[f32]) -> Vec<f64> {
         kept = short.count().saturating_add(1).min(kept);
     }
     if params.min_p > 0.0 {
-        let floor = top + params.min_p.ln();
+        let min_gap = f64::from(params.min_p).ln();
         kept = vals
             .iter()
             .take(kept)
-            .take_while(|&&v| v >= floor)
+            .take_while(|&&v| v.is_finite() && (f64::from(v) - top_f64) >= min_gap)
             .count()
             .max(1);
     }
@@ -817,14 +829,50 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_rows_produce_normalized_probabilities() {
+    fn non_finite_rows_and_large_logit_min_p_stay_accurate() {
         let p_inf = super::probs(
             &SampleParams::MODEL,
             &[f32::INFINITY, f32::INFINITY, 5.0, -1.0],
         );
-        assert_eq!(p_inf, vec![0.5, 0.5, 0.0, 0.0]);
+        assert_eq!(p_inf, vec![0.5, 0.5]);
+
+        let p_inf_open = super::probs(
+            &SampleParams {
+                temp: 1.0,
+                top_k: 4,
+                top_p: 1.0,
+                min_p: 0.0,
+            },
+            &[f32::INFINITY, f32::INFINITY, 5.0, -1.0],
+        );
+        assert_eq!(p_inf_open, vec![0.5, 0.5, 0.0, 0.0]);
+
+        // top_p < 1.0 truncates tied +INF rows before renormalizing.
+        let p_inf_cut = super::probs(
+            &SampleParams {
+                temp: 1.0,
+                top_k: 4,
+                top_p: 0.4,
+                min_p: 0.0,
+            },
+            &[f32::INFINITY, f32::INFINITY, 1.0, 0.0],
+        );
+        assert_eq!(p_inf_cut, vec![1.0]);
 
         let p_neg = super::probs(&SampleParams::MODEL, &[f32::NEG_INFINITY; 4]);
         assert_eq!(p_neg, vec![0.25, 0.25, 0.25, 0.25]);
+
+        // Huge logits whose relative gap is -2.0 (e^-2 ~ 0.135 < 0.2) must drop
+        // the second token under min_p = 0.2 rather than rounding in f32.
+        let p_huge = super::probs(
+            &SampleParams {
+                temp: 1.0,
+                top_k: 4,
+                top_p: 1.0,
+                min_p: 0.2,
+            },
+            &[16_777_218.0_f32, 16_777_216.0_f32],
+        );
+        assert_eq!(p_huge, vec![1.0]);
     }
 }

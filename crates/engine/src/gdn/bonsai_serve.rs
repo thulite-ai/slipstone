@@ -43,7 +43,9 @@ use super::bonsai_tok::BonsaiTokenizer;
 use crate::ffi::cuda::{PinnedBytes, Stream};
 use crate::inkling2::schema::{AnswerGuide, Constraint};
 use crate::inkling2::schema_fast::Advance as _;
-use crate::inkling2::serve::{Generated, HttpError, Model, PromptDialect, SpeculativeStats, Turn};
+use crate::inkling2::serve::{
+    Generated, HttpError, Model, PromptDialect, SpeculativeStats, StreamSinkEvent, Turn,
+};
 use crate::sampling::{History, PenalizedLogits, Sampler, SamplingOptions, sample_guided_scores};
 
 /// Options controlling Bonsai 2.5's serving behavior inside `slipstone`.
@@ -570,6 +572,26 @@ pub(crate) const fn opens_call(
     call_open: u32,
 ) -> bool {
     calls_allowed && !answer_begun && tok == call_open
+}
+
+/// Whether a drafted token `tok` inside CUDA's guided MTP loop may stand without
+/// rewinding: excludes EOS, vocabulary special/control tokens, empty pieces,
+/// tool-call escapes, and any bytes the schema guide rejects.
+pub(crate) fn guided_draft_stands(
+    emitted: usize,
+    max: usize,
+    is_eos: bool,
+    is_special: bool,
+    piece: &[u8],
+    opens_tool: bool,
+    guide: &AnswerGuide,
+) -> bool {
+    emitted < max
+        && !is_eos
+        && !is_special
+        && !piece.is_empty()
+        && !opens_tool
+        && guide.can_advance_bytes(piece)
 }
 
 /// Whether `piece` is JSON white space and nothing else (an empty piece is not).
@@ -1100,17 +1122,32 @@ impl Model for BonsaiServeModel<'_> {
         prompt: &[u32],
         max: usize,
         guide: Option<&mut AnswerGuide>,
-        _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
         emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
     ) -> Result<Generated, String> {
+        self.generate_cancellable(prompt, max, guide, think, &mut |ev| match ev {
+            StreamSinkEvent::Poll => true,
+            StreamSinkEvent::Token(piece, is_special) => emit(piece, is_special),
+            StreamSinkEvent::WrapBytes(piece) => emit(piece, Some(false)),
+        })
+    }
+
+    fn generate_cancellable(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        guide: Option<&mut AnswerGuide>,
+        _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+    ) -> Result<Generated, String> {
         let Some(dir) = self.opts.trace_dir.clone() else {
-            return self.generate_inner(prompt, max, guide, emit, None);
+            return self.generate_inner(prompt, max, guide, sink, None);
         };
         let mut ids: Vec<u32> = Vec::new();
         self.engine.round_log = Some(Vec::new());
         self.trace_picks = 0;
         self.trace_take_backs.clear();
-        let out = self.generate_inner(prompt, max, guide, emit, Some(&mut ids));
+        let out = self.generate_inner(prompt, max, guide, sink, Some(&mut ids));
         let rounds = self.engine.round_log.take().unwrap_or_default();
         self.served += 1;
         let join = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
@@ -1199,7 +1236,7 @@ impl BonsaiServeModel<'_> {
         prompt: &[u32],
         max: usize,
         guide: Option<&mut AnswerGuide>,
-        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
+        sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
         mut ids: Option<&mut Vec<u32>>,
     ) -> Result<Generated, String> {
         self.last_tokens.clear();
@@ -1331,6 +1368,7 @@ impl BonsaiServeModel<'_> {
         let calls_allowed = self.calls_allowed.get();
         // Whether the answer has anything but white space in it yet.
         let mut answer_begun = false;
+        let mut sink_alive = true;
 
         while emitted < max {
             // Outside `<think>` under a schema guide: guided decode from the one token
@@ -1380,7 +1418,11 @@ impl BonsaiServeModel<'_> {
                     if let Some(h) = host.as_mut() {
                         h.history.push(chosen);
                     }
-                    if !emit(&piece, Some(self.tok.is_special_id(chosen))) {
+                    if !sink(StreamSinkEvent::Token(
+                        &piece,
+                        Some(self.tok.is_special_id(chosen)),
+                    )) {
+                        sink_alive = false;
                         break;
                     }
                     if emitted >= max || self.engine.pos() + 1 >= self.engine.max_seq() {
@@ -1444,7 +1486,11 @@ impl BonsaiServeModel<'_> {
                     if let Some(log) = ids.as_deref_mut() {
                         log.push(chosen);
                     }
-                    if !emit(&piece, Some(self.tok.is_special_id(chosen))) {
+                    if !sink(StreamSinkEvent::Token(
+                        &piece,
+                        Some(self.tok.is_special_id(chosen)),
+                    )) {
+                        sink_alive = false;
                         break;
                     }
                     if emitted >= max || self.engine.pos() + 1 >= self.engine.max_seq() {
@@ -1486,10 +1532,15 @@ impl BonsaiServeModel<'_> {
                     row = taken.len();
                     for (j, &tok) in taken.iter().enumerate() {
                         let piece = self.piece(tok);
-                        let stands = emitted < max
-                            && !is_eos(tok)
-                            && !opens_call(calls_allowed, answer_begun, tok, sp.tool_call_open)
-                            && g.can_advance_bytes(&piece);
+                        let stands = guided_draft_stands(
+                            emitted,
+                            max,
+                            is_eos(tok),
+                            self.tok.is_special_id(tok),
+                            &piece,
+                            opens_call(calls_allowed, answer_begun, tok, sp.tool_call_open),
+                            g,
+                        );
                         if !stands {
                             self.engine
                                 .rewind_round(self.stream, j)
@@ -1506,7 +1557,11 @@ impl BonsaiServeModel<'_> {
                         if let Some(log) = ids.as_deref_mut() {
                             log.push(tok);
                         }
-                        if !emit(&piece, Some(self.tok.is_special_id(tok))) {
+                        if !sink(StreamSinkEvent::Token(
+                            &piece,
+                            Some(self.tok.is_special_id(tok)),
+                        )) {
+                            sink_alive = false;
                             break 'answer;
                         }
                     }
@@ -1568,11 +1623,15 @@ impl BonsaiServeModel<'_> {
                         w.finish(&mut wrapped);
                         wrap = None;
                     }
-                    emit(&wrapped, Some(false))
+                    sink(StreamSinkEvent::Token(&wrapped, Some(false)))
                 }
-                _ => emit(&piece, Some(self.tok.is_special_id(tok_id))),
+                _ => sink(StreamSinkEvent::Token(
+                    &piece,
+                    Some(self.tok.is_special_id(tok_id)),
+                )),
             };
             if !alive {
+                sink_alive = false;
                 break;
             }
 
@@ -1620,7 +1679,10 @@ impl BonsaiServeModel<'_> {
                     if let Some(h) = host.as_mut() {
                         h.history.push(cid);
                     }
-                    if !emit(&cp, Some(self.tok.is_special_id(cid))) {
+                    if !sink(StreamSinkEvent::Token(
+                        &cp,
+                        Some(self.tok.is_special_id(cid)),
+                    )) {
                         if used_wrap {
                             self.last_tokens.clear();
                         }
@@ -1691,14 +1753,17 @@ impl BonsaiServeModel<'_> {
             }
         }
 
-        // The close of a wrapped answer (in the end token's place). Thinking that
-        // never closed has no answer to close.
-        if let Some(w) = wrap.as_mut()
+        // The close of a wrapped answer (uncounted synthetic framing bytes).
+        // Never emit after cancellation or if thinking never closed.
+        if sink_alive
+            && let Some(w) = wrap.as_mut()
             && !in_think
         {
             wrapped.clear();
             w.finish(&mut wrapped);
-            let _ = emit(&wrapped, Some(false));
+            if !wrapped.is_empty() {
+                let _ = sink(StreamSinkEvent::WrapBytes(&wrapped));
+            }
         }
         // A wrapped reply rewrote output bytes into JSON and is never stored as
         // a raw token-ID session prefix.
@@ -2800,5 +2865,47 @@ Thanks.<|im_end|>
         let mut with_img = msg("user", "look");
         with_img.images.push(vec![1, 2, 3]);
         assert!(super::render_delta_segments(&opts, &turn("medium", vec![with_img], &[])).is_err());
+    }
+
+    #[test]
+    fn cuda_guided_draft_loop_rejects_special_control_tokens_inside_json_strings() {
+        let schema_json = go_json::parse(
+            r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}"#,
+        )
+        .unwrap();
+        let schema = std::sync::Arc::new(
+            crate::inkling2::schema::CompiledSchema::compile(&schema_json).unwrap(),
+        );
+        let mut guide = crate::inkling2::schema::AnswerGuide::new(&schema, &[], false, "").unwrap();
+        assert!(crate::inkling2::schema_fast::Advance::advance(
+            &mut guide,
+            b"{\"a\":\""
+        ));
+
+        // Inside a JSON string, ordinary text stands.
+        assert!(super::guided_draft_stands(
+            1, 64, false, false, b"hello", false, &guide
+        ));
+        // Real `<think>` or `<tool_call>` special token IDs MUST NOT stand even
+        // though their raw bytes are legal inside a JSON string literal.
+        assert!(!super::guided_draft_stands(
+            1, 64, false, true, b"<think>", false, &guide
+        ));
+        assert!(!super::guided_draft_stands(
+            1,
+            64,
+            false,
+            true,
+            b"<tool_call>",
+            false,
+            &guide
+        ));
+        // Empty pieces, EOS, and budget-exhausted tokens also fail.
+        assert!(!super::guided_draft_stands(
+            1, 64, false, false, b"", false, &guide
+        ));
+        assert!(!super::guided_draft_stands(
+            64, 64, false, false, b"ok", false, &guide
+        ));
     }
 }

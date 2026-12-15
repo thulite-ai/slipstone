@@ -3157,6 +3157,9 @@ pub enum StreamSinkEvent<'a> {
     Poll,
     /// One generated token's bytes plus optional vocabulary special-token flag.
     Token(&'a [u8], Option<bool>),
+    /// Synthetic framing bytes appended by a reply wrapper (e.g. `--plain-reply`
+    /// closing JSON) streamed without counting as an extra generated token.
+    WrapBytes(&'a [u8]),
 }
 
 /// A model the server runs.
@@ -4878,6 +4881,7 @@ fn run_job<M: Model>(
 struct Qwen35Parser {
     in_think: bool,
     in_tool: bool,
+    dropped_tool_frame: bool,
     buf: String,
     tool_buf: String,
     /// The declared tools: a parameter declared as a string is read as text.
@@ -4889,6 +4893,7 @@ impl Qwen35Parser {
         Self {
             in_think: starts_in_think,
             in_tool: false,
+            dropped_tool_frame: false,
             buf: String::new(),
             tool_buf: String::new(),
             tools: tools.to_vec(),
@@ -5008,11 +5013,13 @@ impl Qwen35Parser {
                         calls.push(tc);
                         break;
                     }
+                    self.dropped_tool_frame = true;
                     continue;
                 }
                 if done {
                     // Never promote an unclosed `<tool_call>` frame into an executable call.
                     self.in_tool = false;
+                    self.dropped_tool_frame = true;
                     self.buf.clear();
                     self.tool_buf.clear();
                 } else if self.buf.len() > 16 {
@@ -5111,6 +5118,8 @@ impl Qwen35Parser {
                     self.tool_buf.clear();
                     if let Some(tc) = call {
                         calls.push(tc);
+                    } else {
+                        self.dropped_tool_frame = true;
                     }
                 }
                 "</think>" if self.in_think => {
@@ -5158,6 +5167,7 @@ impl Qwen35Parser {
             if self.in_tool {
                 // Unclosed `<tool_call>` frame at EOF/truncation: never emit a callable tool.
                 self.in_tool = false;
+                self.dropped_tool_frame = true;
                 self.tool_buf.clear();
             }
         }
@@ -5172,6 +5182,14 @@ enum StreamParser {
 }
 
 impl StreamParser {
+    /// Whether the parser discarded a truncated or malformed tool-call frame
+    /// during this turn (disqualifying the turn from resumable session storage).
+    const fn had_dropped_tool_frame(&self) -> bool {
+        match self {
+            Self::Inkling2(_) => false,
+            Self::Qwen35(p) => p.dropped_tool_frame,
+        }
+    }
     /// The thinking-budget frame for `prompt`: Inkling 2's own. The Qwen 3.5
     /// dialect has none (Bonsai caps its thinking with `--thinking-cap`).
     fn think_budget_frame(&self, prompt: &str) -> Option<ThinkBudgetFrame> {
@@ -5623,14 +5641,17 @@ fn stream_generation<M: Model>(
             if !alive || a.stopped {
                 return false;
             }
-            let (piece, is_special) = match event {
+            let (piece, is_special, count_token) = match event {
                 StreamSinkEvent::Poll => return true,
-                StreamSinkEvent::Token(piece, is_special) => (piece, is_special),
+                StreamSinkEvent::Token(piece, is_special) => (piece, is_special, true),
+                StreamSinkEvent::WrapBytes(piece) => (piece, Some(false), false),
             };
             if is_special.is_some() {
                 saw_token_flags = true;
             }
-            emitted += 1;
+            if count_token {
+                emitted += 1;
+            }
             let go = if is_special == Some(true) {
                 let mut cont = true;
                 if !a.bytes.is_empty() {
@@ -5694,7 +5715,8 @@ fn stream_generation<M: Model>(
                 // boundary: either a tool call closed by its own `<|end_message|>`
                 // during the stream (never via a done-flush after truncation or
                 // missing `<|end_message|>`), or an EOS-terminated non-call reply.
-                let clean_boundary = called_in_stream || (g.ended && !a.rs.called());
+                let clean_boundary = !a.parser.had_dropped_tool_frame()
+                    && (called_in_stream || (g.ended && !a.rs.called()));
                 if turn.store
                     && cfg.max_sessions > 0
                     && matches!(how, Finish::Completed)
@@ -5758,12 +5780,19 @@ fn stream_generation<M: Model>(
                 t0.elapsed().as_secs_f64() * 1000.0,
                 if alive { "" } else { " (client gone)" }
             );
-            Some(GenMetrics {
-                cached_tokens: g.cached_tokens,
-                emitted,
-                first_token_ms: g.first_token_ms,
-                decode_ms: g.decode_ms,
-            })
+            // Cancelled before producing a first token: count as cancellation only
+            // rather than polluting TTFT and generation totals.
+            (!alive && emitted == 0).then_some(()).map_or_else(
+                || {
+                    Some(GenMetrics {
+                        cached_tokens: g.cached_tokens,
+                        emitted,
+                        first_token_ms: g.first_token_ms,
+                        decode_ms: g.decode_ms,
+                    })
+                },
+                |()| None,
+            )
         }
         Err(e) => {
             eprintln!(

@@ -5230,3 +5230,139 @@ fn prefill_poll_events_do_not_inflate_usage_or_break_stored_sessions() {
     stop.send(Control::Shutdown).unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn wrap_bytes_do_not_inflate_usage_and_dropped_qwen_tool_frames_do_not_store_sessions() {
+    struct WrapAndMalformedModel {
+        turn: usize,
+        last: Vec<u32>,
+    }
+    impl Model for WrapAndMalformedModel {
+        fn dialect(&self) -> PromptDialect {
+            PromptDialect::Qwen35
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+        fn supports_token_sessions(&self) -> bool {
+            true
+        }
+        fn last_generated_tokens(&self) -> Option<&[u32]> {
+            Some(&self.last)
+        }
+        fn tokenize_delta(
+            &self,
+            _need_end_sampling: bool,
+            turn: &Turn,
+        ) -> Result<(String, Vec<u32>), HttpError> {
+            let text = self.render_turn(turn)?;
+            let toks = text.bytes().map(u32::from).collect();
+            Ok((text, toks))
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!("wire calls generate_cancellable")
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            self.turn += 1;
+            if self.turn == 1 {
+                // 1 real token + uncounted WrapBytes closing JSON must report output_tokens = 1.
+                self.last.clear();
+                assert!(sink(StreamSinkEvent::Token(
+                    b"{\"slot_0\":\"hi",
+                    Some(false)
+                )));
+                assert!(sink(StreamSinkEvent::WrapBytes(b"\"}")));
+                Ok(Generated {
+                    tokens: 1,
+                    ended: true,
+                    ..Generated::default()
+                })
+            } else {
+                // Unclosed / malformed `<tool_call>` followed by EOS must NOT store a resumable session.
+                self.last = vec![10, 20];
+                assert!(sink(StreamSinkEvent::Token(b"<tool_call>", Some(true))));
+                assert!(sink(StreamSinkEvent::Token(
+                    b"<function=broken><parameter=x>1",
+                    Some(false)
+                )));
+                Ok(Generated {
+                    tokens: 2,
+                    ended: true,
+                    ..Generated::default()
+                })
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let mut cfg = config();
+    cfg.max_sessions = 4;
+    let server = thread::spawn(move || {
+        let mut m = WrapAndMalformedModel {
+            turn: 0,
+            last: Vec::new(),
+        };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    // 1. WrapBytes must stream `{"slot_0":"hi"}` while counting output_tokens == 1 (never 2!).
+    let r1 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(
+            &body("", USER)
+                .replace("\"max_output_tokens\":16", "\"max_output_tokens\":1")
+                .replace("\"max_output_tokens\": 16", "\"max_output_tokens\": 1"),
+        ),
+    )
+    .unwrap();
+    assert_eq!(r1.status, 200, "{}", r1.head);
+    let resp1 = response_completed_json(&r1.body);
+    assert_eq!(
+        at(&resp1, &["usage", "output_tokens"]).and_then(|v| match v {
+            Json::Number(s) => s.parse::<u64>().ok(),
+            _ => None,
+        }),
+        Some(1),
+        "WrapBytes must not increment usage.output_tokens"
+    );
+
+    // 2. Malformed/unclosed Qwen tool frame with store:true must NOT persist a session.
+    let stored = |extra: &str| body(extra, USER).replace("\"store\":false", "\"store\":true");
+    let r2 = fetch(addr, "POST", "/v1/responses", Some(&stored(""))).unwrap();
+    assert_eq!(r2.status, 200, "{}", r2.head);
+    let resp2 = response_completed_json(&r2.body);
+    let resp2_id = at_str(&resp2, &["id"]).expect("response id").to_owned();
+    let r3 = fetch(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&stored(&format!(r#","previous_response_id":"{resp2_id}""#))),
+    )
+    .unwrap();
+    assert_eq!(
+        r3.status, 404,
+        "malformed tool-call turn must not be stored as a resumable session: {}",
+        r3.head
+    );
+
+    stop.send(Control::Shutdown).unwrap();
+    server.join().unwrap();
+}

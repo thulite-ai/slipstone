@@ -755,6 +755,7 @@ pub(crate) fn check(o: &BonsaiCheckOpts) -> Result<(String, bool), Refusal> {
 
     // 2. Native blk.64 MTP speculative decode (steady-state CUDA Graph!)
     eng.reset(&stream)?;
+    eng.reset_mtp_stats();
     let first_mtp = eng.prefill(&stream, &prompt)?;
     let mut mtp = vec![first_mtp];
     let mut cur_m = first_mtp;

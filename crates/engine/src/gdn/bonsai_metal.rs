@@ -425,6 +425,7 @@ struct Scratch {
 #[derive(Debug)]
 pub struct BonsaiMetalSnapshot {
     pos: usize,
+    model_tag: u64,
     hidden: usize,
     num_kv_heads: usize,
     has_mtp: bool,
@@ -463,6 +464,7 @@ pub struct BonsaiMetalEngine {
     device: Device,
     kernels: GdnMetalKernels,
     cfg: BonsaiConfig,
+    model_tag: u64,
     max_seq: usize,
     pos: usize,
     /// Active ping-pong bank (`0` or `1`) holding committed GDN recurrent states.
@@ -635,6 +637,29 @@ impl BonsaiMetalEngine {
         let signs_5120 = upload_f32_slice(&device, s5120, &mut gpu_bytes)?;
         let signs_6144 = upload_f32_slice(&device, s6144, &mut gpu_bytes)?;
         let signs_17408 = upload_f32_slice(&device, s17408, &mut gpu_bytes)?;
+
+        // Compute a lightweight FNV-1a model identity tag over architecture, RoPE/norm
+        // hyperparameters, Hadamard signs, and a slice of `output_norm` weights so
+        // `restore_prefix` refuses snapshots taken from different checkpoints.
+        let mut model_tag = 0xcbf2_9ce4_8422_2325_u64;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                model_tag ^= u64::from(b);
+                model_tag = model_tag.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&(cfg.vocab_size as u64).to_le_bytes());
+        mix(&(cfg.trunk_layers as u64).to_le_bytes());
+        mix(&(cfg.hidden as u64).to_le_bytes());
+        mix(&(cfg.rope_dim as u64).to_le_bytes());
+        mix(&cfg.rope_freq_base.to_bits().to_le_bytes());
+        mix(&cfg.rms_norm_eps.to_bits().to_le_bytes());
+        for &v in s5120.iter().take(64) {
+            mix(&v.to_bits().to_le_bytes());
+        }
+        let mut norm_head = [0_u8; 64];
+        output_norm.download_at(0, &mut norm_head)?;
+        mix(&norm_head);
 
         let keep = cfg.ssm_conv_kernel - 1;
         let kv_layer_bytes = cfg
@@ -1187,6 +1212,7 @@ impl BonsaiMetalEngine {
             device,
             kernels,
             cfg,
+            model_tag,
             max_seq,
             pos: 0,
             gdn_bank: 0,
@@ -1256,8 +1282,8 @@ impl BonsaiMetalEngine {
     }
 
     /// Cumulative speculative decoding counters since engine load (preserved
-    /// across [`Self::reset`] so server telemetry stays strictly monotonic;
-    /// call [`Self::reset_mtp_stats`] to zero explicitly).
+    /// across [`Self::reset`] so server telemetry stays cumulative across cold
+    /// turns; call [`Self::reset_mtp_stats`] to zero explicitly).
     #[must_use]
     pub const fn mtp_stats(&self) -> MtpStats {
         self.mtp_stats
@@ -3327,6 +3353,7 @@ impl BonsaiMetalEngine {
         };
         Ok(BonsaiMetalSnapshot {
             pos: self.pos,
+            model_tag: self.model_tag,
             hidden: self.cfg.hidden,
             num_kv_heads: self.cfg.num_kv_heads,
             has_mtp: self.mtp.is_some(),
@@ -3357,6 +3384,7 @@ impl BonsaiMetalEngine {
         let nkv = self.cfg.num_kv_heads;
         let expected_kv_bytes = nkv.checked_mul(row_bytes).ok_or(Refusal::Size)?;
         if snap.pos > self.max_seq
+            || snap.model_tag != self.model_tag
             || snap.hidden != self.cfg.hidden
             || snap.num_kv_heads != nkv
             || snap.has_mtp != self.mtp.is_some()
@@ -3696,7 +3724,7 @@ impl BonsaiMetalServeModel {
         )
     }
 
-    fn save_prefix_snapshot(&mut self, prefix: &[u32]) {
+    fn save_prefix_snapshot(&mut self, prefix: &[u32], protect_len: Option<usize>) {
         if self.opts.prefix_slots == 0 || prefix.len() < 16 {
             return;
         }
@@ -3711,7 +3739,25 @@ impl BonsaiMetalServeModel {
         if need_bytes > max_bytes {
             return;
         }
-        // Evict oldest entries BEFORE allocating/downloading the new snapshot.
+        let is_protected = |c: &CachedMetalPrefix| {
+            protect_len.is_some_and(|plen| c.tokens.len() == plen && prefix.starts_with(&c.tokens))
+        };
+        let protected_count = self.prefix_cache.iter().filter(|c| is_protected(c)).count();
+        let protected_bytes: usize = self
+            .prefix_cache
+            .iter()
+            .filter(|c| is_protected(c))
+            .map(|c| c.snap.bytes())
+            .sum();
+        // Never evict a system-prefix snapshot saved earlier in the same request
+        // just to cache the full single-turn prompt; `device_tokens` already keeps
+        // the live conversation warm on GPU.
+        if protected_count >= self.opts.prefix_slots
+            || protected_bytes.saturating_add(need_bytes) > max_bytes
+        {
+            return;
+        }
+        // Evict oldest unprotected entries BEFORE allocating/downloading the new snapshot.
         while self.prefix_cache.len() >= self.opts.prefix_slots
             || self
                 .prefix_cache
@@ -3721,9 +3767,10 @@ impl BonsaiMetalServeModel {
                 .saturating_add(need_bytes)
                 > max_bytes
         {
-            if self.prefix_cache.pop_front().is_none() {
-                break;
-            }
+            let Some(victim) = self.prefix_cache.iter().position(|c| !is_protected(c)) else {
+                return;
+            };
+            let _ = self.prefix_cache.remove(victim);
         }
         if let Ok(snap) = self.engine.snapshot_prefix() {
             self.prefix_cache.push_back(CachedMetalPrefix {
@@ -3822,6 +3869,7 @@ impl Model for BonsaiMetalServeModel {
         self.generate_cancellable(prompt, max, guide, think, &mut |ev| match ev {
             StreamSinkEvent::Poll => true,
             StreamSinkEvent::Token(bytes, is_special) => emit(bytes, is_special),
+            StreamSinkEvent::WrapBytes(bytes) => emit(bytes, Some(false)),
         })
     }
 
@@ -3927,7 +3975,8 @@ impl Model for BonsaiMetalServeModel {
                 });
             }
             self.device_tokens.extend_from_slice(head);
-            self.save_prefix_snapshot(prompt.get(..mark).unwrap_or(prompt));
+            let protect = system_prefix.filter(|&sp_len| mark != sp_len);
+            self.save_prefix_snapshot(prompt.get(..mark).unwrap_or(prompt), protect);
             from = mark;
         }
         let sp = self.tok.special;
@@ -3984,7 +4033,7 @@ impl Model for BonsaiMetalServeModel {
         };
         self.device_tokens.extend_from_slice(suffix);
         if stable == prompt.len() {
-            self.save_prefix_snapshot(prompt);
+            self.save_prefix_snapshot(prompt, system_prefix);
         }
         let first_token_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_dec = Instant::now();
@@ -3996,6 +4045,7 @@ impl Model for BonsaiMetalServeModel {
 
         let mut emitted = 0_usize;
         let mut ended = false;
+        let mut sink_alive = true;
         let is_eos = |id: u32| id == sp.im_end || id == sp.endoftext;
         let calls_allowed = self.calls_allowed.get();
 
@@ -4058,6 +4108,7 @@ impl Model for BonsaiMetalServeModel {
                 )),
             };
             if !alive {
+                sink_alive = false;
                 break;
             }
 
@@ -4209,6 +4260,7 @@ impl Model for BonsaiMetalServeModel {
                         if let Some(kept) = chunk.get(..i) {
                             self.device_tokens.extend_from_slice(kept);
                         }
+                        sink_alive = false;
                         early_stop = true;
                         break;
                     }
@@ -4251,13 +4303,14 @@ impl Model for BonsaiMetalServeModel {
             cur_tok = next_tok;
         }
 
-        if let Some(mut w) = wrap
+        if sink_alive
+            && let Some(mut w) = wrap
             && !in_think
         {
             wrapped.clear();
             w.finish(&mut wrapped);
             if !wrapped.is_empty() {
-                let _ = sink(StreamSinkEvent::Token(&wrapped, Some(false)));
+                let _ = sink(StreamSinkEvent::WrapBytes(&wrapped));
             }
         }
         if used_wrap {
@@ -4561,11 +4614,17 @@ mod tests {
         engine.read_logits(&mut logits_a).unwrap();
         assert!(engine.read_logits_row(keep + 1, &mut logits_b).is_err());
 
+        // Step ONE identical decode step forward from the rewound state to prove
+        // recurrent GDN + KV + MTP state after rewind drives the next step cleanly.
+        let s_tok = *chunk.get(keep).unwrap();
+        let next_after_rewind = engine.step_plain(s_tok).unwrap();
+        let mut next_logits_rewind = vec![0.0_f32; engine.config().vocab_size];
+        engine.read_logits(&mut next_logits_rewind).unwrap();
+
         // Sampled MTP round exercises GPU top-k + 24-bit integer CDF + Leviathan/Chen verify.
         engine.set_sampler(Some((SampleParams::MODEL, 77))).unwrap();
         engine.set_sampled_draft(true);
-        let s_tok = *chunk.get(keep).unwrap();
-        let s_chunk = engine.step_mtp(s_tok, 5).unwrap();
+        let s_chunk = engine.step_mtp(next_after_rewind, 5).unwrap();
         assert_ne!(s_chunk.len(), 0);
         engine.set_sampler(None).unwrap();
         engine.set_sampled_draft(false);
@@ -4589,7 +4648,50 @@ mod tests {
             max_diff < 0.05,
             "rewind_round logits drifted too far from fresh plain replay: max_diff={max_diff}"
         );
-        assert_eq!(cur, *chunk.get(keep).unwrap());
+        assert_eq!(cur, s_tok);
+
+        // Run the exact same subsequent step from the restored + replayed state.
+        // Note: `rewind_round` replays `pre_round_tok` + `chunk[..keep]` inside the batched
+        // FP16-staged MPP verification pass, whereas `step_plain` uses FP32 B=1 GEMV; over
+        // 64 layers + 248K LM head that produces small (< 0.25) FP16-vs-FP32 logit noise
+        // while keeping cosine > 0.9999 and the exact same argmax token.
+        let next_after_restore = engine.step_plain(cur).unwrap();
+        let mut next_logits_restore = vec![0.0_f32; engine.config().vocab_size];
+        engine.read_logits(&mut next_logits_restore).unwrap();
+        assert_eq!(next_after_rewind, next_after_restore);
+        let next_diff = next_logits_rewind
+            .iter()
+            .zip(&next_logits_restore)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (&a, &b) in next_logits_rewind.iter().zip(&next_logits_restore) {
+            let (a, b) = (f64::from(a), f64::from(b));
+            dot += a * b;
+            na += a * a;
+            nb += b * b;
+        }
+        let cosine = dot / (na.sqrt() * nb.sqrt());
+        assert!(
+            next_diff < 0.25 && cosine > 0.9999,
+            "subsequent-step logits after rewind_round drifted from restored replay: next_diff={next_diff} cosine={cosine}"
+        );
+
+        // Verify a second `restore_prefix(&snap)` + identical `step_plain` replay is bit-exact.
+        engine.restore_prefix(&snap).unwrap();
+        let mut cur_exact = engine.step_plain(pre_round_tok).unwrap();
+        for &t in chunk.iter().take(keep) {
+            assert_eq!(cur_exact, t);
+            cur_exact = engine.step_plain(t).unwrap();
+        }
+        let next_exact = engine.step_plain(cur_exact).unwrap();
+        let mut next_logits_exact = vec![0.0_f32; engine.config().vocab_size];
+        engine.read_logits(&mut next_logits_exact).unwrap();
+        assert_eq!(next_exact, next_after_restore);
+        assert_eq!(
+            next_logits_exact, next_logits_restore,
+            "restore_prefix + step_plain replay must be bit-exact"
+        );
     }
 
     #[test]
