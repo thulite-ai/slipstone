@@ -308,9 +308,9 @@ pub fn effective_uid() -> u32 {
 pub fn open_nofollow_readonly(path: &std::path::Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    const FLAGS: i32 = 0x10000 | 0x800; // O_NOFOLLOW | O_NONBLOCK (linux-aarch64)
+    const FLAGS: i32 = 0o100_000 | 0o4000; // O_NOFOLLOW (0x8000) | O_NONBLOCK (0x800) (linux-aarch64)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    const FLAGS: i32 = 0x20000 | 0x800; // O_NOFOLLOW | O_NONBLOCK (linux-x86_64)
+    const FLAGS: i32 = 0o400_000 | 0o4000; // O_NOFOLLOW (0x20000) | O_NONBLOCK (0x800) (linux-x86_64)
     #[cfg(target_os = "macos")]
     const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK (darwin)
 

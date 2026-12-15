@@ -1560,7 +1560,9 @@ impl SnapshotDiskStore {
                 key_hex,
                 bytes: file_len,
             });
-            let _ = self.evict_to_budget(0);
+            if self.evict_to_budget(0).is_err() {
+                self.write_errors = self.write_errors.saturating_add(1);
+            }
         }
         self.hits = self.hits.saturating_add(1);
         Some((header, raw, bytes))
