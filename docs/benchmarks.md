@@ -71,6 +71,11 @@ Built-in 64K `slipstone bench` (`slipstone bench --model Ternary-Bonsai-2.5-27B-
 - **Plain `--no-mtp` (`--ctx-size 65536 --max-tokens 32 --no-mtp`):** **`16.49 tok/s`**, `gpu_bytes = 7,556,568,640` (`7.04 GiB`).
 - Note: on Metal 4, the batched MPP verification pass stages activations in FP16 whereas plain single-token decode accumulates in FP32, so greedy MTP matches plain decode empirically on the 123-token benchmark while sampled MTP preserves the batched verifier's target distribution (and like CUDA, `--draft-adapt --sampled-draft` updates adaptive draft depth across requests, so strict per-seed replay determinism requires `--no-mtp`).
 
+`0.4.0` Metal 4 follow-up measurements on the same Apple M6 (32 GiB, `64K` ctx, `Q4_0` KV):
+- **Fused compressed-domain `Q4_0` GQA & Metal 4 MPP Flash-SDPA (`0` extra GPU bytes):** 16K needle prefill improved from `36.0 tok/s` (`459.0 s`) to **`158.3 tok/s` (`104.2 s`, `4.40x` faster)**, and 4K needle prefill from `85.5 tok/s` (`47.7 s`) to **`167.2 tok/s` (`24.4 s`, `1.96x` faster)** with `2/2` needle recall and `64/64` greedy MTP parity (`55.70 tok/s` on 64K `slipstone bench`).
+- **`.slipsnap` (`SinkState` + `KVTC`) prefix compression (`pos = 5,932`, `260.44 MiB` raw, `35.06 s` cold prefill):** `Lossless` `244.26 MiB` (`1.07x`, `logit_cos = 1.000000`, `636 ms` decode), `Balanced` **`66.69 MiB` (`3.91x`, `444 ms` decode / `79x` faster than cold prefill, `logit_cos = 0.9882`)**, `Compact` **`60.65 MiB` (`4.29x`, `381 ms` decode / `92x` faster than cold prefill, `logit_cos = 0.9868`)**, all with exact 1-turn and 2-turn chained needle recall.
+- **`Twig` (`--tree-draft`, `0` extra GPU bytes):** on harder 192-token lock-free SPSC reasoning decode, `--tree-draft` reached **`25.06 tok/s`** greedy vs `23.13 tok/s` linear (**`+8.3%`**, `96/96` parity) and **`26.41 tok/s`** sampled `T=1.0` vs `25.08 tok/s` linear (**`+5.3%`**); default linear `d=7` remains faster on high-acceptance boilerplate (`51.0` vs `37.9 tok/s` greedy on 4K `slipstone bench`).
+
 ---
 
 ## Inkling 2 Mini on NVIDIA RTX 5070 Ti 16 GB, CUDA, 196K ctx (`dspark Q8_0`)

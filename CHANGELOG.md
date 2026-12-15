@@ -2,7 +2,7 @@
 
 All notable changes to **slipstone** are documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-15
 
 ### Added
 - **Optional `x402` v2 payment seller middleware & `X-Slipstone-Usage` metering (`x402`, `inkling2::serve`, `cli`, `docs/api.md`):**

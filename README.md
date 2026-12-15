@@ -2,7 +2,7 @@
 
 **slipstone** is a standalone GPU inference engine written in pure Rust for **NVIDIA CUDA** (Linux x86_64, `sm_80+`, driver CUDA 11.8+) and **Apple Silicon Metal 4** (macOS arm64). One `cargo build --release` produces a single binary with zero crates.io dependencies, zero `build.rs` scripts, no Python runtime, no C/C++ wrapper, and no CUDA toolkit or Xcode project.
 
-`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health`) with per-request sampling, token-ID control framing, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, a bounded FIFO queue with client disconnect cancellation (between prefill chunks on Metal and between decode steps), independent-turn system-prompt KV prefix caching, opt-in token-ID session resume (`--max-sessions`), and graceful `SIGINT`/`SIGTERM` shutdown.
+`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health`) with per-request sampling, token-ID control framing, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, a bounded FIFO queue with client disconnect cancellation (between prefill chunks on Metal and between decode steps), independent-turn system-prompt KV prefix caching with optional `.slipsnap` (`SinkState` + `KVTC`) compression, disk hibernation (`--snapshot-dir`), and `X-Slipstone-Scope` isolation, opt-in token-ID session resume (`--max-sessions`), `X-Slipstone-Usage` metering headers, optional off-by-default `x402` v2 payment middleware (`--x402-*`), and graceful `SIGINT`/`SIGTERM` shutdown.
 
 ## 1. Install and verify (no GPU required)
 
@@ -12,15 +12,15 @@ Download the Linux x86_64 (`glibc 2.35+`) or Apple Silicon macOS arm64 archive a
 
 ```sh
 # Example (Linux x86_64; substitute aarch64-macos on Apple Silicon)
-curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.3.0/slipstone-v0.3.0-x86_64-linux.tar.gz
-curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.3.0/SHA256SUMS
+curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.4.0/slipstone-v0.4.0-x86_64-linux.tar.gz
+curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.4.0/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf slipstone-v0.3.0-x86_64-linux.tar.gz
-cd slipstone-v0.3.0-x86_64-linux
+tar -xzf slipstone-v0.4.0-x86_64-linux.tar.gz
+cd slipstone-v0.4.0-x86_64-linux
 ./slipstone --version
 ```
 
-On macOS, verify with `shasum -a 256 --ignore-missing -c SHA256SUMS`, `cd slipstone-v0.3.0-aarch64-macos`, and clear Gatekeeper quarantine on the extracted binary (`xattr -dr com.apple.quarantine ./slipstone`).
+On macOS, verify with `shasum -a 256 --ignore-missing -c SHA256SUMS`, `cd slipstone-v0.4.0-aarch64-macos`, and clear Gatekeeper quarantine on the extracted binary (`xattr -dr com.apple.quarantine ./slipstone`).
 
 ### Or build from source
 
@@ -139,7 +139,7 @@ Runnable scripts for **streaming**, **`/v1/responses`**, **tool calling**, **JSO
 | Property | How it is enforced |
 |---|---|
 | **No vendor SDK at build time** | Kernels are authored directly as PTX (ISA 7.8, `sm_80`) and Metal Shading Language text in `.rs` files and compiled by the vendor driver at load (`0` `build.rs`, no `nvcc`, no Xcode). |
-| **Minimal link surface (`0.3.0`)** | macOS arm64 binary (`3.41 MiB` Mach-O) links only `/usr/lib/libSystem.B.dylib`; Linux x86_64 (`8.65 MiB` unstripped ELF PIE) links only `libc`, `libm`, and `libgcc_s`. `libcuda.so.1` and `Metal.framework` are opened at run time. |
+| **Minimal link surface (`0.4.0`)** | macOS arm64 binary (`3.82 MiB` Mach-O) links only `/usr/lib/libSystem.B.dylib`; Linux x86_64 (`9.02 MiB` unstripped ELF PIE) links only `libc`, `libm`, and `libgcc_s`. `libcuda.so.1` and `Metal.framework` are opened at run time. |
 | **Zero external dependencies** | Three workspace crates (`slipstone`, `slipstone-engine`, `slipstone-text`), verified by `sh scripts/check-zero-deps.sh`. |
 | **Isolated `unsafe` boundary** | Workspace lints set `unsafe_code = "forbid"`; `crates/engine/Cargo.toml` sets `unsafe_code = "deny"` so `crates/engine/src/ffi/mod.rs` holds the sole `#[allow(unsafe_code)]`, with `// SAFETY:` comments on every block, verified across all `.rs` files by `crates/engine/tests/lints.rs`. |
 | **Hardened driver load & fail-closed readers** | `crates/engine/src/loader.rs` refuses `LD_PRELOAD`/`LD_LIBRARY_PATH`/`LD_AUDIT`, refuses group- or world-writable paths (`mode & 0o022 != 0`), checks `/proc/self/maps`, and records the driver SHA-256 (does not pin it). All file/HTTP/image/trace readers check bounds before allocating ([SECURITY.md](SECURITY.md)). |
@@ -165,7 +165,7 @@ Run `slipstone help <command>` for flags (passing an unknown flag prints the bac
 All throughput numbers use the identical client wall clock via [benchmarks/run_public_bench.py](benchmarks/run_public_bench.py) (CUDA and Inkling reports from `0.2.1`; Bonsai Metal 4 measured on Apple M6). Full tables, caveats, and raw JSON reports live in [docs/benchmarks.md](docs/benchmarks.md) and [benchmarks/results/](benchmarks/results/).
 
 - **Ternary-Bonsai-2.5-27B on RTX 5070 Ti 16 GB (CUDA, 262K ctx, `q4_0` KV, sampled):** **298.3 tok/s** median decode with MTP (`d=7`) vs **103.2 tok/s** slipstone plain (`d=0`) vs **99.1 tok/s** Prism ML `llama-server` (`prism-b12232`, no MTP); `3,081 tok/s` 4K prefill (`1.50x`); `3/3` needles to 66K; **`793 MiB` less peak VRAM** (`13.46` vs `14.23 GiB`).
-- **Ternary-Bonsai-2.5-27B on Apple M6 32 GiB (Metal 4, 64K ctx, `q4_0` KV):** **30.3 tok/s** median sampled decode (`T=1.0`, peak `41.7`) with MTP (`d=7`) vs **16.3 tok/s** plain (`--no-mtp`, `1.86x`) on the 12-prompt public suite (`110.1x` system-prompt prefix cache speedup `75.6 s -> 686 ms`, `2/2` needles to 16K, `7.36 GiB` GPU buffers / `7.82–7.96 GiB` `phys_footprint`); **`50.2 tok/s`** greedy MTP (`3.06x`, `123/123` parity) and **`44.6 tok/s`** sampled MTP (`2.72x`) on built-in 64K `slipstone bench`.
+- **Ternary-Bonsai-2.5-27B on Apple M6 32 GiB (Metal 4, 64K ctx, `q4_0` KV):** **30.3 tok/s** median sampled decode (`T=1.0`, peak `41.7`) with MTP (`d=7`) vs **16.3 tok/s** plain (`--no-mtp`, `1.86x`) on the 12-prompt public suite (`110.1x` system-prompt prefix cache speedup `75.6 s -> 686 ms`, `2/2` needles to 16K, `7.36 GiB` GPU buffers / `7.82–7.96 GiB` `phys_footprint`); **`55.7 tok/s`** greedy MTP on 64K `slipstone bench` (`50.2 tok/s` / `3.06x` / `123/123` parity in `0.3.0`, `44.6 tok/s` sampled). In `0.4.0` on the same M6 (`0` extra GPU bytes): Metal 4 MPP Flash-SDPA lifts 16K needle prefill to **`158.3 tok/s`** (`4.40x` over `36.0 tok/s`) and 4K prefill to **`167.2 tok/s`** (`1.96x`); `.slipsnap` (`SinkState` + `KVTC`) compresses a 5.9K-token prefix **`3.91x`–`4.29x`** (`260.4 -> 66.7 / 60.7 MiB`, `79x`–`92x` faster than cold prefill); and opt-in `--tree-draft` (`Twig`) adds **`+8.3%`** greedy (`25.1` vs `23.1 tok/s`) / **`+5.3%`** sampled (`26.4` vs `25.1 tok/s`) on harder 192-token reasoning decode.
 
 <p align="center"><img src="docs/assets/bench-bonsai-5070ti-1600x900.png" alt="slipstone 0.2.1 Bonsai-2.5-27B on RTX 5070 Ti CUDA (equal client wall clock): 298.3 tok/s MTP median vs 103.2 plain vs 99.1 llama.cpp, 3,081 tok/s 4K prefill, 793 MiB less peak VRAM" width="760"></p>
 
@@ -185,7 +185,7 @@ All throughput numbers use the identical client wall clock via [benchmarks/run_p
 - **Two open models only:** Ternary-Bonsai-2.5-27B (CUDA and Metal 4) and Inkling 2 Mini (Metal 4 and CUDA). Adding a new architecture means writing its PTX/MSL kernels and forward pass in Rust; there is no generic graph interpreter.
 - **Platforms:** Linux x86_64 with NVIDIA `sm_80+` and macOS arm64 with Apple Silicon Metal 4. No native Windows, AMD ROCm, Intel, Vulkan, or multi-GPU tensor parallelism.
 - **Concurrency:** one generation runs on the GPU at a time (no continuous batching); concurrent requests wait in the bounded FIFO queue.
-- **Parsers & network:** HTTP, JSON, GGUF, safetensors, PNG, JPEG, and `.sliptrace` readers are safe Rust and fail closed with unit tests, but have not been continuously fuzz-tested. Plain HTTP only; put TLS in front off loopback ([docs/deploy.md](docs/deploy.md)).
+- **Parsers & network:** HTTP, JSON, GGUF, safetensors, PNG, JPEG, `.sliptrace`, and `.slipsnap` readers are safe Rust and fail closed with unit tests, but have not been continuously fuzz-tested. Plain HTTP only; put TLS in front off loopback ([docs/deploy.md](docs/deploy.md)).
 
 ## Repository layout
 
@@ -199,8 +199,10 @@ crates/
     loader.rs    hardened libcuda.so.1 opener (refuses 0o022 paths, records SHA-256)
     sampling.rs  f64-validated sampling, penalties, and guided draw
     trace.rs     streaming .sliptrace (SLIPTRC1) writer, reader, and CPU comparator
+    snapshot/    .slipsnap (SLIPSNP1) SinkState + KVTC prefix codec and 0600 disk store
+    x402.rs      optional x402 v2 ERC-3009 payment middleware and X-Slipstone-Usage metering
     gdn/         Ternary-Bonsai-2.5-27B (GGUF/PTQ1_0, Gated DeltaNet, CUDA graphs + MTP,
-                 parallel BPE, native Metal 4 engine, 43 base + 6 optional MPP MSL kernels)
+                 parallel BPE, native Metal 4 engine, Twig tree speculation, 51 base + 6 optional MPP MSL kernels)
     inkling2/    Inkling 2 Mini (CUDA + metal/ Metal 4, PNG/JPEG vision, dspark/DFlash2,
                  repacker, JSON-schema grammar guide, shared HTTP/FIFO/stop server)
     recurloop/   Synthetic-weight two-stream recurrent reference (CPU FP32, CUDA PTX, Metal 4 MSL)

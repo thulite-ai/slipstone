@@ -41,14 +41,35 @@ Only the latest release gets fixes.
   head-first key check, per-peer pre-auth cap, failed-auth rate limit,
   deadlines, JSON parse bounds, image-count/row caps, and process-wide
   decoded-image byte cap.
-- **Single-tenant caches and sessions.** `slipstone serve` is designed as
-  a single-tenant inference server (one operator key). Warm KV/SSM prefix
-  caches, the Metal decoded-image byte cache, and opt-in `--max-sessions`
-  in-memory `/v1/responses` token-ID sessions (disabled by default at `0`,
-  IDs drawn from the OS CSPRNG) are scoped to the server instance; do not
-  share a single `slipstone serve` instance across mutually untrusted tenants
-  whose prompt prefixes, sessions, or image presence must remain hidden from
-  one another.
+- **Single-tenant caches and sessions (with opt-in `X-Slipstone-Scope`).**
+  `slipstone serve` is designed as a single-tenant inference server (one
+  operator key). Warm KV/SSM prefix caches, the Metal decoded-image byte
+  cache, and opt-in `--max-sessions` in-memory `/v1/responses` token-ID
+  sessions (disabled by default at `0`, IDs drawn from the OS CSPRNG) are
+  scoped to the server instance; do not share a single `slipstone serve`
+  instance across mutually untrusted tenants whose prompt prefixes, sessions,
+  or image presence must remain hidden from one another. On Bonsai, the
+  optional `X-Slipstone-Scope: <64-hex>` header isolates live GPU
+  continuation, RAM/disk `.slipsnap` prefix hydration, and `/v1/responses`
+  sessions by exact scope digest (Inkling 2 fails closed with `501`).
+- **`.slipsnap` disk snapshots are untrusted input.** Opt-in `--snapshot-dir`
+  enforces an owner-only (`0700`) directory preflight, reads with `O_NOFOLLOW`
+  + `fstat` pre-allocation bounds, validates the 168-byte `SLIPSNP1` header,
+  full-file GGUF Merkle-SHA-256 fingerprint, layout tuple, codec profile,
+  token-ID SHA-256, `scope_digest`, and 32-byte full-file SHA-256 footer
+  before hydrating, and writes atomically with `0600` permissions + `fsync`.
+- **Optional `x402` v2 payment middleware (`--x402-*`).** Strictly off by
+  default. When enabled, the facilitator URL is restricted to exact loopback
+  literals (`127.0.0.1` or `[::1]`, port `1..=65535`, no DNS, no redirects, no
+  remote plaintext hops; run on a single-tenant host or bind a root-owned port
+  `< 1024` on default Linux). Incoming `PAYMENT-SIGNATURE` headers enforce
+  canonical RFC 4648 base64, depth `<= 8`, zero duplicate JSON keys, mandatory
+  exact EIP-712 `accepted.extra.{name, version}`, Permit2/approval/prepaid
+  refusal, wall-clock `validAfter`/`validBefore` checks, zero logging or echo
+  of raw payment authority or facilitator diagnostics, a bounded 16-way
+  `/verify` gate (`503 x402_verify_busy`), and a split-capacity atomic
+  dual-key replay ledger (`128` in-flight, `4,096` terminal evicting `Settled`
+  before `Ambiguous`).
 - **One active generation with a bounded FIFO queue.** One request runs on
   the GPU at a time; waiting requests queue in FIFO order up to
   `--max-queue` (default 8, maximum 32; `--max-queue 0` restores immediate
