@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Zero-dependency `.slipsnap` (`SLIPSNP1`) compressed prefix snapshot container
 //! combining **`SinkState`** adaptive low-rank SVD on Gated DeltaNet recurrent states
 //! and **`KVTC`** (ICLR 2026) transform coding on `Q4_0` attention KV caches.
@@ -32,7 +34,7 @@ pub mod sinkstate;
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -435,6 +437,8 @@ pub struct SnapshotCacheStats {
     pub disk_bytes: u64,
     /// Cumulative `--snapshot-dir` hibernation hydration hits.
     pub disk_hits: u64,
+    /// Cumulative `--snapshot-dir` write/persistence failures.
+    pub disk_write_errors: u64,
 }
 
 /// Compute the canonical domain-separated prefix token digest:
@@ -452,17 +456,19 @@ pub fn compute_prefix_tokens_sha256(tokens: &[u32]) -> [u8; 32] {
 }
 
 /// Compute the opaque O(1) `.slipsnap` lookup/filename key digest covering
-/// checkpoint identity, isolation scope, and prefix token digest.
+/// checkpoint identity, isolation scope, codec profile, and prefix token digest.
 #[must_use]
 pub fn compute_storage_key(
     model_fingerprint: &[u8; 32],
     scope_digest: &[u8; 32],
+    profile: CodecProfile,
     prefix_tokens_sha256: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"SLIPSNP1-KEY\0");
     h.update(model_fingerprint);
     h.update(scope_digest);
+    h.update(&[profile as u8]);
     h.update(prefix_tokens_sha256);
     h.finalize()
 }
@@ -799,6 +805,16 @@ pub fn encode_slipsnap(
     let gdn_sec_start = payload.len();
     let mut sinkstate_stats = SinkStateStats::default();
     for (chunk, st) in gdn_results {
+        if payload
+            .len()
+            .checked_add(chunk.len())
+            .and_then(|n| u64::try_from(n).ok())
+            .is_none_or(|n| n > MAX_SLIPSNAP_PAYLOAD_BYTES)
+        {
+            return Err(SnapshotError::Corrupt(
+                "encoded payload exceeds 2 GiB ceiling",
+            ));
+        }
         payload.extend_from_slice(&chunk);
         sinkstate_stats.zero_heads = sinkstate_stats.zero_heads.saturating_add(st.zero_heads);
         sinkstate_stats.low_rank_heads = sinkstate_stats
@@ -840,6 +856,16 @@ pub fn encode_slipsnap(
     let kv_sec_start = payload.len();
     let mut kvtc_stats = KvtcStats::default();
     for (chunk, st) in kv_results {
+        if payload
+            .len()
+            .checked_add(chunk.len())
+            .and_then(|n| u64::try_from(n).ok())
+            .is_none_or(|n| n > MAX_SLIPSNAP_PAYLOAD_BYTES)
+        {
+            return Err(SnapshotError::Corrupt(
+                "encoded payload exceeds 2 GiB ceiling",
+            ));
+        }
         payload.extend_from_slice(&chunk);
         kvtc_stats.raw_heads = kvtc_stats.raw_heads.saturating_add(st.raw_heads);
         kvtc_stats.lossless_lz_heads = kvtc_stats
@@ -1148,9 +1174,10 @@ struct DiskEntry {
     bytes: u64,
 }
 
-/// Fail-closed `--snapshot-dir` `.slipsnap` persistence store with `0600` file
-/// permissions, symlink refusal, atomic temp+sync+rename writes, O(1) keyed
-/// prefix lookup, and bounded LRU disk-budget eviction.
+/// Fail-closed `--snapshot-dir` `.slipsnap` persistence store with `0700` owner-only
+/// directory checks, `0600` file permissions, `O_NOFOLLOW` + `fstat` bounded reads,
+/// header pre-checks before decode, atomic temp+sync+rename+dir-fsync writes,
+/// profile-scoped O(1) keyed lookup, and LRU disk-budget eviction.
 #[derive(Debug)]
 pub struct SnapshotDiskStore {
     dir: PathBuf,
@@ -1160,6 +1187,7 @@ pub struct SnapshotDiskStore {
     entries: VecDeque<DiskEntry>,
     total_bytes: u64,
     hits: u64,
+    write_errors: u64,
 }
 
 fn ensure_safe_dir(dir: &Path) -> Result<(), SnapshotError> {
@@ -1169,7 +1197,8 @@ fn ensure_safe_dir(dir: &Path) -> Result<(), SnapshotError> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| SnapshotError::Io(format!("chmod 0700 {}: {e}", dir.display())))?;
         }
     }
     let meta = fs::symlink_metadata(dir)
@@ -1180,16 +1209,49 @@ fn ensure_safe_dir(dir: &Path) -> Result<(), SnapshotError> {
             dir.display()
         )));
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let my_uid = crate::ffi::sys::effective_uid();
+        if meta.uid() != my_uid {
+            return Err(SnapshotError::Io(format!(
+                "snapshot-dir {} must be owned by effective uid {my_uid} (found {})",
+                dir.display(),
+                meta.uid()
+            )));
+        }
+        let perm = meta.mode() & 0o777;
+        if (perm & 0o077) != 0 {
+            return Err(SnapshotError::Io(format!(
+                "snapshot-dir {} permissions {perm:04o} must not be group/world accessible (use 0700)",
+                dir.display()
+            )));
+        }
+    }
     Ok(())
 }
 
 impl SnapshotDiskStore {
+    /// Validate (or create with `0700`) a `--snapshot-dir` before loading multi-GiB
+    /// model weights so misconfigured permissions or symlink paths fail immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError::Io`] if `dir` is a symlink, not owned by the
+    /// running user, group/world accessible, not a directory, or unreadable.
+    pub fn preflight_dir(dir: &Path) -> Result<(), SnapshotError> {
+        ensure_safe_dir(dir)?;
+        let _ = fs::read_dir(dir)
+            .map_err(|e| SnapshotError::Io(format!("read_dir {}: {e}", dir.display())))?;
+        Ok(())
+    }
+
     /// Open or create a fail-closed `.slipsnap` directory store.
     ///
     /// # Errors
     ///
-    /// Returns [`SnapshotError::Io`] if `dir` is a symlink, not a directory, or
-    /// cannot be created/read.
+    /// Returns [`SnapshotError::Io`] if `dir` is a symlink, not owned by the
+    /// running user, group/world accessible, not a directory, or unreadable.
     pub fn open(
         dir: PathBuf,
         max_bytes: u64,
@@ -1205,36 +1267,50 @@ impl SnapshotDiskStore {
             entries: VecDeque::new(),
             total_bytes: 0,
             hits: 0,
+            write_errors: 0,
         };
-        store.index_existing();
+        store.index_existing()?;
         Ok(store)
     }
 
-    fn index_existing(&mut self) {
-        let Ok(rd) = fs::read_dir(&self.dir) else {
-            return;
-        };
-        for item in rd.flatten() {
-            let path = item.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+    fn index_existing(&mut self) -> Result<(), SnapshotError> {
+        let rd = fs::read_dir(&self.dir)
+            .map_err(|e| SnapshotError::Io(format!("read_dir {}: {e}", self.dir.display())))?;
+        let mut indexed: Vec<(std::time::SystemTime, DiskEntry)> = Vec::new();
+        for item_res in rd {
+            let Ok(item) = item_res else {
                 continue;
             };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
-            }
+            let path = item.path();
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
+            // Clean up any leftover `.tmp-*.slipsnap` files from crashed runs.
+            if name.starts_with(".tmp-") && name.ends_with(".slipsnap") {
+                if let Ok(meta) = fs::symlink_metadata(&path)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
+                {
+                    let _ = fs::remove_file(&path);
+                }
+                continue;
+            }
             let Some(stem) = name.strip_suffix(".slipsnap") else {
                 continue;
             };
             if parse_hex_32(stem).is_none() {
                 continue;
             }
-            // Read only the 168-byte header to check ownership by this model/layout.
-            let Ok(mut f) = File::open(&path) else {
+            // Open with O_NOFOLLOW and inspect fstat metadata on the open handle.
+            let Ok(mut f) = crate::ffi::sys::open_nofollow_readonly(&path) else {
                 continue;
             };
+            let Ok(meta) = f.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
             let mut hdr_buf = [0_u8; SLIPSNAP_HEADER_LEN as usize];
             if f.read_exact(&mut hdr_buf).is_err() {
                 continue;
@@ -1248,12 +1324,54 @@ impl SnapshotDiskStore {
                 continue;
             }
             let len = meta.len();
-            self.total_bytes = self.total_bytes.saturating_add(len);
-            self.entries.push_back(DiskEntry {
-                key_hex: stem.to_owned(),
-                bytes: len,
-            });
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            indexed.push((
+                mtime,
+                DiskEntry {
+                    key_hex: stem.to_owned(),
+                    bytes: len,
+                },
+            ));
         }
+        // Sort oldest-first to approximate LRU across restarts, then enforce max_bytes.
+        indexed.sort_by_key(|(mtime, _)| *mtime);
+        for (_, entry) in indexed {
+            self.total_bytes = self.total_bytes.saturating_add(entry.bytes);
+            self.entries.push_back(entry);
+        }
+        let _ = self.evict_to_budget(0);
+        Ok(())
+    }
+
+    fn evict_to_budget(&mut self, incoming: u64) -> Result<bool, SnapshotError> {
+        while self.total_bytes.saturating_add(incoming) > self.max_bytes {
+            let Some(victim) = self.entries.front().cloned() else {
+                return Ok(false);
+            };
+            let vpath = self.path_for_key(&victim.key_hex);
+            match fs::symlink_metadata(&vpath) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(SnapshotError::Io(
+                        "refusing to unlink symlink during snapshot eviction".to_owned(),
+                    ));
+                }
+                Ok(_) => {
+                    fs::remove_file(&vpath).map_err(|e| {
+                        SnapshotError::Io(format!("evict {}: {e}", vpath.display()))
+                    })?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(SnapshotError::Io(format!(
+                        "stat victim {}: {e}",
+                        vpath.display()
+                    )));
+                }
+            }
+            let _ = self.entries.pop_front();
+            self.total_bytes = self.total_bytes.saturating_sub(victim.bytes);
+        }
+        Ok(true)
     }
 
     /// Number of tracked `.slipsnap` files for the active model.
@@ -1272,6 +1390,17 @@ impl SnapshotDiskStore {
     #[must_use]
     pub const fn hits(&self) -> u64 {
         self.hits
+    }
+
+    /// Cumulative disk persistence errors observed by this store.
+    #[must_use]
+    pub const fn write_errors(&self) -> u64 {
+        self.write_errors
+    }
+
+    /// Increment the disk persistence error telemetry counter.
+    pub fn record_write_error(&mut self) {
+        self.write_errors = self.write_errors.saturating_add(1);
     }
 
     fn path_for_key(&self, key_hex: &str) -> PathBuf {
@@ -1294,11 +1423,12 @@ impl SnapshotDiskStore {
         let key = compute_storage_key(
             &snap.header.model_fingerprint_sha256,
             &snap.header.scope_digest,
+            snap.header.profile,
             &snap.header.prefix_tokens_sha256,
         );
         let key_hex = format_hex_32(&key);
 
-        // If already tracked with identical key, promote to MRU and skip rewrite.
+        // If already tracked with identical profile-scoped key, promote to MRU and skip rewrite.
         if let Some(idx) = self.entries.iter().position(|e| e.key_hex == key_hex) {
             if let Some(entry) = self.entries.remove(idx) {
                 self.entries.push_back(entry);
@@ -1307,17 +1437,8 @@ impl SnapshotDiskStore {
         }
 
         // Evict oldest `.slipsnap` files until `need` fits under `max_bytes`.
-        while self.total_bytes.saturating_add(need) > self.max_bytes {
-            let Some(victim) = self.entries.pop_front() else {
-                return Ok(false);
-            };
-            self.total_bytes = self.total_bytes.saturating_sub(victim.bytes);
-            let vpath = self.path_for_key(&victim.key_hex);
-            if let Ok(meta) = fs::symlink_metadata(&vpath)
-                && !meta.file_type().is_symlink()
-            {
-                let _ = fs::remove_file(&vpath);
-            }
+        if !self.evict_to_budget(need)? {
+            return Ok(false);
         }
 
         let final_path = self.path_for_key(&key_hex);
@@ -1353,6 +1474,7 @@ impl SnapshotDiskStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(SnapshotError::Io(format!("rename snapshot: {e}")));
         }
+        let _ = crate::ffi::sys::sync_dir(&self.dir);
 
         self.total_bytes = self.total_bytes.saturating_add(need);
         self.entries.push_back(DiskEntry {
@@ -1363,31 +1485,68 @@ impl SnapshotDiskStore {
     }
 
     /// Attempt an O(1) keyed disk lookup and full SHA-256 + metadata decode for
-    /// exact `(model_fingerprint, scope_digest, prefix_tokens)`.
+    /// exact `(model_fingerprint, scope_digest, expected_profile, prefix_tokens)`.
+    ///
+    /// Opens with `O_NOFOLLOW`, bounds the read using `fstat` on the open handle,
+    /// and validates the 168-byte header (`pos`, `profile`, `model_fingerprint`,
+    /// `scope_digest`, `prefix_tokens_sha256`, `layout`) BEFORE decoding payload sections.
     pub fn load_for_prefix(
         &mut self,
         scope_digest: &[u8; 32],
+        expected_profile: CodecProfile,
         prefix_tokens: &[u32],
     ) -> Option<(SnapshotHeader, RawBonsaiSnapshot, Vec<u8>)> {
         let prefix_sha = compute_prefix_tokens_sha256(prefix_tokens);
-        let key = compute_storage_key(&self.model_fingerprint, scope_digest, &prefix_sha);
+        let key = compute_storage_key(
+            &self.model_fingerprint,
+            scope_digest,
+            expected_profile,
+            &prefix_sha,
+        );
         let key_hex = format_hex_32(&key);
         let path = self.path_for_key(&key_hex);
 
-        let meta = fs::symlink_metadata(&path).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        let file = crate::ffi::sys::open_nofollow_readonly(&path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
             return None;
         }
         let max_file = MAX_SLIPSNAP_PAYLOAD_BYTES
             .saturating_add(u64::from(SLIPSNAP_HEADER_LEN))
             .saturating_add(SLIPSNAP_FOOTER_LEN as u64);
-        if meta.len() > max_file {
+        let file_len = meta.len();
+        if file_len > max_file
+            || file_len < u64::from(SLIPSNAP_HEADER_LEN).saturating_add(SLIPSNAP_FOOTER_LEN as u64)
+        {
             return None;
         }
-        let bytes = fs::read(&path).ok()?;
+        let mut bytes = Vec::with_capacity(usize::try_from(file_len).ok()?);
+        let read_n = file
+            .take(file_len.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if u64::try_from(read_n).ok()? != file_len {
+            return None;
+        }
+
+        // Fail-closed header pre-check BEFORE full payload decode/allocation.
+        let pre_hdr = parse_header(&bytes).ok()?;
+        if pre_hdr.profile != expected_profile
+            || pre_hdr.pos as usize != prefix_tokens.len()
+            || !ct_eq_32(&pre_hdr.model_fingerprint_sha256, &self.model_fingerprint)
+            || !ct_eq_32(&pre_hdr.scope_digest, scope_digest)
+            || !ct_eq_32(&pre_hdr.prefix_tokens_sha256, &prefix_sha)
+            || pre_hdr.layout != self.layout
+        {
+            return None;
+        }
+
         let (header, raw) =
             decode_slipsnap(&bytes, &self.model_fingerprint, self.layout, scope_digest).ok()?;
-        if !ct_eq_32(&header.prefix_tokens_sha256, &prefix_sha) || raw.tokens != prefix_tokens {
+        if header.profile != expected_profile
+            || !ct_eq_32(&header.prefix_tokens_sha256, &prefix_sha)
+            || raw.tokens != prefix_tokens
+        {
             return None;
         }
         // Promote hit to MRU.
@@ -1396,11 +1555,10 @@ impl SnapshotDiskStore {
                 self.entries.push_back(entry);
             }
         } else {
-            let len = meta.len();
-            self.total_bytes = self.total_bytes.saturating_add(len);
+            self.total_bytes = self.total_bytes.saturating_add(file_len);
             self.entries.push_back(DiskEntry {
                 key_hex,
-                bytes: len,
+                bytes: file_len,
             });
         }
         self.hits = self.hits.saturating_add(1);
@@ -1583,14 +1741,92 @@ mod tests {
     }
 
     #[test]
-    fn kvtc_dp_allocator_assigns_more_bits_to_higher_variance_components() {
-        let vars = vec![100.0, 25.0, 4.0, 0.5, 0.01, 0.0001];
-        let bits = allocate_bits_dp(&vars, 16, 0);
-        let sum: usize = bits.iter().map(|&b| usize::from(b)).sum();
-        assert!(sum <= 16);
-        assert!(bits[0] >= bits[1] && bits[1] >= bits[2]);
-        assert!(bits[0] >= 4);
-        assert_eq!(bits[5], 0);
+    fn kvtc_dp_allocator_matches_exhaustive_oracle_across_overheads_and_edge_budgets() {
+        // 6 choices: [0, 2, 3, 4, 6, 8] bits.
+        let costs: Vec<[f64; kvtc::ALLOWED_BITS.len()]> = vec![
+            [100.0, 12.0, 3.5, 1.0, 0.08, 0.005],
+            [25.0, 30.0, 1.2, 0.4, 0.05, 0.003], // non-monotone trap at 2-bit
+            [4.0, 0.5, 0.14, 0.04, 0.004, 0.0003],
+            [0.5, 0.07, 0.02, 0.006, 0.001, 0.0001],
+        ];
+        let k = kvtc::ALLOWED_BITS.len();
+        let make_steps = |overhead: usize| -> [usize; kvtc::ALLOWED_BITS.len()] {
+            [
+                0,
+                2 + overhead,
+                3 + overhead + 1,
+                4 + overhead + 2,
+                6 + overhead,
+                8 + overhead,
+            ]
+        };
+        // Exhaustive brute-force oracle over all 6^4 = 1296 combinations.
+        let brute_min_cost = |budget: usize, steps: [usize; kvtc::ALLOWED_BITS.len()]| -> f64 {
+            let mut best = f64::INFINITY;
+            for i0 in 0..k {
+                for i1 in 0..k {
+                    for i2 in 0..k {
+                        for i3 in 0..k {
+                            let idxs = [i0, i1, i2, i3];
+                            let mut spent = 0_usize;
+                            let mut err = 0.0_f64;
+                            for (c, &bi) in idxs.iter().enumerate() {
+                                spent += steps[bi];
+                                err += costs[c][bi];
+                            }
+                            if spent <= budget && err < best {
+                                best = err;
+                            }
+                        }
+                    }
+                }
+            }
+            best
+        };
+
+        for (budget, overhead) in [(0, 0), (1, 0), (3, 2), (8, 2), (14, 3), (22, 0)] {
+            let steps = make_steps(overhead);
+            let alloc = allocate_bits_dp(&costs, budget, steps);
+            let mut spent = 0_usize;
+            let mut dp_err = 0.0_f64;
+            for (c, &b) in alloc.iter().enumerate() {
+                let bi = kvtc::ALLOWED_BITS.iter().position(|&x| x == b).unwrap();
+                spent += steps[bi];
+                dp_err += costs[c][bi];
+            }
+            assert!(spent <= budget, "exceeded budget {budget}: spent {spent}");
+            let oracle = brute_min_cost(budget, steps);
+            assert!(
+                (dp_err - oracle).abs() < 1e-9,
+                "DP suboptimal at budget={budget} overhead={overhead}: dp={dp_err} oracle={oracle} alloc={alloc:?}"
+            );
+            // Component 1 must never pick 2 bits since 2-bit error (30) > drop error (25).
+            assert_ne!(alloc[1], 2);
+        }
+
+        // Salience-weighted empirical uniform-quantizer costs: verify that an 18-sigma
+        // outlier in `cal_rows` elevates the component's drop cost (`dp_costs[0]`) and
+        // gives 6/8-bit quantization a steep MSE reduction while rejecting 2-bit when
+        // 2-bit uniform error exceeds variance.
+        let mut zk = det_f32(12_345, 2048);
+        zk[1024] = 18.0;
+        let lo = zk.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = zk.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let var = zk.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / (zk.len() as f64);
+        let cal_rows: Vec<usize> = (0..64).map(|i| i * 32).collect(); // includes 1024 = 32*32
+        let (dp_c, all_c) = kvtc::empirical_component_costs(&zk, &cal_rows, lo, hi, var);
+        assert!(
+            dp_c[0] > all_c[0],
+            "salience calibration rows must elevate outlier component drop cost"
+        );
+        assert!(
+            all_c[1] > all_c[0],
+            "2-bit uniform on an 18-sigma outlier has >1x variance error (must be penalized)"
+        );
+        assert!(
+            all_c[4] < 0.05 * var && all_c[5] < all_c[4],
+            "6-bit and 8-bit uniform must achieve tiny empirical MSE even with an 18-sigma outlier: {all_c:?}"
+        );
     }
 
     #[test]
@@ -1802,10 +2038,43 @@ mod tests {
             })
             .sum();
         assert!((err_e / sig_e).sqrt() < 2e-3);
+
+        // Truly full-rank matrix with f32::MAX entries must reject low-rank SVD and
+        // never overflow dense INT8 (`127 * (f32::MAX / 127) == inf`) to infinity;
+        // it must fall back cleanly to bit-exact raw f32 encoding.
+        let mut huge = vec![0.0_f32; d * d];
+        for i in 0..d {
+            huge[i * d + i] = if i % 2 == 0 { f32::MAX } else { -f32::MAX };
+        }
+        let huge_bytes: Vec<u8> = huge.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (enc_h, stats_h) = encode_gdn_head(&huge_bytes, d, CodecProfile::Balanced).unwrap();
+        assert_eq!(stats_h.raw_heads, 1);
+        let mut cur_h = 0;
+        let dec_h = decode_gdn_head(&enc_h, &mut cur_h, d).unwrap();
+        assert_eq!(cur_h, enc_h.len());
+        assert_eq!(dec_h, huge_bytes);
+
+        // Truly full-rank subnormal-scale matrix (`f32::MIN_POSITIVE` diagonal) must
+        // also fall back cleanly to bit-exact raw f32 because `1.0 / (amax / 127)` overflows.
+        let mut tiny = vec![0.0_f32; d * d];
+        for i in 0..d {
+            tiny[i * d + i] = if i % 2 == 0 {
+                f32::MIN_POSITIVE
+            } else {
+                -f32::MIN_POSITIVE
+            };
+        }
+        let tiny_bytes: Vec<u8> = tiny.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (enc_t, stats_t) = encode_gdn_head(&tiny_bytes, d, CodecProfile::Balanced).unwrap();
+        assert_eq!(stats_t.raw_heads, 1);
+        let mut cur_t = 0;
+        let dec_t = decode_gdn_head(&enc_t, &mut cur_t, d).unwrap();
+        assert_eq!(cur_t, enc_t.len());
+        assert_eq!(dec_t, tiny_bytes);
     }
 
     #[test]
-    fn disk_store_enforces_0600_permissions_scope_isolation_and_eviction() {
+    fn disk_store_enforces_0600_permissions_scope_profile_isolation_and_eviction() {
         let base = std::env::temp_dir().join(format!(
             "slipstone-slipsnap-test-{}-{}",
             std::process::id(),
@@ -1829,6 +2098,7 @@ mod tests {
             let key = compute_storage_key(
                 &comp.header.model_fingerprint_sha256,
                 &comp.header.scope_digest,
+                CodecProfile::Balanced,
                 &comp.header.prefix_tokens_sha256,
             );
             let p = base.join(format!("{}.slipsnap", format_hex_32(&key)));
@@ -1836,31 +2106,95 @@ mod tests {
             assert_eq!(mode, 0o600, "snapshot file must be 0600");
         }
 
-        // Exact scope hits; different scope misses cleanly.
+        // Exact scope + profile hits; different scope OR different profile (e.g. Lossless) misses cleanly!
         assert!(
             store
-                .load_for_prefix(&raw.scope_digest, &raw.tokens)
+                .load_for_prefix(&raw.scope_digest, CodecProfile::Balanced, &raw.tokens)
                 .is_some()
         );
         assert_eq!(store.hits(), 1);
-        assert!(store.load_for_prefix(&[0_u8; 32], &raw.tokens).is_none());
+        assert!(
+            store
+                .load_for_prefix(&[0_u8; 32], CodecProfile::Balanced, &raw.tokens)
+                .is_none()
+        );
+        assert!(
+            store
+                .load_for_prefix(&raw.scope_digest, CodecProfile::Lossless, &raw.tokens)
+                .is_none(),
+            "Lossless policy must never restore a Balanced disk snapshot"
+        );
+
+        // Stale `.tmp-*.slipsnap` files are cleaned up on reopen, and group-accessible dirs are refused.
+        let stale_tmp = base.join(".tmp-999-0.slipsnap");
+        fs::write(&stale_tmp, b"partial").unwrap();
+        let mut reopened = SnapshotDiskStore::open(
+            base.clone(),
+            (comp.bytes.len() as u64) + 1024,
+            raw.model_fingerprint_sha256,
+            raw.layout,
+        )
+        .unwrap();
+        assert!(
+            !stale_tmp.exists(),
+            "stale .tmp file must be cleaned on open"
+        );
+        assert!(
+            reopened
+                .load_for_prefix(&raw.scope_digest, CodecProfile::Lossless, &raw.tokens)
+                .is_none()
+        );
 
         // Saving a second distinct prefix evicts the first to stay within budget.
         let mut raw2 = raw.clone();
         raw2.tokens[0] ^= 1;
         let comp2 = encode_slipsnap(&raw2, CodecProfile::Balanced).unwrap();
-        assert!(store.save(&comp2).unwrap());
-        assert_eq!(store.entries(), 1);
+        assert!(reopened.save(&comp2).unwrap());
+        assert_eq!(reopened.entries(), 1);
         assert!(
-            store
-                .load_for_prefix(&raw.scope_digest, &raw.tokens)
+            reopened
+                .load_for_prefix(&raw.scope_digest, CodecProfile::Balanced, &raw.tokens)
                 .is_none()
         );
         assert!(
-            store
-                .load_for_prefix(&raw2.scope_digest, &raw2.tokens)
+            reopened
+                .load_for_prefix(&raw2.scope_digest, CodecProfile::Balanced, &raw2.tokens)
                 .is_some()
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Refuses group/world-accessible existing directory (e.g. 0755).
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                SnapshotDiskStore::open(
+                    base.clone(),
+                    1024 * 1024,
+                    raw.model_fingerprint_sha256,
+                    raw.layout,
+                )
+                .is_err(),
+                "0755 snapshot-dir must be refused"
+            );
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+
+            // Refuses symlink planted under an expected snapshot key (O_NOFOLLOW).
+            let link_key = compute_storage_key(
+                &raw.model_fingerprint_sha256,
+                &raw.scope_digest,
+                CodecProfile::Compact,
+                &compute_prefix_tokens_sha256(&raw.tokens),
+            );
+            let link_path = base.join(format!("{}.slipsnap", format_hex_32(&link_key)));
+            let _ = std::os::unix::fs::symlink("/dev/zero", &link_path);
+            assert!(
+                reopened
+                    .load_for_prefix(&raw.scope_digest, CodecProfile::Compact, &raw.tokens)
+                    .is_none(),
+                "symlink to /dev/zero must be refused by O_NOFOLLOW"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

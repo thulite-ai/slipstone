@@ -29,6 +29,7 @@ unsafe extern "C" {
     // standard sentinels and function pointers uniformly on 64-bit Unix.
     fn signal(sig: i32, handler: usize) -> usize;
     fn recv(fd: i32, buf: *mut core::ffi::c_void, len: usize, flags: i32) -> isize;
+    fn geteuid() -> u32;
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -279,6 +280,78 @@ pub const fn process_memory() -> ProcessMemory {
         rss_bytes: None,
         phys_footprint_bytes: None,
     }
+}
+
+/// Return the effective user ID of the running process on Unix platforms.
+#[must_use]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn effective_uid() -> u32 {
+    // SAFETY: POSIX `geteuid()` takes no arguments, has no preconditions, and never fails.
+    unsafe { geteuid() }
+}
+
+/// Open an existing regular file read-only without following a final symlink
+/// (`O_NOFOLLOW`), preventing symlink-swap TOCTOU attacks (e.g. swapping a
+/// snapshot file for a symlink to `/dev/zero`).
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if `path` does not exist, is a symlink (`ELOOP`),
+/// or cannot be opened read-only.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn open_nofollow_readonly(path: &std::path::Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    const O_NOFOLLOW: i32 = 0o100_000;
+    #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+    const O_NOFOLLOW: i32 = 0o400_000;
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: i32 = 0x0100;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+}
+
+/// Open an existing file read-only on platforms without `O_NOFOLLOW`.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if `path` is a symlink or cannot be opened.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn open_nofollow_readonly(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to follow symlink",
+        ));
+    }
+    std::fs::File::open(path)
+}
+
+/// Open a directory read-only and call `sync_all()` so an atomic rename inside
+/// it is durable on disk.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if `dir` cannot be opened without following symlinks
+/// or if `sync_all` fails.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn sync_dir(dir: &std::path::Path) -> io::Result<()> {
+    let f = open_nofollow_readonly(dir)?;
+    f.sync_all()
+}
+
+/// Directory fsync is a no-op on non-Unix platforms.
+///
+/// # Errors
+///
+/// Never fails on non-Unix targets.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn sync_dir(_dir: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

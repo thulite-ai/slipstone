@@ -5,9 +5,10 @@
 //! `f64` cyclic Jacobi eigendecomposition of the projected Gram matrix `B B^T`.
 //!
 //! - Exact all-zero heads encode to 1 byte (`TAG_ZERO`).
-//! - Low-rank heads meeting the target Frobenius energy (`99.9%` balanced / `99.5%`
-//!   compact) encode as `sigma: [f32; r]` plus unit-norm `U_r, V_r` in IEEE-754 `f16`
-//!   (`|entry| <= 1.0`, mathematically immune to `f16` overflow).
+//! - Low-rank heads meeting the target Frobenius energy (`99.9%` balanced / `99.7%`
+//!   compact, verified after `f16` factor rounding within `+5e-4` slack) encode as
+//!   `sigma: [f32; r]` plus unit-norm `U_r, V_r` in IEEE-754 `f16` (`|entry| <= 1.0`,
+//!   mathematically immune to `f16` overflow).
 //! - Genuinely high-rank heads whose SVD would not beat dense quantization fall back
 //!   to per-row symmetric `INT8` with `f32` row scales (`3.88x` floor at `d = 128`).
 //! - Lossless mode (or any head with non-finite entries) encodes bit-exact `f32` via
@@ -282,7 +283,8 @@ fn push_raw_f32(out: &mut Vec<u8>, raw_bytes: &[u8]) -> Result<(), SnapshotError
     clippy::cast_possible_truncation,
     reason = "row indices are bounded by d and quantized i8 values are clamped to [-127, 127]"
 )]
-fn push_dense_int8(out: &mut Vec<u8>, s: &[f32], d: usize) {
+fn try_push_dense_int8(out: &mut Vec<u8>, s: &[f32], d: usize) -> bool {
+    let start = out.len();
     out.push(TAG_DENSE_INT8);
     for row in 0..d {
         let base = row * d;
@@ -290,12 +292,26 @@ fn push_dense_int8(out: &mut Vec<u8>, s: &[f32], d: usize) {
         let amax = slice.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
         let scale = if amax > 0.0 { amax / 127.0 } else { 0.0 };
         let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        if !scale.is_finite()
+            || !inv.is_finite()
+            || !(127.0_f32 * scale).is_finite()
+            || (amax > 0.0 && (scale == 0.0 || inv == 0.0))
+        {
+            out.truncate(start);
+            return false;
+        }
         out.extend_from_slice(&scale.to_le_bytes());
         for &v in slice {
-            let q = (v * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+            let scaled = v * inv;
+            if !scaled.is_finite() {
+                out.truncate(start);
+                return false;
+            }
+            let q = scaled.round_ties_even().clamp(-127.0, 127.0) as i8;
             out.push(q.to_le_bytes()[0]);
         }
     }
+    true
 }
 
 /// Compute `out_cm = A * B_cm` where `A` is `[m, n]` row-major and `B_cm` is
@@ -499,24 +515,30 @@ fn try_low_rank_svd(
         }
     }
 
-    // Self-check actual post-f16 Frobenius error before accepting the low-rank encoding.
+    // Self-check actual post-f16 Frobenius error and f32 reconstruction finiteness
+    // before accepting the low-rank encoding.
     let mut err_sq = 0.0_f64;
     let total_raw_e = total_e * f64::from(max_abs) * f64::from(max_abs);
     for r in 0..d {
         let s_row = s_f32.get(r * d..(r + 1) * d).unwrap_or(&[]);
         for (c, &orig) in s_row.iter().enumerate() {
             let mut rec = 0.0_f64;
+            let mut rec_f32 = 0.0_f32;
             for k in 0..chosen {
-                let sig = f64::from(sigmas.get(k).copied().unwrap_or(0.0));
+                let sig_f32 = sigmas.get(k).copied().unwrap_or(0.0);
                 let uv = u_dec.get(k * d + r).copied().unwrap_or(0.0);
                 let vv = v_dec.get(k * d + c).copied().unwrap_or(0.0);
-                rec += sig * uv * vv;
+                rec += f64::from(sig_f32) * uv * vv;
+                rec_f32 += sig_f32 * (uv as f32) * (vv as f32);
+            }
+            if !rec_f32.is_finite() {
+                return None;
             }
             let diff = f64::from(orig) - rec;
             err_sq += diff * diff;
         }
     }
-    let max_allowed_err = (1.0 - energy_target + 1e-3) * total_raw_e;
+    let max_allowed_err = (1.0 - energy_target + 5e-4) * total_raw_e;
     if !err_sq.is_finite() || err_sq > max_allowed_err {
         return None;
     }
@@ -609,9 +631,12 @@ pub(crate) fn encode_gdn_head(
         stats.rank_sum = rank;
         stats.max_rank = rank;
         Ok((out, stats))
-    } else {
-        push_dense_int8(&mut out, &s, d);
+    } else if try_push_dense_int8(&mut out, &s, d) {
         stats.dense_int8_heads = 1;
+        Ok((out, stats))
+    } else {
+        push_raw_f32(&mut out, raw_bytes)?;
+        stats.raw_heads = 1;
         Ok((out, stats))
     }
 }
@@ -762,7 +787,7 @@ pub(crate) fn decode_gdn_head(
                     *sb.get(2).ok_or_else(|| corrupt("s2"))?,
                     *sb.get(3).ok_or_else(|| corrupt("s3"))?,
                 ]);
-                if !scale.is_finite() || scale < 0.0 {
+                if !scale.is_finite() || scale < 0.0 || !(127.0_f32 * scale).is_finite() {
                     return Err(corrupt("invalid dense int8 row scale"));
                 }
                 let qs = body
@@ -770,7 +795,13 @@ pub(crate) fn decode_gdn_head(
                     .ok_or_else(|| corrupt("dense int8 row body"))?;
                 for &qb in qs {
                     let q = i8::from_le_bytes([qb]);
+                    if q == i8::MIN {
+                        return Err(corrupt("out-of-range dense int8 sample"));
+                    }
                     let val = f32::from(q) * scale;
+                    if !val.is_finite() {
+                        return Err(corrupt("non-finite dense int8 sample"));
+                    }
                     out.extend_from_slice(&val.to_le_bytes());
                 }
             }
@@ -863,6 +894,9 @@ pub(crate) fn decode_gdn_head(
                         let uk = u.get(k * d + r).copied().unwrap_or(0.0);
                         let vk = v.get(k * d + c).copied().unwrap_or(0.0);
                         acc += sig * uk * vk;
+                    }
+                    if !acc.is_finite() {
+                        return Err(corrupt("non-finite reconstructed gdn state"));
                     }
                     out.extend_from_slice(&acc.to_le_bytes());
                 }

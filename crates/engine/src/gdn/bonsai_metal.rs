@@ -639,7 +639,6 @@ impl BonsaiMetalEngine {
         let signs_6144 = upload_f32_slice(&device, s6144, &mut gpu_bytes)?;
         let signs_17408 = upload_f32_slice(&device, s17408, &mut gpu_bytes)?;
 
-        let model_fingerprint = gguf.fingerprint_sha256(&mut f)?;
         // Compute a lightweight FNV-1a model identity tag over architecture, RoPE/norm
         // hyperparameters, Hadamard signs, and a slice of `output_norm` weights so
         // `restore_prefix` refuses snapshots taken from different checkpoints.
@@ -1122,6 +1121,10 @@ impl BonsaiMetalEngine {
         };
 
         let mb = MAX_METAL_BATCH;
+        // Hash the complete GGUF after tensor reads so OS page cache is already warm.
+        drop(f);
+        let model_fingerprint = gguf.fingerprint_sha256(gguf_path)?;
+
         let rope_bytes = mb * (cfg.rope_dim / 2) * 8;
         let rope_cs = alloc_buf(&device, rope_bytes, &mut gpu_bytes)?;
         let gqa_part_slots = (mb * MAX_GQA_SPLITS_BATCH).max(MAX_GQA_SPLITS);
@@ -3744,9 +3747,49 @@ impl core::fmt::Debug for BonsaiMetalServeModel {
 }
 
 impl BonsaiMetalServeModel {
-    /// Wrap a loaded [`BonsaiMetalEngine`] and [`BonsaiTokenizer`] for HTTP serving.
+    /// Wrap a loaded [`BonsaiMetalEngine`] and [`BonsaiTokenizer`] for HTTP serving,
+    /// failing closed if `--snapshot-dir` cannot be opened or fails ownership/mode checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason if `--snapshot-dir` initialization fails.
+    pub fn try_new(
+        engine: BonsaiMetalEngine,
+        tok: BonsaiTokenizer,
+        opts: BonsaiServeOpts,
+    ) -> Result<Self, String> {
+        let disk_store = match opts.snapshot_dir.clone() {
+            Some(dir) => {
+                let cap = u64::try_from(opts.snapshot_dir_mib)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(1024 * 1024);
+                let store = crate::snapshot::SnapshotDiskStore::open(
+                    dir,
+                    cap,
+                    engine.model_fingerprint(),
+                    engine.snapshot_layout(),
+                )
+                .map_err(|e| format!("--snapshot-dir: {e}"))?;
+                Some(store)
+            }
+            None => None,
+        };
+        Ok(Self::build(engine, tok, opts, disk_store))
+    }
+
+    /// Wrap a loaded [`BonsaiMetalEngine`] and [`BonsaiTokenizer`] for HTTP serving
+    /// without disk persistence (for in-process callers; CLI `serve` uses [`Self::try_new`]).
     #[must_use]
     pub fn new(engine: BonsaiMetalEngine, tok: BonsaiTokenizer, opts: BonsaiServeOpts) -> Self {
+        Self::build(engine, tok, opts, None)
+    }
+
+    fn build(
+        engine: BonsaiMetalEngine,
+        tok: BonsaiTokenizer,
+        opts: BonsaiServeOpts,
+        disk_store: Option<crate::snapshot::SnapshotDiskStore>,
+    ) -> Self {
         let vocab_size = tok.vocab_size();
         let vocab_pieces: Vec<Vec<u8>> = (0..vocab_size)
             .map(|id| tok.decode_bytes(&[id as u32]))
@@ -3769,18 +3812,6 @@ impl BonsaiMetalServeModel {
             .filter_map(|(id, _)| u32::try_from(id).ok())
             .collect();
         let turn_open = tok.encode("<|im_start|>assistant");
-        let disk_store = opts.snapshot_dir.clone().and_then(|dir| {
-            let cap = u64::try_from(opts.snapshot_dir_mib)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(1024 * 1024);
-            crate::snapshot::SnapshotDiskStore::open(
-                dir,
-                cap,
-                engine.model_fingerprint(),
-                engine.snapshot_layout(),
-            )
-            .ok()
-        });
         Self {
             logits_buf: vec![0.0_f32; engine.config().vocab_size],
             engine,
@@ -3908,8 +3939,10 @@ impl BonsaiMetalServeModel {
                 && let Ok(comp) =
                     crate::snapshot::encode_slipsnap(&raw, self.opts.prefix_codec.wire_profile())
             {
-                if let Some(store) = &mut self.disk_store {
-                    let _ = store.save(&comp);
+                if let Some(store) = &mut self.disk_store
+                    && store.save(&comp).is_err()
+                {
+                    store.record_write_error();
                 }
                 if use_compressed_ram && self.opts.prefix_slots > 0 && max_bytes > 0 {
                     let need_bytes = comp.bytes.len();
@@ -4036,6 +4069,10 @@ impl Model for BonsaiMetalServeModel {
         self.system_prefix_hint = len;
     }
 
+    fn supports_scope_isolation(&self) -> bool {
+        true
+    }
+
     fn set_scope_digest(&mut self, scope_digest: [u8; 32]) {
         self.current_scope = scope_digest;
     }
@@ -4087,6 +4124,10 @@ impl Model for BonsaiMetalServeModel {
                 .disk_store
                 .as_ref()
                 .map_or(0, crate::snapshot::SnapshotDiskStore::hits),
+            disk_write_errors: self
+                .disk_store
+                .as_ref()
+                .map_or(0, crate::snapshot::SnapshotDiskStore::write_errors),
         })
     }
 
@@ -4186,17 +4227,33 @@ impl Model for BonsaiMetalServeModel {
         }
 
         let best_in_mem = live_len.max(best_len);
+        let expected_profile = self.opts.prefix_codec.wire_profile();
+        let mut disk_cands = Vec::new();
+        if self.disk_store.is_some() {
+            if let Some(sp) = system_prefix {
+                disk_cands.push(sp);
+            }
+            let tn = self.turn_open.len();
+            if tn > 0 && prompt.len() >= tn {
+                for (i, win) in prompt.windows(tn).enumerate() {
+                    if win == self.turn_open.as_slice() {
+                        disk_cands.push(i + tn);
+                    }
+                }
+            }
+            disk_cands.sort_unstable();
+            disk_cands.dedup();
+            disk_cands.reverse();
+        }
         let mut disk_hit: Option<(usize, crate::snapshot::RawBonsaiSnapshot)> = None;
         if let Some(store) = &mut self.disk_store {
-            let mut candidates = [stable, system_prefix.unwrap_or(0)];
-            candidates.sort_unstable();
-            for cand in candidates.into_iter().rev() {
+            for cand in disk_cands {
                 if cand > best_in_mem
                     && cand < prompt.len()
                     && cand >= 16
                     && let Some(prefix_slice) = prompt.get(..cand)
                     && let Some((_hdr, raw, _bytes)) =
-                        store.load_for_prefix(&req_scope, prefix_slice)
+                        store.load_for_prefix(&req_scope, expected_profile, prefix_slice)
                 {
                     disk_hit = Some((cand, raw));
                     break;
@@ -4233,14 +4290,12 @@ impl Model for BonsaiMetalServeModel {
                 })
                 .and_then(|(_hdr, raw)| self.engine.restore_raw(&raw)),
             };
-            let reused = entry.payload.pos();
-            self.prefix_cache.push_back(entry);
             restore_res.map_err(|e| format!("restore_prefix: {e}"))?;
-            self.ram_hits = self.ram_hits.saturating_add(1);
+            let reused = entry.payload.pos();
             self.device_tokens.clear();
-            if let Some(last) = self.prefix_cache.back() {
-                self.device_tokens.extend_from_slice(&last.tokens);
-            }
+            self.device_tokens.extend_from_slice(&entry.tokens);
+            self.prefix_cache.push_back(entry);
+            self.ram_hits = self.ram_hits.saturating_add(1);
             self.device_scope = req_scope;
             reused
         } else {
@@ -5191,6 +5246,52 @@ mod tests {
                 assert!(
                     cos > min_cos,
                     "{profile:?} logit cosine too low: {cos} (min {min_cos})"
+                );
+            }
+
+            // 2-turn chained restore -> extend -> re-encode -> restore -> needle recall test
+            // (verifies lossy errors do not destabilize multi-turn hibernation).
+            if profile == crate::snapshot::CodecProfile::Balanced {
+                engine.reset().unwrap();
+                engine.restore_raw(&restored_raw).unwrap();
+                let ext = tok.encode(
+                    "Log line 160: secondary check OK.\nLog line 161: station west nominal.\n",
+                );
+                let ok2 = engine
+                    .prefill_no_logits_cancellable(&ext, &mut || false)
+                    .unwrap();
+                assert!(ok2);
+                let mut turn2_prefix = prefix_tokens.clone();
+                turn2_prefix.extend_from_slice(&ext);
+                let raw2 = engine.snapshot_raw(&turn2_prefix, scope).unwrap();
+                let comp2 = crate::snapshot::encode_slipsnap(&raw2, profile).unwrap();
+                let (_hdr2, dec2) = crate::snapshot::decode_slipsnap(
+                    &comp2.bytes,
+                    &engine.model_fingerprint(),
+                    engine.snapshot_layout(),
+                    &scope,
+                )
+                .unwrap();
+                engine.reset().unwrap();
+                engine.restore_raw(&dec2).unwrap();
+                let mut t2 = engine.prefill(&question_tokens).unwrap();
+                let mut out2 = vec![t2];
+                for _ in 0..24 {
+                    if t2 == tok.special.im_end || t2 == tok.special.endoftext {
+                        break;
+                    }
+                    t2 = engine.step_plain(t2).unwrap();
+                    out2.push(t2);
+                }
+                let text2 = tok.decode(&out2);
+                eprintln!(
+                    "SLIPSNP1 [Balanced 2-turn chain] pos={}: enc={:.2} MiB | reply={text2:?}",
+                    turn2_prefix.len(),
+                    comp2.bytes.len() as f64 / (1024.0 * 1024.0),
+                );
+                assert!(
+                    text2.contains(needle_code),
+                    "2-turn chained Balanced restore failed needle recall: {text2:?}"
                 );
             }
         }

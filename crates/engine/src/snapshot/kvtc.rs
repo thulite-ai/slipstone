@@ -7,12 +7,15 @@
 //!   PCA basis `P` via deterministic normalized HMT subspace iteration over up to
 //!   `512` calibration rows (evenly strided across the sequence plus the top-32
 //!   highest-norm outlier rows so rare needle tokens remain in the subspace).
-//! - Allocates bit depths `b_j in {0, 1, 2, 3, 4, 6, 8}` across principal components
-//!   using exact 1D dynamic programming over Max-Lloyd Gaussian distortion factors,
-//!   pruning 0-bit components from the stored basis `P`.
-//! - Quantizes active components with exact `f32` `[min, max]` bounds (no outlier
-//!   clipping, no `f16` overflow), bit-packs component-major, and applies the
-//!   fail-closed LZ entropy pass.
+//! - Allocates bit depths `b_j in {0, 2, 3, 4, 6, 8}` across principal components
+//!   using exact 1D dynamic programming over **salience-weighted empirical
+//!   uniform-quantizer MSE** (combining full-sequence MSE and calibration-set MSE
+//!   over the strided + outlier rows so rare needle components stay sharp, plus
+//!   exact amortized basis metadata overhead), pruning 0-bit components from `P`.
+//! - Quantizes active components with exact `f32` `[min, max]` uniform bounds (no
+//!   outlier clipping, no `f16` overflow), verifies unweighted Pythagorean
+//!   reconstruction MSE before accepting lossy encoding, bit-packs component-major,
+//!   and applies the fail-closed LZ entropy pass.
 //! - Automatically keeps lossless (`TAG_LOSSLESS_LZ` or `TAG_RAW_Q4`) for short
 //!   prefixes, `CodecProfile::Lossless`, non-finite inputs, or whenever KVTC would
 //!   not save bytes.
@@ -36,12 +39,9 @@ const MAX_CAL_STRIDED: usize = 480;
 const MAX_CAL_OUTLIERS: usize = 32;
 const HMT_OVERSAMPLE: usize = 8;
 
-/// Allowed per-component bit depths in KVTC DP bit allocation.
-const ALLOWED_BITS: [u8; 7] = [0, 1, 2, 3, 4, 6, 8];
-/// Unit-variance Gaussian Lloyd-Max optimal MSE distortion factors (Max 1960).
-const LLOYD_MAX_MSE: [f64; 7] = [
-    1.0, 0.3634, 0.1175, 0.034_54, 0.009_497, 0.000_680, 0.000_043,
-];
+/// Allowed per-component bit depths in KVTC DP bit allocation (1-bit uniform
+/// min/max quantization has >1x variance distortion and is intentionally excluded).
+pub(crate) const ALLOWED_BITS: [u8; 6] = [0, 2, 3, 4, 6, 8];
 
 /// Summary counters collected across all encoded KV heads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,21 +132,21 @@ pub(crate) fn quantize_q4_row(row: &[f32], out: &mut Vec<u8>) {
     }
 }
 
-/// Exact 1D dynamic-programming bit allocator (`KVTC` Eq. 3): chooses a bit depth
-/// `b_j in {0, 1, 2, 3, 4, 6, 8}` for each component variance `vars[j]` minimizing
-/// `sum_j vars[j] * LLOYD_MAX_MSE[b_j]` subject to
-/// `sum_j (b_j + basis_overhead_bits * 1[b_j > 0]) <= budget_bits`.
+/// Exact 1D dynamic-programming bit allocator (`KVTC` Eq. 3): given per-component
+/// empirical distortion table `costs[j][bi]` for `ALLOWED_BITS[bi]` and per-choice
+/// amortized bit costs `step_costs[bi]`, chooses `b_j in ALLOWED_BITS` minimizing
+/// `sum_j costs[j][choice(j)]` subject to `sum_j step_costs[choice(j)] <= budget_bits`.
 #[must_use]
 #[allow(
     clippy::arithmetic_side_effects,
-    reason = "DP table indices are bounded by vars.len() * (budget_bits + 1)"
+    reason = "DP table indices are bounded by costs.len() * (budget_bits + 1)"
 )]
 pub(crate) fn allocate_bits_dp(
-    vars: &[f64],
+    costs: &[[f64; ALLOWED_BITS.len()]],
     budget_bits: usize,
-    basis_overhead_bits: usize,
+    step_costs: [usize; ALLOWED_BITS.len()],
 ) -> Vec<u8> {
-    let r = vars.len();
+    let r = costs.len();
     if r == 0 {
         return Vec::new();
     }
@@ -155,38 +155,36 @@ pub(crate) fn allocate_bits_dp(
     let mut prev = vec![0.0_f64; cols];
     let mut choice = vec![0_u8; r * cols];
 
-    for (j, &var) in vars.iter().enumerate() {
-        let v = if var.is_finite() && var > 0.0 {
-            var
-        } else {
-            0.0
-        };
+    for (j, comp_costs) in costs.iter().enumerate() {
         let mut cur = vec![inf; cols];
         let row_choice = choice.get_mut(j * cols..(j + 1) * cols).unwrap_or(&mut []);
         for b_tot in 0..cols {
             let mut best_cost = inf;
-            let mut best_bits = 0_u8;
-            for (&bits, &dist) in ALLOWED_BITS.iter().zip(&LLOYD_MAX_MSE) {
-                let bu = if bits == 0 {
-                    0
+            let mut best_idx = 0_u8;
+            for (bi, (&raw_d, &bu)) in comp_costs.iter().zip(&step_costs).enumerate() {
+                let d = if raw_d.is_finite() && raw_d >= 0.0 {
+                    raw_d
                 } else {
-                    usize::from(bits) + basis_overhead_bits
+                    inf
                 };
                 if bu > b_tot {
                     continue;
                 }
                 let base = prev.get(b_tot - bu).copied().unwrap_or(inf);
-                let cost = base + v * dist;
+                let cost = base + d;
                 if cost < best_cost {
                     best_cost = cost;
-                    best_bits = bits;
+                    #[allow(clippy::cast_possible_truncation, reason = "bi < ALLOWED_BITS.len()")]
+                    {
+                        best_idx = bi as u8;
+                    }
                 }
             }
             if let Some(slot) = cur.get_mut(b_tot) {
                 *slot = best_cost;
             }
             if let Some(slot) = row_choice.get_mut(b_tot) {
-                *slot = best_bits;
+                *slot = best_idx;
             }
         }
         prev = cur;
@@ -204,18 +202,103 @@ pub(crate) fn allocate_bits_dp(
     let mut out = vec![0_u8; r];
     let mut rem = best_b;
     for j in (0..r).rev() {
-        let bits = choice.get(j * cols + rem).copied().unwrap_or(0);
+        let bi = usize::from(choice.get(j * cols + rem).copied().unwrap_or(0));
+        let bits = ALLOWED_BITS.get(bi).copied().unwrap_or(0);
         if let Some(slot) = out.get_mut(j) {
             *slot = bits;
         }
-        let spent = if bits == 0 {
-            0
-        } else {
-            usize::from(bits) + basis_overhead_bits
-        };
+        let spent = step_costs.get(bi).copied().unwrap_or(0);
         rem = rem.saturating_sub(spent);
     }
     out
+}
+
+/// Exact empirical uniform-quantizer MSE for one PCA component `zk`:
+/// returns `(dp_costs, unweighted_mse)` where `unweighted_mse` is the full-sequence
+/// MSE (used for the lossless-fallback self-check) and `dp_costs` blends full-sequence
+/// MSE with outlier-salience calibration-row MSE (`0.5 * all + 0.5 * cal`) so rare
+/// high-salience needle components are not dropped by the DP.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "bit widths are in ALLOWED_BITS <= 8 and levels <= 255"
+)]
+pub(crate) fn empirical_component_costs(
+    zk: &[f32],
+    cal_rows: &[usize],
+    lo: f32,
+    hi: f32,
+    var_all: f64,
+) -> ([f64; ALLOWED_BITS.len()], [f64; ALLOWED_BITS.len()]) {
+    let span = hi - lo;
+    if !(span.is_finite() && span > 0.0) || zk.is_empty() {
+        return ([0.0; ALLOWED_BITS.len()], [0.0; ALLOWED_BITS.len()]);
+    }
+    let inv_n = 1.0_f64 / (zk.len() as f64);
+    let inv_cal = if cal_rows.is_empty() {
+        0.0
+    } else {
+        1.0_f64 / (cal_rows.len() as f64)
+    };
+    let var_cal = if cal_rows.is_empty() {
+        var_all
+    } else {
+        cal_rows
+            .iter()
+            .map(|&t| {
+                let f = f64::from(zk.get(t).copied().unwrap_or(0.0));
+                f * f
+            })
+            .sum::<f64>()
+            * inv_cal
+    };
+    let mut mse_all = [var_all; ALLOWED_BITS.len()];
+    let mut dp_costs = [f64::midpoint(var_all, var_cal); ALLOWED_BITS.len()];
+
+    for (idx, &bits) in ALLOWED_BITS.iter().enumerate().skip(1) {
+        let levels = ((1_u32 << bits) - 1) as f32;
+        let inv_span = levels / span;
+        let step = span / levels;
+        if !(inv_span.is_finite() && step.is_finite()) {
+            if let Some(slot) = mse_all.get_mut(idx) {
+                *slot = f64::INFINITY;
+            }
+            if let Some(slot) = dp_costs.get_mut(idx) {
+                *slot = f64::INFINITY;
+            }
+            continue;
+        }
+        let mut sq_all = 0.0_f64;
+        for &v in zk {
+            let q = ((v - lo) * inv_span).round_ties_even().clamp(0.0, levels) as u8;
+            let rec = lo + f32::from(q) * step;
+            let diff = f64::from(v) - f64::from(rec);
+            sq_all += diff * diff;
+        }
+        let m_all = sq_all * inv_n;
+        let m_cal = if cal_rows.is_empty() {
+            m_all
+        } else {
+            let mut sq_cal = 0.0_f64;
+            for &t in cal_rows {
+                let v = zk.get(t).copied().unwrap_or(0.0);
+                let q = ((v - lo) * inv_span).round_ties_even().clamp(0.0, levels) as u8;
+                let rec = lo + f32::from(q) * step;
+                let diff = f64::from(v) - f64::from(rec);
+                sq_cal += diff * diff;
+            }
+            sq_cal * inv_cal
+        };
+        if let Some(slot) = mse_all.get_mut(idx) {
+            *slot = m_all;
+        }
+        if let Some(slot) = dp_costs.get_mut(idx) {
+            *slot = f64::midpoint(m_all, m_cal);
+        }
+    }
+    (dp_costs, mse_all)
 }
 
 /// Select evenly strided rows plus the top-32 highest-norm centered rows so rare
@@ -613,8 +696,8 @@ fn try_encode_kvtc_pca(
         (CodecProfile::Lossless, _) => return Ok(None),
         (CodecProfile::Balanced, false) => (96_usize, 11_usize), // 1.375 bits/dim (K)
         (CodecProfile::Balanced, true) => (112_usize, 13_usize), // 1.625 bits/dim (V)
-        (CodecProfile::Compact, false) => (72_usize, 9_usize),   // 1.125 bits/dim (K)
-        (CodecProfile::Compact, true) => (88_usize, 11_usize),   // 1.375 bits/dim (V)
+        (CodecProfile::Compact, false) => (80_usize, 10_usize),  // 1.250 bits/dim (K)
+        (CodecProfile::Compact, true) => (96_usize, 12_usize),   // 1.500 bits/dim (V)
     };
     #[allow(clippy::integer_division, reason = "n_mid >= 64")]
     let r_cap = r_base.min(head_dim).min((n_mid / 6).clamp(16, r_base));
@@ -633,15 +716,26 @@ fn try_encode_kvtc_pca(
         basis_f32.push(f16_to_f32(h));
     }
 
-    // 3. Project Z = X_c * P ([r, n_mid] component-major) and measure exact variances.
+    // 3. Project Z = X_c * P ([r, n_mid] component-major) and compute exact
+    //    salience-weighted empirical uniform-quantizer MSE across ALLOWED_BITS.
+    let total_xc_var: f64 = xc.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() * inv_n;
+    if !(total_xc_var.is_finite() && total_xc_var > 0.0) {
+        return Ok(None);
+    }
     let mut z_cm = vec![0.0_f32; r * n_mid];
-    let mut vars = vec![0.0_f64; r];
+    let mut comp_lo = vec![0.0_f32; r];
+    let mut comp_hi = vec![0.0_f32; r];
+    let mut comp_dp_costs = Vec::with_capacity(r);
+    let mut comp_mse_all = Vec::with_capacity(r);
+    let mut projected_var_sum = 0.0_f64;
     for k in 0..r {
         let pk = basis_f32
             .get(k * head_dim..(k + 1) * head_dim)
             .unwrap_or(&[]);
         let zk = z_cm.get_mut(k * n_mid..(k + 1) * n_mid).unwrap_or(&mut []);
         let mut e_sum = 0.0_f64;
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
         for (t, dst) in zk.iter_mut().enumerate() {
             let row = xc.get(t * head_dim..(t + 1) * head_dim).unwrap_or(&[]);
             let mut acc = 0.0_f32;
@@ -649,20 +743,64 @@ fn try_encode_kvtc_pca(
                 acc += xv * pv;
             }
             *dst = acc;
+            if acc < lo {
+                lo = acc;
+            }
+            if acc > hi {
+                hi = acc;
+            }
             let f = f64::from(acc);
             e_sum += f * f;
         }
-        if let Some(slot) = vars.get_mut(k) {
-            *slot = e_sum * inv_n;
+        if !(lo.is_finite() && hi.is_finite() && (hi - lo).is_finite()) {
+            return Ok(None);
         }
+        if let Some(slot) = comp_lo.get_mut(k) {
+            *slot = lo;
+        }
+        if let Some(slot) = comp_hi.get_mut(k) {
+            *slot = hi;
+        }
+        let var_k = e_sum * inv_n;
+        projected_var_sum += var_k;
+        let (dp_c, all_c) = empirical_component_costs(zk, &cal_rows, lo, hi, var_k);
+        comp_dp_costs.push(dp_c);
+        comp_mse_all.push(all_c);
     }
 
-    // 4. Optimal rate-distortion DP bit allocation (accounting for amortized per-component
-    //    PCA basis + affine metadata overhead) and pruning of 0-bit components.
+    // 4. Optimal empirical rate-distortion DP bit allocation (accounting for amortized
+    //    per-component PCA basis + affine metadata overhead) and pruning of 0-bit components.
     let budget_bits = (head_dim * bits_eighths) >> 3;
     let comp_meta_bits = (head_dim * 2 + 9) * 8;
     let basis_overhead_bits = comp_meta_bits.div_ceil(n_mid);
-    let alloc = allocate_bits_dp(&vars, budget_bits, basis_overhead_bits);
+    let mut step_costs = [0_usize; ALLOWED_BITS.len()];
+    for (slot, &bits) in step_costs.iter_mut().zip(&ALLOWED_BITS) {
+        if bits > 0 {
+            *slot = usize::from(bits) + basis_overhead_bits;
+        }
+    }
+    let alloc = allocate_bits_dp(&comp_dp_costs, budget_bits, step_costs);
+
+    // Self-check total unweighted Pythagorean reconstruction MSE (uncaptured tail +
+    // exact uniform-quantizer MSE); fall back to lossless on pathologically flat heads.
+    let mut chosen_mse = (total_xc_var - projected_var_sum).max(0.0);
+    for (k, &bits) in alloc.iter().enumerate() {
+        let b_idx = ALLOWED_BITS.iter().position(|&b| b == bits).unwrap_or(0);
+        chosen_mse += comp_mse_all
+            .get(k)
+            .and_then(|row| row.get(b_idx))
+            .copied()
+            .unwrap_or(f64::INFINITY);
+    }
+    let max_rel_mse = match profile {
+        CodecProfile::Lossless => return Ok(None),
+        CodecProfile::Balanced => 0.35_f64,
+        CodecProfile::Compact => 0.50_f64,
+    };
+    if !chosen_mse.is_finite() || chosen_mse > max_rel_mse * total_xc_var {
+        return Ok(None);
+    }
+
     let active_indices: Vec<usize> = alloc
         .iter()
         .enumerate()
@@ -684,19 +822,8 @@ fn try_encode_kvtc_pca(
     let mut bw = BitWriter::with_capacity(expected_stream_bytes);
     for (&k, &bits) in active_indices.iter().zip(&active_bits) {
         let zk = z_cm.get(k * n_mid..(k + 1) * n_mid).unwrap_or(&[]);
-        let mut lo = f32::INFINITY;
-        let mut hi = f32::NEG_INFINITY;
-        for &v in zk {
-            if v < lo {
-                lo = v;
-            }
-            if v > hi {
-                hi = v;
-            }
-        }
-        if !(lo.is_finite() && hi.is_finite()) {
-            return Ok(None);
-        }
+        let lo = comp_lo.get(k).copied().unwrap_or(0.0);
+        let hi = comp_hi.get(k).copied().unwrap_or(0.0);
         c_min.push(lo);
         c_max.push(hi);
         let levels = ((1_u32 << bits) - 1) as f32;
@@ -906,7 +1033,7 @@ fn decode_kvtc_pca(
         .ok_or_else(|| corrupt("truncated kvtc bits"))?;
     *cursor = bits_end;
     for &b in active_bits {
-        if !matches!(b, 1 | 2 | 3 | 4 | 6 | 8) {
+        if !matches!(b, 2 | 3 | 4 | 6 | 8) {
             return Err(corrupt("invalid kvtc component bit depth"));
         }
     }
@@ -919,8 +1046,8 @@ fn decode_kvtc_pca(
     for k in 0..active_r {
         let hi = read_f32_finite(src, cursor, "invalid kvtc c_max")?;
         let lo = c_min.get(k).copied().unwrap_or(0.0);
-        if hi < lo {
-            return Err(corrupt("kvtc c_max < c_min"));
+        if hi < lo || !(hi - lo).is_finite() {
+            return Err(corrupt("kvtc c_max < c_min or span overflow"));
         }
         c_max.push(hi);
     }

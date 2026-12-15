@@ -904,13 +904,55 @@ impl core::fmt::Debug for BonsaiServeModel<'_> {
 }
 
 impl<'a> BonsaiServeModel<'a> {
-    /// Wrap a loaded [`BonsaiCudaEngine`] and [`BonsaiTokenizer`] for serving.
+    /// Wrap a loaded [`BonsaiCudaEngine`] and [`BonsaiTokenizer`] for serving,
+    /// failing closed if `--snapshot-dir` cannot be opened or fails ownership/mode checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason if `--snapshot-dir` initialization fails.
+    pub fn try_new(
+        engine: BonsaiCudaEngine,
+        stream: &'a Stream,
+        tok: BonsaiTokenizer,
+        opts: BonsaiServeOpts,
+    ) -> Result<Self, String> {
+        let disk_store = match opts.snapshot_dir.clone() {
+            Some(dir) => {
+                let cap = u64::try_from(opts.snapshot_dir_mib)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(1024 * 1024);
+                let store = crate::snapshot::SnapshotDiskStore::open(
+                    dir,
+                    cap,
+                    engine.model_fingerprint(),
+                    engine.snapshot_layout(),
+                )
+                .map_err(|e| format!("--snapshot-dir: {e}"))?;
+                Some(store)
+            }
+            None => None,
+        };
+        Ok(Self::build(engine, stream, tok, opts, disk_store))
+    }
+
+    /// Wrap a loaded [`BonsaiCudaEngine`] and [`BonsaiTokenizer`] for serving
+    /// without disk persistence (for in-process callers; CLI `serve` uses [`Self::try_new`]).
     #[must_use]
     pub fn new(
         engine: BonsaiCudaEngine,
         stream: &'a Stream,
         tok: BonsaiTokenizer,
         opts: BonsaiServeOpts,
+    ) -> Self {
+        Self::build(engine, stream, tok, opts, None)
+    }
+
+    fn build(
+        engine: BonsaiCudaEngine,
+        stream: &'a Stream,
+        tok: BonsaiTokenizer,
+        opts: BonsaiServeOpts,
+        disk_store: Option<crate::snapshot::SnapshotDiskStore>,
     ) -> Self {
         let vocab_pieces: Vec<Vec<u8>> = (0..tok.vocab_size())
             .map(|id| {
@@ -937,18 +979,6 @@ impl<'a> BonsaiServeModel<'a> {
             .filter_map(|(id, _)| u32::try_from(id).ok())
             .collect();
         let turn_open = tok.encode("<|im_start|>assistant");
-        let disk_store = opts.snapshot_dir.clone().and_then(|dir| {
-            let cap = u64::try_from(opts.snapshot_dir_mib)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(1024 * 1024);
-            crate::snapshot::SnapshotDiskStore::open(
-                dir,
-                cap,
-                engine.model_fingerprint(),
-                engine.snapshot_layout(),
-            )
-            .ok()
-        });
         Self {
             engine,
             stream,
@@ -1011,6 +1041,27 @@ impl<'a> BonsaiServeModel<'a> {
             .rev()
             .find(|&i| prompt.get(i..i + n) == Some(self.turn_open.as_slice()))
             .map_or(prompt.len(), |i| i + n)
+    }
+
+    /// All candidate snapshot boundary lengths in `prompt` (every `<|im_start|>assistant`
+    /// turn boundary plus `system_prefix`), sorted descending for longest-first disk lookup.
+    fn disk_candidates(&self, prompt: &[u32], system_prefix: Option<usize>) -> Vec<usize> {
+        let mut cands = Vec::new();
+        if let Some(sp) = system_prefix {
+            cands.push(sp);
+        }
+        let n = self.turn_open.len();
+        if n > 0 && prompt.len() >= n {
+            for (i, win) in prompt.windows(n).enumerate() {
+                if win == self.turn_open.as_slice() {
+                    cands.push(i + n);
+                }
+            }
+        }
+        cands.sort_unstable();
+        cands.dedup();
+        cands.reverse();
+        cands
     }
 
     /// The held snapshot of the longest prefix of `prompt` that can be restored
@@ -1121,8 +1172,10 @@ impl<'a> BonsaiServeModel<'a> {
                 && let Ok(comp) =
                     crate::snapshot::encode_slipsnap(&raw, self.opts.prefix_codec.wire_profile())
             {
-                if let Some(store) = &mut self.disk_store {
-                    let _ = store.save(&comp);
+                if let Some(store) = &mut self.disk_store
+                    && store.save(&comp).is_err()
+                {
+                    store.record_write_error();
                 }
                 if use_compressed_ram && self.opts.prefix_slots > 0 {
                     let budget = self.opts.prefix_ram_mib.saturating_mul(1 << 20);
@@ -1222,6 +1275,10 @@ impl Model for BonsaiServeModel<'_> {
         self.system_prefix_hint = prefix_len;
     }
 
+    fn supports_scope_isolation(&self) -> bool {
+        true
+    }
+
     fn set_scope_digest(&mut self, scope_digest: [u8; 32]) {
         self.current_scope = scope_digest;
     }
@@ -1285,6 +1342,10 @@ impl Model for BonsaiServeModel<'_> {
                 .disk_store
                 .as_ref()
                 .map_or(0, crate::snapshot::SnapshotDiskStore::hits),
+            disk_write_errors: self
+                .disk_store
+                .as_ref()
+                .map_or(0, crate::snapshot::SnapshotDiskStore::write_errors),
         })
     }
 
@@ -1481,18 +1542,24 @@ impl BonsaiServeModel<'_> {
         let ram_len = ram_best.map_or(0, |(_, cp)| cp);
         let mut cached_tokens = 0_usize;
 
-        // Check `--snapshot-dir` for longer candidate prefixes (`stable`, `system_prefix`).
+        // Check `--snapshot-dir` for longer candidate prefixes (every prior turn's
+        // `<|im_start|>assistant` boundary plus `system_prefix`, longest first),
+        // requiring an exact codec-profile match so lossless mode never restores lossy state.
+        let expected_profile = self.opts.prefix_codec.wire_profile();
+        let disk_cands = if self.disk_store.is_some() {
+            self.disk_candidates(prompt, system_prefix)
+        } else {
+            Vec::new()
+        };
         let mut disk_hit: Option<(usize, crate::snapshot::RawBonsaiSnapshot)> = None;
         if let Some(store) = &mut self.disk_store {
-            let mut candidates = [stable, system_prefix.unwrap_or(0)];
-            candidates.sort_unstable();
-            for cand in candidates.into_iter().rev() {
+            for cand in disk_cands {
                 if cand > ram_len
                     && cand < prompt.len()
                     && cand >= 16
                     && let Some(prefix_slice) = prompt.get(..cand)
                     && let Some((_hdr, raw, _bytes)) =
-                        store.load_for_prefix(&req_scope, prefix_slice)
+                        store.load_for_prefix(&req_scope, expected_profile, prefix_slice)
                 {
                     disk_hit = Some((cand, raw));
                     break;
@@ -1524,8 +1591,8 @@ impl BonsaiServeModel<'_> {
                 })
                 .and_then(|(_hdr, raw)| self.engine.restore_raw(self.stream, &raw)),
             };
-            self.prefix_cache.push_back(entry);
             restored.map_err(|e| format!("restore_prefix: {e}"))?;
+            self.prefix_cache.push_back(entry);
             self.ram_hits = self.ram_hits.saturating_add(1);
             cached_tokens = cp;
         } else {

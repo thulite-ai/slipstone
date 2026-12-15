@@ -24,7 +24,7 @@ Three strict rules catch OpenAI SDK users on their first request:
 
 When `--api-key` or `SLIPSTONE_API_KEY` is configured (`16` to `512` bytes of printable ASCII, no spaces), send `Authorization: Bearer <key>`. Auth is checked on the request head before reading the body.
 
-Optional isolation header: send `X-Slipstone-Scope: <64-hex-chars>` (an opaque 32-byte digest; defaults to all-zero when omitted) to strictly isolate live GPU prefix reuse, in-RAM prefix snapshots, `.slipsnap` disk hibernation (`--snapshot-dir`), and `/v1/responses` `previous_response_id` sessions across caller scopes. Malformed or repeated `X-Slipstone-Scope` headers return `400 bad_head`, and cross-scope `previous_response_id` lookups return `404 previous_response_id_not_found`.
+Optional isolation header (Ternary-Bonsai-2.5-27B CUDA and Metal): send `X-Slipstone-Scope: <64-hex-chars>` (an opaque 32-byte digest; defaults to all-zero when omitted) to strictly isolate live GPU prefix reuse, in-RAM prefix snapshots, `.slipsnap` disk hibernation (`--snapshot-dir`, which enforces `0700` owner-only directory permissions, `0600` atomic files, full-file GGUF SHA-256 binding, and codec-profile isolation so lossless mode never restores lossy snapshots), and `/v1/responses` `previous_response_id` sessions across caller scopes. Inject `X-Slipstone-Scope` from a trusted gateway or use an unguessable 256-bit scope digest (callers sending the same scope share its cache/sessions). Malformed or repeated `X-Slipstone-Scope` headers return `400 bad_head`, non-zero scopes on scope-unaware backends (such as Inkling 2 Mini) fail closed with `501 scope_unsupported`, and cross-scope `previous_response_id` lookups return `404 previous_response_id_not_found`.
 
 ---
 
@@ -120,7 +120,7 @@ Returns a JSON operational snapshot without acquiring the generation lock (prote
 }
 ```
 
-`speculative_stats` is omitted when no speculative drafting rounds have run. On macOS, `memory` also includes `phys_footprint_bytes` (from `proc_pid_rusage`); on Bonsai CUDA, `memory` includes `vram_used_bytes` and `vram_total_bytes`.
+`speculative_stats` is omitted when no speculative drafting rounds have run. When `--prefix-codec` (other than `none`) or `--snapshot-dir` is enabled on Bonsai, `/v1/stats` also includes a `"snapshot_cache"` object (`codec`, `ram_entries`, `ram_bytes`, `ram_uncompressed_bytes`, `compression_ratio`, `ram_hits`, `disk_entries`, `disk_bytes`, `disk_hits`, `disk_write_errors`). All `/v1/stats` counters are server-wide aggregates across scopes; protect `/v1/stats` with `--api-key` in multi-scope deployments. On macOS, `memory` also includes `phys_footprint_bytes` (from `proc_pid_rusage`); on Bonsai CUDA, `memory` includes `vram_used_bytes` and `vram_total_bytes`.
 
 ---
 
@@ -132,6 +132,7 @@ Returns a JSON operational snapshot without acquiring the generation lock (prote
 | `401` | `unauthorized` | Missing or wrong `Authorization: Bearer <key>`. |
 | `404` | `model_not_found` | `model` does not match the server's `--alias` (or `--fast-alias`). |
 | `429` | `queue_full` / rate limit | All `--max-queue` waiting slots are occupied (`Retry-After: 1`), or 8 failed auth attempts from one peer IP within 60 seconds. |
+| `501` | `scope_unsupported` | Non-zero `X-Slipstone-Scope` sent to a backend that does not implement scope-isolated prefix caching (such as Inkling 2 Mini). |
 | `503` | `busy` / `queue_timeout` / `shutting_down` | `--max-queue 0` busy, waited longer than `--queue-timeout-s`, connection cap reached (64), or server draining on `SIGINT`/`SIGTERM`. |
 
 ---

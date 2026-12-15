@@ -544,7 +544,7 @@ pub(crate) fn run(o: &BonsaiRunOpts) -> Result<(String, bool), Refusal> {
         "loaded in {load_s:.1} s ({:.0} MiB on the GPU)",
         mib(eng.vram_bytes())
     );
-    let mut model = BonsaiServeModel::new(eng, &stream, tok, o.serve.clone());
+    let mut model = BonsaiServeModel::try_new(eng, &stream, tok, o.serve.clone()).map_err(bad)?;
 
     let message = |role: &str, text: &str| {
         format!(
@@ -1203,6 +1203,10 @@ fn prefix_check(
 
 /// Serve Ternary-Bonsai-2.5-27B over the OpenAI-style API ([`wire::serve`]).
 pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
+    if let Some(dir) = &o.serve.snapshot_dir {
+        slipstone_engine::snapshot::SnapshotDiskStore::preflight_dir(dir)
+            .map_err(|e| bad(format!("--snapshot-dir: {e}")))?;
+    }
     let cuda = Cuda::load_hardened(&slipstone_engine::loader::driver_path())?;
     let dev = cuda.device(0)?;
     let ctx = dev.context()?;
@@ -1250,6 +1254,7 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         max_sessions: o.max_sessions,
     };
 
+    let mut model = BonsaiServeModel::try_new(eng, &stream, tok, o.serve.clone()).map_err(bad)?;
     let listener = std::net::TcpListener::bind(o.listen)
         .map_err(|e| bad(format!("listen {}: {e}", o.listen)))?;
     let (tx, rx) = mpsc::channel::<Control>();
@@ -1270,7 +1275,6 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
             });
     }
 
-    let mut model = BonsaiServeModel::new(eng, &stream, tok, o.serve.clone());
     eprintln!("serve: listening on http://{}", o.listen);
     let signals =
         wire::ShutdownWatcher::spawn(tx.clone()).map_err(|e| bad(format!("signals: {e}")))?;

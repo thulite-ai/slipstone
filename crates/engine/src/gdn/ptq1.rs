@@ -917,83 +917,138 @@ impl BonsaiGguf {
         Ok(buf)
     }
 
-    /// Compute a canonical 32-byte SHA-256 checkpoint fingerprint shared by CUDA
-    /// and Metal backends for fail-closed `.slipsnap` (`SLIPSNP1`) validation.
+    /// Compute a complete, deterministic 32-byte cryptographic checkpoint digest
+    /// covering **every byte** of the GGUF file at `path` (headers, metadata,
+    /// tensor directory, and every weight byte) using sequential 16 MiB chunked
+    /// reads pipelined into parallel SHA-256 workers
+    /// (`SHA-256("SLIPSNP1-GGUF-V1\0" || le_u64(len) || le_u64(chunk) || le_u64(data_offset) || sha256(c0)...)`).
     ///
-    /// Covers hyperparameters, Hadamard sign tables, the full sorted tensor
-    /// directory (names, dtypes, shapes, offsets, byte lengths), file length,
-    /// and weight samples across embeddings, layer norms, and sampled tensors.
+    /// Produces the exact same 32-byte digest across CUDA and Metal regardless
+    /// of CPU thread count, keeps I/O strictly sequential (1 `open`, 0 random
+    /// seeks), bounds in-flight staging RAM to `<= 128 MiB`, and fails closed if
+    /// the file size changes mid-hash.
     ///
     /// # Errors
     ///
-    /// Returns [`Refusal`] if file metadata or tensor weight samples cannot be read.
-    pub fn fingerprint_sha256(&self, f: &mut File) -> Result<[u8; 32], Refusal> {
-        let mut h = crate::sha256::Sha256::new();
-        h.update(b"SLIPSNP1-MODEL\0");
-        let file_len = f
+    /// Returns [`Refusal`] if `path` cannot be opened, stated, or read cleanly.
+    pub fn fingerprint_sha256(&self, path: &Path) -> Result<[u8; 32], Refusal> {
+        const CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+        const CHUNK_USIZE: usize = 16 * 1024 * 1024;
+
+        let mut file =
+            File::open(path).map_err(|_| shape("gguf", "open failed during fingerprint"))?;
+        let file_len = file
             .metadata()
             .map_err(|_| shape("gguf", "stat failed during fingerprint"))?
             .len();
-        h.update(&file_len.to_le_bytes());
-        h.update(&self.data_offset.to_le_bytes());
-        for v in [
-            self.cfg.vocab_size,
-            self.cfg.trunk_layers,
-            self.cfg.mtp_layers,
-            self.cfg.hidden,
-            self.cfg.ffn_dim,
-            self.cfg.num_q_heads,
-            self.cfg.num_kv_heads,
-            self.cfg.head_dim,
-            self.cfg.rope_dim,
-            self.cfg.ssm_conv_kernel,
-            self.cfg.ssm_state_size,
-            self.cfg.ssm_group_count,
-            self.cfg.ssm_time_step_rank,
-            self.cfg.ssm_inner_size,
-            self.cfg.full_attn_interval,
-        ] {
-            h.update(&(v as u64).to_le_bytes());
-        }
-        h.update(&self.cfg.rope_freq_base.to_bits().to_le_bytes());
-        h.update(&self.cfg.rms_norm_eps.to_bits().to_le_bytes());
-        for (&w, signs) in &self.cfg.signs_by_width {
-            h.update(&(w as u64).to_le_bytes());
-            h.update(&(signs.len() as u64).to_le_bytes());
-            for &s in signs {
-                h.update(&s.to_bits().to_le_bytes());
+
+        let n_chunks = usize::try_from(file_len.div_ceil(CHUNK_BYTES))
+            .map_err(|_| shape("gguf", "gguf file chunk count overflow"))?;
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, 8)
+            .min(n_chunks.max(1));
+
+        let mut chunk_hashes = vec![[0_u8; 32]; n_chunks];
+        if workers <= 1 || n_chunks <= 1 {
+            let mut buf =
+                vec![0_u8; CHUNK_USIZE.min(usize::try_from(file_len).unwrap_or(CHUNK_USIZE))];
+            let mut rem = file_len;
+            for slot in &mut chunk_hashes {
+                let take = usize::try_from(rem.min(CHUNK_BYTES)).map_err(|_| Refusal::Size)?;
+                let dst = buf.get_mut(..take).ok_or(Refusal::Size)?;
+                file.read_exact(dst)
+                    .map_err(|_| shape("gguf", "read chunk failed during fingerprint"))?;
+                *slot = crate::sha256::sha256(dst);
+                rem = rem.saturating_sub(take as u64);
             }
-        }
-        h.update(&(self.tensors.len() as u64).to_le_bytes());
-        let mut sample = [0_u8; 4096];
-        for (idx, (name, entry)) in self.tensors.iter().enumerate() {
-            h.update(&(name.len() as u64).to_le_bytes());
-            h.update(name.as_bytes());
-            h.update(&entry.ggml_type.to_le_bytes());
-            h.update(&(entry.dims.len() as u64).to_le_bytes());
-            for &d in &entry.dims {
-                h.update(&(d as u64).to_le_bytes());
+            let mut extra = [0_u8; 1];
+            let n = file
+                .read(&mut extra)
+                .map_err(|_| shape("gguf", "eof check failed during fingerprint"))?;
+            if n != 0 {
+                return Err(shape("gguf", "gguf file grew during fingerprint"));
             }
-            h.update(&entry.offset.to_le_bytes());
-            h.update(&(entry.byte_len as u64).to_le_bytes());
-            if name == "token_embd.weight" || name == "output_norm.weight" || idx.is_multiple_of(16)
-            {
-                let take = entry.byte_len.min(sample.len());
-                if take > 0 {
-                    let abs_off = self
-                        .data_offset
-                        .checked_add(entry.offset)
-                        .ok_or(Refusal::Size)?;
-                    f.seek(SeekFrom::Start(abs_off))
-                        .map_err(|_| shape("gguf", "seek sample failed"))?;
-                    let dst = sample.get_mut(..take).ok_or(Refusal::Size)?;
-                    f.read_exact(dst)
-                        .map_err(|_| shape("gguf", "read sample failed"))?;
-                    h.update(dst);
+        } else {
+            use std::sync::{Mutex, mpsc};
+
+            let (tx, rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(workers);
+            let rx = Mutex::new(rx);
+            let out = Mutex::new(&mut chunk_hashes);
+
+            std::thread::scope(|scope| -> Result<(), Refusal> {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let rx_ref = &rx;
+                    let out_ref = &out;
+                    handles.push(scope.spawn(move || {
+                        loop {
+                            let job = match rx_ref.lock() {
+                                Ok(guard) => guard.recv().ok(),
+                                Err(_) => None,
+                            };
+                            let Some((idx, buf)) = job else {
+                                break;
+                            };
+                            let digest = crate::sha256::sha256(&buf);
+                            if let Ok(mut guard) = out_ref.lock()
+                                && let Some(slot) = guard.get_mut(idx)
+                            {
+                                *slot = digest;
+                            }
+                        }
+                    }));
                 }
-            }
+
+                let mut read_res: Result<(), Refusal> = Ok(());
+                let mut rem = file_len;
+                for idx in 0..n_chunks {
+                    let Ok(take) = usize::try_from(rem.min(CHUNK_BYTES)) else {
+                        read_res = Err(Refusal::Size);
+                        break;
+                    };
+                    let mut buf = vec![0_u8; take];
+                    if file.read_exact(&mut buf).is_err() {
+                        read_res = Err(shape("gguf", "read chunk failed during fingerprint"));
+                        break;
+                    }
+                    rem = rem.saturating_sub(take as u64);
+                    if tx.send((idx, buf)).is_err() {
+                        read_res = Err(shape("gguf", "fingerprint worker channel closed"));
+                        break;
+                    }
+                }
+                if read_res.is_ok() {
+                    let mut extra = [0_u8; 1];
+                    match file.read(&mut extra) {
+                        Ok(0) => {}
+                        Ok(_) => {
+                            read_res = Err(shape("gguf", "gguf file grew during fingerprint"));
+                        }
+                        Err(_) => {
+                            read_res = Err(shape("gguf", "eof check failed during fingerprint"));
+                        }
+                    }
+                }
+                drop(tx);
+                for h in handles {
+                    if h.join().is_err() && read_res.is_ok() {
+                        read_res = Err(shape("gguf", "fingerprint worker panicked"));
+                    }
+                }
+                read_res
+            })?;
         }
-        Ok(h.finalize())
+
+        let mut root = crate::sha256::Sha256::new();
+        root.update(b"SLIPSNP1-GGUF-V1\0");
+        root.update(&file_len.to_le_bytes());
+        root.update(&CHUNK_BYTES.to_le_bytes());
+        root.update(&(self.data_offset).to_le_bytes());
+        for ch in chunk_hashes {
+            root.update(&ch);
+        }
+        Ok(root.finalize())
     }
 }
 

@@ -5654,6 +5654,9 @@ fn x_slipstone_scope_isolates_sessions_rejects_malformed_headers_and_reports_sna
         fn supports_token_sessions(&self) -> bool {
             true
         }
+        fn supports_scope_isolation(&self) -> bool {
+            true
+        }
         fn last_generated_tokens(&self) -> Option<&[u32]> {
             self.last.as_deref()
         }
@@ -5670,6 +5673,7 @@ fn x_slipstone_scope_isolates_sessions_rejects_malformed_headers_and_reports_sna
                 disk_entries: 4,
                 disk_bytes: 120_000_000,
                 disk_hits: 1,
+                disk_write_errors: 0,
             })
         }
         fn generate(
@@ -5796,4 +5800,49 @@ fn x_slipstone_scope_isolates_sessions_rejects_malformed_headers_and_reports_sna
     let seen = server.join().unwrap();
     let expected_a = [0xAA_u8; 32];
     assert_eq!(seen, vec![expected_a, expected_a]);
+
+    // 6. A backend that does NOT implement scope isolation (`Fake`, default false)
+    //    must fail closed with HTTP 501 on any non-zero `X-Slipstone-Scope`, while
+    //    still accepting unscoped requests normally.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let (tx2, rx2) = mpsc::channel();
+    let stop2 = tx2.clone();
+    let cfg2 = config();
+    let server2 = thread::spawn(move || {
+        let mut m = Fake::new(None);
+        serve(listener2, &cfg2, &mut m, (tx2, rx2)).unwrap();
+    });
+    let req_body2 = body("", USER);
+    let mut s2 = TcpStream::connect(addr2).unwrap();
+    s2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let raw2 = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nX-Slipstone-Scope: {scope_a}\r\nContent-Length: {}\r\n\r\n{req_body2}",
+        req_body2.len()
+    );
+    s2.write_all(raw2.as_bytes()).unwrap();
+    let mut resp2 = Vec::new();
+    s2.read_to_end(&mut resp2).unwrap();
+    let head2 = String::from_utf8_lossy(&resp2);
+    assert!(
+        head2.starts_with("HTTP/1.1 501 Not Implemented"),
+        "scope-unaware backend must refuse non-zero X-Slipstone-Scope with 501: {head2}"
+    );
+    // Unscoped request on the same scope-unaware backend still succeeds (200).
+    let mut s3 = TcpStream::connect(addr2).unwrap();
+    s3.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let raw3 = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{req_body2}",
+        req_body2.len()
+    );
+    s3.write_all(raw3.as_bytes()).unwrap();
+    let mut resp3 = Vec::new();
+    s3.read_to_end(&mut resp3).unwrap();
+    let head3 = String::from_utf8_lossy(&resp3);
+    assert!(
+        head3.starts_with("HTTP/1.1 200 OK"),
+        "unscoped request on scope-unaware backend must still succeed: {head3}"
+    );
+    stop2.send(Control::Shutdown).unwrap();
+    server2.join().unwrap();
 }

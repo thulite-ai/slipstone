@@ -843,6 +843,14 @@ fn do_bench(o: &BenchOpts) -> Result<(String, bool), Refusal> {
 }
 
 fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
+    if let Some(dir) = &o.serve.snapshot_dir {
+        slipstone_engine::snapshot::SnapshotDiskStore::preflight_dir(dir).map_err(|e| {
+            Refusal::Loader {
+                check: "bonsai metal serve",
+                detail: format!("--snapshot-dir: {e}"),
+            }
+        })?;
+    }
     let dev = Device::open()?;
     let t0 = Instant::now();
     let engine =
@@ -859,7 +867,12 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
         engine.has_mpp(),
         speculative,
     );
-    let mut model = BonsaiMetalServeModel::new(engine, tok, o.serve.clone());
+    let mut model = BonsaiMetalServeModel::try_new(engine, tok, o.serve.clone()).map_err(|e| {
+        Refusal::Loader {
+            check: "bonsai metal serve",
+            detail: e,
+        }
+    })?;
     let cfg = ServeConfig {
         alias: o.alias.clone(),
         fast_alias: None,
@@ -1017,6 +1030,44 @@ mod tests {
             parse_serve(&strings(&["--gguf", "m.gguf", "--draft-len", "8"]), None)
                 .unwrap_err()
                 .contains("--draft-len")
+        );
+
+        let o_snap = parse_serve(
+            &strings(&[
+                "--gguf",
+                "m.gguf",
+                "--prefix-codec",
+                "balanced",
+                "--snapshot-dir",
+                "/tmp/slipstone-snaps",
+                "--snapshot-dir-mib",
+                "1024",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            o_snap.serve.prefix_codec,
+            slipstone_engine::snapshot::SnapshotCodec::Balanced
+        );
+        assert_eq!(
+            o_snap.serve.snapshot_dir,
+            Some(PathBuf::from("/tmp/slipstone-snaps"))
+        );
+        assert_eq!(o_snap.serve.snapshot_dir_mib, 1024);
+
+        assert!(
+            parse_serve(
+                &strings(&["--gguf", "m.gguf", "--prefix-codec", "invalid"]),
+                None
+            )
+            .unwrap_err()
+            .contains("--prefix-codec")
+        );
+        assert!(
+            parse_serve(&strings(&["--gguf", "m.gguf", "--snapshot-dir", ""]), None)
+                .unwrap_err()
+                .contains("--snapshot-dir")
         );
     }
 

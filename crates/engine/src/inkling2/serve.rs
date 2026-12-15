@@ -954,6 +954,7 @@ const fn reason(status: u16) -> &'static str {
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         505 => "HTTP Version Not Supported",
         _ => "Error",
@@ -3229,6 +3230,13 @@ pub trait Model {
     /// Set the system prefix boundary for the upcoming generation.
     fn set_system_prefix_hint(&mut self, _prefix_len: Option<usize>) {}
 
+    /// Whether this backend enforces strict prefix-cache isolation for non-zero
+    /// `X-Slipstone-Scope` digests. Backends returning `false` fail closed with
+    /// HTTP `501 Not Implemented` when a caller supplies a non-zero scope header.
+    fn supports_scope_isolation(&self) -> bool {
+        false
+    }
+
     /// Set the caller's opaque 32-byte isolation scope digest (`X-Slipstone-Scope`)
     /// for prefix-cache and `.slipsnap` isolation on the upcoming generation.
     fn set_scope_digest(&mut self, _scope_digest: [u8; 32]) {}
@@ -3936,7 +3944,7 @@ fn snapshot_stats_field(counts: &Counts) -> String {
                 1.0
             };
             format!(
-                ",\"snapshot_cache\":{{\"codec\":{},\"ram_entries\":{},\"ram_bytes\":{},\"ram_uncompressed_bytes\":{},\"compression_ratio\":{ratio:.2},\"ram_hits\":{},\"disk_entries\":{},\"disk_bytes\":{},\"disk_hits\":{}}}",
+                ",\"snapshot_cache\":{{\"codec\":{},\"ram_entries\":{},\"ram_bytes\":{},\"ram_uncompressed_bytes\":{},\"compression_ratio\":{ratio:.2},\"ram_hits\":{},\"disk_entries\":{},\"disk_bytes\":{},\"disk_hits\":{},\"disk_write_errors\":{}}}",
                 q(s.codec.as_str()),
                 s.ram_entries,
                 s.ram_bytes,
@@ -3944,7 +3952,8 @@ fn snapshot_stats_field(counts: &Counts) -> String {
                 s.ram_hits,
                 s.disk_entries,
                 s.disk_bytes,
-                s.disk_hits
+                s.disk_hits,
+                s.disk_write_errors
             )
         })
 }
@@ -4697,6 +4706,13 @@ fn run_job<M: Model>(
     let mut prefix_hint = PrefixHint::Compute;
     let mut resumed_id: Option<String> = None;
     let prepared = (|| {
+        if scope_digest != [0_u8; 32] && !model.supports_scope_isolation() {
+            return Err(http_err(
+                501,
+                "scope_unsupported",
+                "X-Slipstone-Scope isolation is not supported by this backend",
+            ));
+        }
         let uses_session = turn.store || turn.previous_response_id.is_some();
         if uses_session && !model.supports_token_sessions() {
             return Err(http_err(
