@@ -70,7 +70,7 @@ the real-model checks ran:
 | `SLIPSTONE_TEST_INKLING_TOKENIZER_DIR` | the folder with Inkling 2 Mini's `tokenizer.json` |
 | `SLIPSTONE_TEST_DSPARK_GGUF`, `SLIPSTONE_TEST_DSPARK_Q4_GGUF`, `SLIPSTONE_TEST_DSPARK_DIR` | the dspark drafter GGUFs |
 | `SLIPSTONE_TEST_DFLASH2_DIR` | the NVFP4 DFlash2 drafter folder |
-| `SLIPSTONE_TEST_MMPROJ_GGUF` | `mmproj-Inkling-2-Mini-BF16.gguf` |
+| `SLIPSTONE_TEST_MMPROJ_GGUF` | `mmproj-BF16.gguf` |
 | `SLIPSTONE_TEST_QWEN36_GGUF` | a Qwen3.6-35B-A3B GGUF (layout checks only) |
 | `SLIPSTONE_TEST_REFERENCE_TOKENIZER`, `SLIPSTONE_TEST_REFERENCE_MODEL`, `SLIPSTONE_TEST_JSON_DIR`, `SLIPSTONE_TEST_GO_SRC` | reference data for the tokenizer and JSON parity tests |
 

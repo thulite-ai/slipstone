@@ -41,12 +41,14 @@ Only the latest release gets fixes.
   head-first key check, per-peer pre-auth cap, failed-auth rate limit,
   deadlines, JSON parse bounds, image-count/row caps, and process-wide
   decoded-image byte cap.
-- **Single-tenant prefix and image caches.** `slipstone serve` is designed as
+- **Single-tenant caches and sessions.** `slipstone serve` is designed as
   a single-tenant inference server (one operator key). Warm KV/SSM prefix
-  caches and the Metal decoded-image byte cache are deliberately shared across
-  requests to the server instance; do not share a single `slipstone serve`
-  instance across mutually untrusted tenants whose prompt prefixes or image
-  presence must remain hidden from one another.
+  caches, the Metal decoded-image byte cache, and opt-in `--max-sessions`
+  in-memory `/v1/responses` token-ID sessions (disabled by default at `0`,
+  IDs drawn from the OS CSPRNG) are scoped to the server instance; do not
+  share a single `slipstone serve` instance across mutually untrusted tenants
+  whose prompt prefixes, sessions, or image presence must remain hidden from
+  one another.
 - **One active generation with a bounded FIFO queue.** One request runs on
   the GPU at a time; waiting requests queue in FIFO order up to
   `--max-queue` (default 8, maximum 32; `--max-queue 0` restores immediate

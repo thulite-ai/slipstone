@@ -2,7 +2,7 @@
 
 All numbers below were measured using the stdlib-only runner in [benchmarks/run_public_bench.py](../benchmarks/run_public_bench.py) and [benchmarks/public_prompts.json](../benchmarks/public_prompts.json). Every primary metric (`decode_tps`, `prefill_tps`, `wall_tps`, `ttft_ms`) uses the **identical client wall clock** across every server. Server-internal `timings`, when present, are stored separately and never mixed into comparisons. Raw sanitized reports are checked into [benchmarks/results/](../benchmarks/results/).
 
-CUDA and Inkling reports are from `0.2.1`; Ternary-Bonsai-2.5-27B Metal 4 reports were measured on the current `3.41 MiB` macOS arm64 release binary. See [benchmarks/README.md](../benchmarks/README.md) for the exact paired server and client commands to reproduce each run.
+CUDA and Inkling reports are from `0.2.1`; Ternary-Bonsai-2.5-27B Metal 4 reports were measured on the `0.3.0` (`3.41 MiB`) macOS arm64 release binary. See [benchmarks/README.md](../benchmarks/README.md) for the exact paired server and client commands to reproduce each run.
 
 ---
 

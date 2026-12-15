@@ -2,9 +2,10 @@
 
 All notable changes to **slipstone** are documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-14
 
 ### Added
+- **Release notes automation (`.github/workflows/release.yml`):** Tag-triggered releases extract the matching `CHANGELOG.md` section into GitHub Release notes alongside the Linux x86_64 and macOS arm64 archives and `SHA256SUMS`.
 - **Native Apple Silicon Metal 4 engine for Ternary-Bonsai-2.5-27B (`BonsaiMetalEngine`, `BonsaiMetalServeModel`):**
   - Expanded `gdn::msl` / `gdn::metal` with zero-divergence simdgroup-split Metal 4 Neural Accelerator (`mpp::tensor_ops::matmul2d`) `PTQ1_0` (`mpp8` `BN=64`, `mpp32`) and `Q4_0` GEMM/SwiGLU kernels (`B=1..=32`) with automatic MSL 3.2 `simdgroup_half8x8` fallback, bandwidth-saturated `q4_0_gemv` / `q4_0_gemv_swiglu`, fused `ptq1_0_gemv_swiglu` and `bonsai_residual_rmsnorm`, register-resident single-pass `gdn_step` / `gdn_step_b`, double-buffered split-K `Q4_0` GQA (`bonsai_gqa_q4_splitk`), `f64`-precomputed RoPE cos/sin, batched deterministic 2-stage `bonsai_argmax`, and exact 2-stage `bonsai_top_k` + `bonsai_draft_topk_sample_chain`.
   - Native `blk.64` `Q4_0` MTP speculative decoding on Metal 4 with compact 32K-row unified-memory `DraftHead`, GPU-chained drafting + `B = 1 + k` MPP verification in a single `CommandBatch`, ping-pong GDN recurrent state rollback, MTP KV prefix snapshot/restore, calibrated adaptive `MetalDraftPolicy`, and Leviathan/Chen sampled verification (`--sampled-draft`) using an exact 24-bit integer CDF proposal that preserves the batched verifier's target distribution.
