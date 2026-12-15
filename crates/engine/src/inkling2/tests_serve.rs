@@ -7144,7 +7144,7 @@ fn x402_verify_gate_saturation_returns_503_verify_busy_keeps_ops_live_and_recove
         Some(Json::Number(n)) if n == "0"
     ));
 
-    // Release all 16 held /verify calls -> all 16 succeed and permit #17 recovers cleanly!
+    // Release all 16 held /verify calls -> all 16 succeed.
     {
         let (lock, cv) = &*gate;
         *lock.lock().unwrap() = true;
@@ -7153,14 +7153,96 @@ fn x402_verify_gate_saturation_returns_503_verify_busy_keeps_ops_live_and_recove
     for h in handles {
         assert_eq!(h.join().unwrap(), 200);
     }
-    let (s17_retry, h17_retry, _) = raw_exchange(addr, &raw17);
-    assert_eq!(
-        s17_retry, 200,
-        "VerifyGate permit must recover cleanly: {h17_retry}"
-    );
+
+    // Re-arm the gate and saturate a FULL second wave of 16 concurrent /verify calls
+    // (including tag 99) to prove all 16 VerifyGate permits recovered cleanly!
+    {
+        let (lock, _) = &*gate;
+        *lock.lock().unwrap() = false;
+    }
+    let mut handles2 = Vec::with_capacity(CONCURRENT_X402_VERIFIES_MAX);
+    handles2.push(thread::spawn(move || raw_exchange(addr, &raw17).0));
+    for i in 1..CONCURRENT_X402_VERIFIES_MAX {
+        let raw = make_req(u8::try_from(100 + i).unwrap());
+        handles2.push(thread::spawn(move || raw_exchange(addr, &raw).0));
+    }
+    let wave2_deadline = Instant::now() + Duration::from_secs(5);
+    while in_verify.load(Ordering::SeqCst) < CONCURRENT_X402_VERIFIES_MAX * 2 {
+        assert!(
+            Instant::now() < wave2_deadline,
+            "expected full 16-permit recovery in wave 2, saw total {}",
+            in_verify.load(Ordering::SeqCst)
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    for h in handles2 {
+        assert_eq!(h.join().unwrap(), 200);
+    }
 
     stop.send(Control::Shutdown).unwrap();
     let _ = server.join().unwrap();
     fac_stop.store(true, Ordering::Release);
     fac_thread.join().unwrap();
+}
+
+#[test]
+fn proxy_probe_stays_disconnected_after_guard_teardown_and_tolerates_port_reuse() {
+    let queue = ServeQueue::new(4);
+
+    // Loopback pair simulating (proxy upstream `up`, inner wire `stream`).
+    let wire_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let wire_addr = wire_listener.local_addr().unwrap();
+    let up = TcpStream::connect(wire_addr).unwrap();
+    let (wire_stream, _) = wire_listener.accept().unwrap();
+
+    // Public pair simulating (external buyer, proxy `client`).
+    let pub_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let pub_addr = pub_listener.local_addr().unwrap();
+    let _pub_buyer = TcpStream::connect(pub_addr).unwrap();
+    let (pub_proxy_side, _) = pub_listener.accept().unwrap();
+
+    let up_local = up.local_addr().unwrap();
+    let guard = queue.register_proxy_client(up_local, pub_proxy_side);
+
+    // Inner wire snapshots & retains its `PeerProbe` after reading request head.
+    let probe = queue.peer_probe(&wire_stream);
+    assert!(!probe.disconnected(&wire_stream));
+
+    // Drop the proxy guard BEFORE `up` closes (explicit teardown-race scenario):
+    // `up` is still open, yet the wire's retained `PeerProbe` MUST observe disconnect!
+    drop(guard);
+    assert!(!sys::peer_disconnected(&wire_stream));
+    assert!(
+        probe.disconnected(&wire_stream),
+        "retained PeerProbe must latch disconnect across proxy guard removal while upstream is still open"
+    );
+    drop(up);
+    drop(wire_stream);
+
+    // Port-reuse safety: an old guard dropping AFTER a new guard overwrote the same
+    // SocketAddr must NOT evict the new guard's registration.
+    let wire_stream2_up = TcpStream::connect(wire_addr).unwrap();
+    let (wire_stream2, _) = wire_listener.accept().unwrap();
+    let reuse_addr = wire_stream2_up.local_addr().unwrap();
+    let _pub_buyer2 = TcpStream::connect(pub_addr).unwrap();
+    let (pub_proxy2, _) = pub_listener.accept().unwrap();
+    let _pub_buyer3 = TcpStream::connect(pub_addr).unwrap();
+    let (pub_proxy3, _) = pub_listener.accept().unwrap();
+
+    let old_guard = queue.register_proxy_client(reuse_addr, pub_proxy2);
+    let new_guard = queue.register_proxy_client(reuse_addr, pub_proxy3);
+    drop(old_guard);
+
+    let probe_new = queue.peer_probe(&wire_stream2);
+    assert!(
+        !probe_new.disconnected(&wire_stream2),
+        "dropping superseded guard must not remove or trip the new registration"
+    );
+    drop(new_guard);
+    assert!(probe_new.disconnected(&wire_stream2));
 }

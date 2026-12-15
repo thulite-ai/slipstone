@@ -158,7 +158,7 @@ Unpaid or invalid requests receive `402 Payment Required` with a canonical RFC 4
 | `429` | `queue_full` / rate limit | All `--max-queue` waiting slots are occupied (`Retry-After: 1`), or 8 failed auth attempts from one peer IP within 60 seconds. |
 | `501` | `scope_unsupported` | Non-zero `X-Slipstone-Scope` sent to a backend that does not implement scope-isolated prefix caching (such as Inkling 2 Mini). |
 | `502` | `x402_facilitator_error` | Local `x402` facilitator unreachable, timed out, or returned an unexpected / malformed / mismatched response. If emitted after `/settle` transmission began, the settlement outcome may be ambiguous and the authorization stays locked in the in-memory ledger. |
-| `503` | `busy` / `queue_timeout` / `x402_verify_busy` / `shutting_down` | `--max-queue 0` busy, waited longer than `--queue-timeout-s`, 16 concurrent `x402` `/verify` calls saturated (`Retry-After: 1`), connection cap reached (64), or server draining on `SIGINT`/`SIGTERM`. |
+| `503` | `busy` / `queue_timeout` / `x402_verify_busy` / `shutting_down` | `--max-queue 0` busy, waited longer than `--queue-timeout-s`, 16 concurrent `x402` `/verify` calls or 128 in-flight payment reservations saturated (`Retry-After: 1`), connection cap reached (64), or server draining on `SIGINT`/`SIGTERM`. |
 
 ---
 

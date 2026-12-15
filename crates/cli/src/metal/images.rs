@@ -842,17 +842,17 @@ fn one(
         if generation && (peer_disconnected(&client) || queue.refuse_unavailable(&mut client)) {
             return Ok(());
         }
+        // Declare the proxy-client guard BEFORE `up` so `up` always drops first
+        // on teardown (closing the loopback socket before the registration entry
+        // is removed), while the wire also retains its own `Arc` probe handle
+        // whose `disconnected` flag is latched permanently before teardown.
+        let mut proxy_client_guard = None;
         let mut up = TcpStream::connect(wire_addr)?;
-        // Register the live public client socket before transmitting the request
-        // to the inner wire so `ServeQueue::peer_disconnected` observes public
-        // disconnects directly (0 ms delay) at pre-settlement commitment checks.
-        let _proxy_client_guard = if generation {
+        if generation {
             let up_local = up.local_addr()?;
             let client_probe = client.try_clone()?;
-            Some(queue.register_proxy_client(up_local, client_probe))
-        } else {
-            None
-        };
+            proxy_client_guard = Some(queue.register_proxy_client(up_local, client_probe));
+        }
         up.set_write_timeout(Some(CLIENT_WRITE_WAIT))?;
         up.set_read_timeout(Some(if generation {
             CLIENT_POLL
@@ -894,6 +894,7 @@ fn one(
             generation,
             upstream_wait,
             &mut started,
+            proxy_client_guard.as_ref(),
         )
     })();
     if piped.is_err() && !started && !peer_disconnected(&client) {
@@ -908,12 +909,17 @@ fn relay(
     generation: bool,
     upstream_wait: Duration,
     started: &mut bool,
+    proxy_guard: Option<&wire::ProxyClientGuard<'_>>,
 ) -> io::Result<()> {
     let mut buf = vec![0_u8; 64 << 10];
     let mut waiting = Instant::now();
     loop {
         if generation && peer_disconnected(client) {
-            // Dropping upstream delivers the disconnect to the queue or model.
+            // Latch disconnect on the shared probe before breaking out to drop
+            // `upstream`, eliminating any teardown race with the inner wire.
+            if let Some(g) = proxy_guard {
+                g.mark_disconnected();
+            }
             break;
         }
         match upstream.read(&mut buf) {
@@ -1569,18 +1575,16 @@ mod tests {
         use std::sync::mpsc;
 
         struct BarrierModel {
-            entered: Mutex<Option<mpsc::Sender<()>>>,
-            release: Mutex<Option<mpsc::Receiver<()>>>,
+            gates: Mutex<std::collections::VecDeque<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
         }
 
         impl Model for BarrierModel {
             fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
-                // One-shot barrier on the first request right before `run_job`
+                // Fire one queued barrier per disconnect trial right before `run_job`
                 // reaches its pre-settlement commitment check.
-                if let Some(tx) = self.entered.lock().unwrap().take() {
+                let next = self.gates.lock().unwrap().pop_front();
+                if let Some((tx, rx)) = next {
                     let _ = tx.send(());
-                }
-                if let Some(rx) = self.release.lock().unwrap().take() {
                     let _ = rx.recv_timeout(Duration::from_secs(5));
                 }
                 Ok(text.bytes().map(u32::from).collect())
@@ -1682,8 +1686,10 @@ mod tests {
         )
         .unwrap();
 
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
+        let (entered1_tx, entered1_rx) = mpsc::channel();
+        let (release1_tx, release1_rx) = mpsc::channel();
+        let (entered2_tx, entered2_rx) = mpsc::channel();
+        let (release2_tx, release2_rx) = mpsc::channel();
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
         let stop = ctrl_tx.clone();
         let queue_wire = Arc::clone(&queue);
@@ -1711,9 +1717,11 @@ mod tests {
             ..ServeConfig::default()
         };
         let wire_thread = std::thread::spawn(move || {
+            let mut gates = std::collections::VecDeque::new();
+            gates.push_back((entered1_tx, release1_rx));
+            gates.push_back((entered2_tx, release2_rx));
             let mut m = BarrierModel {
-                entered: Mutex::new(Some(entered_tx)),
-                release: Mutex::new(Some(release_rx)),
+                gates: Mutex::new(gates),
             };
             serve_shared(inner, &cfg, &mut m, (ctrl_tx, ctrl_rx), &queue_wire).unwrap()
         });
@@ -1730,43 +1738,56 @@ mod tests {
             req_body.len()
         );
 
-        // 1. Send paid request through Metal front; wait until inner wire enters `tokenize`
-        //    (past `/verify`, right before `/settle`).
+        // 1. Immediate pre-poll disconnect: close public socket and release wire
+        //    immediately (0 ms, before relay's 50 ms poll wakes) -> 0 settlements.
         let mut client1 = TcpStream::connect(pub_addr).unwrap();
         client1.write_all(raw_req.as_bytes()).unwrap();
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-        // 2. Close public client socket and IMMEDIATELY release the wire (no 50 ms wait!).
-        //    `ServeQueue::peer_disconnected` observes the public FIN directly -> 0 settlements.
+        entered1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let _ = client1.shutdown(std::net::Shutdown::Both);
         drop(client1);
-        release_tx.send(()).unwrap();
+        release1_tx.send(()).unwrap();
 
-        // 3. Retry the exact same payment authorization through the front: once request 1
-        //    cancels cleanly, the reservation is released and request 2 settles once (200 OK).
-        let mut got2 = String::new();
+        // 2. Post-relay-teardown disconnect: wait > 80 ms so `relay` wakes on its
+        //    50 ms poll, latches `mark_disconnected`, and tears down the registration
+        //    before the wire runs its final commitment check -> still 0 settlements.
+        let client2 = loop {
+            let mut c = TcpStream::connect(pub_addr).unwrap();
+            c.write_all(raw_req.as_bytes()).unwrap();
+            if entered2_rx.recv_timeout(Duration::from_millis(200)).is_ok() {
+                break c;
+            }
+            drop(c);
+        };
+        let _ = client2.shutdown(std::net::Shutdown::Both);
+        drop(client2);
+        std::thread::sleep(Duration::from_millis(120));
+        release2_tx.send(()).unwrap();
+
+        // 3. Final retry of the exact same payment authorization through the front
+        //    succeeds with exactly ONE settlement total.
+        let mut got3 = String::new();
         for _ in 0..40 {
-            let mut client2 = TcpStream::connect(pub_addr).unwrap();
-            client2
+            let mut client3 = TcpStream::connect(pub_addr).unwrap();
+            client3
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            client2.write_all(raw_req.as_bytes()).unwrap();
-            got2.clear();
-            client2.read_to_string(&mut got2).unwrap();
-            if got2.starts_with("HTTP/1.1 200 ") {
+            client3.write_all(raw_req.as_bytes()).unwrap();
+            got3.clear();
+            client3.read_to_string(&mut got3).unwrap();
+            if got3.starts_with("HTTP/1.1 200 ") {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            got2.starts_with("HTTP/1.1 200 OK"),
-            "retry after pre-settlement public disconnect must succeed: {got2}"
+            got3.starts_with("HTTP/1.1 200 OK"),
+            "retry after pre-settlement public disconnects must succeed: {got3}"
         );
-        assert!(got2.contains("PAYMENT-RESPONSE: "), "{got2}");
+        assert!(got3.contains("PAYMENT-RESPONSE: "), "{got3}");
         assert_eq!(
             settle_calls.load(Ordering::SeqCst),
             1,
-            "disconnected request 1 must have triggered zero /settle calls"
+            "both disconnected requests must have triggered zero /settle calls"
         );
 
         stop.send(Control::Shutdown).unwrap();

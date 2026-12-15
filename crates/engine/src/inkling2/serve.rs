@@ -3784,6 +3784,34 @@ impl QueueState {
     }
 }
 
+#[derive(Debug)]
+struct ProxyClientProbe {
+    public_client: TcpStream,
+    disconnected: AtomicBool,
+}
+
+/// Retained liveness probe for one generation connection, combining the direct
+/// TCP socket with any in-process front-proxy public client probe so
+/// pre-settlement disconnect checks remain valid across proxy teardown.
+#[derive(Clone, Debug, Default)]
+pub struct PeerProbe {
+    proxy: Option<Arc<ProxyClientProbe>>,
+}
+
+impl PeerProbe {
+    /// Whether `stream` or its retained front-proxy public client probe has
+    /// disconnected (including latched proxy teardown).
+    #[must_use]
+    pub fn disconnected(&self, stream: &TcpStream) -> bool {
+        if sys::peer_disconnected(stream) {
+            return true;
+        }
+        self.proxy.as_ref().is_some_and(|p| {
+            p.disconnected.load(Ordering::Acquire) || sys::peer_disconnected(&p.public_client)
+        })
+    }
+}
+
 /// One model lease and a bounded FIFO of validated requests, plus optional
 /// in-process front-proxy public-client liveness probes (used by the Metal
 /// `--mmproj` vision front so pre-settlement disconnect checks observe the
@@ -3792,26 +3820,43 @@ impl QueueState {
 pub struct ServeQueue {
     state: Mutex<QueueState>,
     ready: Condvar,
-    proxy_clients: Mutex<HashMap<SocketAddr, TcpStream>>,
+    proxy_clients: Mutex<HashMap<SocketAddr, (u64, Arc<ProxyClientProbe>)>>,
     proxy_client_count: AtomicUsize,
+    proxy_next_id: AtomicU64,
 }
 
 /// RAII registration of an in-process front proxy's public client socket
-/// keyed by the loopback upstream socket's local address.
+/// keyed by the loopback upstream socket's local address and monotonic id.
 #[derive(Debug)]
 pub struct ProxyClientGuard<'a> {
     queue: &'a ServeQueue,
     upstream_local: SocketAddr,
+    id: u64,
+    probe: Arc<ProxyClientProbe>,
+}
+
+impl ProxyClientGuard<'_> {
+    /// Permanently latch public-client disconnection on the shared probe so any
+    /// inner wire connection that retained a [`PeerProbe`] observes cancellation
+    /// immediately across relay teardown.
+    pub fn mark_disconnected(&self) {
+        self.probe.disconnected.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for ProxyClientGuard<'_> {
     fn drop(&mut self) {
+        self.probe.disconnected.store(true, Ordering::Release);
         let mut map = self
             .queue
             .proxy_clients
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if map.remove(&self.upstream_local).is_some() {
+        if map
+            .get(&self.upstream_local)
+            .is_some_and(|(cur_id, _)| *cur_id == self.id)
+        {
+            map.remove(&self.upstream_local);
             self.queue
                 .proxy_client_count
                 .fetch_sub(1, Ordering::Release);
@@ -3849,50 +3894,60 @@ impl ServeQueue {
             ready: Condvar::new(),
             proxy_clients: Mutex::new(HashMap::new()),
             proxy_client_count: AtomicUsize::new(0),
+            proxy_next_id: AtomicU64::new(1),
         }
     }
 
     /// Register the public client socket behind an in-process loopback front
-    /// proxy so [`Self::peer_disconnected`] checks live public-client
-    /// disconnection directly without waiting on the proxy's relay poll loop.
+    /// proxy so [`Self::peer_probe`] attaches a shared [`PeerProbe`] to the
+    /// inner wire connection (retained across proxy teardown until the wire job
+    /// finishes).
     #[must_use]
     pub fn register_proxy_client(
         &self,
         upstream_local: SocketAddr,
         public_client: TcpStream,
     ) -> ProxyClientGuard<'_> {
+        let id = self.proxy_next_id.fetch_add(1, Ordering::Relaxed);
+        let probe = Arc::new(ProxyClientProbe {
+            public_client,
+            disconnected: AtomicBool::new(false),
+        });
         let mut map = self
             .proxy_clients
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if map.insert(upstream_local, public_client).is_none() {
+        if map
+            .insert(upstream_local, (id, Arc::clone(&probe)))
+            .is_none()
+        {
             self.proxy_client_count.fetch_add(1, Ordering::Release);
         }
         drop(map);
         ProxyClientGuard {
             queue: self,
             upstream_local,
+            id,
+            probe,
         }
     }
 
-    /// Whether `stream` or, for an in-process proxied loopback connection, its
-    /// registered public client socket has disconnected.
+    /// Snapshot and retain any registered in-process front-proxy probe for
+    /// `stream`'s peer address. Zero-lock fast path when no proxy is active.
     #[must_use]
-    pub fn peer_disconnected(&self, stream: &TcpStream) -> bool {
-        if sys::peer_disconnected(stream) {
-            return true;
-        }
+    pub fn peer_probe(&self, stream: &TcpStream) -> PeerProbe {
         if self.proxy_client_count.load(Ordering::Acquire) == 0 {
-            return false;
+            return PeerProbe::default();
         }
         let Ok(peer) = stream.peer_addr() else {
-            return false;
+            return PeerProbe::default();
         };
         let map = self
             .proxy_clients
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        map.get(&peer).is_some_and(sys::peer_disconnected)
+        let proxy = map.get(&peer).map(|(_, p)| Arc::clone(p));
+        PeerProbe { proxy }
     }
 
     fn lock(&self) -> MutexGuard<'_, QueueState> {
@@ -3952,13 +4007,14 @@ impl ServeQueue {
         enqueued_at: Instant,
         timeout: Duration,
         stream: &TcpStream,
+        peer_probe: &PeerProbe,
     ) -> Result<Lease, WaitError> {
         let mut state = self.lock();
         let error = loop {
             if state.shutting_down {
                 break WaitError::ShuttingDown;
             }
-            if self.peer_disconnected(stream) {
+            if peer_probe.disconnected(stream) {
                 break WaitError::Disconnected;
             }
             let left = timeout.saturating_sub(enqueued_at.elapsed());
@@ -4046,6 +4102,7 @@ pub enum Wire {
 #[derive(Debug)]
 pub struct Job {
     stream: TcpStream,
+    peer_probe: PeerProbe,
     turn: Turn,
     wire: Wire,
     scope_digest: [u8; 32],
@@ -4342,6 +4399,9 @@ fn accept_one(
         Ok(h) => h,
         Err(e) => return refuse(&mut stream, &e),
     };
+    // Retain any front-proxy public-client liveness probe immediately after
+    // `read_head` (happens-after `register_proxy_client` on the proxy thread).
+    let peer_probe = queue.peer_probe(&stream);
     let path = head.path().to_owned();
     if let Err(e) = gate.check_auth(
         peer,
@@ -4369,6 +4429,7 @@ fn accept_one(
         _ => {
             return submit_job(
                 stream,
+                peer_probe,
                 slot,
                 parse_gate,
                 verify_gate,
@@ -4390,6 +4451,7 @@ fn accept_one(
 )]
 fn submit_job(
     mut stream: TcpStream,
+    peer_probe: PeerProbe,
     slot: ConnectionSlot,
     parse_gate: &ParseGate,
     verify_gate: &VerifyGate,
@@ -4449,7 +4511,7 @@ fn submit_job(
         Ok(p) => p,
         Err(e) => return refuse(&mut stream, &e),
     };
-    if queue.peer_disconnected(&stream) {
+    if peer_probe.disconnected(&stream) {
         counts.cancelled.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -4558,7 +4620,7 @@ fn submit_job(
             xcfg,
             &parsed_pay,
             &|| queue.is_shutting_down(),
-            &|| queue.peer_disconnected(&stream),
+            &|| peer_probe.disconnected(&stream),
         );
         drop(verify_permit);
         match verify_res {
@@ -4614,7 +4676,7 @@ fn submit_job(
     } else {
         None
     };
-    if queue.peer_disconnected(&stream) {
+    if peer_probe.disconnected(&stream) {
         drop(payment);
         counts.cancelled.fetch_add(1, Ordering::Relaxed);
         return;
@@ -4627,7 +4689,7 @@ fn submit_job(
         }
         QueueOutcome::Queued(ticket, enqueued_at) => {
             counts.queued.fetch_add(1, Ordering::Relaxed);
-            match queue.wait(ticket, enqueued_at, cfg.queue_timeout, &stream) {
+            match queue.wait(ticket, enqueued_at, cfg.queue_timeout, &stream, &peer_probe) {
                 Ok(lease) => lease,
                 Err(WaitError::ShuttingDown) => {
                     drop(payment);
@@ -4651,6 +4713,7 @@ fn submit_job(
     };
     let job = Box::new(Job {
         stream,
+        peer_probe,
         turn,
         wire,
         scope_digest,
@@ -5130,13 +5193,14 @@ fn run_job<M: Model>(
     let Job {
         slot: _slot,
         mut stream,
+        peer_probe,
         mut turn,
         wire,
         scope_digest,
         payment,
         lease,
     } = job;
-    if queue.peer_disconnected(&stream) {
+    if peer_probe.disconnected(&stream) {
         drop(payment);
         return JobOutcome::Cancelled;
     }
@@ -5287,7 +5351,7 @@ fn run_job<M: Model>(
         }
         Ok((text, tokens))
     })();
-    if queue.peer_disconnected(&stream) {
+    if peer_probe.disconnected(&stream) {
         drop(payment);
         model.discard_images();
         return JobOutcome::Cancelled;
@@ -5319,7 +5383,7 @@ fn run_job<M: Model>(
             return JobOutcome::Refused;
         }
     };
-    if queue.peer_disconnected(&stream) {
+    if peer_probe.disconnected(&stream) {
         drop(payment);
         model.discard_images();
         return JobOutcome::Cancelled;
@@ -5349,12 +5413,12 @@ fn run_job<M: Model>(
             xcfg,
             &vp.parsed,
             &|| queue.is_shutting_down(),
-            &|| queue.peer_disconnected(&stream),
+            &|| peer_probe.disconnected(&stream),
         ) {
             Ok(crate::x402::SettleOutcome::Settled(receipt)) => {
                 vp.reservation.mark_settled();
                 counts.x402.record_settled(vp.parsed.amount);
-                if queue.peer_disconnected(&stream) {
+                if peer_probe.disconnected(&stream) {
                     model.discard_images();
                     return JobOutcome::Cancelled;
                 }
