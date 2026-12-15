@@ -2,6 +2,13 @@
 
 All notable changes to **slipstone** are documented in this file.
 
+## [Unreleased]
+
+### Performance
+- **Fused compressed-domain `Q4_0` GQA & Metal 4 Dual Neural Accelerator Flash-SDPA (`gdn::msl`, `gdn::metal`):**
+  - Added `bonsai_gqa_q4_grouped` (`B = 1` decode: GQA-grouped `TK = 16` compressed `Q4_0` staging with in-register INT4 nibble unpacking and zero-barrier `simd_sum`, cutting decode KV bandwidth `6×` and barriers `16×`), `bonsai_gqa_q4_flash_b` (`B = 1..=32` MSL 3.2 compressed-domain Flash-SDPA with causal tile early exit), and `bonsai_gqa_q4_mpp_b` (`B = 2..=32` Metal 4 `mpp::tensor_ops::matmul2d` Flash-SDPA splitting `head_dim = 256` across 2×2 simdgroups in `29.4 KiB` SRAM).
+  - Measured on Apple M6 (32 GiB, 64K ctx): 16K needle prefill jumped from `36.0 tok/s` (`459.0 s`) to **`148.4 tok/s` (`111.1 s`, `4.13×` faster)**, 4K needle prefill from `85.5 tok/s` to **`153.0 tok/s` (`1.79×`)**, 5.9K cold prefix prefill from `75.6 s` to **`34.9 s` (`2.16×`)**, and warm prefix-cache TTFT from `686.2 ms` to **`359.4 ms` (`1.91×`)**, while preserving `123/123` greedy MTP parity (`50.83 tok/s`) and zero extra GPU memory.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

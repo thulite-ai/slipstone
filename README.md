@@ -200,7 +200,7 @@ crates/
     sampling.rs  f64-validated sampling, penalties, and guided draw
     trace.rs     streaming .sliptrace (SLIPTRC1) writer, reader, and CPU comparator
     gdn/         Ternary-Bonsai-2.5-27B (GGUF/PTQ1_0, Gated DeltaNet, CUDA graphs + MTP,
-                 parallel BPE, native Metal 4 engine, 41 base + 5 optional MPP MSL kernels)
+                 parallel BPE, native Metal 4 engine, 43 base + 6 optional MPP MSL kernels)
     inkling2/    Inkling 2 Mini (CUDA + metal/ Metal 4, PNG/JPEG vision, dspark/DFlash2,
                  repacker, JSON-schema grammar guide, shared HTTP/FIFO/stop server)
     recurloop/   Synthetic-weight two-stream recurrent reference (CPU FP32, CUDA PTX, Metal 4 MSL)

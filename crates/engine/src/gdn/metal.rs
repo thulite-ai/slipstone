@@ -75,6 +75,8 @@ const COPY_F32: usize = 37;
 const TOP_K_STAGE1: usize = 38;
 const TOP_K_STAGE2: usize = 39;
 const DRAFT_TOPK_SAMPLE_CHAIN: usize = 40;
+const GQA_Q4_GROUPED: usize = 41;
+const GQA_Q4_FLASH_B: usize = 42;
 
 /// Maximum batch width supported by batched Bonsai kernels (prefill up to 32).
 pub const MAX_METAL_BATCH: usize = 32;
@@ -153,6 +155,7 @@ struct MppPipelines {
     ptq1_gemm_mpp32: Pipeline,
     ptq1_gemm_swiglu_mpp32: Pipeline,
     q4_gemm_mpp8: Pipeline,
+    gqa_q4_mpp_b: Pipeline,
 }
 
 /// Compiled Metal compute pipelines for all GDN + Bonsai 2.5 ternary
@@ -187,11 +190,13 @@ impl GdnMetalKernels {
                         let p_mpp32 = ml.raw_pipeline("ptq1_0_gemm_mpp32").ok()?;
                         let p_sg32 = ml.raw_pipeline("ptq1_0_gemm_swiglu_mpp32").ok()?;
                         let p_q4 = ml.raw_pipeline("q4_0_gemm_mpp8").ok()?;
+                        let p_gqa = ml.raw_pipeline("bonsai_gqa_q4_mpp_b").ok()?;
                         if [&p_mpp8, &p_sg8, &p_mpp32, &p_sg32]
                             .iter()
                             .any(|p| p.execution_width != 32 || p.max_threads < 256)
-                            || p_q4.execution_width != 32
-                            || p_q4.max_threads < 128
+                            || [&p_q4, &p_gqa]
+                                .iter()
+                                .any(|p| p.execution_width != 32 || p.max_threads < 128)
                         {
                             return None;
                         }
@@ -201,6 +206,7 @@ impl GdnMetalKernels {
                             ptq1_gemm_mpp32: p_mpp32,
                             ptq1_gemm_swiglu_mpp32: p_sg32,
                             q4_gemm_mpp8: p_q4,
+                            gqa_q4_mpp_b: p_gqa,
                         })
                     })();
                     (ml, mpp)
@@ -1646,21 +1652,44 @@ impl GdnMetalKernels {
             u32_of(n_splits)?,
             scale.to_bits(),
         ]);
-        batch.dispatch(&RawDispatch {
-            pipeline: self.pipe(GQA_Q4_SPLITK)?,
-            grid: [u32_of(n_heads)?, u32_of(n_splits)?, 1],
-            block: [256, 1, 1],
-            args: &[
-                Arg::Buffer(q),
-                Arg::Buffer(k_cache),
-                Arg::Buffer(v_cache),
-                Arg::Buffer(part_m),
-                Arg::Buffer(part_l),
-                Arg::Buffer(part_o),
-                Arg::Bytes(&split_params),
-            ],
-            threadgroup_mem: &[],
-        })?;
+        let group = n_heads / n_kv_heads;
+        let use_grouped = (1..=8).contains(&group)
+            && self
+                .pipe(GQA_Q4_GROUPED)
+                .is_ok_and(|p| p.max_threads >= (group * 32) as u64);
+        if use_grouped {
+            batch.dispatch(&RawDispatch {
+                pipeline: self.pipe(GQA_Q4_GROUPED)?,
+                grid: [u32_of(n_kv_heads)?, u32_of(n_splits)?, 1],
+                block: [u32_of(group * 32)?, 1, 1],
+                args: &[
+                    Arg::Buffer(q),
+                    Arg::Buffer(k_cache),
+                    Arg::Buffer(v_cache),
+                    Arg::Buffer(part_m),
+                    Arg::Buffer(part_l),
+                    Arg::Buffer(part_o),
+                    Arg::Bytes(&split_params),
+                ],
+                threadgroup_mem: &[],
+            })?;
+        } else {
+            batch.dispatch(&RawDispatch {
+                pipeline: self.pipe(GQA_Q4_SPLITK)?,
+                grid: [u32_of(n_heads)?, u32_of(n_splits)?, 1],
+                block: [256, 1, 1],
+                args: &[
+                    Arg::Buffer(q),
+                    Arg::Buffer(k_cache),
+                    Arg::Buffer(v_cache),
+                    Arg::Buffer(part_m),
+                    Arg::Buffer(part_l),
+                    Arg::Buffer(part_o),
+                    Arg::Bytes(&split_params),
+                ],
+                threadgroup_mem: &[],
+            })?;
+        }
         let combine_params = pack_u32s(&[u32_of(n_heads)?, u32_of(head_dim)?, u32_of(n_splits)?]);
         batch.dispatch(&RawDispatch {
             pipeline: self.pipe(GQA_COMBINE_GATE)?,
@@ -3009,6 +3038,47 @@ impl GdnMetalKernels {
         })
     }
 
+    fn select_gqa_b_dispatch(
+        &self,
+        n_heads: usize,
+        n_kv_heads: usize,
+        n_splits: usize,
+        batch_size: usize,
+    ) -> Result<(&Pipeline, [u32; 3], [u32; 3]), Refusal> {
+        let group = n_heads / n_kv_heads;
+        let npairs = batch_size.checked_mul(group).ok_or(Refusal::Size)?;
+        if let Some(mpp) = self.mpp.as_ref().filter(|_| batch_size >= 2) {
+            return Ok((
+                &mpp.gqa_q4_mpp_b,
+                [
+                    u32_of(n_kv_heads)?,
+                    u32_of(npairs.div_ceil(32))?,
+                    u32_of(n_splits)?,
+                ],
+                [128, 1, 1],
+            ));
+        }
+        if self
+            .pipe(GQA_Q4_FLASH_B)
+            .is_ok_and(|p| p.max_threads >= 256)
+        {
+            return Ok((
+                self.pipe(GQA_Q4_FLASH_B)?,
+                [
+                    u32_of(n_kv_heads)?,
+                    u32_of(npairs.div_ceil(16))?,
+                    u32_of(n_splits)?,
+                ],
+                [256, 1, 1],
+            ));
+        }
+        Ok((
+            self.pipe(GQA_Q4_SPLITK_B)?,
+            [u32_of(n_heads)?, u32_of(n_splits)?, u32_of(batch_size)?],
+            [256, 1, 1],
+        ))
+    }
+
     /// Encode batched causal split-K `Q4_0` GQA + gated combine (`1 <= batch_size <= MAX_METAL_BATCH`).
     ///
     /// # Errors
@@ -3082,10 +3152,12 @@ impl GdnMetalKernels {
             u32_of(batch_size)?,
             scale.to_bits(),
         ]);
+        let (pipeline, grid, block) =
+            self.select_gqa_b_dispatch(n_heads, n_kv_heads, n_splits, batch_size)?;
         batch.dispatch(&RawDispatch {
-            pipeline: self.pipe(GQA_Q4_SPLITK_B)?,
-            grid: [u32_of(n_heads)?, u32_of(n_splits)?, u32_of(batch_size)?],
-            block: [256, 1, 1],
+            pipeline,
+            grid,
+            block,
             args: &[
                 Arg::Buffer(q),
                 Arg::Buffer(k_cache),
@@ -3934,8 +4006,18 @@ mod tests {
         let b_ao = dev.buffer(nh * hd * 4).unwrap();
         let scale = 1.0_f64 / (hd as f64).sqrt();
 
-        for seq_len in [1_usize, 2, 63, 64, 65, 2048, 2049] {
-            let n_splits = seq_len.div_ceil(64).clamp(1, 32);
+        for &(seq_len, n_splits) in &[
+            (1_usize, 1_usize),
+            (2, 8),
+            (15, 1),
+            (16, 1),
+            (17, 2),
+            (63, 1),
+            (64, 1),
+            (65, 2),
+            (2048, 32),
+            (2049, 32),
+        ] {
             let mut ao_ref = vec![0.0_f32; nh * hd];
             for h in 0..nh {
                 let hkv = h / (nh / nkv);
@@ -4541,5 +4623,219 @@ mod tests {
             }
         }
         assert_eq!(chosen, expected_tok);
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "comprehensive causal f64-oracle test for compressed Q4 Flash-SDPA (MSL 3.2 + Metal 4 MPP)"
+    )]
+    fn metal4_compressed_gqa_flash_and_mpp_match_f64_causal_oracle() {
+        let Some((dev, k)) = open_or_skip() else {
+            return;
+        };
+        let (hd, rdim, max_seq) = (256_usize, 64_usize, 600_usize);
+        let eps = 1e-6_f32;
+        let freq_base = 10_000_000.0_f64;
+        let scale = 1.0_f64 / (hd as f64).sqrt();
+
+        // Test both Bonsai's native GQA shape (24/4, group=6) and an odd group (6/2, group=3)
+        // to stress non-multiple-of-16/32 query tile boundaries and zero-divergence softmax.
+        for &(nh, nkv) in &[(24_usize, 4_usize), (6_usize, 2_usize)] {
+            let group = nh / nkv;
+            let k_norm = det_vec(hd, 901 + nh as u64);
+            let b_kn = upload_f32(&dev, &k_norm);
+            let kv_bytes = nkv * max_seq * BONSAI_KV_Q4_ROW_BYTES;
+            let b_kc = dev.buffer(kv_bytes).unwrap();
+            let b_vc = dev.buffer(kv_bytes).unwrap();
+
+            let b_kr = dev.buffer(16 * nkv * hd * 4).unwrap();
+            let b_vr = dev.buffer(16 * nkv * hd * 4).unwrap();
+            let mut pos = 0_usize;
+            while pos < 560 {
+                let bs = (560 - pos).min(16);
+                let kr = det_vec(bs * nkv * hd, 910 + (nh * 1000 + pos) as u64);
+                let vr = det_vec(bs * nkv * hd, 911 + (nh * 1000 + pos) as u64);
+                let mut kb = Vec::with_capacity(kr.len() * 4);
+                for &v in &kr {
+                    kb.extend_from_slice(&v.to_le_bytes());
+                }
+                let mut vb = Vec::with_capacity(vr.len() * 4);
+                for &v in &vr {
+                    vb.extend_from_slice(&v.to_le_bytes());
+                }
+                b_kr.upload_at(0, &kb).unwrap();
+                b_vr.upload_at(0, &vb).unwrap();
+                let cs = rope_cos_sin_batch_bytes(rdim, pos, bs, freq_base);
+                let mut batch = dev.batch().unwrap();
+                k.encode_kv_norm_rope_q4_write_b(
+                    &mut batch, &b_kr, &b_vr, &b_kn, &b_kc, &b_vc, &cs, nkv, hd, rdim, pos,
+                    max_seq, bs, eps,
+                )
+                .unwrap();
+                batch.finish().unwrap();
+                pos += bs;
+            }
+
+            let mut kc_raw = vec![0_u8; kv_bytes];
+            let mut vc_raw = vec![0_u8; kv_bytes];
+            b_kc.download(&mut kc_raw).unwrap();
+            b_vc.download(&mut vc_raw).unwrap();
+            let mut k_deq = vec![vec![[0.0_f32; 256]; 560]; nkv];
+            let mut v_deq = vec![vec![[0.0_f32; 256]; 560]; nkv];
+            for hkv in 0..nkv {
+                for t in 0..560 {
+                    let off = (hkv * max_seq + t) * BONSAI_KV_Q4_ROW_BYTES;
+                    k_deq[hkv][t] = dequant_q4_row_256(&kc_raw[off..off + BONSAI_KV_Q4_ROW_BYTES]);
+                    v_deq[hkv][t] = dequant_q4_row_256(&vc_raw[off..off + BONSAI_KV_Q4_ROW_BYTES]);
+                }
+            }
+
+            let b_pm = dev.buffer(32 * nh * 8 * 4).unwrap();
+            let b_pl = dev.buffer(32 * nh * 8 * 4).unwrap();
+            let b_po = dev.buffer(32 * nh * 8 * hd * 4).unwrap();
+            let b_ao = dev.buffer(32 * nh * hd * 4).unwrap();
+
+            for &(pos0, bs, n_splits) in &[
+                (0_usize, 1_usize, 1_usize),
+                (0, 2, 8),
+                (0, 7, 1),
+                (0, 8, 4),
+                (15, 13, 4),
+                (16, 32, 8),
+                (513, 32, 8),
+            ] {
+                let q = det_vec(bs * nh * hd, 950 + (pos0 * 37 + bs * 7 + nh) as u64);
+                let gate = det_vec(bs * nh * hd, 951 + (pos0 * 37 + bs * 7 + nh) as u64);
+                let b_q = upload_f32(&dev, &q);
+                let b_g = upload_f32(&dev, &gate);
+
+                // Exact f64 causal oracle against the quantized Q4_0 K/V cache.
+                let mut ao_ref = vec![0.0_f32; bs * nh * hd];
+                for bi in 0..bs {
+                    let seq_len = pos0 + bi + 1;
+                    for h in 0..nh {
+                        let hkv = h / group;
+                        let qh = &q[(bi * nh + h) * hd..(bi * nh + h + 1) * hd];
+                        let mut scores = Vec::with_capacity(seq_len);
+                        let mut mx = f64::NEG_INFINITY;
+                        for k_row in &k_deq[hkv][..seq_len] {
+                            let s: f64 = qh
+                                .iter()
+                                .zip(k_row)
+                                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                                .sum::<f64>()
+                                * scale;
+                            mx = mx.max(s);
+                            scores.push(s);
+                        }
+                        let ws: Vec<f64> = scores.iter().map(|&s| (s - mx).exp()).collect();
+                        let lsum: f64 = ws.iter().sum();
+                        let base = (bi * nh + h) * hd;
+                        let mut acc = [0.0_f64; 256];
+                        for (w, v_row) in ws.iter().zip(&v_deq[hkv][..seq_len]) {
+                            for (a, &vv) in acc.iter_mut().zip(v_row) {
+                                *a += w * f64::from(vv);
+                            }
+                        }
+                        for (d, &a) in acc.iter().enumerate() {
+                            let idx = base + d;
+                            ao_ref[idx] = ((a / lsum) * sigmoid_f64(f64::from(gate[idx]))) as f32;
+                        }
+                    }
+                }
+
+                // 1. Verify MSL 3.2 compressed-domain `bonsai_gqa_q4_flash_b` directly (exact FP32).
+                let split_params = pack_u32s(&[
+                    u32_of(nh).unwrap(),
+                    u32_of(nkv).unwrap(),
+                    u32_of(hd).unwrap(),
+                    u32_of(pos0).unwrap(),
+                    u32_of(max_seq).unwrap(),
+                    u32_of(n_splits).unwrap(),
+                    u32_of(bs).unwrap(),
+                    (1.0_f32 / (hd as f32).sqrt()).to_bits(),
+                ]);
+                let combine_params = pack_u32s(&[
+                    u32_of(nh).unwrap(),
+                    u32_of(hd).unwrap(),
+                    u32_of(n_splits).unwrap(),
+                    u32_of(bs).unwrap(),
+                ]);
+                let mut batch = dev.batch().unwrap();
+                batch
+                    .dispatch(&RawDispatch {
+                        pipeline: k.pipe(GQA_Q4_FLASH_B).unwrap(),
+                        grid: [
+                            u32_of(nkv).unwrap(),
+                            u32_of((bs * group).div_ceil(16)).unwrap(),
+                            u32_of(n_splits).unwrap(),
+                        ],
+                        block: [256, 1, 1],
+                        args: &[
+                            Arg::Buffer(&b_q),
+                            Arg::Buffer(&b_kc),
+                            Arg::Buffer(&b_vc),
+                            Arg::Buffer(&b_pm),
+                            Arg::Buffer(&b_pl),
+                            Arg::Buffer(&b_po),
+                            Arg::Bytes(&split_params),
+                        ],
+                        threadgroup_mem: &[],
+                    })
+                    .unwrap();
+                batch
+                    .dispatch(&RawDispatch {
+                        pipeline: k.pipe(GQA_COMBINE_GATE_B).unwrap(),
+                        grid: [u32_of(nh).unwrap(), u32_of(bs).unwrap(), 1],
+                        block: [256, 1, 1],
+                        args: &[
+                            Arg::Buffer(&b_pm),
+                            Arg::Buffer(&b_pl),
+                            Arg::Buffer(&b_po),
+                            Arg::Buffer(&b_g),
+                            Arg::Buffer(&b_ao),
+                            Arg::Bytes(&combine_params),
+                        ],
+                        threadgroup_mem: &[],
+                    })
+                    .unwrap();
+                batch.finish().unwrap();
+                let got_flash = download_f32(&b_ao, bs * nh * hd);
+                let err_flash = max_abs_diff(&got_flash, &ao_ref);
+                assert!(
+                    err_flash < 5e-5,
+                    "bonsai_gqa_q4_flash_b mismatch (nh={nh} nkv={nkv} pos0={pos0} bs={bs} splits={n_splits}): {err_flash}"
+                );
+
+                // 2. Verify `encode_gqa_q4_gated_b` (routes to Metal 4 MPP `bonsai_gqa_q4_mpp_b`
+                //    when available for bs >= 2, and `bonsai_gqa_q4_flash_b` otherwise) + determinism.
+                let mut prev_run: Option<Vec<f32>> = None;
+                let tol = if k.has_mpp() && bs >= 2 { 2e-3 } else { 5e-5 };
+                for rep in 0..3 {
+                    let mut batch = dev.batch().unwrap();
+                    k.encode_gqa_q4_gated_b(
+                        &mut batch, &b_q, &b_kc, &b_vc, &b_g, &b_pm, &b_pl, &b_po, &b_ao, nh, nkv,
+                        hd, pos0, max_seq, n_splits, bs,
+                    )
+                    .unwrap();
+                    batch.finish().unwrap();
+                    let got = download_f32(&b_ao, bs * nh * hd);
+                    let err = max_abs_diff(&got, &ao_ref);
+                    assert!(
+                        err < tol,
+                        "encode_gqa_q4_gated_b mismatch (nh={nh} nkv={nkv} pos0={pos0} bs={bs} splits={n_splits} mpp={} rep={rep}): {err}",
+                        k.has_mpp()
+                    );
+                    if let Some(prev) = &prev_run {
+                        assert_eq!(
+                            got, *prev,
+                            "encode_gqa_q4_gated_b must be deterministic across repeat runs"
+                        );
+                    }
+                    prev_run = Some(got);
+                }
+            }
+        }
     }
 }
