@@ -121,6 +121,10 @@ pub struct BonsaiServeOpts {
     pub snapshot_dir: Option<std::path::PathBuf>,
     /// Disk budget in MiB for `--snapshot-dir` LRU eviction (default `4096`).
     pub snapshot_dir_mib: usize,
+    /// Optional `0700` content-addressed directory of hot-swap LoRA adapters (`--adapter-dir`).
+    pub adapter_dir: Option<std::path::PathBuf>,
+    /// Maximum resident LoRA adapters cached in RAM (`--max-adapters`, default `8`).
+    pub max_adapters: usize,
 }
 
 impl Default for BonsaiServeOpts {
@@ -145,6 +149,8 @@ impl Default for BonsaiServeOpts {
             prefix_codec: crate::snapshot::SnapshotCodec::None,
             snapshot_dir: None,
             snapshot_dir_mib: 4096,
+            adapter_dir: None,
+            max_adapters: crate::lora::DEFAULT_MAX_ADAPTERS,
         }
     }
 }
@@ -872,6 +878,8 @@ pub struct BonsaiServeModel<'a> {
     ram_hits: u64,
     /// Optional fail-closed `.slipsnap` disk hibernation store (`--snapshot-dir`).
     disk_store: Option<crate::snapshot::SnapshotDiskStore>,
+    /// Optional fail-closed `0700` hot-swap LoRA adapter store (`--adapter-dir`).
+    adapter_store: Option<crate::lora::LoraAdapterStore>,
     /// The tokens whose KV rows the device holds at positions `0..len`; empty
     /// while unknown. Rows past a prompt's end are a reply's and count for nothing.
     device_tokens: Vec<u32>,
@@ -943,7 +951,21 @@ impl<'a> BonsaiServeModel<'a> {
             }
             None => None,
         };
-        Ok(Self::build(engine, stream, tok, opts, disk_store))
+        let adapter_store = match opts.adapter_dir.clone() {
+            Some(dir) => Some(
+                crate::lora::LoraAdapterStore::open(dir, opts.max_adapters)
+                    .map_err(|e| format!("--adapter-dir: {e}"))?,
+            ),
+            None => None,
+        };
+        Ok(Self::build(
+            engine,
+            stream,
+            tok,
+            opts,
+            disk_store,
+            adapter_store,
+        ))
     }
 
     /// Wrap a loaded [`BonsaiCudaEngine`] and [`BonsaiTokenizer`] for serving
@@ -955,7 +977,7 @@ impl<'a> BonsaiServeModel<'a> {
         tok: BonsaiTokenizer,
         opts: BonsaiServeOpts,
     ) -> Self {
-        Self::build(engine, stream, tok, opts, None)
+        Self::build(engine, stream, tok, opts, None, None)
     }
 
     fn build(
@@ -964,6 +986,7 @@ impl<'a> BonsaiServeModel<'a> {
         tok: BonsaiTokenizer,
         opts: BonsaiServeOpts,
         disk_store: Option<crate::snapshot::SnapshotDiskStore>,
+        adapter_store: Option<crate::lora::LoraAdapterStore>,
     ) -> Self {
         let vocab_pieces: Vec<Vec<u8>> = (0..tok.vocab_size())
             .map(|id| {
@@ -1005,6 +1028,7 @@ impl<'a> BonsaiServeModel<'a> {
             device_scope: [0_u8; 32],
             ram_hits: 0,
             disk_store,
+            adapter_store,
             device_tokens: Vec::new(),
             spare_state: None,
             turn_open,
@@ -1307,6 +1331,56 @@ impl Model for BonsaiServeModel<'_> {
 
     fn set_cache_policy(&mut self, policy: CachePolicy) {
         self.cache_policy = policy;
+    }
+
+    fn supports_adapters(&self) -> bool {
+        self.adapter_store.is_some()
+    }
+
+    fn base_digest(&self) -> Option<[u8; 32]> {
+        Some(self.engine.model_fingerprint())
+    }
+
+    fn resolve_adapter(&mut self, selector: Option<&str>) -> Result<Option<[u8; 32]>, HttpError> {
+        let Some(sel) = selector else {
+            self.engine.clear_active_lora();
+            return Ok(None);
+        };
+        let Some(store) = self.adapter_store.as_mut() else {
+            return Err(HttpError {
+                status: 501,
+                code: "adapter_unsupported",
+                message: "X-Slipstone-Adapter requires --adapter-dir".to_owned(),
+            });
+        };
+        let adapter = store.resolve(sel).map_err(|e| {
+            let status = if e.contains("not found") { 404 } else { 400 };
+            let code = if status == 404 {
+                "adapter_not_found"
+            } else {
+                "bad_adapter"
+            };
+            HttpError {
+                status,
+                code,
+                message: e,
+            }
+        })?;
+        let digest = adapter.digest;
+        self.engine
+            .set_active_lora(adapter)
+            .map_err(|e| HttpError {
+                status: 400,
+                code: "bad_adapter",
+                message: format!("adapter incompatible with base model: {e}"),
+            })?;
+        Ok(Some(digest))
+    }
+
+    fn loaded_adapters(&self) -> usize {
+        self.adapter_store
+            .as_ref()
+            .map_or(0, crate::lora::LoraAdapterStore::loaded_count)
     }
 
     fn supports_logprobs(&self) -> bool {
@@ -1901,7 +1975,10 @@ impl BonsaiServeModel<'_> {
                         break;
                     }
                     // The next step: a draft round when allowed, else one token.
-                    let round = if self.opts.guided_drafts && self.opts.draft_len > 0 {
+                    let round = if self.opts.guided_drafts
+                        && self.opts.draft_len > 0
+                        && !self.engine.has_active_lora()
+                    {
                         if self.opts.draft_adapt {
                             self.engine.step_mtp_auto(
                                 self.stream,
@@ -2149,7 +2226,7 @@ impl BonsaiServeModel<'_> {
                 continue;
             }
 
-            if self.opts.draft_len > 0 && host.is_none() {
+            if self.opts.draft_len > 0 && host.is_none() && !self.engine.has_active_lora() {
                 // A round stops on `</think>` when what follows is chosen another
                 // way: under a schema guide, or greedily after drawn thinking.
                 let switch_at_close = greedy_answer && self.engine.sampler().is_some();

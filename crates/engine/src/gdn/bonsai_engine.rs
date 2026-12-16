@@ -632,6 +632,37 @@ pub struct MtpRoundTiming {
 }
 
 /// Pure-Rust CUDA engine for `Ternary-Bonsai-2.5-27B`.
+struct CudaLoraPairGpu {
+    layer: usize,
+    target: crate::lora::LoraTarget,
+    rank: usize,
+    in_dim: usize,
+    out_dim: usize,
+    scale: f32,
+    a: DeviceSlice<f32>,
+    b: DeviceSlice<f32>,
+}
+
+struct CudaLoraGpu {
+    digest: [u8; 32],
+    pairs: Vec<CudaLoraPairGpu>,
+    scratch_h: DeviceSlice<f32>,
+}
+
+impl CudaLoraGpu {
+    fn find(&self, layer: usize, target: crate::lora::LoraTarget) -> Option<&CudaLoraPairGpu> {
+        self.pairs
+            .binary_search_by_key(&(layer, target), |p| (p.layer, p.target))
+            .ok()
+            .and_then(|idx| self.pairs.get(idx))
+    }
+
+    fn has(&self, layer: usize, target: crate::lora::LoraTarget) -> bool {
+        self.find(layer, target).is_some()
+    }
+}
+
+/// Pure-Rust CUDA engine for `Ternary-Bonsai-2.5-27B`.
 pub struct BonsaiCudaEngine {
     /// The context the buffers live in (page-locked blocks for prefix snapshots).
     ctx: Context,
@@ -711,6 +742,8 @@ pub struct BonsaiCudaEngine {
     /// The draft counts [`Self::step_mtp_auto`] picks.
     draft_policy: DraftPolicy,
     draft_head: DraftHead,
+    /// Optional hot-swapped LoRA adapter bound onto device VRAM without mutating base weights.
+    active_lora: Option<CudaLoraGpu>,
 }
 
 impl core::fmt::Debug for BonsaiCudaEngine {
@@ -1129,7 +1162,157 @@ impl BonsaiCudaEngine {
             round_log: None,
             draft_policy: DraftPolicy::default(),
             draft_head,
+            active_lora: None,
         })
+    }
+
+    /// Whether a hot-swap LoRA adapter is currently bound on CUDA VRAM.
+    #[must_use]
+    pub const fn has_active_lora(&self) -> bool {
+        self.active_lora.is_some()
+    }
+
+    /// Unbind any active CUDA LoRA adapter and drop its device weight buffers
+    /// (immutable base weights and base CUDA graphs remain completely untouched).
+    pub fn clear_active_lora(&mut self) {
+        self.active_lora = None;
+    }
+
+    /// Validate and upload a hot-swap [`crate::lora::LoraAdapter`] onto CUDA VRAM
+    /// (no-op if the same content digest is already active).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Shape`] on layer or dimension mismatch, or CUDA allocation failure.
+    pub fn set_active_lora(&mut self, adapter: &crate::lora::LoraAdapter) -> Result<(), Refusal> {
+        if self
+            .active_lora
+            .as_ref()
+            .is_some_and(|cur| cur.digest == adapter.digest)
+        {
+            return Ok(());
+        }
+        let hid = self.cfg.hidden;
+        let ffn = self.cfg.ffn_dim;
+        let conv_c = 10_240_usize;
+        let d_inner = self.cfg.ssm_inner_size;
+        let q_full_dim = self.cfg.num_q_heads * 2 * self.cfg.head_dim;
+        let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
+
+        let mut gpu_pairs = Vec::with_capacity(adapter.pairs.len());
+        for pair in &adapter.pairs {
+            let Some(layer) = self.layers.get(pair.layer) else {
+                return Err(shape(
+                    "bonsai_cuda_lora",
+                    format!(
+                        "layer {} out of bounds (n_layers={})",
+                        pair.layer,
+                        self.layers.len()
+                    ),
+                ));
+            };
+            let (exp_in, exp_out) = match (layer, pair.target) {
+                (TrunkLayer::Gdn { .. }, crate::lora::LoraTarget::InProjQkv) => (hid, conv_c),
+                (TrunkLayer::Gdn { .. }, crate::lora::LoraTarget::InProjZ) => (hid, d_inner),
+                (TrunkLayer::Gdn { .. }, crate::lora::LoraTarget::OutProj)
+                | (TrunkLayer::FullAttn { .. }, crate::lora::LoraTarget::OProj) => (d_inner, hid),
+                (TrunkLayer::FullAttn { .. }, crate::lora::LoraTarget::QProj) => (hid, q_full_dim),
+                (TrunkLayer::FullAttn { .. }, crate::lora::LoraTarget::KProj)
+                | (TrunkLayer::FullAttn { .. }, crate::lora::LoraTarget::VProj) => (hid, kv_dim),
+                (_, crate::lora::LoraTarget::GateProj | crate::lora::LoraTarget::UpProj) => {
+                    (hid, ffn)
+                }
+                (_, crate::lora::LoraTarget::DownProj) => (ffn, hid),
+                _ => {
+                    return Err(shape(
+                        "bonsai_cuda_lora",
+                        format!(
+                            "layer {} target {} incompatible with block type",
+                            pair.layer,
+                            pair.target.tag()
+                        ),
+                    ));
+                }
+            };
+            if pair.in_dim != exp_in || pair.out_dim != exp_out {
+                return Err(shape(
+                    "bonsai_cuda_lora",
+                    format!(
+                        "layer {} {} shape [{}x{}] != expected [{}x{}]",
+                        pair.layer,
+                        pair.target.tag(),
+                        pair.in_dim,
+                        pair.out_dim,
+                        exp_in,
+                        exp_out
+                    ),
+                ));
+            }
+            let a_dev = DeviceSlice::upload(&self.ctx, &pair.a)?;
+            let b_dev = DeviceSlice::upload(&self.ctx, &pair.b)?;
+            gpu_pairs.push(CudaLoraPairGpu {
+                layer: pair.layer,
+                target: pair.target,
+                rank: pair.rank,
+                in_dim: pair.in_dim,
+                out_dim: pair.out_dim,
+                scale: pair.scale,
+                a: a_dev,
+                b: b_dev,
+            });
+        }
+        let scratch_h =
+            DeviceSlice::scratch(&self.ctx, MAX_DECODE_BATCH * crate::lora::MAX_LORA_RANK)?;
+        self.active_lora = Some(CudaLoraGpu {
+            digest: adapter.digest,
+            pairs: gpu_pairs,
+            scratch_h,
+        });
+        Ok(())
+    }
+
+    fn lora_has(&self, layer: usize, target: crate::lora::LoraTarget) -> bool {
+        self.active_lora
+            .as_ref()
+            .is_some_and(|l| l.has(layer, target))
+    }
+
+    fn apply_cuda_lora(
+        ptq1: &Ptq1CudaKernels,
+        lora: Option<&mut CudaLoraGpu>,
+        stream: &Stream,
+        layer: usize,
+        target: crate::lora::LoraTarget,
+        x: &DeviceSlice<f32>,
+        y: &mut DeviceSlice<f32>,
+        batch: usize,
+    ) -> Result<(), Refusal> {
+        let Some(lora) = lora else {
+            return Ok(());
+        };
+        let Some(idx) = lora
+            .pairs
+            .binary_search_by_key(&(layer, target), |p| (p.layer, p.target))
+            .ok()
+        else {
+            return Ok(());
+        };
+        let Some(pair) = lora.pairs.get(idx) else {
+            return Ok(());
+        };
+        ptq1.lora_add_f32(
+            stream,
+            x,
+            &pair.a,
+            &pair.b,
+            &mut lora.scratch_h,
+            y,
+            batch,
+            pair.in_dim,
+            pair.out_dim,
+            pair.rank,
+            pair.scale,
+        )
     }
 
     /// Device VRAM `(used_bytes, total_bytes)` reported by `cuMemGetInfo_v2`.
@@ -1262,6 +1445,9 @@ impl BonsaiCudaEngine {
             .pos_dev
             .upload_from(stream, (&self.host_stage, STAGE_POS), 1)?;
 
+        if self.active_lora.is_some() {
+            return self.enqueue_trunk_batch(stream, batch, compute_logits, record_spec);
+        }
         let bank = self.gdn_bank;
         match (batch, compute_logits, record_spec) {
             (1, true, false) => {
@@ -1398,8 +1584,20 @@ impl BonsaiCudaEngine {
             HadamardMode::Forward,
         )?;
 
+        let has_lora = self.active_lora.is_some();
         let bank = self.gdn_bank;
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
+        for layer_idx in 0..self.layers.len() {
+            let lora_qkv = self.lora_has(layer_idx, crate::lora::LoraTarget::InProjQkv);
+            let lora_z = self.lora_has(layer_idx, crate::lora::LoraTarget::InProjZ);
+            let lora_out = self.lora_has(layer_idx, crate::lora::LoraTarget::OutProj);
+            let lora_q = self.lora_has(layer_idx, crate::lora::LoraTarget::QProj);
+            let lora_k = self.lora_has(layer_idx, crate::lora::LoraTarget::KProj);
+            let lora_v = self.lora_has(layer_idx, crate::lora::LoraTarget::VProj);
+            let lora_o = self.lora_has(layer_idx, crate::lora::LoraTarget::OProj);
+            let lora_gate = self.lora_has(layer_idx, crate::lora::LoraTarget::GateProj);
+            let lora_up = self.lora_has(layer_idx, crate::lora::LoraTarget::UpProj);
+            let lora_down = self.lora_has(layer_idx, crate::lora::LoraTarget::DownProj);
+            let layer = self.layers.get(layer_idx).ok_or(Refusal::Size)?;
             let next_layer = self.layers.get(layer_idx + 1);
 
             let w_down = match layer {
@@ -1413,10 +1611,9 @@ impl BonsaiCudaEngine {
                         (conv_cur, conv_alt, GdnRecMode::Normal)
                     };
 
-                    // Fused Split-K attn_qkv -> gdn_splitk_conv_silu_batch (eliminates standalone
-                    // splitk_reduce + gdn_qkv_b DRAM roundtrip when qkv_sk > 1).
+                    // Fused Split-K attn_qkv -> gdn_splitk_conv_silu_batch (bypassed when InProjQkv LoRA active).
                     let qkv_sk = Ptq1CudaKernels::pack16_split_k_for_batch(conv_c, hid, batch);
-                    if qkv_sk > 1 {
+                    if qkv_sk > 1 && !lora_qkv {
                         self.ptq1.ptq1_0_mma_pack16_splitk_raw(
                             stream,
                             &w.attn_qkv,
@@ -1448,6 +1645,16 @@ impl BonsaiCudaEngine {
                             &mut self.scratch.gdn_qkv_b,
                             conv_c,
                             hid,
+                            batch,
+                        )?;
+                        Self::apply_cuda_lora(
+                            &self.ptq1,
+                            self.active_lora.as_mut(),
+                            stream,
+                            layer_idx,
+                            crate::lora::LoraTarget::InProjQkv,
+                            &self.scratch.norm_x,
+                            &mut self.scratch.gdn_qkv_b,
                             batch,
                         )?;
                         self.attn.gdn_conv_silu_batch(
@@ -1553,9 +1760,9 @@ impl BonsaiCudaEngine {
                         )?;
                     }
                     // Fused Split-K attn_gate -> GDN RMSNorm*w*silu(z) + ForwardGdnPerm + FWHT_1024 + Q8_PTQ
-                    // (`x_q8` is still untouched from pre-attention quant; we overwrite it cleanly here).
+                    // (unfused cleanly when InProjZ or OutProj LoRA is active on this layer).
                     let z_sk = Ptq1CudaKernels::pack16_split_k_for_batch(d_inner, hid, batch);
-                    if z_sk > 1 {
+                    if z_sk > 1 && !lora_z && !lora_out {
                         self.ptq1.ptq1_0_mma_pack16_splitk_raw(
                             stream,
                             &w.attn_gate,
@@ -1589,40 +1796,115 @@ impl BonsaiCudaEngine {
                             hid,
                             batch,
                         )?;
-                        self.ptq1.fwht_1024_gdn_norm_gate_quant_ptq1_sk(
+                        Self::apply_cuda_lora(
+                            &self.ptq1,
+                            self.active_lora.as_mut(),
                             stream,
-                            &self.scratch.gdn_y_b,
-                            &self.scratch.gdn_z_b,
-                            &w.ssm_norm,
-                            &self.signs_6144,
-                            &mut self.scratch.x_q8,
-                            nv,
-                            ssm_hd,
+                            layer_idx,
+                            crate::lora::LoraTarget::InProjZ,
+                            &self.scratch.norm_x,
+                            &mut self.scratch.gdn_z_b,
+                            batch,
+                        )?;
+                        if lora_out {
+                            self.attn.gdn_norm_gate_batch(
+                                stream,
+                                &self.scratch.gdn_y_b,
+                                &self.scratch.gdn_z_b,
+                                &w.ssm_norm,
+                                &mut self.scratch.attn_out_6144,
+                                nv,
+                                ssm_hd,
+                                eps,
+                                batch,
+                            )?;
+                            self.ptq1.fwht_1024_quant_ptq1(
+                                stream,
+                                &self.scratch.attn_out_6144,
+                                &self.signs_6144,
+                                &mut self.scratch.x_q8,
+                                d_inner,
+                                batch,
+                                HadamardMode::ForwardGdnPerm,
+                            )?;
+                        } else {
+                            self.ptq1.fwht_1024_gdn_norm_gate_quant_ptq1_sk(
+                                stream,
+                                &self.scratch.gdn_y_b,
+                                &self.scratch.gdn_z_b,
+                                &w.ssm_norm,
+                                &self.signs_6144,
+                                &mut self.scratch.x_q8,
+                                nv,
+                                ssm_hd,
+                                eps,
+                                batch,
+                                1,
+                            )?;
+                        }
+                    }
+                    if lora_out {
+                        self.ptq1.ptq1_0_mma_pack16_auto_b(
+                            stream,
+                            &w.ssm_out,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.proj_out,
+                            &mut self.scratch.split_buf,
+                            hid,
+                            d_inner,
+                            batch,
+                        )?;
+                        Self::apply_cuda_lora(
+                            &self.ptq1,
+                            self.active_lora.as_mut(),
+                            stream,
+                            layer_idx,
+                            crate::lora::LoraTarget::OutProj,
+                            &self.scratch.attn_out_6144,
+                            &mut self.scratch.proj_out,
+                            batch,
+                        )?;
+                        self.ptq1.add_rmsnorm(
+                            stream,
+                            &mut self.scratch.h,
+                            &self.scratch.proj_out,
+                            &w.post_attn_norm,
+                            &mut self.scratch.norm_x,
+                            hid,
                             eps,
                             batch,
-                            1,
+                        )?;
+                        self.ptq1.fwht_1024_quant_ptq1(
+                            stream,
+                            &self.scratch.norm_x,
+                            &self.signs_5120,
+                            &mut self.scratch.x_q8,
+                            hid,
+                            batch,
+                            HadamardMode::Forward,
+                        )?;
+                    } else {
+                        self.ptq1.ptq1_0_mma_pack16_add_rmsnorm_fwht_b(
+                            stream,
+                            &w.ssm_out,
+                            &mut self.scratch.x_q8,
+                            &mut self.scratch.proj_out,
+                            &mut self.scratch.split_buf,
+                            &mut self.scratch.h,
+                            &w.post_attn_norm,
+                            &mut self.scratch.norm_x,
+                            &self.signs_5120,
+                            &mut self.scratch.g5_sync,
+                            hid,
+                            d_inner,
+                            eps,
+                            batch,
+                            has_lora,
                         )?;
                     }
-                    self.ptq1.ptq1_0_mma_pack16_add_rmsnorm_fwht_b(
-                        stream,
-                        &w.ssm_out,
-                        &mut self.scratch.x_q8,
-                        &mut self.scratch.proj_out,
-                        &mut self.scratch.split_buf,
-                        &mut self.scratch.h,
-                        &w.post_attn_norm,
-                        &mut self.scratch.norm_x,
-                        &self.signs_5120,
-                        &mut self.scratch.g5_sync,
-                        hid,
-                        d_inner,
-                        eps,
-                        batch,
-                        false,
-                    )?;
 
                     // Dense SwiGLU FFN (x_q8 already populated by the fused residual join!)
-                    if batch <= MAX_DECODE_BATCH {
+                    if batch <= MAX_DECODE_BATCH && !lora_gate && !lora_up {
                         self.ptq1.ptq1_0_mma_pack16_swiglu_b(
                             stream,
                             &w.ffn_gate,
@@ -1653,6 +1935,16 @@ impl BonsaiCudaEngine {
                             hid,
                             batch,
                         )?;
+                        Self::apply_cuda_lora(
+                            &self.ptq1,
+                            self.active_lora.as_mut(),
+                            stream,
+                            layer_idx,
+                            crate::lora::LoraTarget::GateProj,
+                            &self.scratch.norm_x,
+                            &mut self.scratch.ffn_gate_b,
+                            batch,
+                        )?;
                         self.ptq1.ptq1_0_mma_pack16_auto_b(
                             stream,
                             &w.ffn_up,
@@ -1663,15 +1955,44 @@ impl BonsaiCudaEngine {
                             hid,
                             batch,
                         )?;
-                        self.ptq1.fwht_1024_swiglu_quant_ptq1(
+                        Self::apply_cuda_lora(
+                            &self.ptq1,
+                            self.active_lora.as_mut(),
                             stream,
-                            &self.scratch.ffn_gate_b,
-                            &self.scratch.ffn_up_b,
-                            &self.signs_17408,
-                            &mut self.scratch.x_q8,
-                            ffn,
+                            layer_idx,
+                            crate::lora::LoraTarget::UpProj,
+                            &self.scratch.norm_x,
+                            &mut self.scratch.ffn_up_b,
                             batch,
                         )?;
+                        if lora_down {
+                            self.ptq1.swiglu(
+                                stream,
+                                &self.scratch.ffn_gate_b,
+                                &self.scratch.ffn_up_b,
+                                &mut self.scratch.ffn_mid_b,
+                                batch * ffn,
+                            )?;
+                            self.ptq1.fwht_1024_quant_ptq1(
+                                stream,
+                                &self.scratch.ffn_mid_b,
+                                &self.signs_17408,
+                                &mut self.scratch.x_q8,
+                                ffn,
+                                batch,
+                                HadamardMode::Forward,
+                            )?;
+                        } else {
+                            self.ptq1.fwht_1024_swiglu_quant_ptq1(
+                                stream,
+                                &self.scratch.ffn_gate_b,
+                                &self.scratch.ffn_up_b,
+                                &self.signs_17408,
+                                &mut self.scratch.x_q8,
+                                ffn,
+                                batch,
+                            )?;
+                        }
                     }
                     &w.ffn_down
                 }
@@ -1679,7 +2000,7 @@ impl BonsaiCudaEngine {
                     let kv = self.attn_kv.get_mut(*attn_idx).ok_or(Refusal::Size)?;
 
                     let q_sk = Ptq1CudaKernels::pack16_split_k_for_batch(12_288, hid, batch);
-                    if q_sk > 1 {
+                    if q_sk > 1 && !lora_q {
                         self.ptq1.ptq1_0_mma_pack16_splitk_raw(
                             stream,
                             &w.attn_q,
@@ -1715,6 +2036,16 @@ impl BonsaiCudaEngine {
                             hid,
                             batch,
                         )?;
+                        Self::apply_cuda_lora(
+                            &self.ptq1,
+                            self.active_lora.as_mut(),
+                            stream,
+                            layer_idx,
+                            crate::lora::LoraTarget::QProj,
+                            &self.scratch.norm_x,
+                            &mut self.scratch.q_full_b,
+                            batch,
+                        )?;
                         self.attn.q_split_norm_rope(
                             stream,
                             &self.scratch.q_full_b,
@@ -1732,7 +2063,7 @@ impl BonsaiCudaEngine {
                     }
 
                     let kv_sk = Ptq1CudaKernels::pack16_split_k_for_batch(1024, hid, batch);
-                    if kv_sk > 1 {
+                    if kv_sk > 1 && !lora_k && !lora_v {
                         self.ptq1.ptq1_0_mma_pack16_splitk_raw(
                             stream,
                             &w.attn_k,
@@ -1781,6 +2112,16 @@ impl BonsaiCudaEngine {
                             hid,
                             batch,
                         )?;
+                        Self::apply_cuda_lora(
+                            &self.ptq1,
+                            self.active_lora.as_mut(),
+                            stream,
+                            layer_idx,
+                            crate::lora::LoraTarget::KProj,
+                            &self.scratch.norm_x,
+                            &mut self.scratch.k_raw_b,
+                            batch,
+                        )?;
                         self.ptq1.ptq1_0_mma_pack16_b(
                             stream,
                             &w.attn_v,
@@ -1788,6 +2129,16 @@ impl BonsaiCudaEngine {
                             &mut self.scratch.v_raw_b,
                             1024,
                             hid,
+                            batch,
+                        )?;
+                        Self::apply_cuda_lora(
+                            &self.ptq1,
+                            self.active_lora.as_mut(),
+                            stream,
+                            layer_idx,
+                            crate::lora::LoraTarget::VProj,
+                            &self.scratch.norm_x,
+                            &mut self.scratch.v_raw_b,
                             batch,
                         )?;
                         self.attn.kv_norm_rope_q4_write(
@@ -1807,7 +2158,7 @@ impl BonsaiCudaEngine {
                             batch,
                         )?;
                     }
-                    if n_splits <= 128 {
+                    if n_splits <= 128 && !lora_o {
                         self.attn.gqa_q4_partials(
                             stream,
                             &self.scratch.q_b,
@@ -1866,26 +2217,68 @@ impl BonsaiCudaEngine {
                             HadamardMode::Forward,
                         )?;
                     }
-                    self.ptq1.ptq1_0_mma_pack16_add_rmsnorm_fwht_b(
-                        stream,
-                        &w.attn_output,
-                        &mut self.scratch.x_q8,
-                        &mut self.scratch.proj_out,
-                        &mut self.scratch.split_buf,
-                        &mut self.scratch.h,
-                        &w.post_attn_norm,
-                        &mut self.scratch.norm_x,
-                        &self.signs_5120,
-                        &mut self.scratch.g5_sync,
-                        hid,
-                        d_inner,
-                        eps,
-                        batch,
-                        false,
-                    )?;
+                    if lora_o {
+                        self.ptq1.ptq1_0_mma_pack16_auto_b(
+                            stream,
+                            &w.attn_output,
+                            &self.scratch.x_q8,
+                            &mut self.scratch.proj_out,
+                            &mut self.scratch.split_buf,
+                            hid,
+                            d_inner,
+                            batch,
+                        )?;
+                        Self::apply_cuda_lora(
+                            &self.ptq1,
+                            self.active_lora.as_mut(),
+                            stream,
+                            layer_idx,
+                            crate::lora::LoraTarget::OProj,
+                            &self.scratch.attn_out_6144,
+                            &mut self.scratch.proj_out,
+                            batch,
+                        )?;
+                        self.ptq1.add_rmsnorm(
+                            stream,
+                            &mut self.scratch.h,
+                            &self.scratch.proj_out,
+                            &w.post_attn_norm,
+                            &mut self.scratch.norm_x,
+                            hid,
+                            eps,
+                            batch,
+                        )?;
+                        self.ptq1.fwht_1024_quant_ptq1(
+                            stream,
+                            &self.scratch.norm_x,
+                            &self.signs_5120,
+                            &mut self.scratch.x_q8,
+                            hid,
+                            batch,
+                            HadamardMode::Forward,
+                        )?;
+                    } else {
+                        self.ptq1.ptq1_0_mma_pack16_add_rmsnorm_fwht_b(
+                            stream,
+                            &w.attn_output,
+                            &mut self.scratch.x_q8,
+                            &mut self.scratch.proj_out,
+                            &mut self.scratch.split_buf,
+                            &mut self.scratch.h,
+                            &w.post_attn_norm,
+                            &mut self.scratch.norm_x,
+                            &self.signs_5120,
+                            &mut self.scratch.g5_sync,
+                            hid,
+                            d_inner,
+                            eps,
+                            batch,
+                            has_lora,
+                        )?;
+                    }
 
                     // Dense SwiGLU FFN (x_q8 already populated by the fused residual join!)
-                    if batch <= MAX_DECODE_BATCH {
+                    if batch <= MAX_DECODE_BATCH && !lora_gate && !lora_up {
                         self.ptq1.ptq1_0_mma_pack16_swiglu_b(
                             stream,
                             &w.ffn_gate,
@@ -1916,6 +2309,16 @@ impl BonsaiCudaEngine {
                             hid,
                             batch,
                         )?;
+                        Self::apply_cuda_lora(
+                            &self.ptq1,
+                            self.active_lora.as_mut(),
+                            stream,
+                            layer_idx,
+                            crate::lora::LoraTarget::GateProj,
+                            &self.scratch.norm_x,
+                            &mut self.scratch.ffn_gate_b,
+                            batch,
+                        )?;
                         self.ptq1.ptq1_0_mma_pack16_auto_b(
                             stream,
                             &w.ffn_up,
@@ -1926,24 +2329,117 @@ impl BonsaiCudaEngine {
                             hid,
                             batch,
                         )?;
-                        self.ptq1.fwht_1024_swiglu_quant_ptq1(
+                        Self::apply_cuda_lora(
+                            &self.ptq1,
+                            self.active_lora.as_mut(),
                             stream,
-                            &self.scratch.ffn_gate_b,
-                            &self.scratch.ffn_up_b,
-                            &self.signs_17408,
-                            &mut self.scratch.x_q8,
-                            ffn,
+                            layer_idx,
+                            crate::lora::LoraTarget::UpProj,
+                            &self.scratch.norm_x,
+                            &mut self.scratch.ffn_up_b,
                             batch,
                         )?;
+                        if lora_down {
+                            self.ptq1.swiglu(
+                                stream,
+                                &self.scratch.ffn_gate_b,
+                                &self.scratch.ffn_up_b,
+                                &mut self.scratch.ffn_mid_b,
+                                batch * ffn,
+                            )?;
+                            self.ptq1.fwht_1024_quant_ptq1(
+                                stream,
+                                &self.scratch.ffn_mid_b,
+                                &self.signs_17408,
+                                &mut self.scratch.x_q8,
+                                ffn,
+                                batch,
+                                HadamardMode::Forward,
+                            )?;
+                        } else {
+                            self.ptq1.fwht_1024_swiglu_quant_ptq1(
+                                stream,
+                                &self.scratch.ffn_gate_b,
+                                &self.scratch.ffn_up_b,
+                                &self.signs_17408,
+                                &mut self.scratch.x_q8,
+                                ffn,
+                                batch,
+                            )?;
+                        }
                     }
                     &w.ffn_down
                 }
             };
 
             // Fused ffn_down + split-K residual add + next layer's attn_norm (or output_norm -> h_nextn_b!)
-            // + FWHT_1024 + Q8_PTQ directly into `x_q8` (skipping `norm_x` DRAM store before FullAttn).
-            if let Some(next) = next_layer {
-                let write_norm = matches!(next, TrunkLayer::Gdn { .. });
+            // + FWHT_1024 + Q8_PTQ directly into `x_q8` (unfused when DownProj LoRA is active).
+            if lora_down {
+                self.ptq1.ptq1_0_mma_pack16_auto_b(
+                    stream,
+                    w_down,
+                    &self.scratch.x_q8,
+                    &mut self.scratch.proj_out,
+                    &mut self.scratch.split_buf,
+                    hid,
+                    ffn,
+                    batch,
+                )?;
+                Self::apply_cuda_lora(
+                    &self.ptq1,
+                    self.active_lora.as_mut(),
+                    stream,
+                    layer_idx,
+                    crate::lora::LoraTarget::DownProj,
+                    &self.scratch.ffn_mid_b,
+                    &mut self.scratch.proj_out,
+                    batch,
+                )?;
+                if let Some(next) = next_layer {
+                    self.ptq1.add_rmsnorm(
+                        stream,
+                        &mut self.scratch.h,
+                        &self.scratch.proj_out,
+                        next.attn_norm(),
+                        &mut self.scratch.norm_x,
+                        hid,
+                        eps,
+                        batch,
+                    )?;
+                    self.ptq1.fwht_1024_quant_ptq1(
+                        stream,
+                        &self.scratch.norm_x,
+                        &self.signs_5120,
+                        &mut self.scratch.x_q8,
+                        hid,
+                        batch,
+                        HadamardMode::Forward,
+                    )?;
+                } else {
+                    self.ptq1.add_rmsnorm(
+                        stream,
+                        &mut self.scratch.h,
+                        &self.scratch.proj_out,
+                        &self.output_norm,
+                        &mut self.scratch.h_nextn_b,
+                        hid,
+                        eps,
+                        batch,
+                    )?;
+                    if compute_logits {
+                        self.ptq1.fwht_1024_quant_ptq1(
+                            stream,
+                            &self.scratch.h_nextn_b,
+                            &self.signs_5120,
+                            &mut self.scratch.x_q8,
+                            hid,
+                            batch,
+                            HadamardMode::Forward,
+                        )?;
+                    }
+                }
+            } else if let Some(next) = next_layer {
+                let write_norm = has_lora || matches!(next, TrunkLayer::Gdn { .. });
                 self.ptq1.ptq1_0_mma_pack16_add_rmsnorm_fwht_b(
                     stream,
                     w_down,
@@ -2872,21 +3368,23 @@ impl BonsaiCudaEngine {
         let hid = self.cfg.hidden;
         let mut idx = 0_usize;
 
-        // Wide Tensor Core CUDA-graph passes for all full chunks, leaving at least 1 token
-        // for the final LM-head pass: step down through the chosen batch, 128, 64, and 32.
+        // Wide Tensor Core CUDA-graph passes for all full chunks (skipped when a hot-swap
+        // LoRA adapter is active so every scratch buffer stays within MAX_DECODE_BATCH).
         let mut last_size = 0_usize;
-        for size in [self.prefill_batch, 128, 64, PREFILL_STEP] {
-            if size > self.prefill_batch || size == last_size {
-                continue;
-            }
-            last_size = size;
-            while tokens.len() - idx > size {
-                let chunk = tokens.get(idx..idx + size).ok_or(Refusal::Size)?;
-                self.run_trunk_batch(stream, chunk, false, false)?;
-                self.run_mtp_kv_wide(stream, size)?;
-                self.pos += size;
-                self.mtp_pos = self.pos;
-                idx += size;
+        if self.active_lora.is_none() {
+            for size in [self.prefill_batch, 128, 64, PREFILL_STEP] {
+                if size > self.prefill_batch || size == last_size {
+                    continue;
+                }
+                last_size = size;
+                while tokens.len() - idx > size {
+                    let chunk = tokens.get(idx..idx + size).ok_or(Refusal::Size)?;
+                    self.run_trunk_batch(stream, chunk, false, false)?;
+                    self.run_mtp_kv_wide(stream, size)?;
+                    self.pos += size;
+                    self.mtp_pos = self.pos;
+                    idx += size;
+                }
             }
         }
 

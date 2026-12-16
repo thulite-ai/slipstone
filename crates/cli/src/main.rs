@@ -117,6 +117,8 @@ bounded FIFO for waiting requests:
                         `balanced`, `compact`; default `none`)
   --snapshot-dir <dir>  Bonsai: optional directory for 0600 .slipsnap disk hibernation
   --snapshot-dir-mib N  Bonsai: disk budget in MiB for --snapshot-dir (default 4096)
+  --adapter-dir <dir>   Bonsai: optional 0700 directory for hot-swap LoRA adapters
+  --max-adapters N      Bonsai: resident LoRA adapters cached in RAM (1 to 64, default 8)
   --public-system-cache opt-in public system-prompt-only prefix cache tier for
                         X-Slipstone-Cache-Policy: public-system-only
   --prefix-timing-floor-ms N  pad fast prefix-cache TTFT up to N ms (0 to 60000)

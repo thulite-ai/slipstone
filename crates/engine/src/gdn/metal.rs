@@ -85,6 +85,8 @@ const GQA_Q4_TREE: usize = 47;
 const KV_COMPACT_Q4: usize = 48;
 const GATHER_ROWS_F32: usize = 49;
 const DRAFT_TREE_SELECT_B: usize = 50;
+const LORA_PROJECT_A_F32: usize = 51;
+const LORA_PROJECT_B_ADD_F32: usize = 52;
 
 /// Maximum batch width supported by batched Bonsai kernels (prefill up to 32).
 pub const MAX_METAL_BATCH: usize = 32;
@@ -4008,6 +4010,99 @@ impl GdnMetalKernels {
             threadgroup_mem: &[],
         })
     }
+
+    /// Encode hot-swap LoRA projection addition `y[b, o] += scale * sum_r B[o, r] * (sum_k A[r, k] * x[b, k])`
+    /// in FP32 without touching read-only base weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Shape`] if dimensions, rank (`1..=64`), scale, or buffer lengths are invalid.
+    pub fn encode_lora_add_f32(
+        &self,
+        batch: &mut CommandBatch,
+        x: &Buffer,
+        a_w: &Buffer,
+        b_w: &Buffer,
+        h_scratch: &Buffer,
+        y: &Buffer,
+        n_tokens: usize,
+        in_dim: usize,
+        out_dim: usize,
+        rank: usize,
+        scale: f32,
+    ) -> Result<(), Refusal> {
+        let kn = "lora_add_f32";
+        if n_tokens == 0
+            || in_dim == 0
+            || out_dim == 0
+            || rank == 0
+            || rank > crate::lora::MAX_LORA_RANK
+            || !scale.is_finite()
+        {
+            return Err(shape(kn, "invalid batch, dims, rank, or scale"));
+        }
+        check_bytes(
+            kn,
+            "x",
+            n_tokens.checked_mul(in_dim).and_then(f32_bytes),
+            x.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "a_w",
+            rank.checked_mul(in_dim).and_then(f32_bytes),
+            a_w.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "b_w",
+            out_dim.checked_mul(rank).and_then(f32_bytes),
+            b_w.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "h_scratch",
+            n_tokens.checked_mul(rank).and_then(f32_bytes),
+            h_scratch.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "y",
+            n_tokens.checked_mul(out_dim).and_then(f32_bytes),
+            y.bytes(),
+        )?;
+        let params = pack_u32s(&[
+            u32_of(n_tokens)?,
+            u32_of(in_dim)?,
+            u32_of(out_dim)?,
+            u32_of(rank)?,
+            scale.to_bits(),
+        ]);
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(LORA_PROJECT_A_F32)?,
+            grid: [u32_of(rank)?, u32_of(n_tokens)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(x),
+                Arg::Buffer(a_w),
+                Arg::Buffer(h_scratch),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })?;
+        batch.dispatch(&RawDispatch {
+            pipeline: self.pipe(LORA_PROJECT_B_ADD_F32)?,
+            grid: [u32_of(out_dim.div_ceil(256))?, u32_of(n_tokens)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(h_scratch),
+                Arg::Buffer(b_w),
+                Arg::Buffer(y),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
 }
 
 #[cfg(test)]
@@ -6568,5 +6663,69 @@ mod tests {
             assert_eq!(p.execution_width, 32, "{name} execution_width");
         }
         Ok(())
+    }
+
+    #[test]
+    fn metal_lora_matches_f64_oracle() {
+        let Some((dev, ops)) = open_or_skip() else {
+            return;
+        };
+        for &(batch_n, in_dim, out_dim, rank) in &[
+            (1_usize, 512_usize, 384_usize, 4_usize),
+            (1_usize, 1024, 512, 32),
+            (16_usize, 768, 512, 64),
+        ] {
+            let scale = 16.0_f32 / (rank as f32);
+            let x: Vec<f32> = (0..batch_n * in_dim)
+                .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02)
+                .collect();
+            let a_w: Vec<f32> = (0..rank * in_dim)
+                .map(|i| (((i * 19) % 89) as f32 - 44.0) * 0.015)
+                .collect();
+            let b_w: Vec<f32> = (0..out_dim * rank)
+                .map(|i| (((i * 23) % 83) as f32 - 41.0) * 0.015)
+                .collect();
+            let y0: Vec<f32> = (0..batch_n * out_dim)
+                .map(|i| (((i * 11) % 53) as f32 - 26.0) * 0.05)
+                .collect();
+
+            let pair = crate::lora::LoraPair {
+                layer: 0,
+                target: crate::lora::LoraTarget::QProj,
+                rank,
+                in_dim,
+                out_dim,
+                scale,
+                a: a_w.clone(),
+                b: b_w.clone(),
+            };
+            let mut y_ref = y0.clone();
+            crate::lora::lora_apply_ref_f64(&pair, &x, &mut y_ref, batch_n).unwrap();
+
+            let buf_x = upload_f32(&dev, &x);
+            let buf_a = upload_f32(&dev, &a_w);
+            let buf_b = upload_f32(&dev, &b_w);
+            let buf_h = dev.buffer(batch_n * rank * 4).unwrap();
+            let buf_y = upload_f32(&dev, &y0);
+
+            let mut cmd = dev.batch().unwrap();
+            ops.encode_lora_add_f32(
+                &mut cmd, &buf_x, &buf_a, &buf_b, &buf_h, &buf_y, batch_n, in_dim, out_dim, rank,
+                scale,
+            )
+            .unwrap();
+            cmd.finish().unwrap();
+
+            let y_gpu = download_f32(&buf_y, batch_n * out_dim);
+            let max_err = y_gpu
+                .iter()
+                .zip(y_ref.iter())
+                .map(|(g, r)| (g - r).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err < 1e-4,
+                "Metal LoRA mismatch for B={batch_n} in={in_dim} out={out_dim} r={rank}: max_err={max_err}"
+            );
+        }
     }
 }

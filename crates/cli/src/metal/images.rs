@@ -880,6 +880,9 @@ fn one(
                 req.cache_policy.as_header_str()
             );
         }
+        if let Some(adapter) = &req.adapter {
+            let _ = write!(head, "X-Slipstone-Adapter: {adapter}\r\n");
+        }
         if let Some(pay) = &req.payment_signature {
             let _ = write!(head, "PAYMENT-SIGNATURE: {pay}\r\n");
         }

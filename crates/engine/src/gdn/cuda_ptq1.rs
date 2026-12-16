@@ -43,7 +43,7 @@ pub const Q8_PTQ_TILE_BYTES: usize = 1152;
 pub const Q8_Q4_SLOT_BYTES: usize = 36;
 
 /// Every `.entry` of [`PTQ1_PTX`], in source order.
-pub const PTQ1_ENTRIES: [EntrySpec; 33] = [
+pub const PTQ1_ENTRIES: [EntrySpec; 35] = [
     EntrySpec {
         name: "fwht_1024_sign_f32",
         params: &[P, P, P, U32, U32, U32],
@@ -176,6 +176,14 @@ pub const PTQ1_ENTRIES: [EntrySpec; 33] = [
         name: "q4_0_mma_pack16_swiglu_q4_n8_f32",
         params: &[P, P, P, P, U32, U32],
     },
+    EntrySpec {
+        name: "lora_project_a_f32",
+        params: &[P, P, P, U32, U32, U32, F32],
+    },
+    EntrySpec {
+        name: "lora_project_b_add_f32",
+        params: &[P, P, P, U32, U32, U32],
+    },
 ];
 
 const FWHT_1024: usize = 0;
@@ -211,6 +219,8 @@ const PTQ1_MMA_PACK16_N128_OVL: usize = 29;
 const SPLITK_ADD_RMSNORM_FWHT_G5: usize = 30;
 const SPLITK_RMSNORM_QUANT_Q4: usize = 31;
 const Q4_MMA_SWIGLU_Q4_N8: usize = 32;
+const LORA_PROJECT_A: usize = 33;
+const LORA_PROJECT_B_ADD: usize = 34;
 
 /// Threads in a CTA of [`Ptq1CudaKernels::read_xor`], each storing one word.
 pub const READ_XOR_THREADS: usize = 128;
@@ -1896,6 +1906,77 @@ impl Ptq1CudaKernels {
                 Arg::U32(u32_of(rows)?),
                 Arg::U32(u32_of(k)?),
                 Arg::U32(u32_of(batch)?),
+            ],
+        )
+    }
+
+    /// Add a hot-swappable LoRA delta `y[b, o] += scale * sum_r B[o, r] * (sum_k A[r, k] * x[b, k])`
+    /// in FP32 without mutating immutable base weights.
+    pub fn lora_add_f32(
+        &self,
+        stream: &Stream,
+        x: &DeviceSlice<f32>,
+        a_w: &DeviceSlice<f32>,
+        b_w: &DeviceSlice<f32>,
+        h_scratch: &mut DeviceSlice<f32>,
+        y: &mut DeviceSlice<f32>,
+        batch: usize,
+        in_dim: usize,
+        out_dim: usize,
+        rank: usize,
+        scale: f32,
+    ) -> Result<(), Refusal> {
+        let kn = "lora_add_f32";
+        if batch == 0
+            || in_dim == 0
+            || out_dim == 0
+            || rank == 0
+            || rank > crate::lora::MAX_LORA_RANK
+            || !scale.is_finite()
+        {
+            return Err(shape(kn, "invalid batch, dims, rank, or scale"));
+        }
+        exact_len(kn, "a_w", rank.checked_mul(in_dim), a_w.len())?;
+        exact_len(kn, "b_w", out_dim.checked_mul(rank), b_w.len())?;
+        let need_x = batch.checked_mul(in_dim).ok_or(Refusal::Size)?;
+        let need_h = batch.checked_mul(rank).ok_or(Refusal::Size)?;
+        let need_y = batch.checked_mul(out_dim).ok_or(Refusal::Size)?;
+        if x.len() < need_x || h_scratch.len() < need_h || y.len() < need_y {
+            return Err(shape(kn, "x, h_scratch, or y buffer too small"));
+        }
+        self.go(
+            LORA_PROJECT_A,
+            stream,
+            LaunchDims {
+                grid: [u32_of(rank)?, u32_of(batch)?, 1],
+                block: [256, 1, 1],
+                shared_mem_bytes: 0,
+            },
+            &[
+                x.arg(),
+                a_w.arg(),
+                h_scratch.arg(),
+                Arg::U32(u32_of(batch)?),
+                Arg::U32(u32_of(in_dim)?),
+                Arg::U32(u32_of(rank)?),
+                Arg::F32(scale),
+            ],
+        )?;
+        self.go(
+            LORA_PROJECT_B_ADD,
+            stream,
+            LaunchDims {
+                grid: [u32_of(out_dim.div_ceil(256))?, u32_of(batch)?, 1],
+                block: [256, 1, 1],
+                shared_mem_bytes: 0,
+            },
+            &[
+                h_scratch.arg(),
+                b_w.arg(),
+                y.arg(),
+                Arg::U32(u32_of(batch)?),
+                Arg::U32(u32_of(out_dim)?),
+                Arg::U32(u32_of(rank)?),
             ],
         )
     }

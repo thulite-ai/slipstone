@@ -355,6 +355,18 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
                     .map_err(|_| "--snapshot-dir-mib: integer".to_owned())?;
                 i += 2;
             }
+            "--adapter-dir" => {
+                let dir = next()?;
+                if dir.is_empty() {
+                    return Err("--adapter-dir: empty path".to_owned());
+                }
+                serve.adapter_dir = Some(PathBuf::from(dir));
+                i += 2;
+            }
+            "--max-adapters" => {
+                serve.max_adapters = slipstone_engine::lora::parse_max_adapters(next()?)?;
+                i += 2;
+            }
             "--plain-reply" => {
                 serve.plain_reply = true;
                 i += 1;

@@ -45,6 +45,7 @@ pub mod latch;
 pub mod limits;
 #[cfg(target_os = "linux")]
 pub mod loader;
+pub mod lora;
 pub mod param;
 pub mod recurloop;
 pub mod sampling;

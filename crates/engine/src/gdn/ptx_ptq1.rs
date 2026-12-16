@@ -8693,4 +8693,178 @@ Q4SQ_SYNC:
 Q4SQ_EXIT:
     ret;
 }
+
+// -----------------------------------------------------------------------------
+// Hot-swap LoRA A projection: h[b, r] = scale * sum_{k=0..in_dim} A[r, k] * x[b, k]
+// Grid: (rank, batch, 1), Block: (256, 1, 1) (8 warps of 32 lanes).
+// -----------------------------------------------------------------------------
+.visible .entry lora_project_a_f32(
+    .param .u64 p_x,
+    .param .u64 p_a,
+    .param .u64 p_h,
+    .param .u32 p_batch,
+    .param .u32 p_in_dim,
+    .param .u32 p_rank,
+    .param .f32 p_scale
+) {
+    .shared .align 4 .f32 sm_w[8];
+    .reg .u64 %rd<12>;
+    .reg .u32 %r<16>;
+    .reg .f32 %f<10>;
+    .reg .pred %p<6>;
+
+    ld.param.u64 %rd0, [p_x];
+    ld.param.u64 %rd1, [p_a];
+    ld.param.u64 %rd2, [p_h];
+    ld.param.u32 %r0, [p_batch];
+    ld.param.u32 %r1, [p_in_dim];
+    ld.param.u32 %r2, [p_rank];
+    ld.param.f32 %f0, [p_scale];
+
+    mov.u32 %r3, %ctaid.x;    // r
+    mov.u32 %r4, %ctaid.y;    // b
+    mov.u32 %r5, %tid.x;      // tid in 0..256
+    and.b32 %r6, %r5, 31;     // lane
+    shr.u32 %r7, %r5, 5;      // warp in 0..8
+
+    mov.f32 %f1, 0f00000000;
+    setp.lt.u32 %p0, %r3, %r2;
+    setp.lt.u32 %p1, %r4, %r0;
+    and.pred %p2, %p0, %p1;
+    @!%p2 bra LORA_A_REDUCE;
+
+    mul.wide.u32 %rd3, %r4, %r1;
+    shl.b64 %rd3, %rd3, 2;
+    add.u64 %rd3, %rd0, %rd3;       // &x[b, 0]
+    mul.wide.u32 %rd4, %r3, %r1;
+    shl.b64 %rd4, %rd4, 2;
+    add.u64 %rd4, %rd1, %rd4;       // &A[r, 0]
+
+    mov.u32 %r8, %r5;
+LORA_A_LOOP:
+    setp.ge.u32 %p3, %r8, %r1;
+    @%p3 bra LORA_A_REDUCE;
+    cvt.u64.u32 %rd5, %r8;
+    shl.b64 %rd5, %rd5, 2;
+    add.u64 %rd6, %rd3, %rd5;
+    add.u64 %rd7, %rd4, %rd5;
+    ld.global.f32 %f2, [%rd6];
+    ld.global.f32 %f3, [%rd7];
+    fma.rn.f32 %f1, %f2, %f3, %f1;
+    add.u32 %r8, %r8, 256;
+    bra LORA_A_LOOP;
+
+LORA_A_REDUCE:
+    shfl.sync.bfly.b32 %f4, %f1, 16, 31, 0xffffffff; add.f32 %f1, %f1, %f4;
+    shfl.sync.bfly.b32 %f4, %f1,  8, 31, 0xffffffff; add.f32 %f1, %f1, %f4;
+    shfl.sync.bfly.b32 %f4, %f1,  4, 31, 0xffffffff; add.f32 %f1, %f1, %f4;
+    shfl.sync.bfly.b32 %f4, %f1,  2, 31, 0xffffffff; add.f32 %f1, %f1, %f4;
+    shfl.sync.bfly.b32 %f4, %f1,  1, 31, 0xffffffff; add.f32 %f1, %f1, %f4;
+
+    setp.eq.u32 %p4, %r6, 0;
+    @!%p4 bra LORA_A_SYNC;
+    mov.u64 %rd8, sm_w;
+    cvt.u64.u32 %rd9, %r7;
+    shl.b64 %rd9, %rd9, 2;
+    add.u64 %rd8, %rd8, %rd9;
+    st.shared.f32 [%rd8], %f1;
+
+LORA_A_SYNC:
+    bar.sync 0;
+    setp.eq.u32 %p5, %r5, 0;
+    and.pred %p5, %p5, %p2;
+    @!%p5 bra LORA_A_EXIT;
+
+    mov.u64 %rd8, sm_w;
+    ld.shared.f32 %f5, [%rd8 +  0];
+    ld.shared.f32 %f6, [%rd8 +  4]; add.f32 %f5, %f5, %f6;
+    ld.shared.f32 %f6, [%rd8 +  8]; add.f32 %f5, %f5, %f6;
+    ld.shared.f32 %f6, [%rd8 + 12]; add.f32 %f5, %f5, %f6;
+    ld.shared.f32 %f6, [%rd8 + 16]; add.f32 %f5, %f5, %f6;
+    ld.shared.f32 %f6, [%rd8 + 20]; add.f32 %f5, %f5, %f6;
+    ld.shared.f32 %f6, [%rd8 + 24]; add.f32 %f5, %f5, %f6;
+    ld.shared.f32 %f6, [%rd8 + 28]; add.f32 %f5, %f5, %f6;
+    mul.f32 %f5, %f5, %f0;
+
+    mul.wide.u32 %rd10, %r4, %r2;
+    cvt.u64.u32 %rd11, %r3;
+    add.u64 %rd10, %rd10, %rd11;
+    shl.b64 %rd10, %rd10, 2;
+    add.u64 %rd10, %rd2, %rd10;
+    st.global.f32 [%rd10], %f5;
+
+LORA_A_EXIT:
+    ret;
+}
+
+// -----------------------------------------------------------------------------
+// Hot-swap LoRA B accumulate: y[b, o] += sum_{r=0..rank} B[o, r] * h[b, r]
+// Grid: (ceil(out_dim / 256), batch, 1), Block: (256, 1, 1).
+// -----------------------------------------------------------------------------
+.visible .entry lora_project_b_add_f32(
+    .param .u64 p_h,
+    .param .u64 p_b,
+    .param .u64 p_y,
+    .param .u32 p_batch,
+    .param .u32 p_out_dim,
+    .param .u32 p_rank
+) {
+    .reg .u64 %rd<12>;
+    .reg .u32 %r<12>;
+    .reg .f32 %f<8>;
+    .reg .pred %p<4>;
+
+    ld.param.u64 %rd0, [p_h];
+    ld.param.u64 %rd1, [p_b];
+    ld.param.u64 %rd2, [p_y];
+    ld.param.u32 %r0, [p_batch];
+    ld.param.u32 %r1, [p_out_dim];
+    ld.param.u32 %r2, [p_rank];
+
+    mov.u32 %r3, %ctaid.x;
+    shl.b32 %r3, %r3, 8;
+    mov.u32 %r4, %tid.x;
+    add.u32 %r3, %r3, %r4;     // o = blockIdx.x * 256 + threadIdx.x
+    mov.u32 %r5, %ctaid.y;     // b
+
+    setp.ge.u32 %p0, %r3, %r1;
+    setp.ge.u32 %p1, %r5, %r0;
+    or.pred %p2, %p0, %p1;
+    @%p2 bra LORA_B_EXIT;
+
+    mul.wide.u32 %rd3, %r5, %r2;
+    shl.b64 %rd3, %rd3, 2;
+    add.u64 %rd3, %rd0, %rd3;       // &h[b, 0]
+    mul.wide.u32 %rd4, %r3, %r2;
+    shl.b64 %rd4, %rd4, 2;
+    add.u64 %rd4, %rd1, %rd4;       // &B[o, 0]
+
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r6, 0;
+LORA_B_LOOP:
+    setp.ge.u32 %p3, %r6, %r2;
+    @%p3 bra LORA_B_STORE;
+    cvt.u64.u32 %rd5, %r6;
+    shl.b64 %rd5, %rd5, 2;
+    add.u64 %rd6, %rd3, %rd5;
+    add.u64 %rd7, %rd4, %rd5;
+    ld.global.f32 %f1, [%rd6];
+    ld.global.f32 %f2, [%rd7];
+    fma.rn.f32 %f0, %f1, %f2, %f0;
+    add.u32 %r6, %r6, 1;
+    bra LORA_B_LOOP;
+
+LORA_B_STORE:
+    mul.wide.u32 %rd8, %r5, %r1;
+    cvt.u64.u32 %rd9, %r3;
+    add.u64 %rd8, %rd8, %rd9;
+    shl.b64 %rd8, %rd8, 2;
+    add.u64 %rd8, %rd2, %rd8;
+    ld.global.f32 %f3, [%rd8];
+    add.f32 %f3, %f3, %f0;
+    st.global.f32 [%rd8], %f3;
+
+LORA_B_EXIT:
+    ret;
+}
 ";

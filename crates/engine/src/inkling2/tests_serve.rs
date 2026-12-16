@@ -7554,3 +7554,241 @@ fn cache_policy_headers_enforcement_and_timing_floor() {
         vec![CachePolicy::PublicSystemOnly, CachePolicy::Bypass]
     );
 }
+
+#[test]
+fn hot_swap_adapter_headers_receipts_and_strict_scope_session_isolation() {
+    struct AdapterModel {
+        supported: bool,
+        base: [u8; 32],
+        ad_a: [u8; 32],
+        ad_b: [u8; 32],
+        active: Option<[u8; 32]>,
+        seen_scopes: Vec<[u8; 32]>,
+        last_scope: [u8; 32],
+        last_tokens: Vec<u32>,
+    }
+    impl Model for AdapterModel {
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(vec![1; text.len().clamp(1, 16)])
+        }
+        fn supports_scope_isolation(&self) -> bool {
+            true
+        }
+        fn set_scope_digest(&mut self, scope_digest: [u8; 32]) {
+            self.last_scope = scope_digest;
+        }
+        fn supports_cache_policy(&self) -> bool {
+            true
+        }
+        fn supports_token_sessions(&self) -> bool {
+            true
+        }
+        fn last_generated_tokens(&self) -> Option<&[u32]> {
+            Some(&self.last_tokens)
+        }
+        fn tokenize_delta(
+            &self,
+            _need_end_sampling: bool,
+            _turn: &Turn,
+        ) -> Result<(String, Vec<u32>), HttpError> {
+            Ok(("Hi".to_owned(), vec![1, 2]))
+        }
+        fn supports_adapters(&self) -> bool {
+            self.supported
+        }
+        fn base_digest(&self) -> Option<[u8; 32]> {
+            Some(self.base)
+        }
+        fn resolve_adapter(
+            &mut self,
+            selector: Option<&str>,
+        ) -> Result<Option<[u8; 32]>, HttpError> {
+            match selector {
+                None => {
+                    self.active = None;
+                    Ok(None)
+                }
+                Some("dream-a") => {
+                    self.active = Some(self.ad_a);
+                    Ok(Some(self.ad_a))
+                }
+                Some("dream-b") => {
+                    self.active = Some(self.ad_b);
+                    Ok(Some(self.ad_b))
+                }
+                Some(other) => Err(http_err(
+                    404,
+                    "adapter_not_found",
+                    format!("adapter {other:?} not found"),
+                )),
+            }
+        }
+        fn loaded_adapters(&self) -> usize {
+            usize::from(self.active.is_some())
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            self.seen_scopes.push(self.last_scope);
+            self.last_tokens = vec![42];
+            let _ = emit(b"ok");
+            Ok(Generated {
+                tokens: 1,
+                cached_tokens: 0,
+                first_token_ms: 0.5,
+                decode_ms: 0.5,
+                ended: true,
+            })
+        }
+    }
+
+    let post_chat = |addr: SocketAddr, extra_hdr: &str| {
+        let body = format!(
+            r#"{{"model":"{ALIAS}","stream":false,"messages":[{{"role":"user","content":"Hi"}}]}}"#
+        );
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        raw_exchange(addr, raw.as_bytes())
+    };
+    let post_resp = |addr: SocketAddr, extra_hdr: &str, prev: Option<&str>| {
+        let prev_field =
+            prev.map_or_else(String::new, |p| format!(r#","previous_response_id":"{p}""#));
+        let body = format!(
+            r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":64{prev_field},"input":[{{"role":"user","content":"Hi"}}]}}"#
+        );
+        let raw = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        raw_exchange(addr, raw.as_bytes())
+    };
+
+    let base = [0xAA_u8; 32];
+    let ad_a = [0x11_u8; 32];
+    let ad_b = [0x22_u8; 32];
+
+    // 1. Unsupported backend rejects X-Slipstone-Adapter with 501, malformed with 400.
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let (tx1, rx1) = mpsc::channel();
+    let stop1 = tx1.clone();
+    let h1 = thread::spawn(move || {
+        let mut m = AdapterModel {
+            supported: false,
+            base,
+            ad_a,
+            ad_b,
+            active: None,
+            seen_scopes: Vec::new(),
+            last_scope: [0; 32],
+            last_tokens: Vec::new(),
+        };
+        serve(l1, &config(), &mut m, (tx1, rx1)).unwrap()
+    });
+    assert_eq!(post_chat(a1, "X-Slipstone-Adapter: ../escape\r\n").0, 400);
+    assert_eq!(
+        post_chat(a1, "X-Slipstone-Adapter: a\r\nX-Slipstone-Adapter: b\r\n").0,
+        400
+    );
+    let (st_501, _, b_501) = post_chat(a1, "X-Slipstone-Adapter: dream-a\r\n");
+    assert_eq!(st_501, 501);
+    assert!(String::from_utf8_lossy(&b_501).contains("adapter_unsupported"));
+    stop1.send(Control::Shutdown).unwrap();
+    let _ = h1.join().unwrap();
+
+    // 2. Supported backend: receipt headers, 404 unknown, 400 with public-system-only,
+    //    disjoint effective scopes, and strict cross-adapter session isolation.
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let (tx2, rx2) = mpsc::channel();
+    let stop2 = tx2.clone();
+    let h2 = thread::spawn(move || {
+        let mut m = AdapterModel {
+            supported: true,
+            base,
+            ad_a,
+            ad_b,
+            active: None,
+            seen_scopes: Vec::new(),
+            last_scope: [0; 32],
+            last_tokens: Vec::new(),
+        };
+        let cfg_s = ServeConfig {
+            max_sessions: 8,
+            public_system_cache: true,
+            ..config()
+        };
+        let _ = serve(l2, &cfg_s, &mut m, (tx2, rx2)).unwrap();
+        m.seen_scopes
+    });
+
+    assert_eq!(post_chat(a2, "X-Slipstone-Adapter: missing\r\n").0, 404);
+    assert_eq!(
+        post_chat(
+            a2,
+            "X-Slipstone-Adapter: dream-a\r\nX-Slipstone-Cache-Policy: public-system-only\r\n"
+        )
+        .0,
+        400
+    );
+
+    let base_hex = crate::snapshot::format_hex_32(&base);
+    let ada_hex = crate::snapshot::format_hex_32(&ad_a);
+
+    // Base request: Base-Digest present, Adapter-Digest absent.
+    let (st_base, head_base, _) = post_chat(a2, "");
+    assert_eq!(st_base, 200);
+    assert!(head_base.contains(&format!("X-Slipstone-Base-Digest: {base_hex}")));
+    assert!(!head_base.contains("X-Slipstone-Adapter-Digest:"));
+
+    // dream-a request: both digests emitted.
+    let (st_a, head_a, body_a) = post_resp(a2, "X-Slipstone-Adapter: dream-a\r\n", None);
+    assert_eq!(st_a, 200);
+    assert!(head_a.contains(&format!("X-Slipstone-Base-Digest: {base_hex}")));
+    assert!(head_a.contains(&format!("X-Slipstone-Adapter-Digest: {ada_hex}")));
+    let body_a_txt = String::from_utf8_lossy(&body_a);
+    let resp_id = body_a_txt
+        .split("\"id\":\"resp_")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .map(|s| format!("resp_{s}"))
+        .expect("stored response id in SSE");
+
+    // Cross-adapter & base session resumption MUST fail closed with 404!
+    assert_eq!(post_resp(a2, "", Some(&resp_id)).0, 404);
+    assert_eq!(
+        post_resp(a2, "X-Slipstone-Adapter: dream-b\r\n", Some(&resp_id)).0,
+        404
+    );
+    // Same adapter resumption succeeds (200)!
+    assert_eq!(
+        post_resp(a2, "X-Slipstone-Adapter: dream-a\r\n", Some(&resp_id)).0,
+        200
+    );
+
+    // /v1/stats reports adapter counters.
+    let st_resp = fetch(a2, "GET", "/v1/stats", None).unwrap();
+    assert_eq!(st_resp.status, 200);
+    let doc = go_json::parse(&String::from_utf8(st_resp.body).unwrap()).unwrap();
+    assert!(matches!(
+        at(&doc, &["adapters", "requests"]),
+        Some(Json::Number(n)) if n == "2"
+    ));
+    assert!(matches!(
+        at(&doc, &["adapters", "loaded"]),
+        Some(Json::Number(n)) if n == "1"
+    ));
+
+    stop2.send(Control::Shutdown).unwrap();
+    let scopes = h2.join().unwrap();
+    assert_eq!(scopes.len(), 3);
+    assert_eq!(scopes[0], [0_u8; 32]);
+    assert_ne!(scopes[0], scopes[1]);
+    assert_eq!(scopes[1], scopes[2]);
+}

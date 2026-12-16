@@ -417,6 +417,9 @@ pub struct Request {
     pub scope_digest: [u8; 32],
     /// Prefix-cache isolation policy parsed from `X-Slipstone-Cache-Policy`.
     pub cache_policy: CachePolicy,
+    /// Optional hot-swap `LoRA` adapter name or 64-hex digest parsed from
+    /// `X-Slipstone-Adapter`.
+    pub adapter: Option<String>,
     /// The `PAYMENT-SIGNATURE` header value, if sent (used only when
     /// [`ServeConfig::x402`] is enabled; redacted in `Debug`).
     pub payment_signature: Option<String>,
@@ -434,6 +437,7 @@ impl std::fmt::Debug for Request {
             )
             .field("scope_digest", &self.scope_digest)
             .field("cache_policy", &self.cache_policy)
+            .field("adapter", &self.adapter)
             .field(
                 "payment_signature",
                 &self.payment_signature.as_ref().map(|_| "<redacted>"),
@@ -458,6 +462,9 @@ pub struct RequestHead {
     pub scope_digest: [u8; 32],
     /// Prefix-cache isolation policy parsed from `X-Slipstone-Cache-Policy`.
     pub cache_policy: CachePolicy,
+    /// Optional hot-swap `LoRA` adapter name or 64-hex digest parsed from
+    /// `X-Slipstone-Adapter`.
+    pub adapter: Option<String>,
     /// The `PAYMENT-SIGNATURE` header value, if sent (redacted in `Debug`).
     pub payment_signature: Option<String>,
     /// The body's length (`Content-Length`, 0 without one), at most
@@ -478,6 +485,7 @@ impl std::fmt::Debug for RequestHead {
             )
             .field("scope_digest", &self.scope_digest)
             .field("cache_policy", &self.cache_policy)
+            .field("adapter", &self.adapter)
             .field(
                 "payment_signature",
                 &self.payment_signature.as_ref().map(|_| "<redacted>"),
@@ -992,6 +1000,7 @@ pub fn read_head<R: Read>(r: &mut R) -> Result<RequestHead, HttpError> {
     let mut authorization: Option<String> = None;
     let mut scope_digest: Option<[u8; 32]> = None;
     let mut cache_policy: Option<CachePolicy> = None;
+    let mut adapter: Option<String> = None;
     let mut payment_signature: Option<String> = None;
     for field in lines {
         let Some((name, value)) = field.split_once(':') else {
@@ -1043,6 +1052,19 @@ pub fn read_head<R: Read>(r: &mut R) -> Result<RequestHead, HttpError> {
             })?;
             cache_policy = Some(parsed);
         }
+        if name.eq_ignore_ascii_case("x-slipstone-adapter") {
+            if adapter.is_some() {
+                return Err(http_err(400, "bad_head", "a repeated X-Slipstone-Adapter"));
+            }
+            if !crate::lora::validate_adapter_selector(value) {
+                return Err(http_err(
+                    400,
+                    "bad_head",
+                    "X-Slipstone-Adapter must be 1..=128 safe ASCII characters ([A-Za-z0-9._-], no ..)",
+                ));
+            }
+            adapter = Some(value.to_owned());
+        }
         if name.eq_ignore_ascii_case(crate::x402::HEADER_PAYMENT_SIGNATURE) {
             if payment_signature.is_some() {
                 return Err(http_err(400, "bad_head", "a repeated PAYMENT-SIGNATURE"));
@@ -1078,6 +1100,7 @@ pub fn read_head<R: Read>(r: &mut R) -> Result<RequestHead, HttpError> {
         authorization,
         scope_digest: scope_digest.unwrap_or([0_u8; 32]),
         cache_policy: cache_policy.unwrap_or(CachePolicy::Private),
+        adapter,
         payment_signature,
         content_length: n,
         early,
@@ -1098,6 +1121,7 @@ pub fn read_body<R: Read>(r: &mut R, head: RequestHead) -> Result<Request, HttpE
         authorization,
         scope_digest,
         cache_policy,
+        adapter,
         payment_signature,
         content_length: n,
         early: mut body,
@@ -1117,6 +1141,7 @@ pub fn read_body<R: Read>(r: &mut R, head: RequestHead) -> Result<Request, HttpE
         authorization,
         scope_digest,
         cache_policy,
+        adapter,
         payment_signature,
     })
 }
@@ -3438,6 +3463,43 @@ pub trait Model {
     /// Set the caller's prefix-cache isolation policy for the upcoming generation.
     fn set_cache_policy(&mut self, _policy: CachePolicy) {}
 
+    /// Whether this backend supports per-request hot-swap `LoRA` adapters via
+    /// `X-Slipstone-Adapter`. Backends returning `false` fail closed with HTTP
+    /// `501 adapter_unsupported`.
+    fn supports_adapters(&self) -> bool {
+        false
+    }
+
+    /// Optional content-addressed SHA-256 fingerprint of the immutable base
+    /// model checkpoint, emitted on `X-Slipstone-Base-Digest` response headers.
+    fn base_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Resolve and bind (or clear when `None`) the active `LoRA` adapter for the
+    /// upcoming generation. Returns `Ok(Some(adapter_digest))` when an adapter
+    /// is bound, or `Ok(None)` when running pure base weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpError`] (`501` if unsupported, `404` if not found, `400`
+    /// if malformed/incompatible).
+    fn resolve_adapter(&mut self, selector: Option<&str>) -> Result<Option<[u8; 32]>, HttpError> {
+        match selector {
+            None => Ok(None),
+            Some(_) => Err(http_err(
+                501,
+                "adapter_unsupported",
+                "X-Slipstone-Adapter is not supported by this backend",
+            )),
+        }
+    }
+
+    /// Count of `LoRA` adapters currently cached in memory (for `GET /v1/stats`).
+    fn loaded_adapters(&self) -> usize {
+        0
+    }
+
     /// Whether this backend computes exact per-token log-probabilities
     /// (`logprobs: true`, `top_logprobs: 0..=20`) for `/v1/chat/completions`.
     fn supports_logprobs(&self) -> bool {
@@ -4234,6 +4296,7 @@ pub struct Job {
     wire: Wire,
     scope_digest: [u8; 32],
     cache_policy: CachePolicy,
+    adapter: Option<String>,
     payment: Option<crate::x402::VerifiedPayment>,
     lease: Lease,
     /// The connection's place, kept until the generating connection
@@ -4419,9 +4482,14 @@ fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String 
         cfg.public_system_cache,
         cfg.prefix_timing_floor_ms,
     );
+    let adapters_field = format!(
+        ",\"adapters\":{{\"requests\":{},\"loaded\":{}}}",
+        counts.adapter_requests.load(Ordering::Relaxed),
+        counts.adapters_loaded.load(Ordering::Relaxed),
+    );
 
     format!(
-        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{cache_policy_field}{x402_field},\"memory\":{{{}}}}}",
+        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{cache_policy_field}{adapters_field}{x402_field},\"memory\":{{{}}}}}",
         q(env!("CARGO_PKG_VERSION")),
         q(&cfg.alias),
         cfg.ctx_size,
@@ -4636,6 +4704,7 @@ fn submit_job(
     };
     let scope_digest = req.scope_digest;
     let cache_policy = req.cache_policy;
+    let adapter = req.adapter.clone();
     let payment_signature = req.payment_signature.clone();
     let parsed = if responses {
         parse_turn_for(&req.body, cfg).map(|t| (t, Wire::Responses))
@@ -4855,6 +4924,7 @@ fn submit_job(
         wire,
         scope_digest,
         cache_policy,
+        adapter,
         payment,
         lease,
         slot,
@@ -4923,6 +4993,8 @@ struct Counts {
     cache_policy_bypass: AtomicU64,
     cache_policy_public_system: AtomicU64,
     timing_padded_hits: AtomicU64,
+    adapter_requests: AtomicU64,
+    adapters_loaded: AtomicUsize,
     x402: crate::x402::X402Stats,
     x402_ledger: Arc<crate::x402::PaymentLedger>,
 }
@@ -4955,6 +5027,8 @@ impl Counts {
             cache_policy_bypass: AtomicU64::new(0),
             cache_policy_public_system: AtomicU64::new(0),
             timing_padded_hits: AtomicU64::new(0),
+            adapter_requests: AtomicU64::new(0),
+            adapters_loaded: AtomicUsize::new(0),
             x402: crate::x402::X402Stats::default(),
             x402_ledger: Arc::new(crate::x402::PaymentLedger::new()),
         }
@@ -5342,6 +5416,7 @@ fn run_job<M: Model>(
         wire,
         scope_digest,
         cache_policy,
+        adapter,
         payment,
         lease,
     } = job;
@@ -5359,6 +5434,8 @@ fn run_job<M: Model>(
         Wire::Chat(o) if o.logprobs => Some(usize::from(o.top_logprobs.unwrap_or(0))),
         _ => None,
     };
+    let mut active_adapter_digest: Option<[u8; 32]> = None;
+    let mut effective_scope = scope_digest;
     let prepared = (|| {
         if scope_digest != [0_u8; 32] && !model.supports_scope_isolation() {
             return Err(http_err(
@@ -5381,6 +5458,22 @@ fn run_job<M: Model>(
                 "X-Slipstone-Cache-Policy: public-system-only requires --public-system-cache",
             ));
         }
+        if adapter.is_some() && !model.supports_adapters() {
+            return Err(http_err(
+                501,
+                "adapter_unsupported",
+                "X-Slipstone-Adapter is not supported by this backend",
+            ));
+        }
+        if adapter.is_some() && cache_policy == CachePolicy::PublicSystemOnly {
+            return Err(http_err(
+                400,
+                "bad_request",
+                "X-Slipstone-Cache-Policy: public-system-only cannot be combined with X-Slipstone-Adapter",
+            ));
+        }
+        active_adapter_digest = model.resolve_adapter(adapter.as_deref())?;
+        effective_scope = crate::lora::effective_adapter_scope(scope_digest, active_adapter_digest);
         if logprobs_k.is_some() && !model.supports_logprobs() {
             return Err(http_err(
                 501,
@@ -5399,7 +5492,7 @@ fn run_job<M: Model>(
         if let Some(prev_id) = turn.previous_response_id.clone() {
             let Some(prev) = sessions
                 .get(&prev_id)
-                .filter(|e| e.scope_digest == scope_digest)
+                .filter(|e| e.scope_digest == effective_scope)
                 .cloned()
             else {
                 return Err(http_err(
@@ -5662,6 +5755,24 @@ fn run_job<M: Model>(
         Wire::Chat(o) => o.header(),
         Wire::Responses => String::new(),
     };
+    if let Some(base) = model.base_digest() {
+        let _ = write!(
+            extra,
+            "X-Slipstone-Base-Digest: {}\r\n",
+            crate::snapshot::format_hex_32(&base)
+        );
+    }
+    if let Some(ad) = active_adapter_digest {
+        let _ = write!(
+            extra,
+            "X-Slipstone-Adapter-Digest: {}\r\n",
+            crate::snapshot::format_hex_32(&ad)
+        );
+        counts.adapter_requests.fetch_add(1, Ordering::Relaxed);
+    }
+    counts
+        .adapters_loaded
+        .store(model.loaded_adapters(), Ordering::Relaxed);
     extra.push_str(&payment_header);
     let out = if streamed {
         extra.push_str(&crate::x402::format_usage_header_stream(
@@ -5678,7 +5789,7 @@ fn run_job<M: Model>(
     };
     model.set_fast_mode(turn.fast_mode);
     model.set_sampling(&turn.sampling);
-    model.set_scope_digest(scope_digest);
+    model.set_scope_digest(effective_scope);
     model.set_cache_policy(cache_policy);
     model.set_logprobs_request(logprobs_k);
     match cache_policy {
@@ -5752,7 +5863,7 @@ fn run_job<M: Model>(
             }
             sessions.insert(SessionEntry {
                 id: done.id,
-                scope_digest,
+                scope_digest: effective_scope,
                 fast_mode: turn.fast_mode,
                 dialect: model.dialect(),
                 tokens: full,

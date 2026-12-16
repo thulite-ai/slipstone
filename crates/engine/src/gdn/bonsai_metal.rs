@@ -474,6 +474,55 @@ impl BonsaiMetalSnapshot {
     }
 }
 
+struct MetalLoraPairGpu {
+    layer: usize,
+    target: crate::lora::LoraTarget,
+    rank: usize,
+    in_dim: usize,
+    out_dim: usize,
+    scale: f32,
+    a: Buffer,
+    b: Buffer,
+}
+
+struct MetalLoraGpu {
+    digest: [u8; 32],
+    pairs: Vec<MetalLoraPairGpu>,
+    scratch_h: Buffer,
+    ffn_gate_tmp: Option<Buffer>,
+    ffn_up_tmp: Option<Buffer>,
+}
+
+impl MetalLoraGpu {
+    fn find(&self, layer: usize, target: crate::lora::LoraTarget) -> Option<&MetalLoraPairGpu> {
+        self.pairs
+            .binary_search_by_key(&(layer, target), |p| (p.layer, p.target))
+            .ok()
+            .and_then(|idx| self.pairs.get(idx))
+    }
+
+    fn has_ffn_gate_or_up(&self, layer: usize) -> bool {
+        self.find(layer, crate::lora::LoraTarget::GateProj)
+            .is_some()
+            || self.find(layer, crate::lora::LoraTarget::UpProj).is_some()
+    }
+
+    fn zeroize(&self) {
+        let zero_buf = |buf: &Buffer| {
+            let n = buf.bytes();
+            if n > 0 {
+                let zeros = vec![0_u8; n];
+                let _ = buf.upload(&zeros);
+            }
+        };
+        for p in &self.pairs {
+            zero_buf(&p.a);
+            zero_buf(&p.b);
+        }
+        zero_buf(&self.scratch_h);
+    }
+}
+
 /// Pure-Rust Apple Silicon Metal 4 engine for `Ternary-Bonsai-2.5-27B`.
 pub struct BonsaiMetalEngine {
     device: Device,
@@ -512,6 +561,7 @@ pub struct BonsaiMetalEngine {
     last_row: usize,
     valid_logits_rows: usize,
     last_round: Option<LastRound>,
+    active_lora: Option<MetalLoraGpu>,
     gpu_bytes: usize,
 }
 
@@ -1266,8 +1316,167 @@ impl BonsaiMetalEngine {
             last_row: 0,
             valid_logits_rows: 0,
             last_round: None,
+            active_lora: None,
             gpu_bytes,
         })
+    }
+
+    /// Whether a hot-swap LoRA adapter is currently bound to this engine.
+    #[must_use]
+    pub const fn has_active_lora(&self) -> bool {
+        self.active_lora.is_some()
+    }
+
+    /// Overwrite active GPU LoRA buffers with zeros and unbind the adapter
+    /// without mutating immutable base weights.
+    pub fn clear_active_lora(&mut self) {
+        if let Some(lora) = self.active_lora.take() {
+            lora.zeroize();
+        }
+    }
+
+    /// Validate and upload a hot-swap [`crate::lora::LoraAdapter`] onto Metal
+    /// shared memory (no-op if the same content digest is already bound).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Shape`] if any pair references an out-of-range layer
+    /// or mismatched projection dimensions, or [`Refusal::Metal`] on allocation
+    /// failure.
+    pub fn set_active_lora(&mut self, adapter: &crate::lora::LoraAdapter) -> Result<(), Refusal> {
+        if self
+            .active_lora
+            .as_ref()
+            .is_some_and(|cur| cur.digest == adapter.digest)
+        {
+            return Ok(());
+        }
+        let hid = self.cfg.hidden;
+        let ffn = self.cfg.ffn_dim;
+        let conv_c = 10_240_usize;
+        let d_inner = self.cfg.ssm_inner_size;
+        let q_full_dim = self.cfg.num_q_heads * 2 * self.cfg.head_dim;
+        let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
+
+        let mut needs_ffn_tmp = false;
+        let mut gpu_pairs = Vec::with_capacity(adapter.pairs.len());
+        for pair in &adapter.pairs {
+            let Some(layer) = self.layers.get(pair.layer) else {
+                return Err(shape(
+                    "bonsai_metal_lora",
+                    format!(
+                        "layer {} out of bounds (n_layers={})",
+                        pair.layer,
+                        self.layers.len()
+                    ),
+                ));
+            };
+            let (exp_in, exp_out) = match (layer, pair.target) {
+                (TrunkLayer::Gdn { .. }, crate::lora::LoraTarget::InProjQkv) => (hid, conv_c),
+                (TrunkLayer::Gdn { .. }, crate::lora::LoraTarget::InProjZ) => (hid, d_inner),
+                (TrunkLayer::Gdn { .. }, crate::lora::LoraTarget::OutProj)
+                | (TrunkLayer::FullAttn { .. }, crate::lora::LoraTarget::OProj) => (d_inner, hid),
+                (TrunkLayer::FullAttn { .. }, crate::lora::LoraTarget::QProj) => (hid, q_full_dim),
+                (TrunkLayer::FullAttn { .. }, crate::lora::LoraTarget::KProj)
+                | (TrunkLayer::FullAttn { .. }, crate::lora::LoraTarget::VProj) => (hid, kv_dim),
+                (_, crate::lora::LoraTarget::GateProj | crate::lora::LoraTarget::UpProj) => {
+                    needs_ffn_tmp = true;
+                    (hid, ffn)
+                }
+                (_, crate::lora::LoraTarget::DownProj) => (ffn, hid),
+                _ => {
+                    return Err(shape(
+                        "bonsai_metal_lora",
+                        format!(
+                            "layer {} target {} incompatible with block type",
+                            pair.layer,
+                            pair.target.tag()
+                        ),
+                    ));
+                }
+            };
+            if pair.in_dim != exp_in || pair.out_dim != exp_out {
+                return Err(shape(
+                    "bonsai_metal_lora",
+                    format!(
+                        "layer {} {} shape [{}x{}] != expected [{}x{}]",
+                        pair.layer,
+                        pair.target.tag(),
+                        pair.in_dim,
+                        pair.out_dim,
+                        exp_in,
+                        exp_out
+                    ),
+                ));
+            }
+            let a_bytes: Vec<u8> = pair.a.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let b_bytes: Vec<u8> = pair.b.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let a_buf = self.device.buffer(a_bytes.len())?;
+            a_buf.upload(&a_bytes)?;
+            let b_buf = self.device.buffer(b_bytes.len())?;
+            b_buf.upload(&b_bytes)?;
+            gpu_pairs.push(MetalLoraPairGpu {
+                layer: pair.layer,
+                target: pair.target,
+                rank: pair.rank,
+                in_dim: pair.in_dim,
+                out_dim: pair.out_dim,
+                scale: pair.scale,
+                a: a_buf,
+                b: b_buf,
+            });
+        }
+        let scratch_h = self
+            .device
+            .buffer(MAX_METAL_BATCH * crate::lora::MAX_LORA_RANK * 4)?;
+        let (ffn_gate_tmp, ffn_up_tmp) = if needs_ffn_tmp {
+            let nbytes = MAX_METAL_BATCH * ffn * 4;
+            (
+                Some(self.device.buffer(nbytes)?),
+                Some(self.device.buffer(nbytes)?),
+            )
+        } else {
+            (None, None)
+        };
+        self.clear_active_lora();
+        self.active_lora = Some(MetalLoraGpu {
+            digest: adapter.digest,
+            pairs: gpu_pairs,
+            scratch_h,
+            ffn_gate_tmp,
+            ffn_up_tmp,
+        });
+        Ok(())
+    }
+
+    fn maybe_apply_lora(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        layer: usize,
+        target: crate::lora::LoraTarget,
+        x: &Buffer,
+        y: &Buffer,
+        n_tokens: usize,
+    ) -> Result<(), Refusal> {
+        let Some(lora) = &self.active_lora else {
+            return Ok(());
+        };
+        let Some(pair) = lora.find(layer, target) else {
+            return Ok(());
+        };
+        self.kernels.encode_lora_add_f32(
+            batch,
+            x,
+            &pair.a,
+            &pair.b,
+            &lora.scratch_h,
+            y,
+            n_tokens,
+            pair.in_dim,
+            pair.out_dim,
+            pair.rank,
+            pair.scale,
+        )
     }
 
     /// Validated model configuration.
@@ -1506,6 +1715,14 @@ impl BonsaiMetalEngine {
                         conv_c,
                         hid,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::InProjQkv,
+                        &self.scratch.norm_x,
+                        &self.scratch.gdn_qkv,
+                        1,
+                    )?;
                     let bank = self.gdn_bank;
                     self.kernels.encode_conv_silu(
                         batch,
@@ -1564,6 +1781,14 @@ impl BonsaiMetalEngine {
                         d_inner,
                         hid,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::InProjZ,
+                        &self.scratch.norm_x,
+                        &self.scratch.gdn_z,
+                        1,
+                    )?;
                     self.kernels.encode_norm_gate(
                         batch,
                         &self.scratch.gdn_y,
@@ -1591,6 +1816,14 @@ impl BonsaiMetalEngine {
                         hid,
                         d_inner,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::OutProj,
+                        &self.scratch.gdn_ng,
+                        &self.scratch.proj_out,
+                        1,
+                    )?;
                 }
                 TrunkLayer::FullAttn { w, attn_idx } => {
                     let kv = self.attn_kv.get(*attn_idx).ok_or(Refusal::Size)?;
@@ -1604,6 +1837,14 @@ impl BonsaiMetalEngine {
                         q_full_dim,
                         hid,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::QProj,
+                        &self.scratch.norm_x,
+                        &self.scratch.q_full,
+                        1,
+                    )?;
                     self.kernels.encode_ptq1_0_gemv(
                         batch,
                         &w.attn_k,
@@ -1612,6 +1853,14 @@ impl BonsaiMetalEngine {
                         kv_dim,
                         hid,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::KProj,
+                        &self.scratch.norm_x,
+                        &self.scratch.k_raw,
+                        1,
+                    )?;
                     self.kernels.encode_ptq1_0_gemv(
                         batch,
                         &w.attn_v,
@@ -1619,6 +1868,14 @@ impl BonsaiMetalEngine {
                         &self.scratch.v_raw,
                         kv_dim,
                         hid,
+                    )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::VProj,
+                        &self.scratch.norm_x,
+                        &self.scratch.v_raw,
+                        1,
                     )?;
                     self.kernels.encode_bonsai_q_split_norm_rope(
                         batch,
@@ -1681,6 +1938,14 @@ impl BonsaiMetalEngine {
                         hid,
                         d_inner,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::OProj,
+                        &self.scratch.attn_out,
+                        &self.scratch.proj_out,
+                        1,
+                    )?;
                 }
             }
 
@@ -1704,15 +1969,57 @@ impl BonsaiMetalEngine {
                 false,
                 None,
             )?;
-            self.kernels.encode_ptq1_0_gemv_swiglu(
-                batch,
-                layer.ffn_gate(),
-                layer.ffn_up(),
-                &self.scratch.rot_x,
-                &self.scratch.ffn_mid,
-                ffn,
-                hid,
-            )?;
+            if let Some(lora) = self
+                .active_lora
+                .as_ref()
+                .filter(|l| l.has_ffn_gate_or_up(layer_idx))
+                && let (Some(g_tmp), Some(u_tmp)) = (&lora.ffn_gate_tmp, &lora.ffn_up_tmp)
+            {
+                self.kernels.encode_ptq1_0_gemv(
+                    batch,
+                    layer.ffn_gate(),
+                    &self.scratch.rot_x,
+                    g_tmp,
+                    ffn,
+                    hid,
+                )?;
+                self.maybe_apply_lora(
+                    batch,
+                    layer_idx,
+                    crate::lora::LoraTarget::GateProj,
+                    &self.scratch.norm_x,
+                    g_tmp,
+                    1,
+                )?;
+                self.kernels.encode_ptq1_0_gemv(
+                    batch,
+                    layer.ffn_up(),
+                    &self.scratch.rot_x,
+                    u_tmp,
+                    ffn,
+                    hid,
+                )?;
+                self.maybe_apply_lora(
+                    batch,
+                    layer_idx,
+                    crate::lora::LoraTarget::UpProj,
+                    &self.scratch.norm_x,
+                    u_tmp,
+                    1,
+                )?;
+                self.kernels
+                    .encode_swiglu(batch, g_tmp, u_tmp, &self.scratch.ffn_mid, ffn)?;
+            } else {
+                self.kernels.encode_ptq1_0_gemv_swiglu(
+                    batch,
+                    layer.ffn_gate(),
+                    layer.ffn_up(),
+                    &self.scratch.rot_x,
+                    &self.scratch.ffn_mid,
+                    ffn,
+                    hid,
+                )?;
+            }
             self.kernels.encode_fwht_1024_hadamard(
                 batch,
                 &self.scratch.ffn_mid,
@@ -1729,6 +2036,14 @@ impl BonsaiMetalEngine {
                 &self.scratch.proj_out,
                 hid,
                 ffn,
+            )?;
+            self.maybe_apply_lora(
+                batch,
+                layer_idx,
+                crate::lora::LoraTarget::DownProj,
+                &self.scratch.ffn_mid,
+                &self.scratch.proj_out,
+                1,
             )?;
         }
 
@@ -2645,6 +2960,14 @@ impl BonsaiMetalEngine {
                         hid,
                         bs,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::InProjQkv,
+                        &self.scratch.norm_x,
+                        &st.replay_qkv,
+                        bs,
+                    )?;
                     self.kernels.encode_conv_silu_tree(
                         batch,
                         &st.replay_qkv,
@@ -2706,6 +3029,14 @@ impl BonsaiMetalEngine {
                         hid,
                         bs,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::InProjZ,
+                        &self.scratch.norm_x,
+                        &self.scratch.gdn_z,
+                        bs,
+                    )?;
                     self.kernels.encode_norm_gate_b(
                         batch,
                         &self.scratch.gdn_y,
@@ -2736,6 +3067,14 @@ impl BonsaiMetalEngine {
                         d_inner,
                         bs,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::OutProj,
+                        &self.scratch.gdn_ng,
+                        &self.scratch.proj_out,
+                        bs,
+                    )?;
                 }
                 TrunkLayer::FullAttn { w, attn_idx } => {
                     let kv = self.attn_kv.get(*attn_idx).ok_or(Refusal::Size)?;
@@ -2750,6 +3089,14 @@ impl BonsaiMetalEngine {
                         hid,
                         bs,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::QProj,
+                        &self.scratch.norm_x,
+                        &self.scratch.q_full,
+                        bs,
+                    )?;
                     self.kernels.encode_ptq1_0_gemm_b(
                         batch,
                         &w.attn_k,
@@ -2759,6 +3106,14 @@ impl BonsaiMetalEngine {
                         hid,
                         bs,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::KProj,
+                        &self.scratch.norm_x,
+                        &self.scratch.k_raw,
+                        bs,
+                    )?;
                     self.kernels.encode_ptq1_0_gemm_b(
                         batch,
                         &w.attn_v,
@@ -2766,6 +3121,14 @@ impl BonsaiMetalEngine {
                         &self.scratch.v_raw,
                         kv_dim,
                         hid,
+                        bs,
+                    )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::VProj,
+                        &self.scratch.norm_x,
+                        &self.scratch.v_raw,
                         bs,
                     )?;
                     self.kernels.encode_bonsai_q_split_norm_rope_buf(
@@ -2835,6 +3198,14 @@ impl BonsaiMetalEngine {
                         d_inner,
                         bs,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::OProj,
+                        &self.scratch.attn_out,
+                        &self.scratch.proj_out,
+                        bs,
+                    )?;
                 }
             }
 
@@ -2858,16 +3229,60 @@ impl BonsaiMetalEngine {
                 false,
                 None,
             )?;
-            self.kernels.encode_ptq1_0_gemm_swiglu_b(
-                batch,
-                layer.ffn_gate(),
-                layer.ffn_up(),
-                &self.scratch.rot_x,
-                &self.scratch.ffn_mid,
-                ffn,
-                hid,
-                bs,
-            )?;
+            if let Some(lora) = self
+                .active_lora
+                .as_ref()
+                .filter(|l| l.has_ffn_gate_or_up(layer_idx))
+                && let (Some(g_tmp), Some(u_tmp)) = (&lora.ffn_gate_tmp, &lora.ffn_up_tmp)
+            {
+                self.kernels.encode_ptq1_0_gemm_b(
+                    batch,
+                    layer.ffn_gate(),
+                    &self.scratch.rot_x,
+                    g_tmp,
+                    ffn,
+                    hid,
+                    bs,
+                )?;
+                self.maybe_apply_lora(
+                    batch,
+                    layer_idx,
+                    crate::lora::LoraTarget::GateProj,
+                    &self.scratch.norm_x,
+                    g_tmp,
+                    bs,
+                )?;
+                self.kernels.encode_ptq1_0_gemm_b(
+                    batch,
+                    layer.ffn_up(),
+                    &self.scratch.rot_x,
+                    u_tmp,
+                    ffn,
+                    hid,
+                    bs,
+                )?;
+                self.maybe_apply_lora(
+                    batch,
+                    layer_idx,
+                    crate::lora::LoraTarget::UpProj,
+                    &self.scratch.norm_x,
+                    u_tmp,
+                    bs,
+                )?;
+                self.kernels
+                    .encode_swiglu(batch, g_tmp, u_tmp, &self.scratch.ffn_mid, bs * ffn)?;
+            } else {
+                self.kernels.encode_ptq1_0_gemm_swiglu_b(
+                    batch,
+                    layer.ffn_gate(),
+                    layer.ffn_up(),
+                    &self.scratch.rot_x,
+                    &self.scratch.ffn_mid,
+                    ffn,
+                    hid,
+                    bs,
+                )?;
+            }
             self.kernels.encode_fwht_1024_hadamard_b(
                 batch,
                 &self.scratch.ffn_mid,
@@ -2885,6 +3300,14 @@ impl BonsaiMetalEngine {
                 &self.scratch.proj_out,
                 hid,
                 ffn,
+                bs,
+            )?;
+            self.maybe_apply_lora(
+                batch,
+                layer_idx,
+                crate::lora::LoraTarget::DownProj,
+                &self.scratch.ffn_mid,
+                &self.scratch.proj_out,
                 bs,
             )?;
         }
@@ -3061,6 +3484,14 @@ impl BonsaiMetalEngine {
                         hid,
                         bs,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::InProjQkv,
+                        &self.scratch.norm_x,
+                        qkv_dst,
+                        bs,
+                    )?;
                     self.kernels.encode_conv_silu_b(
                         batch,
                         qkv_dst,
@@ -3125,6 +3556,14 @@ impl BonsaiMetalEngine {
                         hid,
                         bs,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::InProjZ,
+                        &self.scratch.norm_x,
+                        &self.scratch.gdn_z,
+                        bs,
+                    )?;
                     self.kernels.encode_norm_gate_b(
                         batch,
                         &self.scratch.gdn_y,
@@ -3155,6 +3594,14 @@ impl BonsaiMetalEngine {
                         d_inner,
                         bs,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::OutProj,
+                        &self.scratch.gdn_ng,
+                        &self.scratch.proj_out,
+                        bs,
+                    )?;
                 }
                 TrunkLayer::FullAttn { w, attn_idx } => {
                     let kv = self.attn_kv.get(*attn_idx).ok_or(Refusal::Size)?;
@@ -3169,6 +3616,14 @@ impl BonsaiMetalEngine {
                         hid,
                         bs,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::QProj,
+                        &self.scratch.norm_x,
+                        &self.scratch.q_full,
+                        bs,
+                    )?;
                     self.kernels.encode_ptq1_0_gemm_b(
                         batch,
                         &w.attn_k,
@@ -3178,6 +3633,14 @@ impl BonsaiMetalEngine {
                         hid,
                         bs,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::KProj,
+                        &self.scratch.norm_x,
+                        &self.scratch.k_raw,
+                        bs,
+                    )?;
                     self.kernels.encode_ptq1_0_gemm_b(
                         batch,
                         &w.attn_v,
@@ -3185,6 +3648,14 @@ impl BonsaiMetalEngine {
                         &self.scratch.v_raw,
                         kv_dim,
                         hid,
+                        bs,
+                    )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::VProj,
+                        &self.scratch.norm_x,
+                        &self.scratch.v_raw,
                         bs,
                     )?;
                     self.kernels.encode_bonsai_q_split_norm_rope_buf(
@@ -3253,6 +3724,14 @@ impl BonsaiMetalEngine {
                         d_inner,
                         bs,
                     )?;
+                    self.maybe_apply_lora(
+                        batch,
+                        layer_idx,
+                        crate::lora::LoraTarget::OProj,
+                        &self.scratch.attn_out,
+                        &self.scratch.proj_out,
+                        bs,
+                    )?;
                 }
             }
 
@@ -3276,16 +3755,60 @@ impl BonsaiMetalEngine {
                 false,
                 None,
             )?;
-            self.kernels.encode_ptq1_0_gemm_swiglu_b(
-                batch,
-                layer.ffn_gate(),
-                layer.ffn_up(),
-                &self.scratch.rot_x,
-                &self.scratch.ffn_mid,
-                ffn,
-                hid,
-                bs,
-            )?;
+            if let Some(lora) = self
+                .active_lora
+                .as_ref()
+                .filter(|l| l.has_ffn_gate_or_up(layer_idx))
+                && let (Some(g_tmp), Some(u_tmp)) = (&lora.ffn_gate_tmp, &lora.ffn_up_tmp)
+            {
+                self.kernels.encode_ptq1_0_gemm_b(
+                    batch,
+                    layer.ffn_gate(),
+                    &self.scratch.rot_x,
+                    g_tmp,
+                    ffn,
+                    hid,
+                    bs,
+                )?;
+                self.maybe_apply_lora(
+                    batch,
+                    layer_idx,
+                    crate::lora::LoraTarget::GateProj,
+                    &self.scratch.norm_x,
+                    g_tmp,
+                    bs,
+                )?;
+                self.kernels.encode_ptq1_0_gemm_b(
+                    batch,
+                    layer.ffn_up(),
+                    &self.scratch.rot_x,
+                    u_tmp,
+                    ffn,
+                    hid,
+                    bs,
+                )?;
+                self.maybe_apply_lora(
+                    batch,
+                    layer_idx,
+                    crate::lora::LoraTarget::UpProj,
+                    &self.scratch.norm_x,
+                    u_tmp,
+                    bs,
+                )?;
+                self.kernels
+                    .encode_swiglu(batch, g_tmp, u_tmp, &self.scratch.ffn_mid, bs * ffn)?;
+            } else {
+                self.kernels.encode_ptq1_0_gemm_swiglu_b(
+                    batch,
+                    layer.ffn_gate(),
+                    layer.ffn_up(),
+                    &self.scratch.rot_x,
+                    &self.scratch.ffn_mid,
+                    ffn,
+                    hid,
+                    bs,
+                )?;
+            }
             self.kernels.encode_fwht_1024_hadamard_b(
                 batch,
                 &self.scratch.ffn_mid,
@@ -3303,6 +3826,14 @@ impl BonsaiMetalEngine {
                 &self.scratch.proj_out,
                 hid,
                 ffn,
+                bs,
+            )?;
+            self.maybe_apply_lora(
+                batch,
+                layer_idx,
+                crate::lora::LoraTarget::DownProj,
+                &self.scratch.ffn_mid,
+                &self.scratch.proj_out,
                 bs,
             )?;
         }
@@ -4829,6 +5360,8 @@ pub struct BonsaiMetalServeModel {
     ram_hits: u64,
     /// Optional fail-closed `.slipsnap` disk hibernation store (`--snapshot-dir`).
     disk_store: Option<crate::snapshot::SnapshotDiskStore>,
+    /// Optional fail-closed `0700` hot-swap LoRA adapter store (`--adapter-dir`).
+    adapter_store: Option<crate::lora::LoraAdapterStore>,
     /// Tokens currently committed in the live Metal engine (for zero-restore continuation).
     device_tokens: Vec<u32>,
     plain_slot: RefCell<Option<String>>,
@@ -4878,14 +5411,21 @@ impl BonsaiMetalServeModel {
             }
             None => None,
         };
-        Ok(Self::build(engine, tok, opts, disk_store))
+        let adapter_store = match opts.adapter_dir.clone() {
+            Some(dir) => Some(
+                crate::lora::LoraAdapterStore::open(dir, opts.max_adapters)
+                    .map_err(|e| format!("--adapter-dir: {e}"))?,
+            ),
+            None => None,
+        };
+        Ok(Self::build(engine, tok, opts, disk_store, adapter_store))
     }
 
     /// Wrap a loaded [`BonsaiMetalEngine`] and [`BonsaiTokenizer`] for HTTP serving
     /// without disk persistence (for in-process callers; CLI `serve` uses [`Self::try_new`]).
     #[must_use]
     pub fn new(engine: BonsaiMetalEngine, tok: BonsaiTokenizer, opts: BonsaiServeOpts) -> Self {
-        Self::build(engine, tok, opts, None)
+        Self::build(engine, tok, opts, None, None)
     }
 
     fn build(
@@ -4893,6 +5433,7 @@ impl BonsaiMetalServeModel {
         tok: BonsaiTokenizer,
         opts: BonsaiServeOpts,
         disk_store: Option<crate::snapshot::SnapshotDiskStore>,
+        adapter_store: Option<crate::lora::LoraAdapterStore>,
     ) -> Self {
         let vocab_size = tok.vocab_size();
         let vocab_pieces: Vec<Vec<u8>> = (0..vocab_size)
@@ -4932,6 +5473,7 @@ impl BonsaiMetalServeModel {
             device_scope: [0_u8; 32],
             ram_hits: 0,
             disk_store,
+            adapter_store,
             device_tokens: Vec::new(),
             plain_slot: RefCell::new(None),
             calls_allowed: Cell::new(false),
@@ -5206,6 +5748,56 @@ impl Model for BonsaiMetalServeModel {
 
     fn set_cache_policy(&mut self, policy: CachePolicy) {
         self.cache_policy = policy;
+    }
+
+    fn supports_adapters(&self) -> bool {
+        self.adapter_store.is_some()
+    }
+
+    fn base_digest(&self) -> Option<[u8; 32]> {
+        Some(self.engine.model_fingerprint())
+    }
+
+    fn resolve_adapter(&mut self, selector: Option<&str>) -> Result<Option<[u8; 32]>, HttpError> {
+        let Some(sel) = selector else {
+            self.engine.clear_active_lora();
+            return Ok(None);
+        };
+        let Some(store) = self.adapter_store.as_mut() else {
+            return Err(HttpError {
+                status: 501,
+                code: "adapter_unsupported",
+                message: "X-Slipstone-Adapter requires --adapter-dir".to_owned(),
+            });
+        };
+        let adapter = store.resolve(sel).map_err(|e| {
+            let status = if e.contains("not found") { 404 } else { 400 };
+            let code = if status == 404 {
+                "adapter_not_found"
+            } else {
+                "bad_adapter"
+            };
+            HttpError {
+                status,
+                code,
+                message: e,
+            }
+        })?;
+        let digest = adapter.digest;
+        self.engine
+            .set_active_lora(adapter)
+            .map_err(|e| HttpError {
+                status: 400,
+                code: "bad_adapter",
+                message: format!("adapter incompatible with base model: {e}"),
+            })?;
+        Ok(Some(digest))
+    }
+
+    fn loaded_adapters(&self) -> usize {
+        self.adapter_store
+            .as_ref()
+            .map_or(0, crate::lora::LoraAdapterStore::loaded_count)
     }
 
     fn supports_logprobs(&self) -> bool {
@@ -5724,6 +6316,7 @@ impl Model for BonsaiMetalServeModel {
                 .set_sampler(step_dev_sampler)
                 .map_err(|e| format!("set_sampler: {e}"))?;
             let max_k = if self.engine.has_mtp()
+                && !self.engine.has_active_lora()
                 && self.opts.draft_len > 0
                 && !host_only
                 && !guide_active_now

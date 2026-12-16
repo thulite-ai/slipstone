@@ -58,6 +58,8 @@ pub const ENTRIES: &[&str] = &[
     "bonsai_kv_compact_q4",
     "bonsai_gather_rows_f32",
     "bonsai_draft_tree_select_b",
+    "lora_project_a_f32",
+    "lora_project_b_add_f32",
 ];
 
 /// Declared Metal 4 matrix-unit kernel entry points in [`MPP_SOURCE`].
@@ -3927,6 +3929,74 @@ kernel void bonsai_draft_tree_select_b(
             }
         }
     }
+}
+
+struct LoraParams {
+    uint batch;
+    uint in_dim;
+    uint out_dim;
+    uint rank;
+    float scale;
+};
+
+// Grid: (rank, batch, 1), Threadgroup: (256, 1, 1) (8 SIMD groups of 32 lanes).
+// Computes h[b, r] = scale * sum_{k=0..in_dim} A[r, k] * x[b, k] in FP32.
+kernel void lora_project_a_f32(
+    device const float* x       [[buffer(0)]],
+    device const float* a_w     [[buffer(1)]],
+    device float* h_out         [[buffer(2)]],
+    constant LoraParams& p      [[buffer(3)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]],
+    uint sg                     [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sm[8];
+    const uint r = tgid.x;
+    const uint b = tgid.y;
+    float acc = 0.0f;
+    if (r < p.rank && b < p.batch) {
+        const ulong x_base = ulong(b) * ulong(p.in_dim);
+        const ulong a_base = ulong(r) * ulong(p.in_dim);
+        for (uint k = tid; k < p.in_dim; k += 256u) {
+            acc += a_w[a_base + ulong(k)] * x[x_base + ulong(k)];
+        }
+    }
+    const float sg_val = simd_sum(acc);
+    if (lane == 0u && sg < 8u) {
+        sm[sg] = sg_val;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u && r < p.rank && b < p.batch) {
+        float total = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            total += sm[i];
+        }
+        h_out[ulong(b) * ulong(p.rank) + ulong(r)] = total * p.scale;
+    }
+}
+
+// Grid: (ceil(out_dim / 256), batch, 1), Threadgroup: (256, 1, 1).
+// Computes y[b, o] += sum_{r=0..rank} B[o, r] * h[b, r] in FP32 (immutable base weights).
+kernel void lora_project_b_add_f32(
+    device const float* h_in    [[buffer(0)]],
+    device const float* b_w     [[buffer(1)]],
+    device float* y             [[buffer(2)]],
+    constant LoraParams& p      [[buffer(3)]],
+    uint2 gid                   [[thread_position_in_grid]]
+) {
+    const uint o = gid.x;
+    const uint b = gid.y;
+    if (o >= p.out_dim || b >= p.batch) {
+        return;
+    }
+    const ulong h_base = ulong(b) * ulong(p.rank);
+    const ulong b_base = ulong(o) * ulong(p.rank);
+    float acc = 0.0f;
+    for (uint r = 0u; r < p.rank; ++r) {
+        acc += b_w[b_base + ulong(r)] * h_in[h_base + ulong(r)];
+    }
+    y[ulong(b) * ulong(p.out_dim) + ulong(o)] += acc;
 }
 ";
 
