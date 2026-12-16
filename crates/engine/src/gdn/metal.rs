@@ -4019,7 +4019,7 @@ impl GdnMetalKernels {
     /// Returns [`Refusal::Shape`] if dimensions, rank (`1..=64`), scale, or buffer lengths are invalid.
     pub fn encode_lora_add_f32(
         &self,
-        batch: &mut CommandBatch,
+        batch: &mut CommandBatch<'_>,
         x: &Buffer,
         a_w: &Buffer,
         b_w: &Buffer,

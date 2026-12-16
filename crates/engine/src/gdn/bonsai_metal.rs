@@ -524,6 +524,10 @@ impl MetalLoraGpu {
 }
 
 /// Pure-Rust Apple Silicon Metal 4 engine for `Ternary-Bonsai-2.5-27B`.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent runtime engine toggles (state, MTP, tree-draft, deterministic)"
+)]
 pub struct BonsaiMetalEngine {
     device: Device,
     kernels: GdnMetalKernels,
