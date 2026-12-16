@@ -101,6 +101,7 @@ pub(crate) struct ServeOpts {
     pub(crate) public_system_cache: bool,
     pub(crate) prefix_timing_floor_ms: u64,
     pub(crate) deterministic: bool,
+    pub(crate) embed_model: Option<std::path::PathBuf>,
     /// The host-memory prefix pool's caps ([`RamLimits`]).
     pub(crate) ram: RamLimits,
     /// The vision tower's `mmproj` GGUF: images taken when given.
@@ -1437,6 +1438,13 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
         model.saves = CopyTimes::default();
         model.spec_stats = wire::SpeculativeStats::default();
         eprintln!("warm-up in {:.1} s", warm.elapsed().as_secs_f64());
+        let embed_model = match o.embed_model.as_deref() {
+            Some(dir) => Some(std::sync::Arc::new(
+                slipstone_engine::jepa::JepaEncoder::load_safetensors(dir)
+                    .map_err(|e| bad(format!("--embed-model: {e}")))?,
+            )),
+            None => None,
+        };
         let cfg_s = ServeConfig {
             alias: o.alias.clone(),
             fast_alias: None,
@@ -1453,6 +1461,7 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
             public_system_cache: o.public_system_cache,
             prefix_timing_floor_ms: o.prefix_timing_floor_ms,
             deterministic: o.deterministic,
+            embed_model,
         };
         let listener =
             TcpListener::bind(o.listen).map_err(|e| bad(format!("listen {}: {e}", o.listen)))?;

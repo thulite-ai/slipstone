@@ -2392,6 +2392,7 @@ fn parse_serve(
     let mut public_system_cache = false;
     let mut prefix_timing_floor_ms = 0_u64;
     let mut deterministic = false;
+    let mut embed_model: Option<std::path::PathBuf> = None;
     let mut ram = slipstone_engine::inkling2::ram_cache::RamLimits::default();
     let mut mmproj = None;
     let mut structured = run::serve::Structured::Fast;
@@ -2425,6 +2426,10 @@ fn parse_serve(
                 )?;
             }
             "--deterministic" => deterministic = true,
+            "--embed-model" => {
+                let v = it.next().ok_or("--embed-model needs a value")?;
+                embed_model = Some(std::path::PathBuf::from(v));
+            }
             "--api-key" => {
                 let v = it.next().ok_or("--api-key needs a value")?;
                 api_key = Some(slipstone_engine::inkling2::serve::api_key(v)?);
@@ -2527,6 +2532,7 @@ fn parse_serve(
             public_system_cache,
             prefix_timing_floor_ms,
             deterministic,
+            embed_model,
             ram,
             mmproj,
             structured,

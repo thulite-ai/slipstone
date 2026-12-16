@@ -71,6 +71,7 @@ struct ServerOpts {
     max_sessions: usize,
     public_system_cache: bool,
     prefix_timing_floor_ms: u64,
+    embed_model: Option<PathBuf>,
     x402: Option<slipstone_engine::x402::X402Config>,
     serve: BonsaiServeOpts,
 }
@@ -267,6 +268,7 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
     let mut max_sessions = 0_usize;
     let mut public_system_cache = false;
     let mut prefix_timing_floor_ms = 0_u64;
+    let mut embed_model: Option<PathBuf> = None;
     let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
     let mut serve = BonsaiServeOpts::default();
     let mut i = 0_usize;
@@ -463,6 +465,14 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
                 serve.draft_len = 0;
                 i += 1;
             }
+            "--embed-model" => {
+                let dir = next()?;
+                if dir.is_empty() {
+                    return Err("--embed-model: empty path".to_owned());
+                }
+                embed_model = Some(PathBuf::from(dir));
+                i += 2;
+            }
             "--stdin-shutdown" => {
                 stdin_shutdown = true;
                 i += 1;
@@ -516,6 +526,7 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
         max_sessions,
         public_system_cache,
         prefix_timing_floor_ms,
+        embed_model,
         x402,
         serve,
     })
@@ -971,6 +982,17 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
             detail: e,
         }
     })?;
+    let embed_model = match o.embed_model.as_deref() {
+        Some(dir) => Some(std::sync::Arc::new(
+            slipstone_engine::jepa::JepaEncoder::load_safetensors(dir).map_err(|e| {
+                Refusal::Loader {
+                    check: "bonsai metal embed-model",
+                    detail: format!("--embed-model: {e}"),
+                }
+            })?,
+        )),
+        None => None,
+    };
     let cfg = ServeConfig {
         alias: o.alias.clone(),
         fast_alias: None,
@@ -987,6 +1009,7 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
         public_system_cache: o.public_system_cache,
         prefix_timing_floor_ms: o.prefix_timing_floor_ms,
         deterministic: o.serve.deterministic,
+        embed_model,
     };
     let listener = TcpListener::bind(o.listen).map_err(|e| Refusal::Loader {
         check: "bonsai metal serve",

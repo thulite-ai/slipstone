@@ -1,3 +1,5 @@
 /target
 /models
 *.sliptrace
+__pycache__/
+*.pyc

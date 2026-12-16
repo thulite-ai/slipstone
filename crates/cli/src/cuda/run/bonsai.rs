@@ -83,6 +83,7 @@ pub(crate) struct BonsaiServerOpts {
     pub(crate) max_sessions: usize,
     pub(crate) public_system_cache: bool,
     pub(crate) prefix_timing_floor_ms: u64,
+    pub(crate) embed_model: Option<PathBuf>,
     pub(crate) serve: BonsaiServeOpts,
     /// The bearer key every route but `/health` requires, when set.
     pub(crate) api_key: Option<String>,
@@ -259,6 +260,7 @@ pub(crate) fn parse_serve(
     let mut max_sessions = 0_usize;
     let mut public_system_cache = false;
     let mut prefix_timing_floor_ms = 0_u64;
+    let mut embed_model: Option<PathBuf> = None;
     let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
     let mut serve = BonsaiServeOpts::default();
     let mut i = 0_usize;
@@ -457,6 +459,14 @@ pub(crate) fn parse_serve(
                 serve.draft_len = 0;
                 i += 1;
             }
+            "--embed-model" => {
+                let dir = next()?;
+                if dir.is_empty() {
+                    return Err("--embed-model: empty path".to_owned());
+                }
+                embed_model = Some(PathBuf::from(dir));
+                i += 2;
+            }
             "--stdin-shutdown" => {
                 stdin_shutdown = true;
                 i += 1;
@@ -509,6 +519,7 @@ pub(crate) fn parse_serve(
         max_sessions,
         public_system_cache,
         prefix_timing_floor_ms,
+        embed_model,
         serve,
         api_key,
         x402,
@@ -1297,6 +1308,13 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         o.serve.guided_drafts
     );
 
+    let embed_model = match o.embed_model.as_deref() {
+        Some(dir) => Some(std::sync::Arc::new(
+            slipstone_engine::jepa::JepaEncoder::load_safetensors(dir)
+                .map_err(|e| bad(format!("--embed-model: {e}")))?,
+        )),
+        None => None,
+    };
     let cfg = ServeConfig {
         alias: o.alias.clone(),
         fast_alias: None,
@@ -1314,6 +1332,7 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         public_system_cache: o.public_system_cache,
         prefix_timing_floor_ms: o.prefix_timing_floor_ms,
         deterministic: o.serve.deterministic,
+        embed_model,
     };
 
     let mut model = BonsaiServeModel::try_new(eng, &stream, tok, o.serve.clone()).map_err(bad)?;

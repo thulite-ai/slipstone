@@ -7929,3 +7929,170 @@ fn deterministic_mode_emits_header_health_stats_and_bit_identical_repeats() {
     let seen = h.join().unwrap();
     assert_eq!(seen, vec![true, true, true]);
 }
+
+#[test]
+fn embeddings_route_handles_501_validation_batching_and_stats() {
+    // 1. Without embed_model: GET -> 405, POST -> 501 embeddings_unsupported.
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let (tx1, rx1) = mpsc::channel();
+    let stop1 = tx1.clone();
+    let h1 = thread::spawn(move || {
+        let mut fake = Fake::new(None);
+        serve(l1, &config(), &mut fake, (tx1, rx1)).unwrap()
+    });
+    assert_eq!(
+        fetch(a1, "GET", "/v1/embeddings", None).unwrap().status,
+        405
+    );
+    let r501 = fetch(a1, "POST", "/v1/embeddings", Some(r#"{"input":"hello"}"#)).unwrap();
+    assert_eq!(r501.status, 501);
+    assert!(String::from_utf8_lossy(&r501.body).contains("embeddings_unsupported"));
+    stop1.send(Control::Shutdown).unwrap();
+    let _ = h1.join().unwrap();
+
+    // 2. With compact in-memory JEPA encoder: single + batch inputs, validation, stats.
+    let jcfg = crate::jepa::JepaConfig {
+        vocab_size: 256,
+        hidden_dim: 8,
+        num_layers: 1,
+        num_heads: 2,
+        ffn_dim: 16,
+        max_seq_len: 16,
+        layer_norm_eps: 1e-5,
+        pooling: crate::jepa::PoolingMode::Mean,
+        l2_normalize: true,
+        bridge_orthogonality_tol: crate::jepa::DEFAULT_ORTHOGONALITY_TOL,
+    };
+    let det = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let bucket = u16::try_from((i * 29 + seed * 13) % 71).unwrap_or(0);
+                (f32::from(bucket) - 35.0) * 0.02
+            })
+            .collect()
+    };
+    let blk = crate::jepa::JepaBlock {
+        norm1_w: vec![1.0; 8],
+        norm1_b: vec![0.0; 8],
+        wq: det(64, 1),
+        wk: det(64, 2),
+        wv: det(64, 3),
+        wo: det(64, 4),
+        norm2_w: vec![1.0; 8],
+        norm2_b: vec![0.0; 8],
+        fc1_w: det(128, 5),
+        fc1_b: vec![0.0; 16],
+        fc2_w: det(128, 6),
+        fc2_b: vec![0.0; 8],
+    };
+    let enc = Arc::new(
+        crate::jepa::JepaEncoder::try_new(
+            "platonic-jepa-tiny".to_owned(),
+            jcfg,
+            det(256 * 8, 7),
+            det(16 * 8, 8),
+            vec![blk],
+            vec![1.0; 8],
+            vec![0.0; 8],
+            None,
+        )
+        .unwrap(),
+    );
+
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let (tx2, rx2) = mpsc::channel();
+    let stop2 = tx2.clone();
+    let h2 = thread::spawn(move || {
+        let mut fake = Fake::new(None);
+        let cfg_e = ServeConfig {
+            embed_model: Some(enc),
+            deterministic: true,
+            ..config()
+        };
+        serve(l2, &cfg_e, &mut fake, (tx2, rx2)).unwrap()
+    });
+
+    assert_eq!(
+        fetch(a2, "POST", "/v1/embeddings", Some(r#"{"input":[]}"#))
+            .unwrap()
+            .status,
+        400
+    );
+    assert_eq!(
+        fetch(
+            a2,
+            "POST",
+            "/v1/embeddings",
+            Some(r#"{"input":"hi","encoding_format":"base64"}"#)
+        )
+        .unwrap()
+        .status,
+        400
+    );
+    assert_eq!(
+        fetch(
+            a2,
+            "POST",
+            "/v1/embeddings",
+            Some(r#"{"model":"wrong","input":"hi"}"#)
+        )
+        .unwrap()
+        .status,
+        404
+    );
+
+    let r_single = fetch(
+        a2,
+        "POST",
+        "/v1/embeddings",
+        Some(r#"{"model":"platonic-jepa-tiny","input":"hello"}"#),
+    )
+    .unwrap();
+    assert_eq!(r_single.status, 200);
+    assert!(
+        r_single
+            .head
+            .contains("X-Slipstone-Deterministic: tier=family")
+    );
+    let doc1 = go_json::parse(&String::from_utf8(r_single.body).unwrap()).unwrap();
+    assert_eq!(at_str(&doc1, &["object"]), Some("list"));
+    assert_eq!(at_str(&doc1, &["model"]), Some("platonic-jepa-tiny"));
+    assert!(matches!(
+        at(&doc1, &["data", "0", "embedding"]),
+        Some(Json::Array(arr)) if arr.len() == 8
+    ));
+
+    let r_batch = fetch(
+        a2,
+        "POST",
+        "/v1/embeddings",
+        Some(r#"{"input":["a","bc"]}"#),
+    )
+    .unwrap();
+    assert_eq!(r_batch.status, 200);
+    let doc2 = go_json::parse(&String::from_utf8(r_batch.body).unwrap()).unwrap();
+    assert!(matches!(
+        at(&doc2, &["data"]),
+        Some(Json::Array(arr)) if arr.len() == 2
+    ));
+    assert!(matches!(
+        at(&doc2, &["usage", "prompt_tokens"]),
+        Some(Json::Number(n)) if n == "3"
+    ));
+
+    let st = fetch(a2, "GET", "/v1/stats", None).unwrap();
+    let sdoc = go_json::parse(&String::from_utf8(st.body).unwrap()).unwrap();
+    assert!(matches!(
+        at(&sdoc, &["embeddings", "enabled"]),
+        Some(Json::Bool(true))
+    ));
+    assert!(matches!(
+        at(&sdoc, &["embeddings", "requests"]),
+        Some(Json::Number(n)) if n == "2"
+    ));
+
+    stop2.send(Control::Shutdown).unwrap();
+    let _ = h2.join().unwrap();
+}

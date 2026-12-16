@@ -966,6 +966,7 @@ struct ServeOpts {
     public_system_cache: bool,
     prefix_timing_floor_ms: u64,
     deterministic: bool,
+    embed_model: Option<PathBuf>,
     decode: Decode,
     /// The vision tower's `mmproj` GGUF.
     mmproj: Option<PathBuf>,
@@ -1102,6 +1103,13 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
     model.spec_stats = wire::SpeculativeStats::default();
     eprintln!("warm-up in {:.1} s", warm.elapsed().as_secs_f64());
     let speculative = o.decode != Decode::Plain;
+    let embed_model = match o.embed_model.as_deref() {
+        Some(dir) => Some(Arc::new(
+            slipstone_engine::jepa::JepaEncoder::load_safetensors(dir)
+                .map_err(|e| bad(format!("--embed-model: {e}")))?,
+        )),
+        None => None,
+    };
     let cfg_s = ServeConfig {
         alias: o.alias.clone(),
         fast_alias: o.fast_alias.clone(),
@@ -1119,6 +1127,7 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
         public_system_cache: o.public_system_cache,
         prefix_timing_floor_ms: o.prefix_timing_floor_ms,
         deterministic: o.deterministic,
+        embed_model,
     };
     let queue = Arc::new(wire::ServeQueue::new(cfg_s.max_queue));
     let public =
@@ -1832,6 +1841,7 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
         public_system_cache: false,
         prefix_timing_floor_ms: 0,
         deterministic: false,
+        embed_model: None,
         decode: Decode::Plain,
         mmproj: None,
         image_rows: IMAGE_ROWS,
@@ -1912,6 +1922,7 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
                 o.deterministic = true;
                 Ok(())
             }
+            "--embed-model" => value().map(|v| o.embed_model = Some(PathBuf::from(v))),
             "--stdin-shutdown" => {
                 o.stdin_shutdown = true;
                 Ok(())

@@ -3843,6 +3843,9 @@ pub struct ServeConfig {
     /// Full-stack `Vosti` / `SamePath` deterministic execution mode
     /// (`--deterministic`, default `false`).
     pub deterministic: bool,
+    /// Optional compact Platonic JEPA representation encoder backing
+    /// `POST /v1/embeddings` (`--embed-model <dir>`, off by default).
+    pub embed_model: Option<Arc<crate::jepa::JepaEncoder>>,
 }
 
 impl Default for ServeConfig {
@@ -3863,6 +3866,7 @@ impl Default for ServeConfig {
             public_system_cache: false,
             prefix_timing_floor_ms: 0,
             deterministic: false,
+            embed_model: None,
         }
     }
 }
@@ -4411,6 +4415,7 @@ fn snapshot_stats_field(counts: &Counts) -> String {
 /// counters, prefix-cache hit ratio, mean TTFT / decode throughput,
 /// speculative acceptance counters, active sessions, and live process/GPU
 /// memory.
+#[allow(clippy::too_many_lines, reason = "flat telemetry JSON formatter")]
 fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String {
     let state = queue.lock();
     let (busy, queued, max_queue) = (state.running, state.waiting.len(), state.max_queue);
@@ -4505,9 +4510,14 @@ fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String 
         counts.adapter_requests.load(Ordering::Relaxed),
         counts.adapters_loaded.load(Ordering::Relaxed),
     );
+    let embed_field = format!(
+        ",\"embeddings\":{{\"enabled\":{},\"requests\":{}}}",
+        cfg.embed_model.is_some(),
+        counts.embeddings_requests.load(Ordering::Relaxed),
+    );
 
     format!(
-        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"deterministic\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{cache_policy_field}{adapters_field}{x402_field},\"memory\":{{{}}}}}",
+        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"deterministic\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{cache_policy_field}{adapters_field}{embed_field}{x402_field},\"memory\":{{{}}}}}",
         q(env!("CARGO_PKG_VERSION")),
         q(&cfg.alias),
         cfg.ctx_size,
@@ -4583,10 +4593,16 @@ pub fn is_generation(method: &str, path: &str) -> bool {
 pub fn route_refusal(method: &str, path: &str) -> Option<HttpError> {
     match (method, path) {
         ("GET", "/health" | "/v1/models" | "/v1/stats")
-        | ("POST", "/v1/responses" | "/v1/chat/completions") => None,
-        (_, "/health" | "/v1/models" | "/v1/stats" | "/v1/responses" | "/v1/chat/completions") => {
-            Some(http_err(405, "method", "method not allowed"))
-        }
+        | ("POST", "/v1/responses" | "/v1/chat/completions" | "/v1/embeddings") => None,
+        (
+            _,
+            "/health"
+            | "/v1/models"
+            | "/v1/stats"
+            | "/v1/responses"
+            | "/v1/chat/completions"
+            | "/v1/embeddings",
+        ) => Some(http_err(405, "method", "method not allowed")),
         _ => Some(http_err(404, "not_found", "no such path")),
     }
 }
@@ -4649,6 +4665,9 @@ fn accept_one(
         "/v1/stats" => {
             let _ = write_json(&mut stream, 200, &stats_json(cfg, queue, counts));
         }
+        "/v1/embeddings" => {
+            return handle_embeddings(stream, parse_gate, head, cfg, queue, counts);
+        }
         _ => {
             return submit_job(
                 stream,
@@ -4664,6 +4683,164 @@ fn accept_one(
             );
         }
     }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+const EMBEDDING_INPUTS_MAX: usize = 64;
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass HTTP parser, validator, and OpenAI embeddings serializer"
+)]
+fn handle_embeddings(
+    mut stream: TcpStream,
+    parse_gate: &ParseGate,
+    head: RequestHead,
+    cfg: &ServeConfig,
+    queue: &Arc<ServeQueue>,
+    counts: &Counts,
+) {
+    let refuse = |stream: &mut TcpStream, e: &HttpError| {
+        counts.refused.fetch_add(1, Ordering::Relaxed);
+        answer_error(stream, e);
+    };
+    let Some(enc) = cfg.embed_model.as_ref() else {
+        return refuse(
+            &mut stream,
+            &http_err(
+                501,
+                "embeddings_unsupported",
+                "POST /v1/embeddings requires --embed-model <dir>",
+            ),
+        );
+    };
+    let req = match read_body(
+        &mut Deadline::new(&stream, BODY_DEADLINE).while_serving(queue),
+        head,
+    ) {
+        Ok(r) => r,
+        Err(_) if queue.is_shutting_down() => return refuse(&mut stream, &shutting_down_error()),
+        Err(e) => return refuse(&mut stream, &e),
+    };
+    let Some(parse_permit) = parse_gate.acquire(queue) else {
+        return refuse(&mut stream, &shutting_down_error());
+    };
+    let body_res = (|| -> Result<(String, Vec<String>), HttpError> {
+        let txt = std::str::from_utf8(&req.body)
+            .map_err(|_| http_err(400, "bad_request", "embeddings body: invalid UTF-8"))?;
+        let doc = go_json::parse(txt)
+            .map_err(|e| http_err(400, "bad_request", format!("embeddings body: {e}")))?;
+        let Json::Object(members) = &doc else {
+            return Err(http_err(
+                400,
+                "bad_request",
+                "embeddings body must be a JSON object",
+            ));
+        };
+        let get_f = |k: &str| members.iter().find(|(mk, _)| mk == k).map(|(_, v)| v);
+        let model_name = match get_f("model") {
+            None | Some(Json::Null) => enc.name.clone(),
+            Some(Json::String(s)) => {
+                if s != &enc.name && s != &cfg.alias {
+                    return Err(http_err(
+                        404,
+                        "model_not_found",
+                        format!("unknown embedding model {s:?}"),
+                    ));
+                }
+                s.clone()
+            }
+            Some(_) => {
+                return Err(http_err(400, "bad_request", "model: expected string"));
+            }
+        };
+        match get_f("encoding_format") {
+            None | Some(Json::Null) => {}
+            Some(Json::String(s)) if s == "float" => {}
+            Some(_) => {
+                return Err(http_err(
+                    400,
+                    "bad_request",
+                    "encoding_format: only \"float\" is supported",
+                ));
+            }
+        }
+        let inputs = match get_f("input") {
+            Some(Json::String(s)) => vec![s.clone()],
+            Some(Json::Array(arr)) => {
+                if arr.is_empty() || arr.len() > EMBEDDING_INPUTS_MAX {
+                    return Err(http_err(
+                        400,
+                        "bad_request",
+                        format!("input: expected 1..={EMBEDDING_INPUTS_MAX} strings"),
+                    ));
+                }
+                let mut list = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Json::String(s) = item else {
+                        return Err(http_err(
+                            400,
+                            "bad_request",
+                            "input array elements must be strings",
+                        ));
+                    };
+                    list.push(s.clone());
+                }
+                list
+            }
+            _ => {
+                return Err(http_err(
+                    400,
+                    "bad_request",
+                    "input: expected string or non-empty string array",
+                ));
+            }
+        };
+        Ok((model_name, inputs))
+    })();
+    drop(req);
+    drop(parse_permit);
+
+    let (model_name, inputs) = match body_res {
+        Ok(v) => v,
+        Err(e) => return refuse(&mut stream, &e),
+    };
+    let mut data_json = String::from("[");
+    let mut total_tokens = 0_usize;
+    for (idx, text) in inputs.iter().enumerate() {
+        let (vec, n_tok) = match enc.encode_text(text) {
+            Ok(v) => v,
+            Err(e) => return refuse(&mut stream, &http_err(500, "server_error", e)),
+        };
+        total_tokens = total_tokens.saturating_add(n_tok);
+        if idx > 0 {
+            data_json.push(',');
+        }
+        let _ = write!(
+            data_json,
+            "{{\"object\":\"embedding\",\"index\":{idx},\"embedding\":["
+        );
+        for (vi, &val) in vec.iter().enumerate() {
+            if vi > 0 {
+                data_json.push(',');
+            }
+            let safe_v = if val.is_finite() { val } else { 0.0 };
+            let _ = write!(data_json, "{safe_v:.7}");
+        }
+        data_json.push_str("]}");
+    }
+    data_json.push(']');
+    counts.embeddings_requests.fetch_add(1, Ordering::Relaxed);
+    let resp_json = format!(
+        "{{\"object\":\"list\",\"data\":{data_json},\"model\":{},\"usage\":{{\"prompt_tokens\":{total_tokens},\"total_tokens\":{total_tokens}}}}}",
+        q(&model_name)
+    );
+    let extra = if cfg.deterministic {
+        "X-Slipstone-Deterministic: tier=family\r\n"
+    } else {
+        ""
+    };
+    let _ = write_json_with(&mut stream, 200, &resp_json, extra);
     let _ = stream.shutdown(Shutdown::Both);
 }
 
@@ -5014,6 +5191,7 @@ struct Counts {
     timing_padded_hits: AtomicU64,
     adapter_requests: AtomicU64,
     adapters_loaded: AtomicUsize,
+    embeddings_requests: AtomicU64,
     x402: crate::x402::X402Stats,
     x402_ledger: Arc<crate::x402::PaymentLedger>,
 }
@@ -5048,6 +5226,7 @@ impl Counts {
             timing_padded_hits: AtomicU64::new(0),
             adapter_requests: AtomicU64::new(0),
             adapters_loaded: AtomicUsize::new(0),
+            embeddings_requests: AtomicU64::new(0),
             x402: crate::x402::X402Stats::default(),
             x402_ledger: Arc::new(crate::x402::PaymentLedger::new()),
         }

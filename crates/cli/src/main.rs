@@ -124,6 +124,8 @@ bounded FIFO for waiting requests:
   --prefix-timing-floor-ms N  pad fast prefix-cache TTFT up to N ms (0 to 60000)
   --deterministic       Vosti/SamePath deterministic mode (fixed reduction order,
                         no adaptive draft mutation, X-Slipstone-Deterministic)
+  --embed-model <dir>   optional compact Platonic JEPA checkpoint directory for
+                        POST /v1/embeddings (jepa_config.json + model.safetensors)
   --max-queue N         waiting requests allowed (0 to 32, default 8)
   --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)
   --max-sessions N      stored /v1/responses token-ID sessions (0 to 256, default 0)
