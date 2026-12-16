@@ -103,9 +103,35 @@ Only the latest release gets fixes.
   empty directory but never one holding files, so only a process with
   permission to remove and recreate the claimed directory in that instant
   could still be replaced.
-- **Model files are untrusted input.** The GGUF and safetensors readers
-  check every length and offset against the file before they allocate or
-  read, and refuse rather than guess.
+- **Model files are untrusted input (with built-in supply-chain metadata scanning).**
+  The GGUF and safetensors readers check every length and offset against the
+  file before they allocate or read, and refuse rather than guess. Run
+  `slipstone scan <path>` (or pass `--scan-policy warn|strict` on `serve`,
+  `run`, and `bench`) to audit `.gguf`, `.safetensors`, `tokenizer_config.json`,
+  `chat_template.jinja`, and Ollama `Modelfile` metadata for Jinja SSTI/code
+  execution patterns, hidden system-prompt overrides, and bidirectional/control
+  character spoofing before loading weights.
+- **Selective KV prefix caching & timing-channel floor (`X-Slipstone-Cache-Policy`).**
+  Callers can pass `X-Slipstone-Cache-Policy: bypass` to skip all prefix cache
+  reads/writes and scrub post-request GPU token residency, or
+  `public-system-only` (only when the operator explicitly opts in with
+  `--public-system-cache`; otherwise `403`) to restrict sharing strictly to the
+  domain-separated system-prompt prefix. Operators can also configure
+  `--prefix-timing-floor-ms <0..=60000>` to pad fast cache-hit prefills to a
+  uniform TTFT floor (aborting promptly if the client disconnects).
+- **Hot-swap LoRA adapters are isolated and zeroized on eviction.**
+  Opt-in `--adapter-dir` enforces `0700` owner-only permissions, validates
+  adapter rank (`1..=64`) and finite weights across both HF PEFT safetensors and
+  GGUF adapter files, hashes every adapter canonically, folds the adapter digest
+  into the effective prefix-cache and `/v1/responses` session scope, emits
+  `X-Slipstone-Base-Digest` / `X-Slipstone-Adapter-Digest` receipts, and
+  physically zeroizes evicted adapter weights in RAM.
+- **Static PTX & MSL kernel verification.** Every embedded CUDA PTX and Metal
+  MSL kernel module in `crates/engine` is statically checked by
+  `crates/engine/tests/kernel_verify.rs` for balanced delimiters, entry-table
+  parity, absence of fast-math intrinsics, barrier safety (no thread-divergent
+  MSL barriers or predicated PTX `bar.sync`), 64-bit addressing/split-K/LoRA
+  index widening, explicit `ret;`, and shared-memory synchronization.
 - **Images are untrusted input.** Only inline `data:` PNG and JPEG URLs are
   taken, never a URL that would be fetched. The PNG reader checks every
   CRC and Adler-32 and stops inflating at the size the header implies.

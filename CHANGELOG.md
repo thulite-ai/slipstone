@@ -2,6 +2,28 @@
 
 All notable changes to **slipstone** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Zero-dependency supply-chain model metadata scanner (`scan`, `slipstone scan`, `--scan-policy`):**
+  - Added pure-Rust, `#![forbid(unsafe_code)]` supply-chain metadata scanner (`crates/engine/src/scan.rs`) auditing `.gguf`, `.safetensors`, `tokenizer_config.json`, `chat_template.jinja`, and Ollama `Modelfile` inputs for Jinja SSTI/code-execution patterns, hidden system-prompt overrides, bidirectional/control-character spoofing, malformed headers, and suspicious template macros.
+  - Added `slipstone scan <path>` (`--json`, `--strict`) and fail-closed `--scan-policy <off|warn|strict>` preflight gating on `serve`, `run`, and `bench`.
+- **Bounded OpenAI `logprobs` & cross-engine differential parity harness (`sampling`, `chat`, `serve`, `benchmarks/diff_parity.py`):**
+  - Added `logprobs: true` + `top_logprobs: 0..=20` on `POST /v1/chat/completions` (both non-streaming JSON and streaming SSE chunks), computed via exact `f64` two-pass log-softmax (`compute_token_logprob` + `logprob_kl_and_cosine` in `sampling.rs`), wired into both Bonsai CUDA (`BonsaiServeModel`) and Bonsai Metal 4 (`BonsaiMetalServeModel`), and failing closed with `501 logprobs_unsupported` on backends without top-k logprobs wiring.
+  - Added zero-dependency Python 3 stdlib differential harness (`benchmarks/diff_parity.py`, with `--self-test`) comparing Slipstone against any OpenAI-compatible reference server (such as vLLM) on token IDs, top-k logprob KL/cosine drift, and prefix-cache hit behavior.
+- **Selective KV prefix caching & TTFT timing-channel floor (`SafeKV` / `PromptPeek`):**
+  - Added per-request `X-Slipstone-Cache-Policy: private | public-system-only | bypass` header (`400` malformed/duplicate, `501 cache_policy_unsupported` on unsupported backends, `403 public_system_cache_disabled` unless `--public-system-cache` is explicitly enabled).
+  - Domain-separated `public-system-only` prefix keys (`SHA-256("SLIPSNP1-PUBLIC-SYSTEM-V1\0")`) strictly capped at the `system_prefix` boundary, cleared residual GPU `device_tokens` after `bypass` / `public-system-only` requests on both Bonsai CUDA and Metal 4, added cancellable `--prefix-timing-floor-ms <0..=60000>` TTFT floor padding, forwarded `X-Slipstone-Cache-Policy` through the Metal vision proxy, and exposed `"cache_policy"` counters in `GET /v1/stats`.
+- **Per-request hot-swap LoRA adapters & scope isolation (`lora`, `gdn::msl`, `gdn::ptx_ptq1`, `serve`, `cli`):**
+  - Added `#![forbid(unsafe_code)]` dual-format LoRA loader (`crates/engine/src/lora.rs`) parsing both HuggingFace PEFT (`adapter_config.json` + `adapter_model.safetensors`) and GGUF (`general.type = "adapter"`) into identical content-addressed SHA-256 digests, with `0700` `--adapter-dir` enforcement, rank `1..=64` + finite-weight validation, `f64` numerical oracle (`lora_apply_ref_f64`), and physical weight zeroization on eviction (`LoraAdapter::zeroize`).
+  - Added hand-written FP32 GPU LoRA kernels (`lora_project_a_f32`, `lora_project_b_add_f32`) in both Metal 4/3.2 MSL (`gdn::msl` + `gdn::metal`, verified against `f64` oracle on Apple Silicon) and CUDA PTX 7.8 (`gdn::ptx_ptq1` + `gdn::cuda_ptq1`), applied non-destructively across all 10 Bonsai linear projections without mutating base weights or base CUDA graphs.
+  - Added `X-Slipstone-Adapter`, cryptographic `X-Slipstone-Base-Digest` / `X-Slipstone-Adapter-Digest` receipt headers, strict adapter-folded `effective_scope` isolating RAM/disk prefix caches and `/v1/responses` sessions, `--adapter-dir` / `--max-adapters` flags, Metal proxy forwarding, and `"adapters"` counters in `GET /v1/stats`.
+- **Full-stack `--deterministic` serving mode (`Vosti` / `SamePath`):**
+  - Added `--deterministic` across all four `slipstone serve` frontends: freezes `--draft-adapt`, disables MTP/tree/sampled speculation, fixes `seed = 0` when unspecified, enforces single-token `SamePath` (`max_chunk = 1` / `step_cap = 1`) batch-size-invariant prefill on both Bonsai CUDA and Metal 4, emits `X-Slipstone-Deterministic: tier=family`, and reports `"deterministic": true` on `/health` (only when enabled) and `/v1/stats`.
+- **Static PTX & MSL kernel invariant verifier & Platonic JEPA `POST /v1/embeddings` (`kernel_audit`, `tests/kernel_verify`, `jepa`, `serve`, `cli`):**
+  - Added pure-Rust static verifier (`crates/engine/src/kernel_audit.rs` + `crates/engine/tests/kernel_verify.rs`) auditing all 8 public MSL modules and all 15 CUDA PTX modules for balanced delimiters, entry-table parity (including macro-stamped kernels), absence of fast-math intrinsics, barrier safety (no thread-divergent MSL barriers or predicated PTX `bar.sync`), 64-bit addressing/split-K/LoRA index widening, explicit `ret;`, and shared-memory synchronization.
+  - Added pure-Rust compact Platonic JEPA transformer encoder (`crates/engine/src/jepa.rs`) with fail-closed safetensors loading, `f64` reference oracle, and orthogonality-verified rotation bridge `Q` (`||Q^T Q - I||_F < tol`), wired behind `--embed-model <dir>` and OpenAI-compatible `POST /v1/embeddings` (single or up to 64 batched inputs, `501 embeddings_unsupported` when unconfigured, and `"embeddings"` counter in `GET /v1/stats`).
+
 ## [0.4.0] - 2026-12-15
 
 ### Added

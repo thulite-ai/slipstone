@@ -16,15 +16,20 @@ Three strict rules catch OpenAI SDK users on their first request:
 
 | Method & Path | Auth (`--api-key`) | Description |
 |---|---|---|
-| `GET /health` | Always open | Returns `{"status":"ok","model":"<alias>","ctx_size":...,"speculative":...,"busy":...,"queued":...,"max_queue":...}`. |
-| `GET /v1/stats` | Required if key set | Returns a live telemetry snapshot without acquiring the generation lock: uptime, queue/request/session counters, prompt cache hit ratio, mean TTFT / decode tok/s, speculative acceptance stats, optional `.slipsnap` `snapshot_cache` compression/disk counters, and process/GPU memory (`rss_bytes`, `phys_footprint_bytes` on macOS, `vram_used_bytes` / `vram_total_bytes` on Bonsai CUDA). |
+| `GET /health` | Always open | Returns `{"status":"ok","model":"<alias>","ctx_size":...,"speculative":...,"busy":...,"queued":...,"max_queue":...}` (plus `"deterministic":true` when started with `--deterministic`). |
+| `GET /v1/stats` | Required if key set | Returns a live telemetry snapshot without acquiring the generation lock: uptime, queue/request/session counters, prompt cache hit ratio, mean TTFT / decode tok/s, speculative acceptance stats, optional `.slipsnap` `snapshot_cache`, `cache_policy`, `adapters`, `deterministic`, `embeddings`, and `x402` counters, plus process/GPU memory (`rss_bytes`, `phys_footprint_bytes` on macOS, `vram_used_bytes` / `vram_total_bytes` on Bonsai CUDA). |
 | `GET /v1/models` | Required if key set | Lists the active model alias (and optional `--fast-alias`). |
-| `POST /v1/chat/completions` | Required if key set | OpenAI Chat Completions (`stream: false` JSON or `stream: true` SSE). |
+| `POST /v1/chat/completions` | Required if key set | OpenAI Chat Completions (`stream: false` JSON or `stream: true` SSE, optional `logprobs` + `top_logprobs: 0..=20`). |
 | `POST /v1/responses` | Required if key set | OpenAI Responses API (`stream: true`, `max_output_tokens` required; `store: true` / `previous_response_id` require `--max-sessions`). |
+| `POST /v1/embeddings` | Required if key set | OpenAI Embeddings API backed by the opt-in `--embed-model <dir>` Platonic JEPA encoder (returns `501 embeddings_unsupported` when unconfigured). |
 
 When `--api-key` or `SLIPSTONE_API_KEY` is configured (`16` to `512` bytes of printable ASCII, no spaces), send `Authorization: Bearer <key>`. Auth is checked on the request head before reading the body.
 
-Optional isolation header (Ternary-Bonsai-2.5-27B CUDA and Metal): send `X-Slipstone-Scope: <64-hex-chars>` (an opaque 32-byte digest; defaults to all-zero when omitted) to strictly isolate live GPU prefix reuse, in-RAM prefix snapshots, `.slipsnap` disk hibernation (`--snapshot-dir`, which enforces `0700` owner-only directory permissions, `0600` atomic files, full-file GGUF SHA-256 binding, and codec-profile isolation so lossless mode never restores lossy snapshots), and `/v1/responses` `previous_response_id` sessions across caller scopes. Inject `X-Slipstone-Scope` from a trusted gateway or use an unguessable 256-bit scope digest (callers sending the same scope share its cache/sessions). Malformed or repeated `X-Slipstone-Scope` headers return `400 bad_head`, non-zero scopes on scope-unaware backends (such as Inkling 2 Mini) fail closed with `501 scope_unsupported`, and cross-scope `previous_response_id` lookups return `404 previous_response_id_not_found`.
+Optional isolation, cache-policy, adapter, and determinism headers (Ternary-Bonsai-2.5-27B CUDA and Metal):
+- `X-Slipstone-Scope: <64-hex-chars>` (an opaque 32-byte digest; defaults to all-zero when omitted) strictly isolates live GPU prefix reuse, in-RAM prefix snapshots, `.slipsnap` disk hibernation (`--snapshot-dir`, which enforces `0700` owner-only directory permissions, `0600` atomic files, full-file GGUF SHA-256 binding, and codec-profile isolation so lossless mode never restores lossy snapshots), and `/v1/responses` `previous_response_id` sessions across caller scopes. Inject `X-Slipstone-Scope` from a trusted gateway or use an unguessable 256-bit scope digest (callers sending the same scope share its cache/sessions). Malformed or repeated `X-Slipstone-Scope` headers return `400 bad_head`, non-zero scopes on scope-unaware backends (such as Inkling 2 Mini) fail closed with `501 scope_unsupported`, and cross-scope `previous_response_id` lookups return `404 previous_response_id_not_found`.
+- `X-Slipstone-Cache-Policy: private | public-system-only | bypass` (`SafeKV` / `PromptPeek` control): `private` (default) uses normal scope-isolated caching; `public-system-only` (requires server flag `--public-system-cache`, else `403 public_system_cache_disabled`) caches and reuses strictly up to the system-prompt boundary under a domain-separated key and clears live post-request GPU token residency; `bypass` skips all prefix cache reads/writes and clears live GPU token residency. Combine with `--prefix-timing-floor-ms <0..=60000>` to pad fast cache-hit prefills to a uniform TTFT floor. Malformed/duplicate headers return `400 bad_head`; unsupported backends fail closed with `501 cache_policy_unsupported`.
+- `X-Slipstone-Adapter: <name>` (hot-swap LoRA): selects a named LoRA adapter preloaded from `--adapter-dir <dir>` (which enforces `0700` owner-only permissions and supports both HF PEFT safetensors and GGUF adapters). Folded strictly into the effective cache/session scope (`SHA-256(scope || adapter_digest)`) so different adapters never share KV caches or `/v1/responses` sessions. Every `200 OK` response on adapter-enabled servers emits cryptographic `X-Slipstone-Base-Digest` and `X-Slipstone-Adapter-Digest` receipt headers. Unknown names return `404 adapter_not_found`; unsupported backends return `501 adapter_unsupported`.
+- `X-Slipstone-Deterministic: tier=family`: emitted on every `200 OK` generation response when started with `--deterministic` (which disables speculation/adaptive drafting, fixes `seed = 0` when unspecified, and enforces `SamePath` single-token batch-invariant prefill).
 
 ---
 
@@ -49,12 +54,14 @@ Optional isolation header (Ternary-Bonsai-2.5-27B CUDA and Metal): send `X-Slips
 | `repeat_penalty` | `0.01..=10.0` (last 64 tokens). |
 | `frequency_penalty`, `presence_penalty` | `-2..=2` (over generated tokens). |
 | `seed` | Unsigned 64-bit integer (`u64`). |
+| `logprobs` | Optional bool (default `false`). When `true`, returns exact `f64`-computed token log-probabilities (on Bonsai CUDA & Metal; `501 logprobs_unsupported` on unsupported backends). |
+| `top_logprobs` | Optional integer `0..=20` (requires `logprobs: true`). Emits up to `k` highest-probability candidate tokens per generated token in both JSON and streaming SSE responses. |
 | `stop` | A single string or array of up to `4` UTF-8 stop sequences. Cuts visible content cleanly across chunk boundaries without leaking stop bytes or cutting thinking/tool calls. |
 | `n` | Must be `1` (or omitted). |
 
 ### Refused vs ignored fields
 
-- **Refused (`400 bad_request`):** `logprobs` (unless `null`/`false`), `top_logprobs` (unless `null`), `logit_bias` (unless `null`/`{}`), `response_format.type = "json_object"` (use `"json_schema"` instead), and `tool_choice` values other than `"auto"`. Sampling parameters are never silently ignored.
+- **Refused (`400 bad_request`):** `top_logprobs` without `logprobs: true` or outside `0..=20`, `logit_bias` (unless `null`/`{}`), `response_format.type = "json_object"` (use `"json_schema"` instead), and `tool_choice` values other than `"auto"`. Sampling parameters are never silently ignored.
 - **Accepted and reported in `X-Slipstone-Ignored`:** `user`, `store`, `metadata`, `service_tier`, `prediction`, `modalities`, `audio`, `web_search_options`, `parallel_tool_calls`, `functions`, `function_call`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `verbosity`, and `other` (for any unrecognized top-level field).
 
 ---
@@ -77,6 +84,15 @@ Optional nested objects & session resume:
 - `"previous_response_id"`: when `--max-sessions <1..=256>` is configured (default `0`, disabled), passing `"store": true` caches the exact emitted token IDs in a bounded in-memory LRU table; a subsequent request with `"previous_response_id": "<resp_...>"` and follow-up `user` / `function_call_output` items resumes directly from those cached token IDs without re-tokenizing the prior assistant turn (supported on both Inkling 2 Mini and Ternary-Bonsai-2.5-27B).
 
 Both `/v1/chat/completions` and `/v1/responses` use **token-ID control framing**: reasoning and tool-call boundaries are driven by real special token IDs emitted by the model rather than plain text substrings, so literal control strings inside user prompts or tool outputs cannot spoof tool calls or close thinking blocks prematurely.
+
+---
+
+## `POST /v1/embeddings`
+
+Available when `slipstone serve` starts with `--embed-model <dir>` (containing `jepa_config.json` and `model.safetensors`, with optional orthogonality-verified rotation bridge `bridge.q` enforcing `||Q^T Q - I||_F < tol`); otherwise returns `501 embeddings_unsupported`.
+
+- **Accepted fields:** `model` (optional string echoed back; defaults to the server alias), `input` (a single non-empty string or an array of `1..=64` strings), `encoding_format` (`"float"`, optional).
+- **Response:** standard OpenAI `list` object with `data[i].embedding` (`f32` array, L2-normalized when configured), `model`, and `usage.prompt_tokens` / `usage.total_tokens`.
 
 ---
 
@@ -120,7 +136,7 @@ Returns a JSON operational snapshot without acquiring the generation lock (prote
 }
 ```
 
-`speculative_stats` is omitted when no speculative drafting rounds have run. When `--prefix-codec` (other than `none`) or `--snapshot-dir` is enabled on Bonsai, `/v1/stats` also includes a `"snapshot_cache"` object (`codec`, `ram_entries`, `ram_bytes`, `ram_uncompressed_bytes`, `compression_ratio`, `ram_hits`, `disk_entries`, `disk_bytes`, `disk_hits`, `disk_write_errors`). When optional `x402` v2 payment middleware is enabled (`--x402-*`), `/v1/stats` also includes an `"x402"` object (`enabled`, `scheme`, `network`, `asset`, `pay_to`, `challenges`, `verified`, `settled`, `rejected`, `facilitator_errors`, `settled_amount` — with `settled` and `settled_amount` read atomically together and never exposing facilitator URLs or credentials). All `/v1/stats` counters are server-wide aggregates across scopes (and expose aggregate `x402` revenue totals when enabled); protect `/v1/stats` with `--api-key` or reverse-proxy ACLs. On macOS, `memory` also includes `phys_footprint_bytes` (from `proc_pid_rusage`); on Bonsai CUDA, `memory` includes `vram_used_bytes` and `vram_total_bytes`.
+`speculative_stats` is omitted when no speculative drafting rounds have run. `/v1/stats` also includes `"deterministic"` (boolean), `"cache_policy"` (`bypass`, `public_system_only`, `timing_padded_hits`, `public_system_cache_enabled`, `prefix_timing_floor_ms`), `"adapters"` (`requests`, `loaded`), and `"embeddings"` (`enabled`, `requests`) telemetry objects. When `--prefix-codec` (other than `none`) or `--snapshot-dir` is enabled on Bonsai, `/v1/stats` also includes a `"snapshot_cache"` object (`codec`, `ram_entries`, `ram_bytes`, `ram_uncompressed_bytes`, `compression_ratio`, `ram_hits`, `disk_entries`, `disk_bytes`, `disk_hits`, `disk_write_errors`). When optional `x402` v2 payment middleware is enabled (`--x402-*`), `/v1/stats` also includes an `"x402"` object (`enabled`, `scheme`, `network`, `asset`, `pay_to`, `challenges`, `verified`, `settled`, `rejected`, `facilitator_errors`, `settled_amount` — with `settled` and `settled_amount` read atomically together and never exposing facilitator URLs or credentials). All `/v1/stats` counters are server-wide aggregates across scopes (and expose aggregate `x402` revenue totals when enabled); protect `/v1/stats` with `--api-key` or reverse-proxy ACLs. On macOS, `memory` also includes `phys_footprint_bytes` (from `proc_pid_rusage`); on Bonsai CUDA, `memory` includes `vram_used_bytes` and `vram_total_bytes`.
 
 ---
 
@@ -151,12 +167,13 @@ Unpaid or invalid requests receive `402 Payment Required` with a canonical RFC 4
 
 | HTTP status | Error code | Meaning |
 |---|---|---|
-| `400` | `bad_request` / `invalid_json_schema` | Malformed JSON, unknown field on `/v1/responses`, invalid sampling range, unsupported `logprobs`, or unsupported JSON Schema construct. |
+| `400` | `bad_request` / `bad_head` / `invalid_json_schema` | Malformed JSON or headers (`X-Slipstone-Scope`, `X-Slipstone-Cache-Policy`, `X-Slipstone-Adapter`), unknown field on `/v1/responses`, invalid sampling range, invalid `top_logprobs` (`> 20` or without `logprobs: true`), or unsupported JSON Schema construct. |
 | `401` | `unauthorized` | Missing or wrong `Authorization: Bearer <key>`. |
 | `402` | `payment_required` | Missing, malformed, replayed, or facilitator-rejected `PAYMENT-SIGNATURE` when `--x402-*` is enabled (includes base64 `PAYMENT-REQUIRED` header). |
-| `404` | `model_not_found` | `model` does not match the server's `--alias` (or `--fast-alias`). |
+| `403` | `public_system_cache_disabled` | `X-Slipstone-Cache-Policy: public-system-only` requested without starting the server with `--public-system-cache`. |
+| `404` | `model_not_found` / `adapter_not_found` / `previous_response_id_not_found` | `model` does not match `--alias` (or `--fast-alias`), `X-Slipstone-Adapter` is not loaded in `--adapter-dir`, or `previous_response_id` does not exist in the caller's effective scope. |
 | `429` | `queue_full` / rate limit | All `--max-queue` waiting slots are occupied (`Retry-After: 1`), or 8 failed auth attempts from one peer IP within 60 seconds. |
-| `501` | `scope_unsupported` | Non-zero `X-Slipstone-Scope` sent to a backend that does not implement scope-isolated prefix caching (such as Inkling 2 Mini). |
+| `501` | `scope_unsupported` / `logprobs_unsupported` / `cache_policy_unsupported` / `adapter_unsupported` / `embeddings_unsupported` | Feature header, `logprobs: true`, or `/v1/embeddings` requested on a backend or configuration that does not support it (fails closed). |
 | `502` | `x402_facilitator_error` | Local `x402` facilitator unreachable, timed out, or returned an unexpected / malformed / mismatched response. If emitted after `/settle` transmission began, the settlement outcome may be ambiguous and the authorization stays locked in the in-memory ledger. |
 | `503` | `busy` / `queue_timeout` / `x402_verify_busy` / `shutting_down` | `--max-queue 0` busy, waited longer than `--queue-timeout-s`, 16 concurrent `x402` `/verify` calls or 128 in-flight payment reservations saturated (`Retry-After: 1`), connection cap reached (64), or server draining on `SIGINT`/`SIGTERM`. |
 
