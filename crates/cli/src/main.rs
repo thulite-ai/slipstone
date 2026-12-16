@@ -26,6 +26,7 @@ mod repack;
     allow(dead_code, reason = "only the GPU runners report through it")
 )]
 mod report;
+mod scan_cli;
 mod trace_cli;
 
 const HELP: &str = "\
@@ -39,6 +40,7 @@ usage:
   slipstone check  --model <dir> [--bind 127.0.0.1:8080]
   slipstone repack (--src <ollama-manifest-or-blob> | --hf <dir>) --out <dir>
   slipstone doctor [--cuda-driver <path>]
+  slipstone scan   <path> [--expect-template-sha256 <hex>] [--strict] [--out <json>]
   slipstone trace  <record|compare|inspect> ...
 
 <path> is a Bonsai .gguf file or an Inkling 2 Mini checkpoint directory made by
@@ -133,6 +135,8 @@ bounded FIFO for waiting requests:
   --x402-settle-timeout-s S  facilitator /settle timeout (1 to 120, default 30)
   --x402-max-timeout-s S  advertised maxTimeoutSeconds (5 to 3600, default 120)
   --stdin-shutdown      exit when stdin closes
+  --scan-policy MODE    pre-flight metadata supply-chain scan (`warn`, `strict`,
+                        `off`; default `warn`)
 
 Reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`) is set per request
 in the HTTP JSON body (`reasoning_effort` on chat, `reasoning.effort` on
@@ -208,6 +212,7 @@ fn help(topic: Option<&str>) -> ExitCode {
         Some("check") => HELP_CHECK,
         Some("repack") => HELP_REPACK,
         Some("doctor") => HELP_DOCTOR,
+        Some("scan") => scan_cli::HELP,
         Some("trace") => trace_cli::HELP,
         Some(other) => {
             eprintln!("slipstone: no command {other:?}\n\n{HELP}");
@@ -279,6 +284,10 @@ struct Line {
         allow(dead_code, reason = "only GPU runners' Bonsai bench reads it")
     )]
     out: Option<String>,
+    /// Original `--model` path for pre-flight supply-chain scanning.
+    model_path: Option<String>,
+    /// `--scan-policy` for pre-flight scanning (`warn` by default).
+    scan_policy: slipstone_engine::scan::ScanPolicy,
 }
 
 fn has(args: &[String], flag: &str) -> bool {
@@ -290,6 +299,7 @@ fn rewrite(command: &str, args: &[String]) -> Result<Line, String> {
     let mut out = Vec::with_capacity(args.len().saturating_add(4));
     let mut model = None;
     let mut model_path = None;
+    let mut scan_policy = slipstone_engine::scan::ScanPolicy::Warn;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -306,6 +316,13 @@ fn rewrite(command: &str, args: &[String]) -> Result<Line, String> {
                 let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
                 out.extend(["--listen".to_owned(), v.clone()]);
             }
+            "--scan-policy" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| "--scan-policy needs off, warn, or strict".to_owned())?;
+                scan_policy = slipstone_engine::scan::ScanPolicy::parse(v)
+                    .ok_or_else(|| format!("--scan-policy {v:?}: expected off, warn, or strict"))?;
+            }
             _ => out.push(a.clone()),
         }
     }
@@ -318,6 +335,8 @@ fn rewrite(command: &str, args: &[String]) -> Result<Line, String> {
                 args: out,
                 model: None,
                 out: None,
+                model_path: None,
+                scan_policy,
             })
         };
     };
@@ -325,6 +344,7 @@ fn rewrite(command: &str, args: &[String]) -> Result<Line, String> {
         Model::Bonsai => "--gguf",
         Model::Inkling => "--checkpoint",
     };
+    let orig_path = path.clone();
     out.splice(0..0, [flag.to_owned(), path]);
     if matches!(command, "serve" | "check") && !has(&out, "--alias") {
         out.extend(["--alias".to_owned(), kind.alias().to_owned()]);
@@ -345,6 +365,8 @@ fn rewrite(command: &str, args: &[String]) -> Result<Line, String> {
         args: out,
         model: Some(kind),
         out: dispatcher_out,
+        model_path: Some(orig_path),
+        scan_policy,
     })
 }
 
@@ -454,13 +476,23 @@ fn main() -> ExitCode {
         "repack" => repack::main(rest),
         "doctor" if has(rest, "--help") || has(rest, "-h") => help(Some("doctor")),
         "doctor" => doctor::main(rest),
+        "scan" => scan_cli::main(rest),
         "trace" => trace_cli::main(rest),
         c @ ("run" | "serve" | "bench" | "check") => {
             if has(rest, "--help") || has(rest, "-h") {
                 return help(Some(c));
             }
             match rewrite(c, rest) {
-                Ok(line) => backend(c, line),
+                Ok(line) => {
+                    if c != "check"
+                        && let Some(mp) = &line.model_path
+                        && let Err(code) =
+                            scan_cli::preflight_model(Path::new(mp), line.scan_policy)
+                    {
+                        return code;
+                    }
+                    backend(c, line)
+                }
                 Err(e) => {
                     eprintln!("slipstone {c}: {e}\n(see `slipstone help {c}`)");
                     ExitCode::from(2)
@@ -579,6 +611,8 @@ mod tests {
         assert!(super::HELP_SERVE.contains("--snapshot-dir"));
         assert!(super::HELP_SERVE.contains("--x402-facilitator"));
         assert!(super::HELP_SERVE.contains("--x402-amount-per-1k-tokens"));
+        assert!(super::HELP_SERVE.contains("--scan-policy"));
+        assert!(super::HELP.contains("slipstone scan"));
         assert!(super::HELP_DOCTOR.contains("SLIPSTONE_CUDA_DRIVER"));
     }
 }

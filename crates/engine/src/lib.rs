@@ -48,6 +48,7 @@ pub mod loader;
 pub mod param;
 pub mod recurloop;
 pub mod sampling;
+pub mod scan;
 pub mod sha256;
 pub mod snapshot;
 pub mod trace;
