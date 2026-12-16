@@ -70,7 +70,7 @@ use crate::ffi::sys;
 
 use super::schema::{AnswerGuide, CompiledSchema};
 use super::vision::{DataUrlImage, parse_data_url};
-use crate::sampling::{STOP_MAX, SamplingOptions, narrow_field};
+use crate::sampling::{STOP_MAX, SamplingOptions, TokenLogprob, narrow_field};
 
 #[path = "chat.rs"]
 pub mod chat;
@@ -3286,6 +3286,9 @@ pub enum StreamSinkEvent<'a> {
     Poll,
     /// One generated token's bytes plus optional vocabulary special-token flag.
     Token(&'a [u8], Option<bool>),
+    /// One generated token's bytes, optional special-token flag, and its
+    /// exact `f64` log-probability record (`logprobs: true`).
+    TokenLogprob(&'a [u8], Option<bool>, &'a TokenLogprob),
     /// Synthetic framing bytes appended by a reply wrapper (e.g. `--plain-reply`
     /// closing JSON) streamed without counting as an extra generated token.
     WrapBytes(&'a [u8]),
@@ -3345,6 +3348,17 @@ pub trait Model {
     /// Set the caller's opaque 32-byte isolation scope digest (`X-Slipstone-Scope`)
     /// for prefix-cache and `.slipsnap` isolation on the upcoming generation.
     fn set_scope_digest(&mut self, _scope_digest: [u8; 32]) {}
+
+    /// Whether this backend computes exact per-token log-probabilities
+    /// (`logprobs: true`, `top_logprobs: 0..=20`) for `/v1/chat/completions`.
+    fn supports_logprobs(&self) -> bool {
+        false
+    }
+
+    /// Configure per-token log-probability capture for the upcoming generation.
+    /// `None` disables logprobs; `Some(k)` captures the chosen token's logprob
+    /// and the top `k` (`0..=20`) vocabulary alternatives.
+    fn set_logprobs_request(&mut self, _top_k: Option<usize>) {}
 
     /// Greedy generation after `prompt`, to `max` tokens or an end token,
     /// each token handed to `emit` once as it is chosen, with its bytes (an
@@ -5210,12 +5224,23 @@ fn run_job<M: Model>(
     let mut answered_call_ids: Vec<String> = Vec::new();
     let mut prefix_hint = PrefixHint::Compute;
     let mut resumed_id: Option<String> = None;
+    let logprobs_k = match &wire {
+        Wire::Chat(o) if o.logprobs => Some(usize::from(o.top_logprobs.unwrap_or(0))),
+        _ => None,
+    };
     let prepared = (|| {
         if scope_digest != [0_u8; 32] && !model.supports_scope_isolation() {
             return Err(http_err(
                 501,
                 "scope_unsupported",
                 "X-Slipstone-Scope isolation is not supported by this backend",
+            ));
+        }
+        if logprobs_k.is_some() && !model.supports_logprobs() {
+            return Err(http_err(
+                501,
+                "logprobs_unsupported",
+                "logprobs is not supported by this backend",
             ));
         }
         let uses_session = turn.store || turn.previous_response_id.is_some();
@@ -5509,6 +5534,7 @@ fn run_job<M: Model>(
     model.set_fast_mode(turn.fast_mode);
     model.set_sampling(&turn.sampling);
     model.set_scope_digest(scope_digest);
+    model.set_logprobs_request(logprobs_k);
     let StreamOutcome {
         alive,
         completed_session,
@@ -5990,9 +6016,19 @@ impl Events {
     }
 
     fn text(&mut self, delta: &str, ids: &Ids, out: &mut Vec<u8>) {
+        self.text_with_logprob(delta, None, ids, out);
+    }
+
+    fn text_with_logprob(
+        &mut self,
+        delta: &str,
+        logprob: Option<TokenLogprob>,
+        ids: &Ids,
+        out: &mut Vec<u8>,
+    ) {
         match self {
             Events::Responses(r) => r.text(delta, ids, out),
-            Events::Chat(c) => c.text(delta, out),
+            Events::Chat(c) => c.text_with_logprob(delta, logprob, out),
         }
     }
 
@@ -6183,6 +6219,16 @@ impl Answer<'_> {
     /// passes the stop sequences (the thinking does not): what may begin
     /// one is held until it cannot, or until the answer ends or calls.
     fn add(&mut self, chunk: &str, is_special: Option<bool>, done: bool) -> bool {
+        self.add_with_logprob(chunk, is_special, None, done)
+    }
+
+    fn add_with_logprob(
+        &mut self,
+        chunk: &str,
+        is_special: Option<bool>,
+        logprob: Option<TokenLogprob>,
+        done: bool,
+    ) -> bool {
         if self.stopped {
             return false;
         }
@@ -6212,7 +6258,8 @@ impl Answer<'_> {
         // stop sequence in the text ends the answer before the call was
         // written, and the call's end, like the answer's, decides a held one.
         let (visible, mut hit) = self.stop.push(&content);
-        self.rs.text(&visible, self.ids, &mut self.out);
+        self.rs
+            .text_with_logprob(&visible, logprob, self.ids, &mut self.out);
         if !hit && (done || !calls.is_empty()) {
             let (held, ended) = self.stop.finish();
             self.rs.text(&held, self.ids, &mut self.out);
@@ -6376,10 +6423,13 @@ fn stream_generation<M: Model>(
             if !alive || a.stopped {
                 return false;
             }
-            let (piece, is_special, count_token) = match event {
+            let (piece, is_special, count_token, logprob) = match event {
                 StreamSinkEvent::Poll => return true,
-                StreamSinkEvent::Token(piece, is_special) => (piece, is_special, true),
-                StreamSinkEvent::WrapBytes(piece) => (piece, Some(false), false),
+                StreamSinkEvent::Token(piece, is_special) => (piece, is_special, true, None),
+                StreamSinkEvent::TokenLogprob(piece, is_special, lp) => {
+                    (piece, is_special, true, Some(lp.clone()))
+                }
+                StreamSinkEvent::WrapBytes(piece) => (piece, Some(false), false, None),
             };
             if is_special.is_some() {
                 saw_token_flags = true;
@@ -6400,13 +6450,13 @@ fn stream_generation<M: Model>(
                 }
                 if cont && alive && !a.stopped {
                     let special = String::from_utf8_lossy(piece);
-                    cont = a.add(&special, Some(true), false);
+                    cont = a.add_with_logprob(&special, Some(true), logprob, false);
                 }
                 cont
             } else {
                 a.bytes.extend_from_slice(piece);
                 let chunk = slipstone_text::tokenizer::flush_valid_utf8_prefix(&mut a.bytes);
-                a.add(&chunk, is_special, false)
+                a.add_with_logprob(&chunk, is_special, logprob, false)
             };
             if !a.out.is_empty() {
                 alive = alive && sse.send(&a.out).is_ok();

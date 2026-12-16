@@ -893,6 +893,8 @@ pub struct BonsaiServeModel<'a> {
     calls_allowed: Cell<bool>,
     /// The sampling the next request sets ([`Model::set_sampling`]).
     sampling: SamplingOptions,
+    /// Per-request OpenAI `logprobs` capture (`None` = disabled, `Some(k)` = top-K `0..=20`).
+    logprobs_k: Option<usize>,
     /// Exact emitted token IDs from the most recent generation (empty if a
     /// [`SlotWrap`] wrapper rewrote the stream into JSON).
     last_tokens: Vec<u32>,
@@ -1009,6 +1011,7 @@ impl<'a> BonsaiServeModel<'a> {
             trace_take_backs: Vec::new(),
             calls_allowed: Cell::new(false),
             sampling: SamplingOptions::default(),
+            logprobs_k: None,
             last_tokens: Vec::new(),
             last_tokens_valid: false,
         }
@@ -1289,6 +1292,14 @@ impl Model for BonsaiServeModel<'_> {
         self.current_scope = scope_digest;
     }
 
+    fn supports_logprobs(&self) -> bool {
+        true
+    }
+
+    fn set_logprobs_request(&mut self, top_k: Option<usize>) {
+        self.logprobs_k = top_k;
+    }
+
     fn set_sampling(&mut self, sampling: &SamplingOptions) {
         self.sampling = *sampling;
     }
@@ -1375,7 +1386,8 @@ impl Model for BonsaiServeModel<'_> {
     ) -> Result<Generated, String> {
         self.generate_cancellable(prompt, max, guide, think, &mut |ev| match ev {
             StreamSinkEvent::Poll => true,
-            StreamSinkEvent::Token(piece, is_special) => emit(piece, is_special),
+            StreamSinkEvent::Token(piece, is_special)
+            | StreamSinkEvent::TokenLogprob(piece, is_special, _) => emit(piece, is_special),
             StreamSinkEvent::WrapBytes(piece) => emit(piece, Some(false)),
         })
     }
@@ -1445,6 +1457,25 @@ impl BonsaiServeModel<'_> {
     /// penalized by `history` (when penalties apply) and, with `guide`, drawn
     /// over the tokens it allows (taken by it), white space refused first when
     /// `white` (an answer's start, as the greedy guided path refuses it).
+    fn capture_logprob(
+        &self,
+        row: usize,
+        chosen: u32,
+        top_k: usize,
+    ) -> Result<crate::sampling::TokenLogprob, String> {
+        let logits = self
+            .engine
+            .read_logits_row(self.stream, row)
+            .map_err(|e| format!("read_logits: {e}"))?;
+        let pieces = &self.vocab_pieces;
+        Ok(crate::sampling::compute_token_logprob(
+            &logits,
+            chosen,
+            top_k,
+            |id| pieces.get(id as usize).cloned().unwrap_or_default(),
+        ))
+    }
+
     fn draw(
         &self,
         row: usize,
@@ -1516,16 +1547,27 @@ impl BonsaiServeModel<'_> {
         let sampler = req.resolve(self.opts.sample, seed);
         // `greedy_answer` shapes the server's own sampling only: a request that
         // sets a sampling field is drawn as it asks, its answer included.
+        let logprobs_k = self.logprobs_k;
         let greedy_answer = self.opts.greedy_answer && req.is_default();
-        let mut host =
-            (!sampler.plain_greedy() && sampler.device_params().is_none()).then(|| HostDraw {
-                sampler,
-                history: History::new(prompt, &[]),
-            });
-        let drawn = sampler
-            .device_params()
-            .filter(|_| starts_thinking || !greedy_answer)
-            .map(|p| (p, seed));
+        let host_sampler = if !starts_thinking && greedy_answer {
+            Sampler::GREEDY
+        } else {
+            sampler
+        };
+        let mut host = (logprobs_k.is_some()
+            || (!sampler.plain_greedy() && sampler.device_params().is_none()))
+        .then(|| HostDraw {
+            sampler: host_sampler,
+            history: History::new(prompt, &[]),
+        });
+        let drawn = if logprobs_k.is_some() {
+            None
+        } else {
+            sampler
+                .device_params()
+                .filter(|_| starts_thinking || !greedy_answer)
+                .map(|p| (p, seed))
+        };
         let host_draws = host.as_ref().is_some_and(|h| !h.sampler.greedy());
         self.last_seed = (drawn.is_some() || host_draws).then_some(seed);
         self.engine
@@ -1640,6 +1682,12 @@ impl BonsaiServeModel<'_> {
         if let Some(h) = &host {
             next_tok = self.draw(self.engine.last_row(), &h.sampler, Some(&h.history), None)?;
         }
+        let mut pending_lp: Option<crate::sampling::TokenLogprob> = match logprobs_k {
+            Some(k) if !(next_tok == sp.im_end || next_tok == sp.endoftext) => {
+                Some(self.capture_logprob(self.engine.last_row(), next_tok, k)?)
+            }
+            _ => None,
+        };
 
         let first_token_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_dec = Instant::now();
@@ -1713,6 +1761,10 @@ impl BonsaiServeModel<'_> {
                         break;
                     }
                     let piece = self.piece(chosen);
+                    let lp = match logprobs_k {
+                        Some(k) => Some(self.capture_logprob(row, chosen, k)?),
+                        None => None,
+                    };
                     answer_begun |= !blank(&piece);
                     emitted += 1;
                     self.last_tokens.push(chosen);
@@ -1722,10 +1774,12 @@ impl BonsaiServeModel<'_> {
                     if let Some(h) = host.as_mut() {
                         h.history.push(chosen);
                     }
-                    if !sink(StreamSinkEvent::Token(
-                        &piece,
-                        Some(self.tok.is_special_id(chosen)),
-                    )) {
+                    let sp_flag = Some(self.tok.is_special_id(chosen));
+                    let sent = match lp.as_ref() {
+                        Some(rec) => sink(StreamSinkEvent::TokenLogprob(&piece, sp_flag, rec)),
+                        None => sink(StreamSinkEvent::Token(&piece, sp_flag)),
+                    };
+                    if !sent {
                         sink_alive = false;
                         break;
                     }
@@ -1906,8 +1960,12 @@ impl BonsaiServeModel<'_> {
                 self.engine
                     .set_sampler(None)
                     .map_err(|e| format!("set_sampler: {e}"))?;
+                if let Some(h) = host.as_mut() {
+                    h.sampler = Sampler::GREEDY;
+                }
             }
 
+            let cur_lp = pending_lp.take();
             let piece = self.piece(tok_id);
             emitted += 1;
             self.last_tokens.push(tok_id);
@@ -1927,12 +1985,18 @@ impl BonsaiServeModel<'_> {
                         w.finish(&mut wrapped);
                         wrap = None;
                     }
-                    sink(StreamSinkEvent::Token(&wrapped, Some(false)))
+                    match cur_lp.as_ref() {
+                        Some(lp) => sink(StreamSinkEvent::TokenLogprob(&wrapped, Some(false), lp)),
+                        None => sink(StreamSinkEvent::Token(&wrapped, Some(false))),
+                    }
                 }
-                _ => sink(StreamSinkEvent::Token(
-                    &piece,
-                    Some(self.tok.is_special_id(tok_id)),
-                )),
+                _ => {
+                    let sp_flag = Some(self.tok.is_special_id(tok_id));
+                    match cur_lp.as_ref() {
+                        Some(lp) => sink(StreamSinkEvent::TokenLogprob(&piece, sp_flag, lp)),
+                        None => sink(StreamSinkEvent::Token(&piece, sp_flag)),
+                    }
+                }
             };
             if !alive {
                 sink_alive = false;
@@ -1953,6 +2017,10 @@ impl BonsaiServeModel<'_> {
                 if let Some(h) = &host {
                     first_ans = self.draw(0, &h.sampler, Some(&h.history), None)?;
                 }
+                pending_lp = match logprobs_k {
+                    Some(k) if !is_eos(first_ans) => Some(self.capture_logprob(0, first_ans, k)?),
+                    _ => None,
+                };
                 pending.push_back(first_ans);
                 continue;
             }
@@ -1971,6 +2039,9 @@ impl BonsaiServeModel<'_> {
                     self.engine
                         .set_sampler(None)
                         .map_err(|e| format!("set_sampler: {e}"))?;
+                    if let Some(h) = host.as_mut() {
+                        h.sampler = Sampler::GREEDY;
+                    }
                 }
                 let mut last_injected = tok_id;
                 for &cid in &cap_close_ids {
@@ -2016,6 +2087,10 @@ impl BonsaiServeModel<'_> {
                     if let Some(h) = &host {
                         next_tok = self.draw(0, &h.sampler, Some(&h.history), None)?;
                     }
+                    pending_lp = match logprobs_k {
+                        Some(k) if !is_eos(next_tok) => Some(self.capture_logprob(0, next_tok, k)?),
+                        _ => None,
+                    };
                     pending.push_back(next_tok);
                 }
                 continue;
@@ -2054,6 +2129,10 @@ impl BonsaiServeModel<'_> {
                 if let Some(h) = &host {
                     t = self.draw(0, &h.sampler, Some(&h.history), None)?;
                 }
+                pending_lp = match logprobs_k {
+                    Some(k) if !is_eos(t) => Some(self.capture_logprob(0, t, k)?),
+                    _ => None,
+                };
                 pending.push_back(t);
             }
         }

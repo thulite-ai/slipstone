@@ -4831,6 +4831,7 @@ pub struct BonsaiMetalServeModel {
     plain_slot: RefCell<Option<String>>,
     calls_allowed: Cell<bool>,
     sampling: SamplingOptions,
+    logprobs_k: Option<usize>,
     logits_buf: Vec<f32>,
     last_tokens: Vec<u32>,
     last_tokens_valid: bool,
@@ -4931,6 +4932,7 @@ impl BonsaiMetalServeModel {
             plain_slot: RefCell::new(None),
             calls_allowed: Cell::new(false),
             sampling: SamplingOptions::default(),
+            logprobs_k: None,
             last_tokens: Vec::new(),
             last_tokens_valid: false,
         }
@@ -4970,6 +4972,23 @@ impl BonsaiMetalServeModel {
             .rev()
             .find(|&i| prompt.get(i..i + n) == Some(self.turn_open.as_slice()))
             .map_or(prompt.len(), |i| i + n)
+    }
+
+    fn capture_logprob(
+        &mut self,
+        chosen: u32,
+        top_k: usize,
+    ) -> Result<crate::sampling::TokenLogprob, String> {
+        self.engine
+            .read_logits(&mut self.logits_buf)
+            .map_err(|e| format!("read_logits: {e}"))?;
+        let pieces = &self.vocab_pieces;
+        Ok(crate::sampling::compute_token_logprob(
+            &self.logits_buf,
+            chosen,
+            top_k,
+            |id| pieces.get(id as usize).cloned().unwrap_or_default(),
+        ))
     }
 
     fn select_token(
@@ -5177,6 +5196,14 @@ impl Model for BonsaiMetalServeModel {
         self.current_scope = scope_digest;
     }
 
+    fn supports_logprobs(&self) -> bool {
+        true
+    }
+
+    fn set_logprobs_request(&mut self, top_k: Option<usize>) {
+        self.logprobs_k = top_k;
+    }
+
     fn set_sampling(&mut self, opts: &SamplingOptions) {
         self.sampling = *opts;
     }
@@ -5264,7 +5291,8 @@ impl Model for BonsaiMetalServeModel {
     ) -> Result<Generated, String> {
         self.generate_cancellable(prompt, max, guide, think, &mut |ev| match ev {
             StreamSinkEvent::Poll => true,
-            StreamSinkEvent::Token(bytes, is_special) => emit(bytes, is_special),
+            StreamSinkEvent::Token(bytes, is_special)
+            | StreamSinkEvent::TokenLogprob(bytes, is_special, _) => emit(bytes, is_special),
             StreamSinkEvent::WrapBytes(bytes) => emit(bytes, Some(false)),
         })
     }
@@ -5456,8 +5484,10 @@ impl Model for BonsaiMetalServeModel {
             .or(self.opts.seed)
             .unwrap_or_else(|| self.fresh_seed());
         let sampler = req.resolve(self.opts.sample, seed);
+        let logprobs_k = self.logprobs_k;
         let greedy_answer = self.opts.greedy_answer && req.is_default();
-        let host_only = !sampler.plain_greedy() && sampler.device_params().is_none();
+        let host_only =
+            logprobs_k.is_some() || (!sampler.plain_greedy() && sampler.device_params().is_none());
         let dev_sampler = sampler.device_params().map(|p| (p, seed));
         // Match CUDA: wrap only when both a plain-reply slot and a schema guide exist.
         let mut wrap = match (self.plain_slot.borrow_mut().take(), guide.is_some()) {
@@ -5533,6 +5563,10 @@ impl Model for BonsaiMetalServeModel {
         if opened_call {
             guide = None;
         }
+        let mut cur_lp = match logprobs_k {
+            Some(k) if !is_eos(cur_tok) => Some(self.capture_logprob(cur_tok, k)?),
+            _ => None,
+        };
 
         while emitted < max {
             if is_eos(cur_tok) {
@@ -5567,12 +5601,18 @@ impl Model for BonsaiMetalServeModel {
                         w.finish(&mut wrapped);
                         wrap = None;
                     }
-                    sink(StreamSinkEvent::Token(&wrapped, Some(false)))
+                    match cur_lp.as_ref() {
+                        Some(lp) => sink(StreamSinkEvent::TokenLogprob(&wrapped, Some(false), lp)),
+                        None => sink(StreamSinkEvent::Token(&wrapped, Some(false))),
+                    }
                 }
-                _ => sink(StreamSinkEvent::Token(
-                    &piece,
-                    Some(self.tok.is_special_id(cur_tok)),
-                )),
+                _ => {
+                    let sp_flag = Some(self.tok.is_special_id(cur_tok));
+                    match cur_lp.as_ref() {
+                        Some(lp) => sink(StreamSinkEvent::TokenLogprob(&piece, sp_flag, lp)),
+                        None => sink(StreamSinkEvent::Token(&piece, sp_flag)),
+                    }
+                }
             };
             if !alive {
                 sink_alive = false;
@@ -5774,6 +5814,10 @@ impl Model for BonsaiMetalServeModel {
             if opened_call {
                 guide = None;
             }
+            cur_lp = match logprobs_k {
+                Some(k) if !is_eos(next_tok) => Some(self.capture_logprob(next_tok, k)?),
+                _ => None,
+            };
             cur_tok = next_tok;
         }
 

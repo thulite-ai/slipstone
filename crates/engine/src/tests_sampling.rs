@@ -1034,3 +1034,67 @@ fn full_vocab_min_p_uses_f64_gap_on_large_finite_logits() {
         );
     }
 }
+
+#[test]
+fn compute_token_logprob_exact_f64_ordering_and_tiebreak() {
+    let logits = [
+        1.0_f32,
+        3.0_f32,
+        3.0_f32,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        2.0_f32,
+    ];
+    let rec =
+        crate::sampling::compute_token_logprob(&logits, 1, 4, |id| format!("t{id}").into_bytes());
+    assert_eq!(rec.chosen.token_id, 1);
+    assert_eq!(rec.chosen.bytes, b"t1");
+    // Expected descending order: id=1 (3.0), id=2 (3.0), id=5 (2.0), id=0 (1.0).
+    let ids: Vec<u32> = rec.top.iter().map(|e| e.token_id).collect();
+    assert_eq!(ids, vec![1, 2, 5, 0]);
+    let prob_sum: f64 = rec.top.iter().map(|e| e.logprob.exp()).sum();
+    assert!(
+        (prob_sum - 1.0).abs() < 1e-12,
+        "exact f64 log-softmax probabilities must sum to 1, got {prob_sum}"
+    );
+    assert!((rec.chosen.logprob - rec.top[0].logprob).abs() < 1e-15);
+
+    // top_k == 0 returns empty top list while keeping exact chosen logprob.
+    let zero_k =
+        crate::sampling::compute_token_logprob(&logits, 5, 0, |id| format!("t{id}").into_bytes());
+    assert_eq!(zero_k.top.len(), 0);
+    assert!((zero_k.chosen.logprob - rec.top[2].logprob).abs() < 1e-15);
+
+    // Non-finite chosen logit maps to finite floor, never NaN/inf.
+    let nonfinite =
+        crate::sampling::compute_token_logprob(&logits, 3, 2, |id| format!("t{id}").into_bytes());
+    assert!(nonfinite.chosen.logprob.is_finite());
+    assert!(nonfinite.chosen.logprob <= -9999.0);
+}
+
+#[test]
+fn logprob_kl_and_cosine_identity_and_divergence() {
+    let logits_a = [0.5_f32, 3.0_f32, 2.0_f32, 1.0_f32];
+    let logits_b = [0.5_f32, 1.0_f32, 3.0_f32, 2.0_f32];
+    let rec_a = crate::sampling::compute_token_logprob(&logits_a, 1, 4, |id| vec![id as u8]);
+    let rec_b = crate::sampling::compute_token_logprob(&logits_b, 2, 4, |id| vec![id as u8]);
+    let (kl_same, cos_same) = crate::sampling::logprob_kl_and_cosine(&rec_a.top, &rec_a.top);
+    assert!(
+        kl_same < 1e-12,
+        "identical distributions must have ~0 KL, got {kl_same}"
+    );
+    assert!(
+        (cos_same - 1.0).abs() < 1e-12,
+        "identical distributions must have cos=1, got {cos_same}"
+    );
+
+    let (kl_diff, cos_diff) = crate::sampling::logprob_kl_and_cosine(&rec_a.top, &rec_b.top);
+    assert!(
+        kl_diff > 0.1,
+        "shifted distributions must have positive KL, got {kl_diff}"
+    );
+    assert!(
+        cos_diff < 0.9,
+        "shifted distributions must have cosine < 0.9, got {cos_diff}"
+    );
+}

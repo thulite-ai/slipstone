@@ -1923,7 +1923,12 @@ fn chat_requests_map_onto_a_turn() {
     assert_eq!(status("", user), 200);
     assert_eq!(status(r#","n":1"#, user), 200);
     assert_eq!(status(r#","n":2"#, user), 400);
-    assert_eq!(status(r#","logprobs":true"#, user), 400);
+    assert_eq!(status(r#","logprobs":true"#, user), 200);
+    assert_eq!(status(r#","logprobs":true,"top_logprobs":0"#, user), 200);
+    assert_eq!(status(r#","logprobs":true,"top_logprobs":20"#, user), 200);
+    assert_eq!(status(r#","logprobs":true,"top_logprobs":21"#, user), 400);
+    assert_eq!(status(r#","top_logprobs":5"#, user), 400);
+    assert_eq!(status(r#","logprobs":"yes""#, user), 400);
     assert_eq!(status(r#","logprobs":false"#, user), 200);
     assert_eq!(
         status(r#","response_format":{"type":"json_object"}"#, user),
@@ -2400,7 +2405,7 @@ fn chat_stream_writes_chunks_then_done() {
     let opts = ChatOptions {
         stream: true,
         include_usage: true,
-        ignored: Vec::new(),
+        ..ChatOptions::default()
     };
     let mut s = ChatStream::new("chatcmpl-1".to_owned(), ALIAS, opts.clone());
     let mut out = Vec::new();
@@ -7245,4 +7250,145 @@ fn proxy_probe_stays_disconnected_after_guard_teardown_and_tolerates_port_reuse(
     );
     drop(new_guard);
     assert!(probe_new.disconnected(&wire_stream2));
+}
+
+#[test]
+fn chat_completions_logprobs_streaming_non_streaming_and_501_gate() {
+    struct LogprobsModel {
+        supported: bool,
+        last_k: Option<usize>,
+    }
+    impl Model for LogprobsModel {
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(vec![1; text.len().clamp(1, 16)])
+        }
+        fn supports_logprobs(&self) -> bool {
+            self.supported
+        }
+        fn set_logprobs_request(&mut self, top_k: Option<usize>) {
+            self.last_k = top_k;
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            let _ = emit(b"Hi");
+            Ok(Generated {
+                tokens: 1,
+                cached_tokens: 0,
+                first_token_ms: 1.0,
+                decode_ms: 1.0,
+                ended: true,
+            })
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            let logits = [4.0_f32, 2.0_f32, 1.0_f32];
+            let words: [&[u8]; 3] = [b"Hello", b"World", b"!"];
+            let lp = crate::sampling::compute_token_logprob(
+                &logits,
+                0,
+                self.last_k.unwrap_or(0),
+                |id| words.get(id as usize).copied().unwrap_or(b"?").to_vec(),
+            );
+            let _ = match self.last_k {
+                Some(_) => sink(StreamSinkEvent::TokenLogprob(b"Hello", Some(false), &lp)),
+                None => sink(StreamSinkEvent::Token(b"Hello", Some(false))),
+            };
+            Ok(Generated {
+                tokens: 1,
+                cached_tokens: 0,
+                first_token_ms: 1.0,
+                decode_ms: 1.0,
+                ended: true,
+            })
+        }
+    }
+
+    // 1. Backend without logprobs support fails closed with 501 `logprobs_unsupported`.
+    let listener_no = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_no = listener_no.local_addr().unwrap();
+    let (tx_no, rx_no) = mpsc::channel();
+    let stop_no = tx_no.clone();
+    let h_no = thread::spawn(move || {
+        let mut model = LogprobsModel {
+            supported: false,
+            last_k: None,
+        };
+        serve(listener_no, &config(), &mut model, (tx_no, rx_no)).unwrap()
+    });
+    let body_lp = format!(
+        r#"{{"model":"{ALIAS}","stream":false,"logprobs":true,"top_logprobs":2,"messages":[{{"role":"user","content":"Hi"}}]}}"#
+    );
+    let resp_no = fetch(addr_no, "POST", "/v1/chat/completions", Some(&body_lp)).unwrap();
+    assert_eq!(
+        resp_no.status,
+        501,
+        "unsupported backend must return 501: {}",
+        String::from_utf8_lossy(&resp_no.body)
+    );
+    assert!(
+        String::from_utf8_lossy(&resp_no.body).contains("logprobs_unsupported"),
+        "{}",
+        String::from_utf8_lossy(&resp_no.body)
+    );
+    stop_no.send(Control::Shutdown).unwrap();
+    let _ = h_no.join().unwrap();
+
+    // 2. Backend with logprobs support returns exact OpenAI JSON in both non-streaming & SSE modes.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let h = thread::spawn(move || {
+        let mut model = LogprobsModel {
+            supported: true,
+            last_k: None,
+        };
+        serve(listener, &config(), &mut model, (tx, rx)).unwrap()
+    });
+    let resp = fetch(addr, "POST", "/v1/chat/completions", Some(&body_lp)).unwrap();
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let txt = String::from_utf8_lossy(&resp.body);
+    assert!(txt.contains("\"logprobs\":{\"content\":[{"), "{txt}");
+    assert!(txt.contains("\"token\":\"Hello\""), "{txt}");
+    assert!(txt.contains("\"bytes\":[72,101,108,108,111]"), "{txt}");
+    assert!(txt.contains("\"top_logprobs\":[{"), "{txt}");
+    assert!(txt.contains("\"token\":\"World\""), "{txt}");
+
+    // Streaming SSE mode carries `choices[0].logprobs.content` per token chunk.
+    let body_sse = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"logprobs":true,"top_logprobs":2,"messages":[{{"role":"user","content":"Hi"}}]}}"#
+    );
+    let resp_sse = fetch(addr, "POST", "/v1/chat/completions", Some(&body_sse)).unwrap();
+    assert_eq!(resp_sse.status, 200);
+    let sse_txt = String::from_utf8_lossy(&resp_sse.body);
+    assert!(
+        sse_txt.contains("\"logprobs\":{\"content\":[{\"token\":\"Hello\""),
+        "{sse_txt}"
+    );
+    assert!(sse_txt.contains("data: [DONE]"), "{sse_txt}");
+
+    // Subsequent request without logprobs returns `"logprobs":null` (no state leak).
+    let body_plain = format!(
+        r#"{{"model":"{ALIAS}","stream":false,"messages":[{{"role":"user","content":"Hi"}}]}}"#
+    );
+    let resp_plain = fetch(addr, "POST", "/v1/chat/completions", Some(&body_plain)).unwrap();
+    assert_eq!(resp_plain.status, 200);
+    assert!(
+        String::from_utf8_lossy(&resp_plain.body).contains("\"logprobs\":null"),
+        "{}",
+        String::from_utf8_lossy(&resp_plain.body)
+    );
+    stop.send(Control::Shutdown).unwrap();
+    let _ = h.join().unwrap();
 }

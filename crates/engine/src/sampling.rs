@@ -52,6 +52,173 @@ pub const TOP_K_MAX: usize = 1_000_000;
 /// Most stop sequences a request may name.
 pub const STOP_MAX: usize = 4;
 
+/// Maximum `top_logprobs` alternatives returned per token (OpenAI Chat Completions cap).
+pub const TOP_LOGPROBS_MAX: usize = 20;
+
+/// One vocabulary candidate and its `f64`-computed natural log-probability.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprobEntry {
+    /// Vocabulary token ID.
+    pub token_id: u32,
+    /// Raw decoded token bytes (may be a partial UTF-8 sequence).
+    pub bytes: Vec<u8>,
+    /// Natural log-probability `ln(P(token))` computed in `f64` (clamped finite for JSON).
+    pub logprob: f64,
+}
+
+/// Per-token log-probability record for OpenAI `choices[0].logprobs.content`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprob {
+    /// Chosen token and its log-probability.
+    pub chosen: TokenLogprobEntry,
+    /// Up to `top_logprobs` highest-probability tokens sorted descending by logit
+    /// (ties broken by ascending token ID).
+    pub top: Vec<TokenLogprobEntry>,
+}
+
+/// Compute exact `f64` log-softmax for `chosen_id` and the `top_k` largest-logit
+/// vocabulary tokens in two linear passes without allocating a full-vocab sort.
+/// Non-finite logits (`NaN` / `-inf`) never produce non-finite JSON values.
+pub fn compute_token_logprob<F>(
+    logits: &[f32],
+    chosen_id: u32,
+    top_k: usize,
+    mut piece_of: F,
+) -> TokenLogprob
+where
+    F: FnMut(u32) -> Vec<u8>,
+{
+    let k = top_k.min(TOP_LOGPROBS_MAX);
+    let mut max_logit = f64::NEG_INFINITY;
+    for &v in logits {
+        let f = f64::from(v);
+        if f.is_finite() && f > max_logit {
+            max_logit = f;
+        }
+    }
+    let mut sum_exp = 0.0_f64;
+    let mut top: Vec<(u32, f64)> = Vec::with_capacity(k.saturating_add(1));
+
+    for (idx, &v) in logits.iter().enumerate() {
+        let f = f64::from(v);
+        if !f.is_finite() {
+            continue;
+        }
+        if max_logit.is_finite() {
+            sum_exp += (f - max_logit).exp();
+        }
+        if k > 0
+            && let Ok(tid) = u32::try_from(idx)
+        {
+            let worst_ok = top.len() < k
+                || top.last().is_some_and(|&(w_id, w_val)| {
+                    f > w_val || (f.to_bits() == w_val.to_bits() && tid < w_id)
+                });
+            if worst_ok {
+                let pos = top
+                    .binary_search_by(|&(o_id, o_val)| {
+                        f.total_cmp(&o_val).then_with(|| o_id.cmp(&tid))
+                    })
+                    .unwrap_or_else(|e| e);
+                top.insert(pos, (tid, f));
+                if top.len() > k {
+                    top.pop();
+                }
+            }
+        }
+    }
+
+    let lse = if max_logit.is_finite() && sum_exp > 0.0 {
+        max_logit + sum_exp.ln()
+    } else {
+        0.0
+    };
+    let to_lp = |val: f64| -> f64 {
+        if val.is_finite() && max_logit.is_finite() && sum_exp > 0.0 {
+            (val - lse).min(0.0)
+        } else {
+            -9999.0
+        }
+    };
+
+    let chosen_val = usize::try_from(chosen_id)
+        .ok()
+        .and_then(|i| logits.get(i).copied())
+        .map_or(f64::NEG_INFINITY, f64::from);
+    let chosen = TokenLogprobEntry {
+        token_id: chosen_id,
+        bytes: piece_of(chosen_id),
+        logprob: to_lp(chosen_val),
+    };
+    let top_entries = top
+        .into_iter()
+        .map(|(tid, val)| TokenLogprobEntry {
+            token_id: tid,
+            bytes: piece_of(tid),
+            logprob: to_lp(val),
+        })
+        .collect();
+
+    TokenLogprob {
+        chosen,
+        top: top_entries,
+    }
+}
+
+/// Compare two top-K log-probability lists on their shared token IDs, returning
+/// `(symmetric_kl_nats, probability_cosine)` for differential parity checks.
+#[must_use]
+pub fn logprob_kl_and_cosine(
+    ref_top: &[TokenLogprobEntry],
+    cand_top: &[TokenLogprobEntry],
+) -> (f64, f64) {
+    let eps = 1e-12_f64;
+    let mut keys: Vec<u32> = Vec::with_capacity(ref_top.len().saturating_add(cand_top.len()));
+    for e in ref_top.iter().chain(cand_top.iter()) {
+        if !keys.contains(&e.token_id) {
+            keys.push(e.token_id);
+        }
+    }
+    if keys.is_empty() {
+        return (0.0, 1.0);
+    }
+    let prob = |list: &[TokenLogprobEntry], id: u32| -> f64 {
+        list.iter()
+            .find(|e| e.token_id == id)
+            .map_or(eps, |e| e.logprob.exp().max(eps))
+    };
+    let mut p_vec: Vec<f64> = keys.iter().map(|&id| prob(ref_top, id)).collect();
+    let mut q_vec: Vec<f64> = keys.iter().map(|&id| prob(cand_top, id)).collect();
+    let ps: f64 = p_vec.iter().sum();
+    let qs: f64 = q_vec.iter().sum();
+    if ps > 0.0 {
+        for x in &mut p_vec {
+            *x /= ps;
+        }
+    }
+    if qs > 0.0 {
+        for x in &mut q_vec {
+            *x /= qs;
+        }
+    }
+    let mut sym_kl = 0.0_f64;
+    let mut dot = 0.0_f64;
+    let mut np = 0.0_f64;
+    let mut nq = 0.0_f64;
+    for (p, q) in p_vec.iter().zip(q_vec.iter()) {
+        sym_kl += f64::midpoint(p * (p / q).ln(), q * (q / p).ln());
+        dot += p * q;
+        np += p * p;
+        nq += q * q;
+    }
+    let cos = if np > 0.0 && nq > 0.0 {
+        (dot / (np.sqrt() * nq.sqrt())).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    (sym_kl.max(0.0), cos)
+}
+
 /// The sampling settings one request sent: `None` for a field it left out
 /// (the server's own setting stands).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

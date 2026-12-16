@@ -48,6 +48,7 @@ use super::{
     Turn, Usage, arguments_ok, get, http_err, members, only, optional_string, q, sampling_fields,
     string,
 };
+use crate::sampling::{TOP_LOGPROBS_MAX, TokenLogprob, TokenLogprobEntry};
 
 /// What a chat request asks of the answer beyond its [`Turn`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -56,6 +57,10 @@ pub struct ChatOptions {
     pub stream: bool,
     /// Send the usage chunk before `[DONE]` (`stream_options.include_usage`).
     pub include_usage: bool,
+    /// Emit per-token log-probabilities in `choices[0].logprobs`.
+    pub logprobs: bool,
+    /// Optional count of top alternative tokens (`0..=20`) per emitted token.
+    pub top_logprobs: Option<u8>,
     /// Fields the request set that the server takes but does not apply:
     /// names from [`IGNORED_KNOWN`], and [`IGNORED_OTHER`] once for every
     /// other field. Only these static tokens are ever kept, never a
@@ -120,7 +125,7 @@ pub const IGNORED_KNOWN: [&str; 15] = [
 pub const IGNORED_OTHER: &str = "other";
 
 /// Top-level fields taken and applied.
-pub const APPLIED: [&str; 22] = [
+pub const APPLIED: [&str; 24] = [
     "model",
     "messages",
     "stream",
@@ -143,10 +148,9 @@ pub const APPLIED: [&str; 22] = [
     "seed",
     "stop",
     "logit_bias",
+    "logprobs",
+    "top_logprobs",
 ];
-
-/// Top-level fields refused unless absent, `null` or `false`.
-const REFUSED_UNLESS_OFF: [&str; 2] = ["logprobs", "top_logprobs"];
 
 fn bad(m: impl Into<String>) -> HttpError {
     http_err(400, "bad_request", m)
@@ -461,15 +465,30 @@ pub fn parse_chat(body: &[u8], cfg: &ServeConfig) -> Result<(Turn, ChatOptions),
         Some(Json::Number(n)) if n == "1" => {}
         Some(_) => return Err(bad("n: only 1")),
     }
-    for key in REFUSED_UNLESS_OFF {
-        if !matches!(get(top, key), None | Some(Json::Null | Json::Bool(false))) {
-            return Err(http_err(
-                400,
-                "unsupported",
-                format!("{key}: not supported"),
-            ));
+    opts.logprobs = match get(top, "logprobs") {
+        None | Some(Json::Null | Json::Bool(false)) => false,
+        Some(Json::Bool(true)) => true,
+        Some(_) => return Err(bad("logprobs: not a boolean")),
+    };
+    opts.top_logprobs = match get(top, "top_logprobs") {
+        None | Some(Json::Null) => None,
+        Some(Json::Number(n)) => {
+            if !opts.logprobs {
+                return Err(bad("top_logprobs requires logprobs: true"));
+            }
+            let k = n
+                .parse::<usize>()
+                .ok()
+                .filter(|v| *v <= TOP_LOGPROBS_MAX)
+                .ok_or_else(|| bad(format!("top_logprobs: 0 to {TOP_LOGPROBS_MAX}")))?;
+            u8::try_from(k).ok()
         }
-    }
+        Some(_) => {
+            return Err(bad(format!(
+                "top_logprobs: integer 0 to {TOP_LOGPROBS_MAX}"
+            )));
+        }
+    };
     let (max, fit) = match ceiling_of(top, cfg.max_output_tokens)? {
         Some(n) => (n, false),
         None => (cfg.max_output_tokens, true),
@@ -511,7 +530,7 @@ pub fn parse_chat(body: &[u8], cfg: &ServeConfig) -> Result<(Turn, ChatOptions),
     // spelling, anything else as `other`. `members` bounded the count.
     for (k, v) in top {
         let k = k.as_str();
-        if APPLIED.contains(&k) || REFUSED_UNLESS_OFF.contains(&k) || matches!(v, Json::Null) {
+        if APPLIED.contains(&k) || matches!(v, Json::Null) {
             continue;
         }
         match IGNORED_KNOWN.iter().find(|n| **n == k) {
@@ -606,9 +625,72 @@ pub struct ChatStream {
     opts: ChatOptions,
     content: String,
     reasoning: String,
+    content_logprobs: Vec<TokenLogprob>,
     call: Option<(String, String, String)>,
     finish: Option<(&'static str, Usage)>,
     ended: bool,
+}
+
+fn format_logprob_entry(entry: &TokenLogprobEntry) -> String {
+    let tok_text = String::from_utf8_lossy(&entry.bytes);
+    let lp = if entry.logprob.is_finite() {
+        entry.logprob
+    } else {
+        -9999.0
+    };
+    let mut bytes_json = String::from("[");
+    for (i, &b) in entry.bytes.iter().enumerate() {
+        if i > 0 {
+            bytes_json.push(',');
+        }
+        let _ = write!(bytes_json, "{b}");
+    }
+    bytes_json.push(']');
+    format!(
+        "{{\"token\":{},\"logprob\":{lp:.6},\"bytes\":{bytes_json}}}",
+        q(&tok_text)
+    )
+}
+
+fn format_token_logprob(lp: &TokenLogprob) -> String {
+    let tok_text = String::from_utf8_lossy(&lp.chosen.bytes);
+    let score = if lp.chosen.logprob.is_finite() {
+        lp.chosen.logprob
+    } else {
+        -9999.0
+    };
+    let mut bytes_json = String::from("[");
+    for (i, &b) in lp.chosen.bytes.iter().enumerate() {
+        if i > 0 {
+            bytes_json.push(',');
+        }
+        let _ = write!(bytes_json, "{b}");
+    }
+    bytes_json.push(']');
+    let mut tops = String::from("[");
+    for (i, e) in lp.top.iter().enumerate() {
+        if i > 0 {
+            tops.push(',');
+        }
+        tops.push_str(&format_logprob_entry(e));
+    }
+    tops.push(']');
+    format!(
+        "{{\"token\":{},\"logprob\":{score:.6},\"bytes\":{bytes_json},\"top_logprobs\":{tops}}}",
+        q(&tok_text)
+    )
+}
+
+fn format_logprobs_object(entries: &[TokenLogprob]) -> String {
+    let mut out = String::from("{\"content\":[");
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format_token_logprob(e));
+    }
+    out.push_str("]}");
+    out
 }
 
 fn now() -> u64 {
@@ -639,6 +721,7 @@ impl ChatStream {
             opts,
             content: String::new(),
             reasoning: String::new(),
+            content_logprobs: Vec::new(),
             call: None,
             finish: None,
             ended: false,
@@ -652,12 +735,26 @@ impl ChatStream {
     }
 
     fn chunk(&self, delta: &str, finish: Option<&str>, out: &mut Vec<u8>) {
+        self.chunk_with_logprobs(delta, None, finish, out);
+    }
+
+    fn chunk_with_logprobs(
+        &self,
+        delta: &str,
+        logprobs: Option<&TokenLogprob>,
+        finish: Option<&str>,
+        out: &mut Vec<u8>,
+    ) {
         if !self.opts.stream {
             return;
         }
         let finish = finish.map_or_else(|| "null".to_owned(), q);
+        let lp_json = match logprobs {
+            Some(lp) if self.opts.logprobs => format_logprobs_object(core::slice::from_ref(lp)),
+            _ => "null".to_owned(),
+        };
         let json = format!(
-            "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"system_fingerprint\":null,\"choices\":[{{\"index\":0,\"delta\":{delta},\"logprobs\":null,\"finish_reason\":{finish}}}]}}",
+            "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"system_fingerprint\":null,\"choices\":[{{\"index\":0,\"delta\":{delta},\"logprobs\":{lp_json},\"finish_reason\":{finish}}}]}}",
             q(&self.id),
             self.created,
             q(&self.model)
@@ -691,11 +788,32 @@ impl ChatStream {
 
     /// Answer text, as `delta.content`.
     pub fn text(&mut self, delta: &str, out: &mut Vec<u8>) {
+        self.text_with_logprob(delta, None, out);
+    }
+
+    /// Answer text with an optional per-token log-probability record.
+    pub fn text_with_logprob(
+        &mut self,
+        delta: &str,
+        logprob: Option<TokenLogprob>,
+        out: &mut Vec<u8>,
+    ) {
         if delta.is_empty() || self.called() || self.ended {
             return;
         }
         self.content.push_str(delta);
-        self.chunk(&format!("{{\"content\":{}}}", q(delta)), None, out);
+        if self.opts.stream {
+            self.chunk_with_logprobs(
+                &format!("{{\"content\":{}}}", q(delta)),
+                logprob.as_ref(),
+                None,
+                out,
+            );
+        } else if self.opts.logprobs
+            && let Some(lp) = logprob
+        {
+            self.content_logprobs.push(lp);
+        }
     }
 
     /// The one tool call, whole, as `delta.tool_calls[0]`.
@@ -804,8 +922,13 @@ impl ChatStream {
             );
         }
         message.push('}');
+        let lp_json = if self.opts.logprobs {
+            format_logprobs_object(&self.content_logprobs)
+        } else {
+            "null".to_owned()
+        };
         Some(format!(
-            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"system_fingerprint\":null,\"choices\":[{{\"index\":0,\"message\":{message},\"logprobs\":null,\"finish_reason\":{}}}],\"usage\":{}}}",
+            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"system_fingerprint\":null,\"choices\":[{{\"index\":0,\"message\":{message},\"logprobs\":{lp_json},\"finish_reason\":{}}}],\"usage\":{}}}",
             q(&self.id),
             self.created,
             q(&self.model),
