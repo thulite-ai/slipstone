@@ -122,6 +122,8 @@ bounded FIFO for waiting requests:
   --public-system-cache opt-in public system-prompt-only prefix cache tier for
                         X-Slipstone-Cache-Policy: public-system-only
   --prefix-timing-floor-ms N  pad fast prefix-cache TTFT up to N ms (0 to 60000)
+  --deterministic       Vosti/SamePath deterministic mode (fixed reduction order,
+                        no adaptive draft mutation, X-Slipstone-Deterministic)
   --max-queue N         waiting requests allowed (0 to 32, default 8)
   --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)
   --max-sessions N      stored /v1/responses token-ID sessions (0 to 256, default 0)

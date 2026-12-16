@@ -125,6 +125,8 @@ pub struct BonsaiServeOpts {
     pub adapter_dir: Option<std::path::PathBuf>,
     /// Maximum resident LoRA adapters cached in RAM (`--max-adapters`, default `8`).
     pub max_adapters: usize,
+    /// Full-stack `Vosti` / `SamePath` deterministic execution mode (`--deterministic`).
+    pub deterministic: bool,
 }
 
 impl Default for BonsaiServeOpts {
@@ -151,6 +153,7 @@ impl Default for BonsaiServeOpts {
             snapshot_dir_mib: 4096,
             adapter_dir: None,
             max_adapters: crate::lora::DEFAULT_MAX_ADAPTERS,
+            deterministic: false,
         }
     }
 }
@@ -1383,6 +1386,11 @@ impl Model for BonsaiServeModel<'_> {
             .map_or(0, crate::lora::LoraAdapterStore::loaded_count)
     }
 
+    fn set_deterministic(&mut self, enabled: bool) {
+        self.opts.deterministic = enabled;
+        self.engine.set_deterministic(enabled);
+    }
+
     fn supports_logprobs(&self) -> bool {
         true
     }
@@ -1630,10 +1638,16 @@ impl BonsaiServeModel<'_> {
                 .windows(2)
                 .last()
                 .is_some_and(|w| w.first().copied() == Some(sp.think_open));
+        let det = self.opts.deterministic;
+        self.engine.set_deterministic(det);
         let req = self.sampling;
         let seed = req.seed.or(self.opts.seed).unwrap_or_else(|| {
-            use std::hash::BuildHasher as _;
-            std::collections::hash_map::RandomState::new().hash_one(self.served)
+            if det {
+                0
+            } else {
+                use std::hash::BuildHasher as _;
+                std::collections::hash_map::RandomState::new().hash_one(self.served)
+            }
         });
         let sampler = req.resolve(self.opts.sample, seed);
         // `greedy_answer` shapes the server's own sampling only: a request that
@@ -1645,13 +1659,14 @@ impl BonsaiServeModel<'_> {
         } else {
             sampler
         };
-        let mut host = (logprobs_k.is_some()
+        let mut host = (det
+            || logprobs_k.is_some()
             || (!sampler.plain_greedy() && sampler.device_params().is_none()))
         .then(|| HostDraw {
             sampler: host_sampler,
             history: History::new(prompt, &[]),
         });
-        let drawn = if logprobs_k.is_some() {
+        let drawn = if det || logprobs_k.is_some() {
             None
         } else {
             sampler
@@ -1977,6 +1992,7 @@ impl BonsaiServeModel<'_> {
                     // The next step: a draft round when allowed, else one token.
                     let round = if self.opts.guided_drafts
                         && self.opts.draft_len > 0
+                        && !det
                         && !self.engine.has_active_lora()
                     {
                         if self.opts.draft_adapt {
@@ -2226,7 +2242,7 @@ impl BonsaiServeModel<'_> {
                 continue;
             }
 
-            if self.opts.draft_len > 0 && host.is_none() && !self.engine.has_active_lora() {
+            if self.opts.draft_len > 0 && !det && host.is_none() && !self.engine.has_active_lora() {
                 // A round stops on `</think>` when what follows is chosen another
                 // way: under a schema guide, or greedily after drawn thinking.
                 let switch_at_close = greedy_answer && self.engine.sampler().is_some();

@@ -100,6 +100,7 @@ pub(crate) struct ServeOpts {
     pub(crate) max_sessions: usize,
     pub(crate) public_system_cache: bool,
     pub(crate) prefix_timing_floor_ms: u64,
+    pub(crate) deterministic: bool,
     /// The host-memory prefix pool's caps ([`RamLimits`]).
     pub(crate) ram: RamLimits,
     /// The vision tower's `mmproj` GGUF: images taken when given.
@@ -1451,6 +1452,7 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
             x402: o.x402.clone(),
             public_system_cache: o.public_system_cache,
             prefix_timing_floor_ms: o.prefix_timing_floor_ms,
+            deterministic: o.deterministic,
         };
         let listener =
             TcpListener::bind(o.listen).map_err(|e| bad(format!("listen {}: {e}", o.listen)))?;

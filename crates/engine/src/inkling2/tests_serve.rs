@@ -7792,3 +7792,140 @@ fn hot_swap_adapter_headers_receipts_and_strict_scope_session_isolation() {
     assert_ne!(scopes[0], scopes[1]);
     assert_eq!(scopes[1], scopes[2]);
 }
+
+#[test]
+fn deterministic_mode_emits_header_health_stats_and_bit_identical_repeats() {
+    struct DetModel {
+        det_seen: Vec<bool>,
+        det: bool,
+        logprobs_k: Option<usize>,
+    }
+    impl Model for DetModel {
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(vec![1; text.len().clamp(1, 16)])
+        }
+        fn supports_logprobs(&self) -> bool {
+            true
+        }
+        fn set_logprobs_request(&mut self, top_k: Option<usize>) {
+            self.logprobs_k = top_k;
+        }
+        fn set_deterministic(&mut self, enabled: bool) {
+            self.det = enabled;
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            let _ = emit(b"det");
+            Ok(Generated {
+                tokens: 1,
+                cached_tokens: 0,
+                first_token_ms: 0.5,
+                decode_ms: 0.5,
+                ended: true,
+            })
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            self.det_seen.push(self.det);
+            // Exact tied logits: ascending token ID 0 must always win deterministically.
+            let logits = [2.5_f32, 2.5_f32, 1.0_f32];
+            let words: [&[u8]; 3] = [b"alpha", b"beta", b"gamma"];
+            let lp = crate::sampling::compute_token_logprob(
+                &logits,
+                0,
+                self.logprobs_k.unwrap_or(0),
+                |id| words.get(id as usize).copied().unwrap_or(b"?").to_vec(),
+            );
+            let _ = match self.logprobs_k {
+                Some(_) => sink(StreamSinkEvent::TokenLogprob(b"alpha", Some(false), &lp)),
+                None => sink(StreamSinkEvent::Token(b"alpha", Some(false))),
+            };
+            Ok(Generated {
+                tokens: 1,
+                cached_tokens: 0,
+                first_token_ms: 0.5,
+                decode_ms: 0.5,
+                ended: true,
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let h = thread::spawn(move || {
+        let mut m = DetModel {
+            det_seen: Vec::new(),
+            det: false,
+            logprobs_k: None,
+        };
+        let cfg_det = ServeConfig {
+            deterministic: true,
+            speculative: false,
+            ..config()
+        };
+        let _ = serve(listener, &cfg_det, &mut m, (tx, rx)).unwrap();
+        m.det_seen
+    });
+
+    let health = fetch(addr, "GET", "/health", None).unwrap();
+    assert_eq!(health.status, 200);
+    let h_txt = String::from_utf8(health.body).unwrap();
+    assert!(h_txt.contains("\"deterministic\":true"), "{h_txt}");
+
+    let stats = fetch(addr, "GET", "/v1/stats", None).unwrap();
+    assert_eq!(stats.status, 200);
+    let s_doc = go_json::parse(&String::from_utf8(stats.body).unwrap()).unwrap();
+    assert!(matches!(
+        at(&s_doc, &["deterministic"]),
+        Some(Json::Bool(true))
+    ));
+
+    let body = format!(
+        r#"{{"model":"{ALIAS}","stream":false,"logprobs":true,"top_logprobs":3,"messages":[{{"role":"user","content":"Hi"}}]}}"#
+    );
+    let r1 = fetch(addr, "POST", "/v1/chat/completions", Some(&body)).unwrap();
+    let r2 = fetch(addr, "POST", "/v1/chat/completions", Some(&body)).unwrap();
+    assert_eq!(r1.status, 200);
+    assert_eq!(r2.status, 200);
+    assert!(
+        r1.head.contains("X-Slipstone-Deterministic: tier=family"),
+        "{}",
+        r1.head
+    );
+    let d1 = go_json::parse(&String::from_utf8(r1.body).unwrap()).unwrap();
+    let d2 = go_json::parse(&String::from_utf8(r2.body).unwrap()).unwrap();
+    assert_eq!(
+        at_str(&d1, &["choices", "0", "message", "content"]),
+        at_str(&d2, &["choices", "0", "message", "content"])
+    );
+
+    let sse_body = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"messages":[{{"role":"user","content":"Hi"}}]}}"#
+    );
+    let r_sse = fetch(addr, "POST", "/v1/chat/completions", Some(&sse_body)).unwrap();
+    assert_eq!(r_sse.status, 200);
+    assert!(
+        r_sse
+            .head
+            .contains("X-Slipstone-Deterministic: tier=family"),
+        "{}",
+        r_sse.head
+    );
+
+    stop.send(Control::Shutdown).unwrap();
+    let seen = h.join().unwrap();
+    assert_eq!(seen, vec![true, true, true]);
+}

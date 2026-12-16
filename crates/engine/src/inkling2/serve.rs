@@ -3500,6 +3500,11 @@ pub trait Model {
         0
     }
 
+    /// Enable or disable `Vosti` / `SamePath` deterministic execution (fixed
+    /// single-path reduction order, no cross-request adaptive draft state, fixed
+    /// default seed, deterministic ascending-ID tie-breaking).
+    fn set_deterministic(&mut self, _enabled: bool) {}
+
     /// Whether this backend computes exact per-token log-probabilities
     /// (`logprobs: true`, `top_logprobs: 0..=20`) for `/v1/chat/completions`.
     fn supports_logprobs(&self) -> bool {
@@ -3794,6 +3799,10 @@ pub fn inkling_system_prefix_len_segments(
 
 /// The server's settings.
 #[derive(Clone, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent orthogonal server capability flags (speculative, vision, public_system_cache, deterministic)"
+)]
 pub struct ServeConfig {
     /// The model's alias (requests name it).
     pub alias: String,
@@ -3831,6 +3840,9 @@ pub struct ServeConfig {
     /// Optional minimum TTFT floor in milliseconds (`--prefix-timing-floor-ms`,
     /// `0..=60000`) to pad fast prefix-cache hits against timing-channel probes.
     pub prefix_timing_floor_ms: u64,
+    /// Full-stack `Vosti` / `SamePath` deterministic execution mode
+    /// (`--deterministic`, default `false`).
+    pub deterministic: bool,
 }
 
 impl Default for ServeConfig {
@@ -3850,6 +3862,7 @@ impl Default for ServeConfig {
             x402: None,
             public_system_cache: false,
             prefix_timing_floor_ms: 0,
+            deterministic: false,
         }
     }
 }
@@ -4336,8 +4349,13 @@ pub fn health_json(cfg: &ServeConfig, queue: &ServeQueue) -> String {
     let state = queue.lock();
     let (busy, queued, max_queue) = (state.running, state.waiting.len(), state.max_queue);
     drop(state);
+    let det_field = if cfg.deterministic {
+        ",\"deterministic\":true"
+    } else {
+        ""
+    };
     format!(
-        "{{\"status\":\"ok\",\"model\":{},\"ctx_size\":{},\"speculative\":{},\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue}}}",
+        "{{\"status\":\"ok\",\"model\":{},\"ctx_size\":{},\"speculative\":{}{det_field},\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue}}}",
         q(&cfg.alias),
         cfg.ctx_size,
         cfg.speculative
@@ -4489,11 +4507,12 @@ fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String 
     );
 
     format!(
-        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{cache_policy_field}{adapters_field}{x402_field},\"memory\":{{{}}}}}",
+        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"deterministic\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{cache_policy_field}{adapters_field}{x402_field},\"memory\":{{{}}}}}",
         q(env!("CARGO_PKG_VERSION")),
         q(&cfg.alias),
         cfg.ctx_size,
         cfg.speculative,
+        cfg.deterministic,
         cfg.max_sessions,
         mem_parts.join(",")
     )
@@ -5770,6 +5789,9 @@ fn run_job<M: Model>(
         );
         counts.adapter_requests.fetch_add(1, Ordering::Relaxed);
     }
+    if cfg.deterministic {
+        extra.push_str("X-Slipstone-Deterministic: tier=family\r\n");
+    }
     counts
         .adapters_loaded
         .store(model.loaded_adapters(), Ordering::Relaxed);
@@ -5792,6 +5814,7 @@ fn run_job<M: Model>(
     model.set_scope_digest(effective_scope);
     model.set_cache_policy(cache_policy);
     model.set_logprobs_request(logprobs_k);
+    model.set_deterministic(cfg.deterministic);
     match cache_policy {
         CachePolicy::Bypass => {
             counts.cache_policy_bypass.fetch_add(1, Ordering::Relaxed);

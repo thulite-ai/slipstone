@@ -744,6 +744,8 @@ pub struct BonsaiCudaEngine {
     draft_head: DraftHead,
     /// Optional hot-swapped LoRA adapter bound onto device VRAM without mutating base weights.
     active_lora: Option<CudaLoraGpu>,
+    /// `SamePath` / `Vosti` deterministic single-token prefill invariance mode.
+    deterministic: bool,
 }
 
 impl core::fmt::Debug for BonsaiCudaEngine {
@@ -1163,7 +1165,19 @@ impl BonsaiCudaEngine {
             draft_policy: DraftPolicy::default(),
             draft_head,
             active_lora: None,
+            deterministic: false,
         })
+    }
+
+    /// Enable or disable `SamePath` / `Vosti` deterministic single-token prefill invariance.
+    pub const fn set_deterministic(&mut self, enabled: bool) {
+        self.deterministic = enabled;
+    }
+
+    /// Whether `SamePath` deterministic execution is active.
+    #[must_use]
+    pub const fn is_deterministic(&self) -> bool {
+        self.deterministic
     }
 
     /// Whether a hot-swap LoRA adapter is currently bound on CUDA VRAM.
@@ -3368,10 +3382,10 @@ impl BonsaiCudaEngine {
         let hid = self.cfg.hidden;
         let mut idx = 0_usize;
 
-        // Wide Tensor Core CUDA-graph passes for all full chunks (skipped when a hot-swap
-        // LoRA adapter is active so every scratch buffer stays within MAX_DECODE_BATCH).
+        // Wide Tensor Core CUDA-graph passes for all full chunks (skipped when deterministic
+        // `SamePath` mode or a hot-swap LoRA adapter is active).
         let mut last_size = 0_usize;
-        if self.active_lora.is_none() {
+        if self.active_lora.is_none() && !self.deterministic {
             for size in [self.prefill_batch, 128, 64, PREFILL_STEP] {
                 if size > self.prefill_batch || size == last_size {
                     continue;
@@ -3388,9 +3402,14 @@ impl BonsaiCudaEngine {
             }
         }
 
-        // Tail (1..=16 tokens) in B <= 4 chunks, computing LM head on the final chunk
+        // Tail (1..=16 tokens) in B <= 4 chunks (or B = 1 in deterministic SamePath mode).
+        let step_cap = if self.deterministic {
+            1
+        } else {
+            MAX_DECODE_BATCH
+        };
         while idx < tokens.len() {
-            let chunk_len = (tokens.len() - idx).min(MAX_DECODE_BATCH);
+            let chunk_len = (tokens.len() - idx).min(step_cap);
             let is_last = idx + chunk_len == tokens.len();
             let chunk = tokens.get(idx..idx + chunk_len).ok_or(Refusal::Size)?;
             let base_pos = self.pos;

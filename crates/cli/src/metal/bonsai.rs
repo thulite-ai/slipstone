@@ -457,6 +457,12 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
                 prefix_timing_floor_ms = wire::parse_prefix_timing_floor_ms(next()?)?;
                 i += 2;
             }
+            "--deterministic" => {
+                serve.deterministic = true;
+                serve.draft_adapt = false;
+                serve.draft_len = 0;
+                i += 1;
+            }
             "--stdin-shutdown" => {
                 stdin_shutdown = true;
                 i += 1;
@@ -486,6 +492,12 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
             "sampling: --temp over 0, --top-k 1..=64, --top-p in (0, 1], --min-p in [0, 1]"
                 .to_owned(),
         );
+    }
+    if serve.deterministic {
+        serve.draft_adapt = false;
+        serve.draft_len = 0;
+        serve.tree_draft = false;
+        serve.sampled_draft = false;
     }
     let listen = wire::listen_address(&listen, allow_remote)?;
     let api_key = wire::resolve_api_key(api_key, env_key)?;
@@ -974,6 +986,7 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
         x402: o.x402.clone(),
         public_system_cache: o.public_system_cache,
         prefix_timing_floor_ms: o.prefix_timing_floor_ms,
+        deterministic: o.serve.deterministic,
     };
     let listener = TcpListener::bind(o.listen).map_err(|e| Refusal::Loader {
         check: "bonsai metal serve",

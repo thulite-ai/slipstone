@@ -451,6 +451,12 @@ pub(crate) fn parse_serve(
                 prefix_timing_floor_ms = wire::parse_prefix_timing_floor_ms(next()?)?;
                 i += 2;
             }
+            "--deterministic" => {
+                serve.deterministic = true;
+                serve.draft_adapt = false;
+                serve.draft_len = 0;
+                i += 1;
+            }
             "--stdin-shutdown" => {
                 stdin_shutdown = true;
                 i += 1;
@@ -480,6 +486,12 @@ pub(crate) fn parse_serve(
             "sampling: --temp over 0, --top-k 1..=64, --top-p in (0, 1], --min-p in [0, 1]"
                 .to_owned(),
         );
+    }
+    if serve.deterministic {
+        serve.draft_adapt = false;
+        serve.draft_len = 0;
+        serve.tree_draft = false;
+        serve.sampled_draft = false;
     }
     let listen = wire::listen_address(&listen, allow_remote)?;
     let api_key = wire::resolve_api_key(api_key, env_key)?;
@@ -1301,6 +1313,7 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         x402: o.x402.clone(),
         public_system_cache: o.public_system_cache,
         prefix_timing_floor_ms: o.prefix_timing_floor_ms,
+        deterministic: o.serve.deterministic,
     };
 
     let mut model = BonsaiServeModel::try_new(eng, &stream, tok, o.serve.clone()).map_err(bad)?;

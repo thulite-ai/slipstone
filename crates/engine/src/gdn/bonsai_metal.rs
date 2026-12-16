@@ -562,6 +562,7 @@ pub struct BonsaiMetalEngine {
     valid_logits_rows: usize,
     last_round: Option<LastRound>,
     active_lora: Option<MetalLoraGpu>,
+    deterministic: bool,
     gpu_bytes: usize,
 }
 
@@ -1317,8 +1318,21 @@ impl BonsaiMetalEngine {
             valid_logits_rows: 0,
             last_round: None,
             active_lora: None,
+            deterministic: false,
             gpu_bytes,
         })
+    }
+
+    /// Enable or disable `SamePath` / `Vosti` deterministic single-token FP32 prefill
+    /// invariance so cold prefill and any prefix-cache split produce bit-identical logits.
+    pub const fn set_deterministic(&mut self, enabled: bool) {
+        self.deterministic = enabled;
+    }
+
+    /// Whether `SamePath` deterministic execution is active.
+    #[must_use]
+    pub const fn is_deterministic(&self) -> bool {
+        self.deterministic
     }
 
     /// Whether a hot-swap LoRA adapter is currently bound to this engine.
@@ -4198,13 +4212,18 @@ impl BonsaiMetalEngine {
         self.valid_logits_rows = 0;
 
         self.dirty = true;
+        let max_chunk = if self.deterministic {
+            1
+        } else {
+            MAX_METAL_BATCH
+        };
         let body_len = tokens.len() - 1;
         let mut offset = 0_usize;
         while offset < body_len {
             if cancelled() {
                 return Ok(None);
             }
-            let chunk_len = (body_len - offset).min(MAX_METAL_BATCH);
+            let chunk_len = (body_len - offset).min(max_chunk);
             let chunk = tokens
                 .get(offset..offset + chunk_len)
                 .ok_or(Refusal::Size)?;
@@ -4285,12 +4304,17 @@ impl BonsaiMetalEngine {
         self.valid_logits_rows = 0;
 
         self.dirty = true;
+        let max_chunk = if self.deterministic {
+            1
+        } else {
+            MAX_METAL_BATCH
+        };
         let mut offset = 0_usize;
         while offset < tokens.len() {
             if cancelled() {
                 return Ok(false);
             }
-            let chunk_len = (tokens.len() - offset).min(MAX_METAL_BATCH);
+            let chunk_len = (tokens.len() - offset).min(max_chunk);
             let chunk = tokens
                 .get(offset..offset + chunk_len)
                 .ok_or(Refusal::Size)?;
@@ -5800,6 +5824,11 @@ impl Model for BonsaiMetalServeModel {
             .map_or(0, crate::lora::LoraAdapterStore::loaded_count)
     }
 
+    fn set_deterministic(&mut self, enabled: bool) {
+        self.opts.deterministic = enabled;
+        self.engine.set_deterministic(enabled);
+    }
+
     fn supports_logprobs(&self) -> bool {
         true
     }
@@ -6118,16 +6147,19 @@ impl Model for BonsaiMetalServeModel {
                 .windows(2)
                 .last()
                 .is_some_and(|w| w.first().copied() == Some(sp.think_open));
+        let det = self.opts.deterministic;
+        self.engine.set_deterministic(det);
         let req = self.sampling;
         let seed = req
             .seed
             .or(self.opts.seed)
-            .unwrap_or_else(|| self.fresh_seed());
+            .unwrap_or_else(|| if det { 0 } else { self.fresh_seed() });
         let sampler = req.resolve(self.opts.sample, seed);
         let logprobs_k = self.logprobs_k;
         let greedy_answer = self.opts.greedy_answer && req.is_default();
-        let host_only =
-            logprobs_k.is_some() || (!sampler.plain_greedy() && sampler.device_params().is_none());
+        let host_only = det
+            || logprobs_k.is_some()
+            || (!sampler.plain_greedy() && sampler.device_params().is_none());
         let dev_sampler = sampler.device_params().map(|p| (p, seed));
         // Match CUDA: wrap only when both a plain-reply slot and a schema guide exist.
         let mut wrap = match (self.plain_slot.borrow_mut().take(), guide.is_some()) {
@@ -6316,6 +6348,7 @@ impl Model for BonsaiMetalServeModel {
                 .set_sampler(step_dev_sampler)
                 .map_err(|e| format!("set_sampler: {e}"))?;
             let max_k = if self.engine.has_mtp()
+                && !det
                 && !self.engine.has_active_lora()
                 && self.opts.draft_len > 0
                 && !host_only

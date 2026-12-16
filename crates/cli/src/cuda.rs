@@ -2391,6 +2391,7 @@ fn parse_serve(
     let mut max_sessions = 0_usize;
     let mut public_system_cache = false;
     let mut prefix_timing_floor_ms = 0_u64;
+    let mut deterministic = false;
     let mut ram = slipstone_engine::inkling2::ram_cache::RamLimits::default();
     let mut mmproj = None;
     let mut structured = run::serve::Structured::Fast;
@@ -2423,6 +2424,7 @@ fn parse_serve(
                     it.next().ok_or("--prefix-timing-floor-ms needs a value")?,
                 )?;
             }
+            "--deterministic" => deterministic = true,
             "--api-key" => {
                 let v = it.next().ok_or("--api-key needs a value")?;
                 api_key = Some(slipstone_engine::inkling2::serve::api_key(v)?);
@@ -2524,6 +2526,7 @@ fn parse_serve(
             max_sessions,
             public_system_cache,
             prefix_timing_floor_ms,
+            deterministic,
             ram,
             mmproj,
             structured,

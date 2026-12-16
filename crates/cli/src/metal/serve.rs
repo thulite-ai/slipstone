@@ -965,6 +965,7 @@ struct ServeOpts {
     max_sessions: usize,
     public_system_cache: bool,
     prefix_timing_floor_ms: u64,
+    deterministic: bool,
     decode: Decode,
     /// The vision tower's `mmproj` GGUF.
     mmproj: Option<PathBuf>,
@@ -1117,6 +1118,7 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
         x402: o.x402.clone(),
         public_system_cache: o.public_system_cache,
         prefix_timing_floor_ms: o.prefix_timing_floor_ms,
+        deterministic: o.deterministic,
     };
     let queue = Arc::new(wire::ServeQueue::new(cfg_s.max_queue));
     let public =
@@ -1829,6 +1831,7 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
         max_sessions: 0,
         public_system_cache: false,
         prefix_timing_floor_ms: 0,
+        deterministic: false,
         decode: Decode::Plain,
         mmproj: None,
         image_rows: IMAGE_ROWS,
@@ -1905,6 +1908,10 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
             "--prefix-timing-floor-ms" => value()
                 .and_then(|v| wire::parse_prefix_timing_floor_ms(&v))
                 .map(|n| o.prefix_timing_floor_ms = n),
+            "--deterministic" => {
+                o.deterministic = true;
+                Ok(())
+            }
             "--stdin-shutdown" => {
                 o.stdin_shutdown = true;
                 Ok(())
