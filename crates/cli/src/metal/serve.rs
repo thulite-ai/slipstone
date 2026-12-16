@@ -963,6 +963,8 @@ struct ServeOpts {
     max_queue: usize,
     queue_timeout: std::time::Duration,
     max_sessions: usize,
+    public_system_cache: bool,
+    prefix_timing_floor_ms: u64,
     decode: Decode,
     /// The vision tower's `mmproj` GGUF.
     mmproj: Option<PathBuf>,
@@ -1113,6 +1115,8 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
         queue_timeout: o.queue_timeout,
         max_sessions: o.max_sessions,
         x402: o.x402.clone(),
+        public_system_cache: o.public_system_cache,
+        prefix_timing_floor_ms: o.prefix_timing_floor_ms,
     };
     let queue = Arc::new(wire::ServeQueue::new(cfg_s.max_queue));
     let public =
@@ -1823,6 +1827,8 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
         max_queue: wire::DEFAULT_MAX_QUEUE,
         queue_timeout: wire::DEFAULT_QUEUE_TIMEOUT,
         max_sessions: 0,
+        public_system_cache: false,
+        prefix_timing_floor_ms: 0,
         decode: Decode::Plain,
         mmproj: None,
         image_rows: IMAGE_ROWS,
@@ -1892,6 +1898,13 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
             "--max-sessions" => value()
                 .and_then(|v| wire::parse_max_sessions(&v))
                 .map(|n| o.max_sessions = n),
+            "--public-system-cache" => {
+                o.public_system_cache = true;
+                Ok(())
+            }
+            "--prefix-timing-floor-ms" => value()
+                .and_then(|v| wire::parse_prefix_timing_floor_ms(&v))
+                .map(|n| o.prefix_timing_floor_ms = n),
             "--stdin-shutdown" => {
                 o.stdin_shutdown = true;
                 Ok(())

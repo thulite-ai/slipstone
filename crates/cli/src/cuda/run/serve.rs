@@ -98,6 +98,8 @@ pub(crate) struct ServeOpts {
     pub(crate) max_queue: usize,
     pub(crate) queue_timeout: std::time::Duration,
     pub(crate) max_sessions: usize,
+    pub(crate) public_system_cache: bool,
+    pub(crate) prefix_timing_floor_ms: u64,
     /// The host-memory prefix pool's caps ([`RamLimits`]).
     pub(crate) ram: RamLimits,
     /// The vision tower's `mmproj` GGUF: images taken when given.
@@ -1447,6 +1449,8 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
             queue_timeout: o.queue_timeout,
             max_sessions: o.max_sessions,
             x402: o.x402.clone(),
+            public_system_cache: o.public_system_cache,
+            prefix_timing_floor_ms: o.prefix_timing_floor_ms,
         };
         let listener =
             TcpListener::bind(o.listen).map_err(|e| bad(format!("listen {}: {e}", o.listen)))?;

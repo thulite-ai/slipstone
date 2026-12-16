@@ -2389,6 +2389,8 @@ fn parse_serve(
     let mut max_queue = wire::DEFAULT_MAX_QUEUE;
     let mut queue_timeout = wire::DEFAULT_QUEUE_TIMEOUT;
     let mut max_sessions = 0_usize;
+    let mut public_system_cache = false;
+    let mut prefix_timing_floor_ms = 0_u64;
     let mut ram = slipstone_engine::inkling2::ram_cache::RamLimits::default();
     let mut mmproj = None;
     let mut structured = run::serve::Structured::Fast;
@@ -2414,6 +2416,12 @@ fn parse_serve(
             "--max-sessions" => {
                 max_sessions =
                     wire::parse_max_sessions(it.next().ok_or("--max-sessions needs a value")?)?;
+            }
+            "--public-system-cache" => public_system_cache = true,
+            "--prefix-timing-floor-ms" => {
+                prefix_timing_floor_ms = wire::parse_prefix_timing_floor_ms(
+                    it.next().ok_or("--prefix-timing-floor-ms needs a value")?,
+                )?;
             }
             "--api-key" => {
                 let v = it.next().ok_or("--api-key needs a value")?;
@@ -2514,6 +2522,8 @@ fn parse_serve(
             max_queue,
             queue_timeout,
             max_sessions,
+            public_system_cache,
+            prefix_timing_floor_ms,
             ram,
             mmproj,
             structured,

@@ -51,7 +51,8 @@ use crate::ffi::metal::{Buffer, CommandBatch, Device};
 use crate::inkling2::schema::{AnswerGuide, Constraint as _};
 use crate::inkling2::schema_fast::Advance as _;
 use crate::inkling2::serve::{
-    Generated, HttpError, Model, PromptDialect, SpeculativeStats, StreamSinkEvent, Turn,
+    CachePolicy, Generated, HttpError, Model, PromptDialect, SpeculativeStats, StreamSinkEvent,
+    Turn, public_system_scope_digest,
 };
 use crate::inkling2::shape;
 use crate::sampling::{History, PenalizedLogits, Sampler, SamplingOptions, sample_guided_scores};
@@ -4820,6 +4821,8 @@ pub struct BonsaiMetalServeModel {
     system_prefix_hint: Option<usize>,
     /// Opaque 32-byte isolation scope digest for the upcoming request.
     current_scope: [u8; 32],
+    /// Prefix-cache policy for the upcoming request (`X-Slipstone-Cache-Policy`).
+    cache_policy: CachePolicy,
     /// Isolation scope digest owning `device_tokens` on GPU.
     device_scope: [u8; 32],
     /// Cumulative in-RAM prefix snapshot hits.
@@ -4925,6 +4928,7 @@ impl BonsaiMetalServeModel {
             prefix_cache: VecDeque::new(),
             system_prefix_hint: None,
             current_scope: [0_u8; 32],
+            cache_policy: CachePolicy::Private,
             device_scope: [0_u8; 32],
             ram_hits: 0,
             disk_store,
@@ -5196,6 +5200,14 @@ impl Model for BonsaiMetalServeModel {
         self.current_scope = scope_digest;
     }
 
+    fn supports_cache_policy(&self) -> bool {
+        true
+    }
+
+    fn set_cache_policy(&mut self, policy: CachePolicy) {
+        self.cache_policy = policy;
+    }
+
     fn supports_logprobs(&self) -> bool {
         true
     }
@@ -5320,15 +5332,31 @@ impl Model for BonsaiMetalServeModel {
         }
         let t0 = Instant::now();
 
-        // 1. Live continuation when the engine already holds an exact prefix
-        //    within the caller's isolation scope (`req_scope`), otherwise restore
-        //    the longest matching RAM or `--snapshot-dir` `.slipsnap`, or reset.
-        let req_scope = self.current_scope;
+        // 1. Enforce `X-Slipstone-Cache-Policy` (`SafeKV` / `PromptPeek` defense):
+        //    - `Bypass`: never read or write RAM/disk/live prefix state.
+        //    - `PublicSystemOnly`: domain-separated `PUBLIC_SYSTEM_SCOPE` capped
+        //      strictly at the verified `system_prefix` boundary (no user turns).
+        //    - `Private`: strict per-`X-Slipstone-Scope` live/RAM/disk reuse.
+        let policy = self.cache_policy;
+        let track_live = policy == CachePolicy::Private;
+        let req_scope = match policy {
+            CachePolicy::PublicSystemOnly => public_system_scope_digest(),
+            CachePolicy::Private | CachePolicy::Bypass => self.current_scope,
+        };
+        let max_cache_len = match policy {
+            CachePolicy::Private => prompt.len().saturating_sub(1),
+            CachePolicy::PublicSystemOnly => system_prefix
+                .unwrap_or(0)
+                .min(prompt.len().saturating_sub(1)),
+            CachePolicy::Bypass => 0,
+        };
         let stable = self.stable_len(prompt);
-        let live_reusable = !self.engine.dirty
+        let live_reusable = track_live
+            && !self.engine.dirty
             && self.device_scope == req_scope
             && !self.device_tokens.is_empty()
             && self.device_tokens.len() == self.engine.pos()
+            && self.device_tokens.len() <= max_cache_len
             && self.device_tokens.len() < prompt.len()
             && prompt.starts_with(&self.device_tokens);
         let live_len = if live_reusable {
@@ -5339,33 +5367,38 @@ impl Model for BonsaiMetalServeModel {
 
         let mut best_idx = None;
         let mut best_len = 0_usize;
-        for (idx, entry) in self.prefix_cache.iter().enumerate() {
-            if entry.scope_digest != req_scope {
-                continue;
-            }
-            let cp = Self::common_prefix_len(&entry.tokens, prompt);
-            if cp == entry.tokens.len()
-                && cp == entry.payload.pos()
-                && cp < prompt.len()
-                && cp > best_len
-            {
-                best_len = cp;
-                best_idx = Some(idx);
+        if max_cache_len > 0 {
+            for (idx, entry) in self.prefix_cache.iter().enumerate() {
+                if entry.scope_digest != req_scope {
+                    continue;
+                }
+                let cp = Self::common_prefix_len(&entry.tokens, prompt);
+                if cp == entry.tokens.len()
+                    && cp == entry.payload.pos()
+                    && cp <= max_cache_len
+                    && cp < prompt.len()
+                    && cp > best_len
+                {
+                    best_len = cp;
+                    best_idx = Some(idx);
+                }
             }
         }
 
         let best_in_mem = live_len.max(best_len);
         let expected_profile = self.opts.prefix_codec.wire_profile();
         let mut disk_cands = Vec::new();
-        if self.disk_store.is_some() {
+        if self.disk_store.is_some() && max_cache_len > 0 {
             if let Some(sp) = system_prefix {
                 disk_cands.push(sp);
             }
-            let tn = self.turn_open.len();
-            if tn > 0 && prompt.len() >= tn {
-                for (i, win) in prompt.windows(tn).enumerate() {
-                    if win == self.turn_open.as_slice() {
-                        disk_cands.push(i + tn);
+            if policy == CachePolicy::Private {
+                let tn = self.turn_open.len();
+                if tn > 0 && prompt.len() >= tn {
+                    for (i, win) in prompt.windows(tn).enumerate() {
+                        if win == self.turn_open.as_slice() {
+                            disk_cands.push(i + tn);
+                        }
                     }
                 }
             }
@@ -5377,6 +5410,7 @@ impl Model for BonsaiMetalServeModel {
         if let Some(store) = &mut self.disk_store {
             for cand in disk_cands {
                 if cand > best_in_mem
+                    && cand <= max_cache_len
                     && cand < prompt.len()
                     && cand >= 16
                     && let Some(prefix_slice) = prompt.get(..cand)
@@ -5394,8 +5428,12 @@ impl Model for BonsaiMetalServeModel {
                 .restore_raw(&raw)
                 .map_err(|e| format!("restore_raw(disk): {e}"))?;
             self.device_tokens.clear();
-            self.device_tokens.extend_from_slice(&raw.tokens);
-            self.device_scope = req_scope;
+            if track_live {
+                self.device_tokens.extend_from_slice(&raw.tokens);
+                self.device_scope = req_scope;
+            } else {
+                self.device_scope = [0_u8; 32];
+            }
             reused
         } else if live_reusable && live_len >= best_len {
             live_len
@@ -5421,22 +5459,30 @@ impl Model for BonsaiMetalServeModel {
             restore_res.map_err(|e| format!("restore_prefix: {e}"))?;
             let reused = entry.payload.pos();
             self.device_tokens.clear();
-            self.device_tokens.extend_from_slice(&entry.tokens);
+            if track_live {
+                self.device_tokens.extend_from_slice(&entry.tokens);
+                self.device_scope = req_scope;
+            } else {
+                self.device_scope = [0_u8; 32];
+            }
             self.prefix_cache.push_back(entry);
             self.ram_hits = self.ram_hits.saturating_add(1);
-            self.device_scope = req_scope;
             reused
         } else {
             self.engine.reset().map_err(|e| format!("reset: {e}"))?;
             self.device_tokens.clear();
-            self.device_scope = req_scope;
+            self.device_scope = if track_live { req_scope } else { [0_u8; 32] };
             0
         };
 
         // 2. Prefill the remaining prompt in batched B=32 chunks, saving the
-        //    system-prefix boundary and the stable `<|im_start|>assistant`
+        //    system-prefix boundary and (in `Private` mode only) the stable
         //    conversation boundary (polling disconnect between chunks).
-        let mut marks = [system_prefix.unwrap_or(0), stable];
+        let mut marks = match policy {
+            CachePolicy::Private => [system_prefix.unwrap_or(0), stable],
+            CachePolicy::PublicSystemOnly => [system_prefix.unwrap_or(0), 0],
+            CachePolicy::Bypass => [0, 0],
+        };
         marks.sort_unstable();
         let mut from = cached_tokens;
         let mut cancelled = false;
@@ -5467,7 +5513,9 @@ impl Model for BonsaiMetalServeModel {
                     ended: false,
                 });
             }
-            self.device_tokens.extend_from_slice(head);
+            if track_live {
+                self.device_tokens.extend_from_slice(head);
+            }
             let protect = system_prefix.filter(|&sp_len| mark != sp_len);
             self.save_prefix_snapshot(req_scope, prompt.get(..mark).unwrap_or(prompt), protect);
             from = mark;
@@ -5528,9 +5576,11 @@ impl Model for BonsaiMetalServeModel {
                 ended: false,
             });
         };
-        self.device_tokens.extend_from_slice(suffix);
-        if stable == prompt.len() {
-            self.save_prefix_snapshot(req_scope, prompt, system_prefix);
+        if track_live {
+            self.device_tokens.extend_from_slice(suffix);
+            if stable == prompt.len() {
+                self.save_prefix_snapshot(req_scope, prompt, system_prefix);
+            }
         }
         let first_token_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_dec = Instant::now();
@@ -5652,7 +5702,9 @@ impl Model for BonsaiMetalServeModel {
                         .engine
                         .step_plain(last_injected)
                         .map_err(|e| format!("cap step: {e}"))?;
-                    self.device_tokens.push(last_injected);
+                    if track_live {
+                        self.device_tokens.push(last_injected);
+                    }
                     last_injected = cid;
                 }
                 cur_tok = last_injected;
@@ -5719,9 +5771,11 @@ impl Model for BonsaiMetalServeModel {
                         self.engine
                             .rewind_round(i)
                             .map_err(|e| format!("rewind_round: {e}"))?;
-                        self.device_tokens.push(cur_tok);
-                        if let Some(kept) = chunk.get(..i) {
-                            self.device_tokens.extend_from_slice(kept);
+                        if track_live {
+                            self.device_tokens.push(cur_tok);
+                            if let Some(kept) = chunk.get(..i) {
+                                self.device_tokens.extend_from_slice(kept);
+                            }
                         }
                         ended = true;
                         early_stop = true;
@@ -5735,9 +5789,11 @@ impl Model for BonsaiMetalServeModel {
                         self.engine
                             .rewind_round(i)
                             .map_err(|e| format!("rewind_round: {e}"))?;
-                        self.device_tokens.push(cur_tok);
-                        if let Some(kept) = chunk.get(..i) {
-                            self.device_tokens.extend_from_slice(kept);
+                        if track_live {
+                            self.device_tokens.push(cur_tok);
+                            if let Some(kept) = chunk.get(..i) {
+                                self.device_tokens.extend_from_slice(kept);
+                            }
                         }
                         cur_tok = tok_i;
                         mode_switch = true;
@@ -5770,9 +5826,11 @@ impl Model for BonsaiMetalServeModel {
                         self.engine
                             .rewind_round(i)
                             .map_err(|e| format!("rewind_round: {e}"))?;
-                        self.device_tokens.push(cur_tok);
-                        if let Some(kept) = chunk.get(..i) {
-                            self.device_tokens.extend_from_slice(kept);
+                        if track_live {
+                            self.device_tokens.push(cur_tok);
+                            if let Some(kept) = chunk.get(..i) {
+                                self.device_tokens.extend_from_slice(kept);
+                            }
                         }
                         sink_alive = false;
                         early_stop = true;
@@ -5785,9 +5843,11 @@ impl Model for BonsaiMetalServeModel {
                 if mode_switch {
                     continue;
                 }
-                self.device_tokens.push(cur_tok);
-                if let Some(accepted) = chunk.get(..n_accept) {
-                    self.device_tokens.extend_from_slice(accepted);
+                if track_live {
+                    self.device_tokens.push(cur_tok);
+                    if let Some(accepted) = chunk.get(..n_accept) {
+                        self.device_tokens.extend_from_slice(accepted);
+                    }
                 }
                 cur_tok = *chunk.last().ok_or_else(|| "empty MTP chunk".to_owned())?;
                 continue;
@@ -5797,7 +5857,9 @@ impl Model for BonsaiMetalServeModel {
                 .engine
                 .step_plain(cur_tok)
                 .map_err(|e| format!("step_plain: {e}"))?;
-            self.device_tokens.push(cur_tok);
+            if track_live {
+                self.device_tokens.push(cur_tok);
+            }
             let (next_tok, opened_call) = if host_only || guide_active_now {
                 self.select_token(
                     raw_next,

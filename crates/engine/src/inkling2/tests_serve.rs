@@ -7392,3 +7392,165 @@ fn chat_completions_logprobs_streaming_non_streaming_and_501_gate() {
     stop.send(Control::Shutdown).unwrap();
     let _ = h.join().unwrap();
 }
+
+#[test]
+fn cache_policy_headers_enforcement_and_timing_floor() {
+    struct PolicyModel {
+        supported: bool,
+        seen: Vec<CachePolicy>,
+        cur: CachePolicy,
+    }
+    impl Model for PolicyModel {
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(vec![1; text.len().clamp(1, 16)])
+        }
+        fn supports_cache_policy(&self) -> bool {
+            self.supported
+        }
+        fn set_cache_policy(&mut self, policy: CachePolicy) {
+            self.cur = policy;
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            self.seen.push(self.cur);
+            let _ = emit(b"ok");
+            Ok(Generated {
+                tokens: 1,
+                cached_tokens: 0,
+                first_token_ms: 0.5,
+                decode_ms: 0.5,
+                ended: true,
+            })
+        }
+    }
+
+    assert_ne!(public_system_scope_digest(), [0_u8; 32]);
+    assert_eq!(public_system_scope_digest(), public_system_scope_digest());
+    assert_eq!(parse_prefix_timing_floor_ms("0"), Ok(0));
+    assert_eq!(
+        parse_prefix_timing_floor_ms(&MAX_PREFIX_TIMING_FLOOR_MS.to_string()),
+        Ok(MAX_PREFIX_TIMING_FLOOR_MS)
+    );
+    assert!(parse_prefix_timing_floor_ms(&(MAX_PREFIX_TIMING_FLOOR_MS + 1).to_string()).is_err());
+
+    let post_with_policy = |addr: SocketAddr, extra_hdr: &str| {
+        let body = format!(
+            r#"{{"model":"{ALIAS}","stream":false,"messages":[{{"role":"user","content":"Hi"}}]}}"#
+        );
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        raw_exchange(addr, raw.as_bytes())
+    };
+
+    // 1. Unsupported backend fails closed with 501 for non-default policies.
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let (tx1, rx1) = mpsc::channel();
+    let stop1 = tx1.clone();
+    let h1 = thread::spawn(move || {
+        let mut m = PolicyModel {
+            supported: false,
+            seen: Vec::new(),
+            cur: CachePolicy::Private,
+        };
+        serve(l1, &config(), &mut m, (tx1, rx1)).unwrap()
+    });
+    let (st_bad, _, _) = post_with_policy(a1, "X-Slipstone-Cache-Policy: bogus\r\n");
+    assert_eq!(st_bad, 400);
+    let (st_dup, _, _) = post_with_policy(
+        a1,
+        "X-Slipstone-Cache-Policy: bypass\r\nX-Slipstone-Cache-Policy: bypass\r\n",
+    );
+    assert_eq!(st_dup, 400);
+    let (st_501, _, body_501) = post_with_policy(a1, "X-Slipstone-Cache-Policy: bypass\r\n");
+    assert_eq!(st_501, 501);
+    assert!(String::from_utf8_lossy(&body_501).contains("cache_policy_unsupported"));
+    let (st_priv, _, _) = post_with_policy(a1, "X-Slipstone-Cache-Policy: private\r\n");
+    assert_eq!(st_priv, 200);
+    stop1.send(Control::Shutdown).unwrap();
+    let _ = h1.join().unwrap();
+
+    // 2. Supported backend without --public-system-cache rejects public-system-only (403).
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let (tx2, rx2) = mpsc::channel();
+    let stop2 = tx2.clone();
+    let h2 = thread::spawn(move || {
+        let mut m = PolicyModel {
+            supported: true,
+            seen: Vec::new(),
+            cur: CachePolicy::Private,
+        };
+        serve(l2, &config(), &mut m, (tx2, rx2)).unwrap()
+    });
+    let (st_403, _, body_403) =
+        post_with_policy(a2, "X-Slipstone-Cache-Policy: public-system-only\r\n");
+    assert_eq!(st_403, 403);
+    assert!(String::from_utf8_lossy(&body_403).contains("public_system_cache_disabled"));
+    stop2.send(Control::Shutdown).unwrap();
+    let _ = h2.join().unwrap();
+
+    // 3. Enabled public-system-cache + 40 ms timing floor pads protected hits & updates /v1/stats.
+    let l3 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a3 = l3.local_addr().unwrap();
+    let (tx3, rx3) = mpsc::channel();
+    let stop3 = tx3.clone();
+    let h3 = thread::spawn(move || {
+        let mut m = PolicyModel {
+            supported: true,
+            seen: Vec::new(),
+            cur: CachePolicy::Private,
+        };
+        let cfg_pad = ServeConfig {
+            public_system_cache: true,
+            prefix_timing_floor_ms: 40,
+            ..config()
+        };
+        let _ = serve(l3, &cfg_pad, &mut m, (tx3, rx3)).unwrap();
+        m.seen
+    });
+    let t_pub = Instant::now();
+    let (st_pub, _, _) = post_with_policy(a3, "X-Slipstone-Cache-Policy: PUBLIC-SYSTEM-ONLY\r\n");
+    assert_eq!(st_pub, 200);
+    assert!(
+        t_pub.elapsed() >= Duration::from_millis(35),
+        "timing floor must pad fast response: {:?}",
+        t_pub.elapsed()
+    );
+    let (st_byp, _, _) = post_with_policy(a3, "X-Slipstone-Cache-Policy: bypass\r\n");
+    assert_eq!(st_byp, 200);
+
+    let st_resp = fetch(a3, "GET", "/v1/stats", None).unwrap();
+    assert_eq!(st_resp.status, 200);
+    let stats_txt = String::from_utf8(st_resp.body).unwrap();
+    let doc = go_json::parse(&stats_txt).unwrap();
+    assert!(matches!(
+        at(&doc, &["cache_policy", "public_system_only"]),
+        Some(Json::Number(n)) if n == "1"
+    ));
+    assert!(matches!(
+        at(&doc, &["cache_policy", "bypass"]),
+        Some(Json::Number(n)) if n == "1"
+    ));
+    assert!(matches!(
+        at(&doc, &["cache_policy", "timing_padded_hits"]),
+        Some(Json::Number(n)) if n == "1"
+    ));
+    assert!(matches!(
+        at(&doc, &["cache_policy", "public_system_cache_enabled"]),
+        Some(Json::Bool(true))
+    ));
+    stop3.send(Control::Shutdown).unwrap();
+    let seen = h3.join().unwrap();
+    assert_eq!(
+        seen,
+        vec![CachePolicy::PublicSystemOnly, CachePolicy::Bypass]
+    );
+}

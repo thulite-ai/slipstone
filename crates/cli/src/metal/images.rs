@@ -873,6 +873,13 @@ fn one(
                 slipstone_engine::snapshot::format_hex_32(&req.scope_digest)
             );
         }
+        if req.cache_policy != slipstone_engine::inkling2::serve::CachePolicy::Private {
+            let _ = write!(
+                head,
+                "X-Slipstone-Cache-Policy: {}\r\n",
+                req.cache_policy.as_header_str()
+            );
+        }
         if let Some(pay) = &req.payment_signature {
             let _ = write!(head, "PAYMENT-SIGNATURE: {pay}\r\n");
         }

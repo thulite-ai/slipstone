@@ -69,6 +69,8 @@ struct ServerOpts {
     max_queue: usize,
     queue_timeout: Duration,
     max_sessions: usize,
+    public_system_cache: bool,
+    prefix_timing_floor_ms: u64,
     x402: Option<slipstone_engine::x402::X402Config>,
     serve: BonsaiServeOpts,
 }
@@ -263,6 +265,8 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
     let mut max_queue = wire::DEFAULT_MAX_QUEUE;
     let mut queue_timeout = wire::DEFAULT_QUEUE_TIMEOUT;
     let mut max_sessions = 0_usize;
+    let mut public_system_cache = false;
+    let mut prefix_timing_floor_ms = 0_u64;
     let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
     let mut serve = BonsaiServeOpts::default();
     let mut i = 0_usize;
@@ -433,6 +437,14 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
                 max_sessions = wire::parse_max_sessions(next()?)?;
                 i += 2;
             }
+            "--public-system-cache" => {
+                public_system_cache = true;
+                i += 1;
+            }
+            "--prefix-timing-floor-ms" => {
+                prefix_timing_floor_ms = wire::parse_prefix_timing_floor_ms(next()?)?;
+                i += 2;
+            }
             "--stdin-shutdown" => {
                 stdin_shutdown = true;
                 i += 1;
@@ -478,6 +490,8 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
         max_queue,
         queue_timeout,
         max_sessions,
+        public_system_cache,
+        prefix_timing_floor_ms,
         x402,
         serve,
     })
@@ -946,6 +960,8 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
         think_budget: slipstone_text::think_budget::ThinkBudgetConfig::default(),
         api_key: o.api_key.clone(),
         x402: o.x402.clone(),
+        public_system_cache: o.public_system_cache,
+        prefix_timing_floor_ms: o.prefix_timing_floor_ms,
     };
     let listener = TcpListener::bind(o.listen).map_err(|e| Refusal::Loader {
         check: "bonsai metal serve",

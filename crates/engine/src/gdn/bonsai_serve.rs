@@ -44,7 +44,8 @@ use crate::ffi::cuda::{PinnedBytes, Stream};
 use crate::inkling2::schema::{AnswerGuide, Constraint};
 use crate::inkling2::schema_fast::Advance as _;
 use crate::inkling2::serve::{
-    Generated, HttpError, Model, PromptDialect, SpeculativeStats, StreamSinkEvent, Turn,
+    CachePolicy, Generated, HttpError, Model, PromptDialect, SpeculativeStats, StreamSinkEvent,
+    Turn, public_system_scope_digest,
 };
 use crate::sampling::{History, PenalizedLogits, Sampler, SamplingOptions, sample_guided_scores};
 
@@ -863,6 +864,8 @@ pub struct BonsaiServeModel<'a> {
     system_prefix_hint: Option<usize>,
     /// Opaque 32-byte isolation scope digest for the upcoming request.
     current_scope: [u8; 32],
+    /// Prefix-cache policy for the upcoming request (`X-Slipstone-Cache-Policy`).
+    cache_policy: CachePolicy,
     /// Isolation scope digest owning `device_tokens` on GPU.
     device_scope: [u8; 32],
     /// Cumulative in-RAM prefix cache hits.
@@ -998,6 +1001,7 @@ impl<'a> BonsaiServeModel<'a> {
             prefix_cache: VecDeque::new(),
             system_prefix_hint: None,
             current_scope: [0_u8; 32],
+            cache_policy: CachePolicy::Private,
             device_scope: [0_u8; 32],
             ram_hits: 0,
             disk_store,
@@ -1081,7 +1085,11 @@ impl<'a> BonsaiServeModel<'a> {
         scope_digest: &[u8; 32],
         prompt: &[u32],
         device_valid: usize,
+        max_len: usize,
     ) -> Option<(usize, usize)> {
+        if max_len == 0 {
+            return None;
+        }
         let mut best: Option<(usize, usize)> = None;
         for (idx, entry) in self.prefix_cache.iter().enumerate() {
             if entry.scope_digest != *scope_digest {
@@ -1091,6 +1099,7 @@ impl<'a> BonsaiServeModel<'a> {
             if cp == entry.tokens.len()
                 && cp == entry.payload.pos()
                 && cp > 0
+                && cp <= max_len
                 && cp < prompt.len()
                 && entry.payload.restorable(device_valid)
                 && best.is_none_or(|(_, best_len)| cp > best_len)
@@ -1290,6 +1299,14 @@ impl Model for BonsaiServeModel<'_> {
 
     fn set_scope_digest(&mut self, scope_digest: [u8; 32]) {
         self.current_scope = scope_digest;
+    }
+
+    fn supports_cache_policy(&self) -> bool {
+        true
+    }
+
+    fn set_cache_policy(&mut self, policy: CachePolicy) {
+        self.cache_policy = policy;
     }
 
     fn supports_logprobs(&self) -> bool {
@@ -1574,19 +1591,37 @@ impl BonsaiServeModel<'_> {
             .set_sampler(drawn)
             .map_err(|e| format!("set_sampler: {e}"))?;
 
-        // 1. Return to the longest held prefix of the prompt within the caller's
-        //    scope (`req_scope`), else hydrate from `--snapshot-dir`, else reset.
-        let req_scope = self.current_scope;
+        // 1. Enforce `X-Slipstone-Cache-Policy` (`SafeKV` / `PromptPeek` defense):
+        //    - `Bypass`: never read or write any RAM/disk/live prefix state.
+        //    - `PublicSystemOnly`: domain-separated `PUBLIC_SYSTEM_SCOPE` capped strictly
+        //      at the verified `system_prefix` boundary (never user/tool/assistant turns).
+        //    - `Private`: strict per-`X-Slipstone-Scope` lookup and reuse.
+        let policy = self.cache_policy;
+        let req_scope = match policy {
+            CachePolicy::PublicSystemOnly => public_system_scope_digest(),
+            CachePolicy::Private | CachePolicy::Bypass => self.current_scope,
+        };
+        let max_cache_len = match policy {
+            CachePolicy::Private => prompt.len().saturating_sub(1),
+            CachePolicy::PublicSystemOnly => system_prefix
+                .unwrap_or(0)
+                .min(prompt.len().saturating_sub(1)),
+            CachePolicy::Bypass => 0,
+        };
         let stable = self.stable_len(prompt);
-        let device_valid = if self.device_scope == req_scope {
+        let device_valid = if policy == CachePolicy::Private && self.device_scope == req_scope {
             Self::common_prefix_len(&self.device_tokens, prompt)
         } else {
             0
         };
         self.device_tokens.clear();
-        self.device_scope = req_scope;
+        self.device_scope = if policy == CachePolicy::Private {
+            req_scope
+        } else {
+            [0_u8; 32]
+        };
 
-        let ram_best = self.best_cached_prefix(&req_scope, prompt, device_valid);
+        let ram_best = self.best_cached_prefix(&req_scope, prompt, device_valid, max_cache_len);
         let ram_len = ram_best.map_or(0, |(_, cp)| cp);
         let mut cached_tokens = 0_usize;
 
@@ -1594,8 +1629,12 @@ impl BonsaiServeModel<'_> {
         // `<|im_start|>assistant` boundary plus `system_prefix`, longest first),
         // requiring an exact codec-profile match so lossless mode never restores lossy state.
         let expected_profile = self.opts.prefix_codec.wire_profile();
-        let disk_cands = if self.disk_store.is_some() {
-            self.disk_candidates(prompt, system_prefix)
+        let disk_cands = if self.disk_store.is_some() && max_cache_len > 0 {
+            match policy {
+                CachePolicy::Private => self.disk_candidates(prompt, system_prefix),
+                CachePolicy::PublicSystemOnly => system_prefix.into_iter().collect(),
+                CachePolicy::Bypass => Vec::new(),
+            }
         } else {
             Vec::new()
         };
@@ -1603,6 +1642,7 @@ impl BonsaiServeModel<'_> {
         if let Some(store) = &mut self.disk_store {
             for cand in disk_cands {
                 if cand > ram_len
+                    && cand <= max_cache_len
                     && cand < prompt.len()
                     && cand >= 16
                     && let Some(prefix_slice) = prompt.get(..cand)
@@ -1649,9 +1689,13 @@ impl BonsaiServeModel<'_> {
                 .map_err(|e| format!("reset: {e}"))?;
         }
 
-        // 2. Prefill the rest, saving the system boundary and the stable
-        //    conversation boundary before the final prompt token runs.
-        let mut marks = [system_prefix.unwrap_or(0), stable];
+        // 2. Prefill the rest, saving the system boundary and (in `Private` mode
+        //    only) the stable conversation boundary before the final prompt token runs.
+        let mut marks = match policy {
+            CachePolicy::Private => [system_prefix.unwrap_or(0), stable],
+            CachePolicy::PublicSystemOnly => [system_prefix.unwrap_or(0), 0],
+            CachePolicy::Bypass => [0, 0],
+        };
         marks.sort_unstable();
         let mut from = cached_tokens;
         for mark in marks {
@@ -1675,10 +1719,12 @@ impl BonsaiServeModel<'_> {
             .engine
             .prefill(self.stream, suffix)
             .map_err(|e| format!("prefill: {e}"))?;
-        if stable == prompt.len() {
-            self.save_prefix_snapshot(req_scope, prompt);
+        if policy == CachePolicy::Private {
+            if stable == prompt.len() {
+                self.save_prefix_snapshot(req_scope, prompt);
+            }
+            self.device_tokens.extend_from_slice(prompt);
         }
-        self.device_tokens.extend_from_slice(prompt);
         if let Some(h) = &host {
             next_tok = self.draw(self.engine.last_row(), &h.sampler, Some(&h.history), None)?;
         }

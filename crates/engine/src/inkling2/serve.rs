@@ -350,6 +350,58 @@ fn http_err(status: u16, code: &'static str, message: impl Into<String>) -> Http
 }
 
 /// One request, read whole.
+/// Maximum allowed TTFT timing-channel floor (`--prefix-timing-floor-ms`, 60 seconds).
+pub const MAX_PREFIX_TIMING_FLOOR_MS: u64 = 60_000;
+
+/// Per-request prefix-cache isolation and reuse policy parsed from
+/// `X-Slipstone-Cache-Policy` (`SafeKV` / `CachePrune` / `PromptPeek` defense).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CachePolicy {
+    /// Strict per-scope isolation (`X-Slipstone-Scope`, default).
+    #[default]
+    Private,
+    /// Opt-in public system-prompt-only prefix cache tier (requires server
+    /// `--public-system-cache`); never caches or reuses user/tool/assistant turns.
+    PublicSystemOnly,
+    /// Never read from or write to RAM/disk prefix caches or live device KV/GDN
+    /// state; always prefills from scratch and clears residual state afterward.
+    Bypass,
+}
+
+impl CachePolicy {
+    /// Parse the trimmed ASCII header value of `X-Slipstone-Cache-Policy`.
+    #[must_use]
+    pub fn parse_header(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("private") {
+            Some(Self::Private)
+        } else if raw.eq_ignore_ascii_case("public-system-only") {
+            Some(Self::PublicSystemOnly)
+        } else if raw.eq_ignore_ascii_case("bypass") {
+            Some(Self::Bypass)
+        } else {
+            None
+        }
+    }
+
+    /// Canonical lowercase header value for proxy forwarding and telemetry.
+    #[must_use]
+    pub const fn as_header_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::PublicSystemOnly => "public-system-only",
+            Self::Bypass => "bypass",
+        }
+    }
+}
+
+/// Domain-separated 32-byte scope digest for the opt-in `public-system-only`
+/// prefix cache tier (`SHA-256("SLIPSNP1-PUBLIC-SYSTEM-V1\0")`).
+#[must_use]
+pub fn public_system_scope_digest() -> [u8; 32] {
+    crate::sha256::sha256(b"SLIPSNP1-PUBLIC-SYSTEM-V1\0")
+}
+
+/// One request's head, body, and parsed slipstone headers.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     /// The method (`GET`, `POST`, ...).
@@ -363,6 +415,8 @@ pub struct Request {
     /// Opaque 32-byte isolation scope digest parsed from `X-Slipstone-Scope`
     /// (`[0; 32]` when absent).
     pub scope_digest: [u8; 32],
+    /// Prefix-cache isolation policy parsed from `X-Slipstone-Cache-Policy`.
+    pub cache_policy: CachePolicy,
     /// The `PAYMENT-SIGNATURE` header value, if sent (used only when
     /// [`ServeConfig::x402`] is enabled; redacted in `Debug`).
     pub payment_signature: Option<String>,
@@ -379,6 +433,7 @@ impl std::fmt::Debug for Request {
                 &self.authorization.as_ref().map(|_| "<redacted>"),
             )
             .field("scope_digest", &self.scope_digest)
+            .field("cache_policy", &self.cache_policy)
             .field(
                 "payment_signature",
                 &self.payment_signature.as_ref().map(|_| "<redacted>"),
@@ -401,6 +456,8 @@ pub struct RequestHead {
     /// Opaque 32-byte isolation scope digest parsed from `X-Slipstone-Scope`
     /// (`[0; 32]` when absent).
     pub scope_digest: [u8; 32],
+    /// Prefix-cache isolation policy parsed from `X-Slipstone-Cache-Policy`.
+    pub cache_policy: CachePolicy,
     /// The `PAYMENT-SIGNATURE` header value, if sent (redacted in `Debug`).
     pub payment_signature: Option<String>,
     /// The body's length (`Content-Length`, 0 without one), at most
@@ -420,6 +477,7 @@ impl std::fmt::Debug for RequestHead {
                 &self.authorization.as_ref().map(|_| "<redacted>"),
             )
             .field("scope_digest", &self.scope_digest)
+            .field("cache_policy", &self.cache_policy)
             .field(
                 "payment_signature",
                 &self.payment_signature.as_ref().map(|_| "<redacted>"),
@@ -933,6 +991,7 @@ pub fn read_head<R: Read>(r: &mut R) -> Result<RequestHead, HttpError> {
     let mut length: Option<usize> = None;
     let mut authorization: Option<String> = None;
     let mut scope_digest: Option<[u8; 32]> = None;
+    let mut cache_policy: Option<CachePolicy> = None;
     let mut payment_signature: Option<String> = None;
     for field in lines {
         let Some((name, value)) = field.split_once(':') else {
@@ -966,6 +1025,23 @@ pub fn read_head<R: Read>(r: &mut R) -> Result<RequestHead, HttpError> {
                 )
             })?;
             scope_digest = Some(parsed);
+        }
+        if name.eq_ignore_ascii_case("x-slipstone-cache-policy") {
+            if cache_policy.is_some() {
+                return Err(http_err(
+                    400,
+                    "bad_head",
+                    "a repeated X-Slipstone-Cache-Policy",
+                ));
+            }
+            let parsed = CachePolicy::parse_header(value).ok_or_else(|| {
+                http_err(
+                    400,
+                    "bad_head",
+                    "X-Slipstone-Cache-Policy must be private, public-system-only, or bypass",
+                )
+            })?;
+            cache_policy = Some(parsed);
         }
         if name.eq_ignore_ascii_case(crate::x402::HEADER_PAYMENT_SIGNATURE) {
             if payment_signature.is_some() {
@@ -1001,6 +1077,7 @@ pub fn read_head<R: Read>(r: &mut R) -> Result<RequestHead, HttpError> {
         target: target.to_owned(),
         authorization,
         scope_digest: scope_digest.unwrap_or([0_u8; 32]),
+        cache_policy: cache_policy.unwrap_or(CachePolicy::Private),
         payment_signature,
         content_length: n,
         early,
@@ -1020,6 +1097,7 @@ pub fn read_body<R: Read>(r: &mut R, head: RequestHead) -> Result<Request, HttpE
         target,
         authorization,
         scope_digest,
+        cache_policy,
         payment_signature,
         content_length: n,
         early: mut body,
@@ -1038,6 +1116,7 @@ pub fn read_body<R: Read>(r: &mut R, head: RequestHead) -> Result<Request, HttpE
         body,
         authorization,
         scope_digest,
+        cache_policy,
         payment_signature,
     })
 }
@@ -3349,6 +3428,16 @@ pub trait Model {
     /// for prefix-cache and `.slipsnap` isolation on the upcoming generation.
     fn set_scope_digest(&mut self, _scope_digest: [u8; 32]) {}
 
+    /// Whether this backend enforces per-request `X-Slipstone-Cache-Policy`
+    /// (`private` / `public-system-only` / `bypass`). Backends returning `false`
+    /// fail closed with HTTP `501 cache_policy_unsupported` for non-default policies.
+    fn supports_cache_policy(&self) -> bool {
+        false
+    }
+
+    /// Set the caller's prefix-cache isolation policy for the upcoming generation.
+    fn set_cache_policy(&mut self, _policy: CachePolicy) {}
+
     /// Whether this backend computes exact per-token log-probabilities
     /// (`logprobs: true`, `top_logprobs: 0..=20`) for `/v1/chat/completions`.
     fn supports_logprobs(&self) -> bool {
@@ -3570,6 +3659,21 @@ pub fn parse_max_sessions(value: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("--max-sessions: expected 0..={MAX_SESSIONS_LIMIT}"))
 }
 
+/// Parse the CLI's TTFT timing-channel floor in whole milliseconds.
+///
+/// # Errors
+///
+/// The value is outside `0..=MAX_PREFIX_TIMING_FLOOR_MS`.
+pub fn parse_prefix_timing_floor_ms(value: &str) -> Result<u64, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|&n| n <= MAX_PREFIX_TIMING_FLOOR_MS)
+        .ok_or_else(|| {
+            format!("--prefix-timing-floor-ms: expected 0..={MAX_PREFIX_TIMING_FLOOR_MS}")
+        })
+}
+
 /// Parse the CLI's queue timeout in whole seconds.
 ///
 /// # Errors
@@ -3659,6 +3763,12 @@ pub struct ServeConfig {
     pub max_sessions: usize,
     /// Optional `x402` v2 payment seller middleware (strictly off by default).
     pub x402: Option<crate::x402::X402Config>,
+    /// Opt-in public system-prompt-only prefix cache tier for callers passing
+    /// `X-Slipstone-Cache-Policy: public-system-only` (default `false`).
+    pub public_system_cache: bool,
+    /// Optional minimum TTFT floor in milliseconds (`--prefix-timing-floor-ms`,
+    /// `0..=60000`) to pad fast prefix-cache hits against timing-channel probes.
+    pub prefix_timing_floor_ms: u64,
 }
 
 impl Default for ServeConfig {
@@ -3676,6 +3786,8 @@ impl Default for ServeConfig {
             queue_timeout: DEFAULT_QUEUE_TIMEOUT,
             max_sessions: 0,
             x402: None,
+            public_system_cache: false,
+            prefix_timing_floor_ms: 0,
         }
     }
 }
@@ -3773,6 +3885,7 @@ struct StreamOutcome {
     alive: bool,
     completed_session: Option<CompletedSession>,
     metrics: Option<GenMetrics>,
+    timing_padded: bool,
 }
 
 struct CompletedSession {
@@ -4120,6 +4233,7 @@ pub struct Job {
     turn: Turn,
     wire: Wire,
     scope_digest: [u8; 32],
+    cache_policy: CachePolicy,
     payment: Option<crate::x402::VerifiedPayment>,
     lease: Lease,
     /// The connection's place, kept until the generating connection
@@ -4297,9 +4411,17 @@ fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String 
     let x402_field = cfg.x402.as_ref().map_or_else(String::new, |xcfg| {
         format!(",\"x402\":{}", counts.x402.stats_json(xcfg))
     });
+    let cache_policy_field = format!(
+        ",\"cache_policy\":{{\"bypass\":{},\"public_system_only\":{},\"timing_padded_hits\":{},\"public_system_cache_enabled\":{},\"prefix_timing_floor_ms\":{}}}",
+        counts.cache_policy_bypass.load(Ordering::Relaxed),
+        counts.cache_policy_public_system.load(Ordering::Relaxed),
+        counts.timing_padded_hits.load(Ordering::Relaxed),
+        cfg.public_system_cache,
+        cfg.prefix_timing_floor_ms,
+    );
 
     format!(
-        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{x402_field},\"memory\":{{{}}}}}",
+        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{cache_policy_field}{x402_field},\"memory\":{{{}}}}}",
         q(env!("CARGO_PKG_VERSION")),
         q(&cfg.alias),
         cfg.ctx_size,
@@ -4513,6 +4635,7 @@ fn submit_job(
         return refuse(&mut stream, &shutting_down_error());
     };
     let scope_digest = req.scope_digest;
+    let cache_policy = req.cache_policy;
     let payment_signature = req.payment_signature.clone();
     let parsed = if responses {
         parse_turn_for(&req.body, cfg).map(|t| (t, Wire::Responses))
@@ -4731,6 +4854,7 @@ fn submit_job(
         turn,
         wire,
         scope_digest,
+        cache_policy,
         payment,
         lease,
         slot,
@@ -4796,6 +4920,9 @@ struct Counts {
     vram_used_bytes: AtomicU64,
     vram_total_bytes: AtomicU64,
     snapshot_stats: Mutex<Option<crate::snapshot::SnapshotCacheStats>>,
+    cache_policy_bypass: AtomicU64,
+    cache_policy_public_system: AtomicU64,
+    timing_padded_hits: AtomicU64,
     x402: crate::x402::X402Stats,
     x402_ledger: Arc<crate::x402::PaymentLedger>,
 }
@@ -4825,6 +4952,9 @@ impl Counts {
             vram_used_bytes: AtomicU64::new(0),
             vram_total_bytes: AtomicU64::new(0),
             snapshot_stats: Mutex::new(None),
+            cache_policy_bypass: AtomicU64::new(0),
+            cache_policy_public_system: AtomicU64::new(0),
+            timing_padded_hits: AtomicU64::new(0),
             x402: crate::x402::X402Stats::default(),
             x402_ledger: Arc::new(crate::x402::PaymentLedger::new()),
         }
@@ -5211,6 +5341,7 @@ fn run_job<M: Model>(
         mut turn,
         wire,
         scope_digest,
+        cache_policy,
         payment,
         lease,
     } = job;
@@ -5234,6 +5365,20 @@ fn run_job<M: Model>(
                 501,
                 "scope_unsupported",
                 "X-Slipstone-Scope isolation is not supported by this backend",
+            ));
+        }
+        if cache_policy != CachePolicy::Private && !model.supports_cache_policy() {
+            return Err(http_err(
+                501,
+                "cache_policy_unsupported",
+                "X-Slipstone-Cache-Policy is not supported by this backend",
+            ));
+        }
+        if cache_policy == CachePolicy::PublicSystemOnly && !cfg.public_system_cache {
+            return Err(http_err(
+                403,
+                "public_system_cache_disabled",
+                "X-Slipstone-Cache-Policy: public-system-only requires --public-system-cache",
             ));
         }
         if logprobs_k.is_some() && !model.supports_logprobs() {
@@ -5534,11 +5679,24 @@ fn run_job<M: Model>(
     model.set_fast_mode(turn.fast_mode);
     model.set_sampling(&turn.sampling);
     model.set_scope_digest(scope_digest);
+    model.set_cache_policy(cache_policy);
     model.set_logprobs_request(logprobs_k);
+    match cache_policy {
+        CachePolicy::Bypass => {
+            counts.cache_policy_bypass.fetch_add(1, Ordering::Relaxed);
+        }
+        CachePolicy::PublicSystemOnly => {
+            counts
+                .cache_policy_public_system
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        CachePolicy::Private => {}
+    }
     let StreamOutcome {
         alive,
         completed_session,
         metrics,
+        timing_padded,
     } = stream_generation(
         out,
         StreamInput {
@@ -5548,6 +5706,7 @@ fn run_job<M: Model>(
             prompt: &text,
             guide,
             prefix_hint,
+            cache_policy,
             session_resp_id,
         },
         cfg,
@@ -5555,6 +5714,9 @@ fn run_job<M: Model>(
         ids,
         t0,
     );
+    if timing_padded {
+        counts.timing_padded_hits.fetch_add(1, Ordering::Relaxed);
+    }
     counts.update_gpu_memory(model.gpu_memory());
     counts.update_snapshot_stats(model.snapshot_stats());
     if let Some(m) = metrics {
@@ -6315,6 +6477,7 @@ struct StreamInput<'a> {
     prompt: &'a str,
     guide: Option<AnswerGuide>,
     prefix_hint: PrefixHint,
+    cache_policy: CachePolicy,
     session_resp_id: Option<String>,
 }
 
@@ -6331,6 +6494,7 @@ fn stream_generation<M: Model>(
         prompt,
         mut guide,
         prefix_hint,
+        cache_policy,
         session_resp_id,
     }: StreamInput<'_>,
     cfg: &ServeConfig,
@@ -6386,6 +6550,7 @@ fn stream_generation<M: Model>(
             alive: false,
             completed_session: None,
             metrics: None,
+            timing_padded: false,
         };
     }
     let mut alive = true;
@@ -6407,10 +6572,13 @@ fn stream_generation<M: Model>(
             alive: false,
             completed_session: None,
             metrics: None,
+            timing_padded: false,
         };
     }
     model.set_system_prefix_hint(hint);
     let mut saw_token_flags = false;
+    let mut first_token_checked = false;
+    let mut timing_padded = false;
     let result = model.generate_cancellable(
         tokens,
         turn.max_output_tokens,
@@ -6431,6 +6599,25 @@ fn stream_generation<M: Model>(
                 }
                 StreamSinkEvent::WrapBytes(piece) => (piece, Some(false), false, None),
             };
+            if !first_token_checked {
+                first_token_checked = true;
+                if cfg.prefix_timing_floor_ms > 0 && cache_policy != CachePolicy::Bypass {
+                    let floor = Duration::from_millis(cfg.prefix_timing_floor_ms);
+                    if t0.elapsed() < floor {
+                        while let Some(rem) = floor.checked_sub(t0.elapsed()) {
+                            if rem.is_zero() {
+                                break;
+                            }
+                            if sse.disconnected() {
+                                alive = false;
+                                return false;
+                            }
+                            thread::sleep(rem.min(Duration::from_millis(5)));
+                        }
+                        timing_padded = true;
+                    }
+                }
+            }
             if is_special.is_some() {
                 saw_token_flags = true;
             }
@@ -6598,6 +6785,7 @@ fn stream_generation<M: Model>(
         alive,
         completed_session,
         metrics,
+        timing_padded,
     }
 }
 

@@ -81,6 +81,8 @@ pub(crate) struct BonsaiServerOpts {
     pub(crate) max_queue: usize,
     pub(crate) queue_timeout: std::time::Duration,
     pub(crate) max_sessions: usize,
+    pub(crate) public_system_cache: bool,
+    pub(crate) prefix_timing_floor_ms: u64,
     pub(crate) serve: BonsaiServeOpts,
     /// The bearer key every route but `/health` requires, when set.
     pub(crate) api_key: Option<String>,
@@ -255,6 +257,8 @@ pub(crate) fn parse_serve(
     let mut max_queue = wire::DEFAULT_MAX_QUEUE;
     let mut queue_timeout = wire::DEFAULT_QUEUE_TIMEOUT;
     let mut max_sessions = 0_usize;
+    let mut public_system_cache = false;
+    let mut prefix_timing_floor_ms = 0_u64;
     let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
     let mut serve = BonsaiServeOpts::default();
     let mut i = 0_usize;
@@ -427,6 +431,14 @@ pub(crate) fn parse_serve(
                 max_sessions = wire::parse_max_sessions(next()?)?;
                 i += 2;
             }
+            "--public-system-cache" => {
+                public_system_cache = true;
+                i += 1;
+            }
+            "--prefix-timing-floor-ms" => {
+                prefix_timing_floor_ms = wire::parse_prefix_timing_floor_ms(next()?)?;
+                i += 2;
+            }
             "--stdin-shutdown" => {
                 stdin_shutdown = true;
                 i += 1;
@@ -471,6 +483,8 @@ pub(crate) fn parse_serve(
         max_queue,
         queue_timeout,
         max_sessions,
+        public_system_cache,
+        prefix_timing_floor_ms,
         serve,
         api_key,
         x402,
@@ -1273,6 +1287,8 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         queue_timeout: o.queue_timeout,
         max_sessions: o.max_sessions,
         x402: o.x402.clone(),
+        public_system_cache: o.public_system_cache,
+        prefix_timing_floor_ms: o.prefix_timing_floor_ms,
     };
 
     let mut model = BonsaiServeModel::try_new(eng, &stream, tok, o.serve.clone()).map_err(bad)?;
