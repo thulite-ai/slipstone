@@ -801,6 +801,7 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
         alias: alias.clone(),
         ctx_size,
         max_output_tokens,
+        speculative: backend.has_drafter() && !deterministic,
         api_key: resolved_key,
         max_queue,
         queue_timeout,

@@ -1004,31 +1004,31 @@ impl NanbeigeMetalKernels {
         check_bytes(
             "nb_lora",
             "x",
-            batch.checked_mul(in_dim)?.checked_mul(4),
+            batch.checked_mul(in_dim).and_then(|v| v.checked_mul(4)),
             x.bytes(),
         )?;
         check_bytes(
             "nb_lora",
             "a",
-            rank.checked_mul(in_dim)?.checked_mul(4),
+            rank.checked_mul(in_dim).and_then(|v| v.checked_mul(4)),
             a.bytes(),
         )?;
         check_bytes(
             "nb_lora",
             "b",
-            out_dim.checked_mul(rank)?.checked_mul(4),
+            out_dim.checked_mul(rank).and_then(|v| v.checked_mul(4)),
             b.bytes(),
         )?;
         check_bytes(
             "nb_lora",
             "scratch_h",
-            batch.checked_mul(rank)?.checked_mul(4),
+            batch.checked_mul(rank).and_then(|v| v.checked_mul(4)),
             scratch_h.bytes(),
         )?;
         check_bytes(
             "nb_lora",
             "y",
-            batch.checked_mul(out_dim)?.checked_mul(4),
+            batch.checked_mul(out_dim).and_then(|v| v.checked_mul(4)),
             y.bytes(),
         )?;
 
@@ -2576,7 +2576,6 @@ impl DFlash2MetalDrafter {
             k_cache,
             v_cache,
             scratch,
-            active_lora: None,
         })
     }
 
@@ -3432,7 +3431,7 @@ mod tests {
                     &mut cb, &bx, &ba, &bb, &bh, &by, batch, in_dim, out_dim, rank, scale,
                 )
                 .unwrap();
-            cb.commit_and_wait().unwrap();
+            cb.finish().unwrap();
 
             let mut raw = vec![0_u8; batch * out_dim * 4];
             by.download(&mut raw).unwrap();
@@ -3510,9 +3509,13 @@ mod tests {
             v_pre[i] = (((i * 9 + 2) % 21) as f32 - 10.0) * 0.08;
         }
 
-        let cos_sin_host = precompute_rope_cos_sin_f64(ctx_cap, head_dim, 120_000_000.0);
+        let cs_pre_bytes = rope_cos_sin_batch_bytes(head_dim, 0, pos0, 120_000_000.0);
+        let cs_batch_bytes = rope_cos_sin_batch_bytes(head_dim, pos0, batch, 120_000_000.0);
         let mut dummy = 0_usize;
-        let b_cs = upload_f32_buf(&dev, &cos_sin_host, &mut dummy).unwrap();
+        let b_cs_pre = alloc_buf(&dev, cs_pre_bytes.len(), &mut dummy).unwrap();
+        b_cs_pre.upload_at(0, &cs_pre_bytes).unwrap();
+        let b_cs = alloc_buf(&dev, cs_batch_bytes.len(), &mut dummy).unwrap();
+        b_cs.upload_at(0, &cs_batch_bytes).unwrap();
         let b_qp = upload_f32_buf(&dev, &q_pre, &mut dummy).unwrap();
         let b_kp = upload_f32_buf(&dev, &k_pre, &mut dummy).unwrap();
         let b_vp = upload_f32_buf(&dev, &v_pre, &mut dummy).unwrap();
@@ -3527,7 +3530,7 @@ mod tests {
         let mut cb = dev.batch().unwrap();
         kernels
             .rope_kv_norm_q8_0(
-                &mut cb, &b_qp, &b_kp, &b_vp, &b_kc, &b_vc, &b_cs, pos0, n_heads, n_kv_heads,
+                &mut cb, &b_qp, &b_kp, &b_vp, &b_kc, &b_vc, &b_cs_pre, pos0, n_heads, n_kv_heads,
                 head_dim, layer_idx, ctx_cap, 0,
             )
             .unwrap();
@@ -3537,7 +3540,7 @@ mod tests {
                 head_dim, layer_idx, ctx_cap, pos0,
             )
             .unwrap();
-        cb.commit_and_wait().unwrap();
+        cb.finish().unwrap();
 
         let mut q_rot_raw = vec![0_u8; q_host.len() * 4];
         b_q.download(&mut q_rot_raw).unwrap();
@@ -3595,7 +3598,7 @@ mod tests {
                         n_kv_heads, head_dim, layer_idx, ctx_cap, pos0, n_splits, causal,
                     )
                     .unwrap();
-                cb.commit_and_wait().unwrap();
+                cb.finish().unwrap();
 
                 let mut out_raw = vec![0_u8; batch * n_heads * head_dim * 4];
                 b_out.download(&mut out_raw).unwrap();
