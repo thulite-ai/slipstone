@@ -31,8 +31,8 @@ mod scan_cli;
 mod trace_cli;
 
 const HELP: &str = "\
-slipstone runs Ternary-Bonsai-2.5-27B, Inkling 2 Mini, and EmbeddingGemma-2 on
-NVIDIA CUDA, Apple Silicon Metal 4, and CPU SIMD.
+slipstone runs Loyal 6GB, Ternary-Bonsai-2.5-27B, Inkling 2 Mini, and
+EmbeddingGemma-2 on NVIDIA CUDA, Apple Silicon Metal 4, and CPU SIMD.
 
 usage:
   slipstone run    --model <path> --prompt \"...\"
@@ -114,9 +114,11 @@ bounded FIFO for waiting requests:
   --draft-adapt         Bonsai: adapt MTP draft length (on by default;
                         --no-draft-adapt keeps a fixed draft length)
   --no-mtp              Bonsai (Metal): skip loading blk.64 MTP weights and KV
-  --sample              Bonsai: default to the model's recommended
+  --sample              Bonsai/Loyal: default to the model's recommended
                         sampling when a request omits sampling fields
                         (per-request sampling fields apply either way)
+  --presence-penalty F  Bonsai/Loyal: server-default presence_penalty (-2.0..=2.0,
+                        default 0.0; e.g. 1.5 for Loyal 6GB tool calls)
   --sampled-draft       Bonsai: Leviathan/Chen sampled MTP verification
   --tree-draft          Bonsai (Metal): Twig-8A tree verification (8 nodes, depth <= 4)
   --prefix-slots N      Bonsai: host-pinned / unified KV prefix cache slots

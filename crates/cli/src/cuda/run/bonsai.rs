@@ -414,6 +414,16 @@ pub(crate) fn parse_serve(
                     next()?.parse().map_err(|_| "--min-p: number".to_owned())?;
                 i += 2;
             }
+            "--presence-penalty" => {
+                let p: f32 = next()?
+                    .parse()
+                    .map_err(|_| "--presence-penalty: number".to_owned())?;
+                if !p.is_finite() || !(-2.0..=2.0).contains(&p) {
+                    return Err("--presence-penalty: number in -2.0..=2.0".to_owned());
+                }
+                serve.presence_penalty = p;
+                i += 2;
+            }
             "--seed" => {
                 serve.seed = Some(next()?.parse().map_err(|_| "--seed: integer".to_owned())?);
                 i += 2;
@@ -1424,4 +1434,68 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         ("live_allocations", live_n.to_string()),
     ]);
     Ok((json, pass))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::float_cmp,
+        reason = "CLI option parser unit tests"
+    )]
+
+    use super::parse_serve;
+
+    fn strings(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn cuda_bonsai_parse_serve_validates_presence_penalty() {
+        let ok = parse_serve(
+            &strings(&[
+                "--gguf",
+                "loyal-6gb.gguf",
+                "--alias",
+                "loyal",
+                "--presence-penalty",
+                "1.5",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.serve.presence_penalty, 1.5);
+
+        let ok_neg = parse_serve(
+            &strings(&[
+                "--gguf",
+                "loyal-6gb.gguf",
+                "--alias",
+                "loyal",
+                "--presence-penalty",
+                "-2.0",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok_neg.serve.presence_penalty, -2.0);
+
+        for bad in ["2.1", "-2.1", "NaN", "inf", "abc"] {
+            assert!(
+                parse_serve(
+                    &strings(&[
+                        "--gguf",
+                        "loyal-6gb.gguf",
+                        "--alias",
+                        "loyal",
+                        "--presence-penalty",
+                        bad,
+                    ]),
+                    None,
+                )
+                .is_err(),
+                "expected --presence-penalty {bad} to fail"
+            );
+        }
+    }
 }

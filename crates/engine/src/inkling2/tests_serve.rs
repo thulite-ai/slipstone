@@ -10493,3 +10493,77 @@ fn inkling2_real_tokenizer_preserves_short_system_and_effort_and_finds_one_token
     );
     assert!(!turn_tail.contains("<|content_model_end_sampling|>"));
 }
+
+#[test]
+fn chat_template_kwargs_enable_thinking_maps_and_fails_closed() {
+    let cfg = config();
+    let req = |extra: &str| {
+        format!(
+            r#"{{"model":"{}","messages":[{{"role":"user","content":"hi"}}]{extra}}}"#,
+            cfg.alias
+        )
+    };
+
+    // 1. enable_thinking: false sets effort="none" and is NOT reported in X-Slipstone-Ignored.
+    let (turn_off, opts_off) = chat::parse_chat(
+        req(r#","chat_template_kwargs":{"enable_thinking":false}"#).as_bytes(),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(turn_off.effort.as_deref(), Some("none"));
+    assert!(turn_off.suppress_thinking());
+    assert_eq!(opts_off.ignored.len(), 0);
+
+    // 2. enable_thinking: true leaves default thinking enabled (effort remains None).
+    let (turn_on, opts_on) = chat::parse_chat(
+        req(r#","chat_template_kwargs":{"enable_thinking":true}"#).as_bytes(),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(turn_on.effort, None);
+    assert!(!turn_on.suppress_thinking());
+    assert_eq!(opts_on.ignored.len(), 0);
+
+    // 3. null / empty object accepted cleanly.
+    let (t_null, _) = chat::parse_chat(
+        req(r#","chat_template_kwargs":null"#).as_bytes(),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(t_null.effort, None);
+    let (t_empty, _) = chat::parse_chat(
+        req(r#","chat_template_kwargs":{}"#).as_bytes(),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(t_empty.effort, None);
+
+    // 4. Compatible reasoning_effort + enable_thinking pairs succeed.
+    let (t_agree_off, _) = chat::parse_chat(
+        req(r#","reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":false}"#)
+            .as_bytes(),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(t_agree_off.effort.as_deref(), Some("none"));
+    let (t_agree_on, _) = chat::parse_chat(
+        req(r#","reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":true}"#)
+            .as_bytes(),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(t_agree_on.effort.as_deref(), Some("high"));
+
+    // 5. Contradictory pairs and malformed payloads fail closed with 400.
+    for extra in [
+        r#","reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":false}"#,
+        r#","reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":true}"#,
+        r#","chat_template_kwargs":"no""#,
+        r#","chat_template_kwargs":{"enable_thinking":"false"}"#,
+        r#","chat_template_kwargs":{"unknown_kwarg":true}"#,
+    ] {
+        let body = req(extra);
+        let err = chat::parse_chat(body.as_bytes(), &cfg).unwrap_err();
+        assert_eq!(err.status, 400, "body={body}");
+    }
+}

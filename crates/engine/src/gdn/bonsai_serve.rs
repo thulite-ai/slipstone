@@ -86,6 +86,10 @@ pub struct BonsaiServeOpts {
     /// (`None`, the default, takes the largest). The draws are exact whatever the
     /// drafting: a draft stands when it is the token its position draws.
     pub sample: Option<SampleParams>,
+    /// Server-default OpenAI `presence_penalty` (`-2.0..=2.0`, default `0.0`),
+    /// applied when a request omits `presence_penalty` and overridden whenever a
+    /// request passes an explicit `presence_penalty` (including `0.0`).
+    pub presence_penalty: f32,
     /// The seed of every request's draws (the same request then writes the same
     /// reply); `None`, the default, takes a fresh seed a request.
     pub seed: Option<u64>,
@@ -141,6 +145,7 @@ impl Default for BonsaiServeOpts {
             plain_reply: false,
             draft_adapt: true,
             sample: None,
+            presence_penalty: 0.0,
             seed: None,
             greedy_answer: false,
             sampled_draft: false,
@@ -155,6 +160,25 @@ impl Default for BonsaiServeOpts {
             max_adapters: crate::lora::DEFAULT_MAX_ADAPTERS,
             deterministic: false,
         }
+    }
+}
+
+impl BonsaiServeOpts {
+    /// Resolve per-request [`crate::sampling::SamplingOptions`] against server defaults
+    /// (`sample` and `presence_penalty`), returning `(sampler, greedy_answer)`
+    /// where `greedy_answer` stays active only when the request sent no
+    /// explicit sampling overrides.
+    #[must_use]
+    pub fn resolve_sampler(&self, req: SamplingOptions, seed: u64) -> (Sampler, bool) {
+        let req_is_default = req.is_default();
+        let mut effective = req;
+        if effective.presence_penalty.is_none() && self.presence_penalty != 0.0 {
+            effective.presence_penalty = Some(self.presence_penalty);
+        }
+        (
+            effective.resolve(self.sample, seed),
+            self.greedy_answer && req_is_default,
+        )
     }
 }
 
@@ -961,6 +985,9 @@ impl<'a> BonsaiServeModel<'a> {
         tok: BonsaiTokenizer,
         opts: BonsaiServeOpts,
     ) -> Result<Self, String> {
+        if !opts.presence_penalty.is_finite() || !(-2.0..=2.0).contains(&opts.presence_penalty) {
+            return Err("--presence-penalty: number in -2.0..=2.0".to_owned());
+        }
         let disk_store = match opts.snapshot_dir.clone() {
             Some(dir) => {
                 let cap = u64::try_from(opts.snapshot_dir_mib)
@@ -1739,11 +1766,10 @@ impl BonsaiServeModel<'_> {
                 std::collections::hash_map::RandomState::new().hash_one(self.served)
             }
         });
-        let sampler = req.resolve(self.opts.sample, seed);
+        let (sampler, greedy_answer) = self.opts.resolve_sampler(req, seed);
         // `greedy_answer` shapes the server's own sampling only: a request that
         // sets a sampling field is drawn as it asks, its answer included.
         let logprobs_k = self.logprobs_k;
-        let greedy_answer = self.opts.greedy_answer && req.is_default();
         let host_sampler = if !starts_thinking && greedy_answer {
             Sampler::GREEDY
         } else {
@@ -3612,5 +3638,53 @@ Thanks.<|im_end|>
             !decoded.contains("<|im_end|>\n<|im_end|>\n"),
             "must never duplicate closing tag: {decoded:?}"
         );
+    }
+
+    #[test]
+    fn resolve_sampler_applies_server_presence_penalty_and_honors_explicit_zero_override() {
+        use crate::gdn::bonsai_sample::SampleParams;
+        use crate::sampling::SamplingOptions;
+
+        let opts = BonsaiServeOpts {
+            sample: Some(SampleParams::MODEL),
+            presence_penalty: 1.5,
+            greedy_answer: true,
+            ..BonsaiServeOpts::default()
+        };
+
+        // 1. Default request inherits server presence_penalty=1.5 while keeping greedy_answer=true.
+        let (s_def, ga_def) = opts.resolve_sampler(SamplingOptions::default(), 42);
+        assert!((s_def.presence_penalty - 1.5).abs() < 1e-6);
+        assert!(s_def.penalized());
+        assert!(
+            s_def.device_params().is_none(),
+            "penalized draw must run on host"
+        );
+        assert!(
+            ga_def,
+            "server presence_penalty must not disable greedy_answer"
+        );
+
+        // 2. Explicit request presence_penalty=0.0 overrides server default cleanly.
+        let req_zero = SamplingOptions {
+            presence_penalty: Some(0.0),
+            ..SamplingOptions::default()
+        };
+        let (s_zero, ga_zero) = opts.resolve_sampler(req_zero, 42);
+        assert!((s_zero.presence_penalty - 0.0).abs() < 1e-6);
+        assert!(!s_zero.penalized());
+        assert!(s_zero.device_params().is_some());
+        assert!(
+            !ga_zero,
+            "explicit request sampling field disables server greedy_answer"
+        );
+
+        // 3. Explicit request presence_penalty=0.5 replaces server default.
+        let req_half = SamplingOptions {
+            presence_penalty: Some(0.5),
+            ..SamplingOptions::default()
+        };
+        let (s_half, _) = opts.resolve_sampler(req_half, 42);
+        assert!((s_half.presence_penalty - 0.5).abs() < 1e-6);
     }
 }

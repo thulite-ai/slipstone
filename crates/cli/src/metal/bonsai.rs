@@ -431,6 +431,16 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
                     next()?.parse().map_err(|_| "--min-p: number".to_owned())?;
                 i += 2;
             }
+            "--presence-penalty" => {
+                let p: f32 = next()?
+                    .parse()
+                    .map_err(|_| "--presence-penalty: number".to_owned())?;
+                if !p.is_finite() || !(-2.0..=2.0).contains(&p) {
+                    return Err("--presence-penalty: number in -2.0..=2.0".to_owned());
+                }
+                serve.presence_penalty = p;
+                i += 2;
+            }
             "--seed" => {
                 serve.seed = Some(next()?.parse().map_err(|_| "--seed: integer".to_owned())?);
                 i += 2;
@@ -1333,5 +1343,26 @@ mod tests {
         assert_eq!(b.draft_len, 6);
         let b_off = parse_bench(&strings(&["--gguf", "m.gguf", "--no-mtp"])).unwrap();
         assert_eq!(b_off.draft_len, 0);
+    }
+
+    #[test]
+    fn metal_bonsai_parse_serve_validates_presence_penalty() {
+        let ok = parse_serve(
+            &strings(&["--gguf", "loyal-6gb.gguf", "--presence-penalty", "1.5"]),
+            None,
+        )
+        .unwrap();
+        assert!((ok.serve.presence_penalty - 1.5).abs() < 1e-6);
+
+        for bad in ["2.1", "-2.1", "NaN", "inf", "abc"] {
+            assert!(
+                parse_serve(
+                    &strings(&["--gguf", "loyal-6gb.gguf", "--presence-penalty", bad]),
+                    None,
+                )
+                .is_err(),
+                "expected --presence-penalty {bad} to fail"
+            );
+        }
     }
 }

@@ -125,7 +125,7 @@ pub const IGNORED_KNOWN: [&str; 15] = [
 pub const IGNORED_OTHER: &str = "other";
 
 /// Top-level fields taken and applied.
-pub const APPLIED: [&str; 24] = [
+pub const APPLIED: [&str; 25] = [
     "model",
     "messages",
     "stream",
@@ -133,6 +133,7 @@ pub const APPLIED: [&str; 24] = [
     "max_tokens",
     "max_completion_tokens",
     "reasoning_effort",
+    "chat_template_kwargs",
     "response_format",
     "tools",
     "tool_choice",
@@ -517,6 +518,34 @@ pub fn parse_chat(body: &[u8], cfg: &ServeConfig) -> Result<(Turn, ChatOptions),
         None | Some(Json::Null) => {}
         Some(Json::String(e)) if EFFORTS.contains(&e.as_str()) => turn.effort = Some(e.clone()),
         Some(_) => return Err(bad(format!("reasoning_effort: one of {EFFORTS:?}"))),
+    }
+    match get(top, "chat_template_kwargs") {
+        None | Some(Json::Null) => {}
+        Some(Json::Object(m)) => {
+            only(m, &["enable_thinking"], "chat_template_kwargs")?;
+            match get(m, "enable_thinking") {
+                None | Some(Json::Null) => {}
+                Some(Json::Bool(false)) => {
+                    if let Some(eff) = turn.effort.as_deref()
+                        && eff != "none"
+                    {
+                        return Err(bad(
+                            "chat_template_kwargs.enable_thinking=false conflicts with reasoning_effort",
+                        ));
+                    }
+                    turn.effort = Some("none".to_owned());
+                }
+                Some(Json::Bool(true)) => {
+                    if turn.effort.as_deref() == Some("none") {
+                        return Err(bad(
+                            "chat_template_kwargs.enable_thinking=true conflicts with reasoning_effort=\"none\"",
+                        ));
+                    }
+                }
+                Some(_) => return Err(bad("chat_template_kwargs.enable_thinking: not a boolean")),
+            }
+        }
+        Some(_) => return Err(bad("chat_template_kwargs: not an object")),
     }
     response_format(top, &mut turn)?;
     declare_chat_tools(top, &mut turn)?;

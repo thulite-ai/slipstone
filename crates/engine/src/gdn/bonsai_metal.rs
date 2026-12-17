@@ -5844,6 +5844,9 @@ impl BonsaiMetalServeModel {
         tok: BonsaiTokenizer,
         opts: BonsaiServeOpts,
     ) -> Result<Self, String> {
+        if !opts.presence_penalty.is_finite() || !(-2.0..=2.0).contains(&opts.presence_penalty) {
+            return Err("--presence-penalty: number in -2.0..=2.0".to_owned());
+        }
         let disk_store = match opts.snapshot_dir.clone() {
             Some(dir) => {
                 let cap = u64::try_from(opts.snapshot_dir_mib)
@@ -6613,9 +6616,8 @@ impl Model for BonsaiMetalServeModel {
             .seed
             .or(self.opts.seed)
             .unwrap_or_else(|| if det { 0 } else { self.fresh_seed() });
-        let sampler = req.resolve(self.opts.sample, seed);
+        let (sampler, greedy_answer) = self.opts.resolve_sampler(req, seed);
         let logprobs_k = self.logprobs_k;
-        let greedy_answer = self.opts.greedy_answer && req.is_default();
         let host_only = det
             || logprobs_k.is_some()
             || (!sampler.plain_greedy() && sampler.device_params().is_none());
