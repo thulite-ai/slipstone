@@ -12,6 +12,15 @@ Examples:
       --cand-url http://127.0.0.1:8080 --cand-model bonsai-2.5-27b \
       --top-logprobs 10 --max-tokens 64
 
+  # Cross-engine differential parity on a single GPU (two-pass record + compare)
+  python3 benchmarks/diff_parity.py record \
+      --ref-url http://127.0.0.1:8000 --ref-model bonsai-2.5-27b \
+      --top-logprobs 10 --max-tokens 64 --out /tmp/ref.json
+  python3 benchmarks/diff_parity.py compare \
+      --ref-file /tmp/ref.json \
+      --cand-url http://127.0.0.1:8080 --cand-model bonsai-2.5-27b \
+      --top-logprobs 10 --max-tokens 64
+
   # Single-endpoint cold vs warm prefix-cache parity check
   python3 benchmarks/diff_parity.py prefix \
       --cand-url http://127.0.0.1:8080 --cand-model bonsai-2.5-27b \
@@ -870,12 +879,33 @@ def run_self_test() -> int:
             )
             return 1
 
+        # 4. Two-pass record / --ref-file round-trip check (single-GPU workflow).
+        rec_map: dict[str, Any] = {}
+        for p in prompts:
+            pl = build_payload("mock", p, 32, 5, 0.0, 42)
+            rec_map[p["id"]] = post_chat(urls[0], pl)
+        rec_res = [
+            compare_responses(
+                p["id"],
+                rec_map[p["id"]],
+                post_chat(urls[1], build_payload("mock", p, 32, 5, 0.0, 42)),
+                expect_json="response_format" in p,
+                json_schema=extract_schema(p),
+            )
+            for p in prompts
+        ]
+        ok_rec, _ = evaluate_suite(rec_res, max_kl=0.05, min_cosine=0.99, min_token_match=1.0)
+        if not ok_rec:
+            print("SELF-TEST FAIL (two-pass ref-file comparison failed)", file=sys.stderr)
+            return 1
+
         print(
             json.dumps(
                 {
                     "self_test": "ok",
                     "identical_passed": ok_same,
                     "drift_detected": not ok_drift,
+                    "two_pass_ref_passed": ok_rec,
                     "negative_controls_rejected": True,
                     "prompts_checked": len(same_res),
                 },
@@ -900,12 +930,29 @@ def main() -> int:
     )
     sub = parser.add_subparsers(dest="mode")
 
-    for name in ("compare", "prefix"):
+    for name in ("record", "compare", "prefix"):
         sp = sub.add_parser(name)
-        if name == "compare":
+        if name == "record":
             sp.add_argument("--ref-url", required=True)
             sp.add_argument("--ref-model", required=True)
             sp.add_argument("--ref-api-key", default=None)
+            sp.add_argument("--prompts-file", default=None)
+            sp.add_argument("--max-tokens", type=int, default=64)
+            sp.add_argument("--top-logprobs", type=int, default=10)
+            sp.add_argument("--temperature", type=float, default=0.0)
+            sp.add_argument("--seed", type=int, default=42)
+            sp.add_argument("--reasoning-effort", default="none")
+            sp.add_argument("--out", required=True)
+            continue
+        if name == "compare":
+            sp.add_argument("--ref-url", default=None)
+            sp.add_argument("--ref-model", default=None)
+            sp.add_argument("--ref-api-key", default=None)
+            sp.add_argument(
+                "--ref-file",
+                default=None,
+                help="Previously recorded reference JSON from `diff_parity.py record` (for single-GPU two-pass comparison).",
+            )
         sp.add_argument("--cand-url", required=True)
         sp.add_argument("--cand-model", required=True)
         sp.add_argument("--cand-api-key", default=None)
@@ -931,11 +978,18 @@ def main() -> int:
     prompts = load_prompts(args.prompts_file)
     results: list[dict[str, Any]] = []
 
-    if args.mode == "compare":
-        for item in prompts:
-            pid = str(item.get("id", f"prompt_{len(results)}"))
-            expect_json = "response_format" in item
-            schema = extract_schema(item)
+    if args.mode == "record":
+        recorded: dict[str, Any] = {
+            "ref_model": args.ref_model,
+            "max_tokens": args.max_tokens,
+            "top_logprobs": args.top_logprobs,
+            "temperature": args.temperature,
+            "seed": args.seed,
+            "reasoning_effort": args.reasoning_effort,
+            "responses": {},
+        }
+        for idx, item in enumerate(prompts):
+            pid = str(item.get("id", f"prompt_{idx}"))
             ref_pl = build_payload(
                 args.ref_model,
                 item,
@@ -945,6 +999,48 @@ def main() -> int:
                 args.seed,
                 args.reasoning_effort,
             )
+            recorded["responses"][pid] = post_chat(
+                args.ref_url, ref_pl, api_key=args.ref_api_key
+            )
+        with open(args.out, "w", encoding="utf-8") as fh:
+            json.dump(recorded, fh, indent=2)
+            fh.write("\n")
+        print(json.dumps({"recorded": len(recorded["responses"]), "out": args.out}, indent=2))
+        return 0
+
+    if args.mode == "compare":
+        ref_map: dict[str, Any] | None = None
+        if args.ref_file:
+            with open(args.ref_file, encoding="utf-8") as fh:
+                ref_doc = json.load(fh)
+            if not isinstance(ref_doc, dict) or not isinstance(ref_doc.get("responses"), dict):
+                print("ERROR: --ref-file must contain a JSON object with a 'responses' map", file=sys.stderr)
+                return 2
+            ref_map = ref_doc["responses"]
+        elif not args.ref_url or not args.ref_model:
+            print("ERROR: compare requires either --ref-file or both --ref-url and --ref-model", file=sys.stderr)
+            return 2
+
+        for item in prompts:
+            pid = str(item.get("id", f"prompt_{len(results)}"))
+            expect_json = "response_format" in item
+            schema = extract_schema(item)
+            if ref_map is not None:
+                if pid not in ref_map:
+                    print(f"ERROR: prompt {pid!r} missing from --ref-file", file=sys.stderr)
+                    return 2
+                ref_resp = ref_map[pid]
+            else:
+                ref_pl = build_payload(
+                    args.ref_model,
+                    item,
+                    args.max_tokens,
+                    args.top_logprobs,
+                    args.temperature,
+                    args.seed,
+                    args.reasoning_effort,
+                )
+                ref_resp = post_chat(args.ref_url, ref_pl, api_key=args.ref_api_key)
             cand_pl = build_payload(
                 args.cand_model,
                 item,
@@ -954,7 +1050,6 @@ def main() -> int:
                 args.seed,
                 args.reasoning_effort,
             )
-            ref_resp = post_chat(args.ref_url, ref_pl, api_key=args.ref_api_key)
             cand_resp = post_chat(args.cand_url, cand_pl, api_key=args.cand_api_key)
             results.append(
                 compare_responses(
