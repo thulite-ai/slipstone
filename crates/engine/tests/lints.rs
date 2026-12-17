@@ -427,6 +427,10 @@ const FORBIDDING: &[(&str, &str)] = &[
     ("embed/cuda.rs", include_str!("../src/embed/cuda.rs")),
     ("embed/msl.rs", include_str!("../src/embed/msl.rs")),
     ("embed/metal.rs", include_str!("../src/embed/metal.rs")),
+    (
+        "cli/embed_cli.rs",
+        include_str!("../../cli/src/embed_cli.rs"),
+    ),
 ];
 
 /// Every CUDA handle's release status reaches the fault latch, as

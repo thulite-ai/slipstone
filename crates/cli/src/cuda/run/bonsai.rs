@@ -88,6 +88,8 @@ pub(crate) struct BonsaiServerOpts {
     pub(crate) api_key: Option<String>,
     /// Optional `x402` v2 seller middleware (off by default).
     pub(crate) x402: Option<slipstone_engine::x402::X402Config>,
+    /// Optional co-hosted `EmbeddingGemma-2` text embedding model (`/v1/embeddings`).
+    pub(crate) embed: Option<crate::embed_cli::EmbedCoHostOpts>,
 }
 
 pub(crate) fn parse_check(args: &[String]) -> Result<BonsaiCheckOpts, String> {
@@ -260,6 +262,7 @@ pub(crate) fn parse_serve(
     let mut public_system_cache = false;
     let mut prefix_timing_floor_ms = 0_u64;
     let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
+    let mut embed = crate::embed_cli::EmbedCoHostBuilder::default();
     let mut serve = BonsaiServeOpts::default();
     let mut i = 0_usize;
     while i < args.len() {
@@ -471,7 +474,7 @@ pub(crate) fn parse_serve(
                     taken += 1;
                     Ok(v)
                 };
-                if x402.take_flag(other, &mut next_val)? {
+                if x402.take_flag(other, &mut next_val)? || embed.take_flag(other, &mut next_val)? {
                     i += taken;
                 } else {
                     return Err(format!("unknown option {other:?}"));
@@ -509,6 +512,7 @@ pub(crate) fn parse_serve(
     let api_key = wire::resolve_api_key(api_key, env_key)?;
     wire::remote_needs_key(listen, api_key.as_deref())?;
     let x402 = x402.build_from_env()?;
+    let embed = embed.build()?;
     Ok(BonsaiServerOpts {
         gguf,
         alias,
@@ -524,6 +528,7 @@ pub(crate) fn parse_serve(
         serve,
         api_key,
         x402,
+        embed,
     })
 }
 
@@ -1309,7 +1314,7 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         o.serve.guided_drafts
     );
 
-    let cfg = ServeConfig {
+    let mut cfg = ServeConfig {
         alias: o.alias.clone(),
         fast_alias: None,
         ctx_size: o.ctx_size,
@@ -1326,6 +1331,11 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         public_system_cache: o.public_system_cache,
         prefix_timing_floor_ms: o.prefix_timing_floor_ms,
         deterministic: o.serve.deterministic,
+        ..ServeConfig::default()
+    };
+    let mut embedder = match &o.embed {
+        Some(eo) => Some(eo.load_into_config(&mut cfg).map_err(bad)?),
+        None => None,
     };
 
     let mut model = BonsaiServeModel::try_new(eng, &stream, tok, o.serve.clone()).map_err(bad)?;
@@ -1352,8 +1362,17 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
     eprintln!("serve: listening on http://{}", o.listen);
     let signals =
         wire::ShutdownWatcher::spawn(tx.clone()).map_err(|e| bad(format!("signals: {e}")))?;
-    let stats = wire::serve(listener, &cfg, &mut model, (tx, rx));
+    let queue = std::sync::Arc::new(wire::ServeQueue::new(cfg.max_queue));
+    let stats = wire::serve_shared_with_embedder(
+        listener,
+        &cfg,
+        &mut model,
+        embedder.as_deref_mut(),
+        (tx, rx),
+        &queue,
+    );
     drop(signals);
+    drop(embedder);
     let stats = stats.map_err(|e| bad(format!("serve: {e}")))?;
 
     let mtp = model.engine().mtp_stats;

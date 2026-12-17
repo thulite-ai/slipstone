@@ -111,6 +111,8 @@ pub(crate) struct ServeOpts {
     pub(crate) api_key: Option<String>,
     /// Optional `x402` v2 seller middleware (off by default).
     pub(crate) x402: Option<slipstone_engine::x402::X402Config>,
+    /// Optional co-hosted `EmbeddingGemma-2` text embedding model (`/v1/embeddings`).
+    pub(crate) embed: Option<crate::embed_cli::EmbedCoHostOpts>,
 }
 
 /// How a structured (JSON schema) answer decodes.
@@ -1435,7 +1437,7 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
         model.saves = CopyTimes::default();
         model.spec_stats = wire::SpeculativeStats::default();
         eprintln!("warm-up in {:.1} s", warm.elapsed().as_secs_f64());
-        let cfg_s = ServeConfig {
+        let mut cfg_s = ServeConfig {
             alias: o.alias.clone(),
             fast_alias: None,
             ctx_size: a.ctx_size,
@@ -1451,6 +1453,11 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
             public_system_cache: false,
             prefix_timing_floor_ms: o.prefix_timing_floor_ms,
             deterministic: false,
+            ..ServeConfig::default()
+        };
+        let mut embedder = match &o.embed {
+            Some(eo) => Some(eo.load_into_config(&mut cfg_s).map_err(bad)?),
+            None => None,
         };
         let listener =
             TcpListener::bind(o.listen).map_err(|e| bad(format!("listen {}: {e}", o.listen)))?;
@@ -1476,8 +1483,17 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
         );
         let signals =
             wire::ShutdownWatcher::spawn(tx.clone()).map_err(|e| bad(format!("signals: {e}")))?;
-        let result = wire::serve(listener, &cfg_s, &mut model, (tx, rx));
+        let queue = std::sync::Arc::new(wire::ServeQueue::new(cfg_s.max_queue));
+        let result = wire::serve_shared_with_embedder(
+            listener,
+            &cfg_s,
+            &mut model,
+            embedder.as_deref_mut(),
+            (tx, rx),
+            &queue,
+        );
         drop(signals);
+        drop(embedder);
         stats = result.map_err(|e| bad(format!("serve: {e}")))?;
         eprintln!(
             "stopped: {} generations, {} refused, {} busy, {} queued, {} timed out, {} cancelled",

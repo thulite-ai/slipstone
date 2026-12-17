@@ -8155,3 +8155,316 @@ fn logprobs_preserved_across_split_utf8_and_stop_buffering() {
     stop.send(Control::Shutdown).unwrap();
     h.join().unwrap();
 }
+
+#[derive(Debug)]
+struct MockEmbedder {
+    info: crate::embed::EmbedModelInfo,
+}
+
+impl MockEmbedder {
+    fn new(alias: &str, dim: usize) -> Self {
+        Self {
+            info: crate::embed::EmbedModelInfo {
+                alias: alias.to_owned(),
+                arch: "embedding_gemma2_text".to_owned(),
+                embedding_dim: dim,
+                max_seq_len: 128,
+                model_digest: [0x42; 32],
+                backend: "cpu-simd (mock)".to_owned(),
+            },
+        }
+    }
+}
+
+impl crate::embed::EmbedModel for MockEmbedder {
+    fn info(&self) -> &crate::embed::EmbedModelInfo {
+        &self.info
+    }
+
+    fn embed(
+        &mut self,
+        inputs: &[String],
+        dimensions: Option<usize>,
+    ) -> Result<crate::embed::EmbedOutput, String> {
+        let dim = dimensions.unwrap_or(self.info.embedding_dim);
+        let mut embeddings = Vec::with_capacity(inputs.len());
+        let mut prompt_tokens = 0_usize;
+        for (i, text) in inputs.iter().enumerate() {
+            let toks = text.split_whitespace().count() + 2;
+            if toks > self.info.max_seq_len {
+                return Err(format!(
+                    "input[{i}] token length {toks} exceeds max_seq_len {}",
+                    self.info.max_seq_len
+                ));
+            }
+            prompt_tokens += toks;
+            let raw: Vec<f32> = (0..self.info.embedding_dim)
+                .map(|j| f32::from(u16::try_from((i + 1) * (j + 1)).unwrap_or(1)))
+                .collect();
+            embeddings.push(crate::embed::finalize_embedding(&raw, Some(dim))?);
+        }
+        Ok(crate::embed::EmbedOutput {
+            embeddings,
+            prompt_tokens,
+            embedding_dim: dim,
+        })
+    }
+}
+
+struct CoHostLlm;
+
+impl Model for CoHostLlm {
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+        Ok(vec![1; text.len().max(1)])
+    }
+
+    fn generate(
+        &mut self,
+        _prompt: &[u32],
+        _max: usize,
+        _guide: Option<&mut AnswerGuide>,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        let _ = emit(b"hello back");
+        Ok(Generated {
+            tokens: 2,
+            ..Generated::default()
+        })
+    }
+}
+
+#[test]
+#[allow(
+    clippy::similar_names,
+    reason = "sequential HTTP test responses (r_get, r_gen, r_b64, etc.)"
+)]
+fn embeddings_http_endpoint_handles_standalone_cohosted_matryoshka_base64_and_refusals() {
+    // 1. Server without embedder returns 501 embeddings_unsupported and 405 on GET.
+    let listener_plain = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_plain = listener_plain.local_addr().unwrap();
+    let (stop_plain, rx_plain) = mpsc::channel();
+    let cfg_plain = config();
+    let tx_plain = stop_plain.clone();
+    let h_plain = thread::spawn(move || {
+        let mut llm = CoHostLlm;
+        serve(listener_plain, &cfg_plain, &mut llm, (tx_plain, rx_plain)).unwrap()
+    });
+    let r_get = fetch(addr_plain, "GET", "/v1/embeddings", None).unwrap();
+    assert_eq!(r_get.status, 405);
+    let r_501 = fetch(
+        addr_plain,
+        "POST",
+        "/v1/embeddings",
+        Some(r#"{"model":"embeddinggemma-2","input":"hello"}"#),
+    )
+    .unwrap();
+    assert_eq!(r_501.status, 501);
+    assert_eq!(
+        at_str(
+            &go_json::parse(&String::from_utf8(r_501.body).unwrap()).unwrap(),
+            &["error", "code"]
+        ),
+        Some("embeddings_unsupported")
+    );
+    stop_plain.send(Control::Shutdown).unwrap();
+    h_plain.join().unwrap();
+
+    // 2. Standalone embed-only server (`EmbedOnlyModel`, `embed_only = true`).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_solo = listener.local_addr().unwrap();
+    let (stop_solo, rx_solo) = mpsc::channel();
+    let mut cfg_solo = ServeConfig {
+        embed_alias: Some("embeddinggemma-2".to_owned()),
+        embed_dim: Some(8),
+        embed_backend: Some("cpu-simd (mock)".to_owned()),
+        embed_only: true,
+        ..ServeConfig::default()
+    };
+    cfg_solo.max_queue = 4;
+    let tx_solo = stop_solo.clone();
+    let h_solo = thread::spawn(move || {
+        let mut dummy = EmbedOnlyModel;
+        let mut emb = MockEmbedder::new("embeddinggemma-2", 8);
+        let queue = Arc::new(ServeQueue::new(cfg_solo.max_queue));
+        serve_shared_with_embedder(
+            listener,
+            &cfg_solo,
+            &mut dummy,
+            Some(&mut emb),
+            (tx_solo, rx_solo),
+            &queue,
+        )
+        .unwrap()
+    });
+
+    // /v1/models returns ONLY the embedding alias.
+    let r_models = fetch(addr_solo, "GET", "/v1/models", None).unwrap();
+    assert_eq!(r_models.status, 200);
+    let mdoc = go_json::parse(&String::from_utf8(r_models.body).unwrap()).unwrap();
+    assert_eq!(
+        at_str(&mdoc, &["data", "0", "id"]),
+        Some("embeddinggemma-2")
+    );
+    assert!(at(&mdoc, &["data", "1"]).is_none());
+
+    // Generation routes fail closed with 501 generation_unsupported.
+    let r_gen = fetch(
+        addr_solo,
+        "POST",
+        "/v1/chat/completions",
+        Some(r#"{"model":"embeddinggemma-2","messages":[{"role":"user","content":"hi"}]}"#),
+    )
+    .unwrap();
+    assert_eq!(r_gen.status, 501);
+
+    // Input validation refusals: wrong model (404), duplicate keys (400), bad dims (400), bad format (400).
+    assert_eq!(
+        fetch(
+            addr_solo,
+            "POST",
+            "/v1/embeddings",
+            Some(r#"{"model":"other","input":"hi"}"#)
+        )
+        .unwrap()
+        .status,
+        404
+    );
+    assert_eq!(
+        fetch(
+            addr_solo,
+            "POST",
+            "/v1/embeddings",
+            Some(r#"{"model":"embeddinggemma-2","model":"embeddinggemma-2","input":"hi"}"#)
+        )
+        .unwrap()
+        .status,
+        400
+    );
+    assert_eq!(
+        fetch(
+            addr_solo,
+            "POST",
+            "/v1/embeddings",
+            Some(r#"{"model":"embeddinggemma-2","input":"hi","dimensions":9}"#)
+        )
+        .unwrap()
+        .status,
+        400
+    );
+    assert_eq!(
+        fetch(
+            addr_solo,
+            "POST",
+            "/v1/embeddings",
+            Some(r#"{"model":"embeddinggemma-2","input":"hi","encoding_format":"hex"}"#)
+        )
+        .unwrap()
+        .status,
+        400
+    );
+
+    // Float single-string request with Matryoshka dimensions=4.
+    let r_ok = fetch(
+        addr_solo,
+        "POST",
+        "/v1/embeddings",
+        Some(r#"{"model":"embeddinggemma-2","input":"pure rust gpu","dimensions":4}"#),
+    )
+    .unwrap();
+    assert_eq!(r_ok.status, 200);
+    let ok_doc = go_json::parse(&String::from_utf8(r_ok.body).unwrap()).unwrap();
+    assert_eq!(at_str(&ok_doc, &["object"]), Some("list"));
+    assert_eq!(at_str(&ok_doc, &["model"]), Some("embeddinggemma-2"));
+    assert_eq!(at_str(&ok_doc, &["data", "0", "object"]), Some("embedding"));
+    let Some(Json::Array(vec0)) = at(&ok_doc, &["data", "0", "embedding"]) else {
+        panic!("expected float array embedding");
+    };
+    assert_eq!(vec0.len(), 4);
+
+    // Base64 batch request.
+    let r_b64 = fetch(
+        addr_solo,
+        "POST",
+        "/v1/embeddings",
+        Some(r#"{"model":"embeddinggemma-2","input":["first","second doc"],"encoding_format":"base64"}"#),
+    )
+    .unwrap();
+    assert_eq!(r_b64.status, 200);
+    let b64_doc = go_json::parse(&String::from_utf8(r_b64.body).unwrap()).unwrap();
+    assert!(at_str(&b64_doc, &["data", "0", "embedding"]).is_some_and(|s| !s.is_empty()));
+    assert!(at_str(&b64_doc, &["data", "1", "embedding"]).is_some_and(|s| !s.is_empty()));
+
+    // /v1/stats tracks embeddings counters.
+    let r_stats = fetch(addr_solo, "GET", "/v1/stats", None).unwrap();
+    assert_eq!(r_stats.status, 200);
+    let st_doc = go_json::parse(&String::from_utf8(r_stats.body).unwrap()).unwrap();
+    assert_eq!(
+        at_str(&st_doc, &["embeddings", "model"]),
+        Some("embeddinggemma-2")
+    );
+    assert!(matches!(
+        at(&st_doc, &["embeddings", "requests"]),
+        Some(Json::Number(n)) if n == "2"
+    ));
+    assert!(matches!(
+        at(&st_doc, &["embeddings", "inputs"]),
+        Some(Json::Number(n)) if n == "3"
+    ));
+
+    stop_solo.send(Control::Shutdown).unwrap();
+    h_solo.join().unwrap();
+
+    // 3. Co-hosted LLM + Embedder on the same server.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_co = listener2.local_addr().unwrap();
+    let (stop_co, rx_co) = mpsc::channel();
+    let mut cfg_co = config();
+    cfg_co.embed_alias = Some("embeddinggemma-2".to_owned());
+    cfg_co.embed_dim = Some(8);
+    cfg_co.embed_backend = Some("cpu-simd (mock)".to_owned());
+    let tx_co = stop_co.clone();
+    let h_co = thread::spawn(move || {
+        let mut llm = CoHostLlm;
+        let mut emb = MockEmbedder::new("embeddinggemma-2", 8);
+        let queue = Arc::new(ServeQueue::new(cfg_co.max_queue));
+        serve_shared_with_embedder(
+            listener2,
+            &cfg_co,
+            &mut llm,
+            Some(&mut emb),
+            (tx_co, rx_co),
+            &queue,
+        )
+        .unwrap()
+    });
+
+    let r_co_models = fetch(addr_co, "GET", "/v1/models", None).unwrap();
+    let co_mdoc = go_json::parse(&String::from_utf8(r_co_models.body).unwrap()).unwrap();
+    assert_eq!(at_str(&co_mdoc, &["data", "0", "id"]), Some(ALIAS));
+    assert_eq!(
+        at_str(&co_mdoc, &["data", "1", "id"]),
+        Some("embeddinggemma-2")
+    );
+
+    let r_chat = fetch(
+        addr_co,
+        "POST",
+        "/v1/chat/completions",
+        Some(&format!(
+            r#"{{"model":"{ALIAS}","stream":false,"messages":[{{"role":"user","content":"hi"}}]}}"#
+        )),
+    )
+    .unwrap();
+    assert_eq!(r_chat.status, 200);
+    let r_emb = fetch(
+        addr_co,
+        "POST",
+        "/v1/embeddings",
+        Some(r#"{"model":"embeddinggemma-2","input":"cohosted test"}"#),
+    )
+    .unwrap();
+    assert_eq!(r_emb.status, 200);
+
+    stop_co.send(Control::Shutdown).unwrap();
+    h_co.join().unwrap();
+}

@@ -72,6 +72,7 @@ struct ServerOpts {
     public_system_cache: bool,
     prefix_timing_floor_ms: u64,
     x402: Option<slipstone_engine::x402::X402Config>,
+    embed: Option<crate::embed_cli::EmbedCoHostOpts>,
     serve: BonsaiServeOpts,
 }
 
@@ -268,6 +269,7 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
     let mut public_system_cache = false;
     let mut prefix_timing_floor_ms = 0_u64;
     let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
+    let mut embed = crate::embed_cli::EmbedCoHostBuilder::default();
     let mut serve = BonsaiServeOpts::default();
     let mut i = 0_usize;
     while i < args.len() {
@@ -477,7 +479,7 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
                     taken += 1;
                     Ok(v)
                 };
-                if x402.take_flag(other, &mut next_val)? {
+                if x402.take_flag(other, &mut next_val)? || embed.take_flag(other, &mut next_val)? {
                     i += taken;
                 } else {
                     return Err(format!("unknown option {other:?}"));
@@ -515,6 +517,7 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
     let api_key = wire::resolve_api_key(api_key, env_key)?;
     wire::remote_needs_key(listen, api_key.as_deref())?;
     let x402 = x402.build_from_env()?;
+    let embed = embed.build()?;
     Ok(ServerOpts {
         gguf,
         alias,
@@ -529,6 +532,7 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
         public_system_cache,
         prefix_timing_floor_ms,
         x402,
+        embed,
         serve,
     })
 }
@@ -983,7 +987,7 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
             detail: e,
         }
     })?;
-    let cfg = ServeConfig {
+    let mut cfg = ServeConfig {
         alias: o.alias.clone(),
         fast_alias: None,
         ctx_size: o.ctx_size,
@@ -999,6 +1003,17 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
         public_system_cache: o.public_system_cache,
         prefix_timing_floor_ms: o.prefix_timing_floor_ms,
         deterministic: o.serve.deterministic,
+        ..ServeConfig::default()
+    };
+    let mut embedder = match &o.embed {
+        Some(eo) => Some(
+            eo.load_into_config(&mut cfg)
+                .map_err(|detail| Refusal::Loader {
+                    check: "bonsai metal serve",
+                    detail,
+                })?,
+        ),
+        None => None,
     };
     let listener = TcpListener::bind(o.listen).map_err(|e| Refusal::Loader {
         check: "bonsai metal serve",
@@ -1026,8 +1041,17 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
         check: "bonsai metal serve",
         detail: format!("signals: {e}"),
     })?;
-    let res = wire::serve(listener, &cfg, &mut model, (tx, rx));
+    let queue = std::sync::Arc::new(wire::ServeQueue::new(cfg.max_queue));
+    let res = wire::serve_shared_with_embedder(
+        listener,
+        &cfg,
+        &mut model,
+        embedder.as_deref_mut(),
+        (tx, rx),
+        &queue,
+    );
     drop(signals);
+    drop(embedder);
     let _stats = res.map_err(|e| Refusal::Loader {
         check: "bonsai metal serve",
         detail: e.to_string(),

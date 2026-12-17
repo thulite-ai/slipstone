@@ -17,6 +17,7 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 mod cuda;
 mod doctor;
+mod embed_cli;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "metal/run.rs"]
 mod metal;
@@ -35,7 +36,8 @@ Apple Silicon Metal 4.
 
 usage:
   slipstone run    --model <path> --prompt \"...\"
-  slipstone serve  --model <path> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>]
+  slipstone serve  (--model <path> | --embed-model <dir>) [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>]
+  slipstone embed  --model <dir> --input \"...\" [--dimensions N] [--device auto|cpu|cuda|metal]
   slipstone bench  --model <path> [--out <json>]
   slipstone check  --model <dir> [--bind 127.0.0.1:8080]
   slipstone repack (--src <ollama-manifest-or-blob> | --hf <dir>) --out <dir>
@@ -84,8 +86,13 @@ bounded FIFO for waiting requests:
   GET  /v1/models
   POST /v1/responses           streaming only (stream: true; store: true needs --max-sessions)
   POST /v1/chat/completions    streaming SSE or one JSON reply
+  POST /v1/embeddings          OpenAI-compatible text embeddings (when --embed-model is set)
 
   --model <path>        Bonsai .gguf (CUDA or Metal) or Inkling checkpoint directory
+  --embed-model <dir>   EmbeddingGemma-2 Hugging Face directory (standalone or co-hosted)
+  --embed-alias <name>  public alias for /v1/embeddings (default directory name)
+  --embed-device MODE   embedding device (`auto`, `cpu`, `cuda`, `metal`; default `auto`)
+  --embed-max-tokens N  per-input token cap for /v1/embeddings (4 to 32768, default 8192)
   --bind <addr:port>    where to listen (default 127.0.0.1:8080)
   --allow-remote        allow an address other than loopback (requires a key)
   --api-key <key>       require `Authorization: Bearer <key>` (16 to 512 bytes
@@ -160,6 +167,26 @@ The server speaks plain HTTP. Put it behind TLS before you let anything off
 your own machine reach it (see docs/deploy.md).
 ";
 
+const HELP_EMBED: &str = "\
+slipstone embed --model <dir> --input \"...\" [--input \"...\"] [--dimensions N]
+
+Computes L2-normalized text embeddings with EmbeddingGemma-2 on CUDA PTX,
+Apple Silicon Metal 4 MSL, or runtime-dispatched CPU SIMD (AVX-512 / NEON).
+Emits OpenAI-compatible JSON to stdout and timings to stderr.
+
+  --model <dir>            EmbeddingGemma-2 Hugging Face directory (config.json,
+                           tokenizer.json, model.safetensors)
+  --alias <name>           model name in JSON output (default directory name)
+  --input \"...\"            input text (repeat up to 64 times for batching)
+  --stdin                  also read one input text from stdin
+  --dimensions N           Matryoshka truncation (1 to 768) + L2 re-normalization
+  --encoding-format MODE   `float` (default) or `base64` (packed LE f32)
+  --device MODE            `auto` (default), `cpu`, `cuda`, or `metal`
+  --max-tokens N           per-input token ceiling (4 to 32768, default 8192)
+  --scan-policy MODE       pre-flight metadata scan (`off`, `warn`, `strict`)
+  --out <json>             also write the JSON response to a file
+";
+
 const HELP_BENCH: &str = "\
 slipstone bench --model <path> [--out <json>]
 
@@ -219,6 +246,7 @@ fn help(topic: Option<&str>) -> ExitCode {
         None => HELP,
         Some("run") => HELP_RUN,
         Some("serve") => HELP_SERVE,
+        Some("embed") => HELP_EMBED,
         Some("bench") => HELP_BENCH,
         Some("check") => HELP_CHECK,
         Some("repack") => HELP_REPACK,
@@ -487,11 +515,21 @@ fn main() -> ExitCode {
         "repack" => repack::main(rest),
         "doctor" if has(rest, "--help") || has(rest, "-h") => help(Some("doctor")),
         "doctor" => doctor::main(rest),
+        "embed" if has(rest, "--help") || has(rest, "-h") => help(Some("embed")),
+        "embed" => embed_cli::main(rest),
         "scan" => scan_cli::main(rest),
         "trace" => trace_cli::main(rest),
         c @ ("run" | "serve" | "bench" | "check") => {
             if has(rest, "--help") || has(rest, "-h") {
                 return help(Some(c));
+            }
+            if c == "serve"
+                && !has(rest, "--model")
+                && !has(rest, "--checkpoint")
+                && !has(rest, "--gguf")
+                && has(rest, "--embed-model")
+            {
+                return embed_cli::serve_standalone(rest);
             }
             match rewrite(c, rest) {
                 Ok(line) => {
@@ -499,6 +537,12 @@ fn main() -> ExitCode {
                         && let Some(mp) = &line.model_path
                         && let Err(code) =
                             scan_cli::preflight_model(Path::new(mp), line.scan_policy)
+                    {
+                        return code;
+                    }
+                    if c == "serve"
+                        && let Some(ep) = embed_cli::extract_embed_model_path(rest)
+                        && let Err(code) = scan_cli::preflight_model(&ep, line.scan_policy)
                     {
                         return code;
                     }

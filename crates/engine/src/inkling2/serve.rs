@@ -3865,6 +3865,16 @@ pub struct ServeConfig {
     /// Full-stack `SamePath` deterministic execution mode
     /// (`--deterministic`, Bonsai CUDA & Metal, default `false`).
     pub deterministic: bool,
+    /// Optional public alias of a co-hosted or standalone embedding model
+    /// (`--embed-model`), exposed on `GET /v1/models` and `POST /v1/embeddings`.
+    pub embed_alias: Option<String>,
+    /// Native output dimensionality of the configured embedding model (e.g. `768`).
+    pub embed_dim: Option<usize>,
+    /// Active execution backend label of the configured embedding model.
+    pub embed_backend: Option<String>,
+    /// True when serving `--embed-model` standalone without a generation `--model`
+    /// (`/v1/responses` and `/v1/chat/completions` return `501 generation_unsupported`).
+    pub embed_only: bool,
 }
 
 impl Default for ServeConfig {
@@ -3885,7 +3895,32 @@ impl Default for ServeConfig {
             public_system_cache: false,
             prefix_timing_floor_ms: 0,
             deterministic: false,
+            embed_alias: None,
+            embed_dim: None,
+            embed_backend: None,
+            embed_only: false,
         }
+    }
+}
+
+/// Placeholder [`Model`] implementation used when running `slipstone serve` in
+/// standalone embedding-only mode (`--embed-model` without `--model`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EmbedOnlyModel;
+
+impl Model for EmbedOnlyModel {
+    fn tokenize(&self, _text: &str) -> Result<Vec<u32>, String> {
+        Err("server is running in embedding-only mode without --model".to_owned())
+    }
+
+    fn generate(
+        &mut self,
+        _prompt: &[u32],
+        _max: usize,
+        _guide: Option<&mut AnswerGuide>,
+        _emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        Err("server is running in embedding-only mode without --model".to_owned())
     }
 }
 
@@ -4339,11 +4374,44 @@ pub struct Job {
     slot: ConnectionSlot,
 }
 
+/// Validated `POST /v1/embeddings` request payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedEmbedRequest {
+    /// Requested model alias (matched against `ServeConfig::embed_alias`).
+    pub model: String,
+    /// Input strings (`1..=MAX_EMBED_BATCH`).
+    pub inputs: Vec<String>,
+    /// Optional Matryoshka output dimensionality (`1..=embed_dim`).
+    pub dimensions: Option<usize>,
+    /// Requested output encoding (`float` or `base64`).
+    pub encoding_format: crate::embed::EmbedEncodingFormat,
+}
+
+/// An accepted `POST /v1/embeddings` request waiting for the worker thread.
+#[derive(Debug)]
+pub struct EmbedJob {
+    stream: TcpStream,
+    peer_probe: PeerProbe,
+    request: ParsedEmbedRequest,
+    payment: Option<crate::x402::VerifiedPayment>,
+    lease: Lease,
+    slot: ConnectionSlot,
+}
+
+/// Work dispatched on the server's FIFO worker thread.
+#[derive(Debug)]
+enum QueuedWork {
+    Generate(Box<Job>),
+    Embed(Box<EmbedJob>),
+}
+
 /// What the model's thread receives.
 #[derive(Debug)]
 pub enum Control {
     /// A request to generate.
     Job(Box<Job>),
+    /// A request to compute text embeddings.
+    Embed(Box<EmbedJob>),
     /// Stop serving.
     Shutdown,
 }
@@ -4371,14 +4439,24 @@ pub fn health_json(cfg: &ServeConfig, queue: &ServeQueue) -> String {
     let state = queue.lock();
     let (busy, queued, max_queue) = (state.running, state.waiting.len(), state.max_queue);
     drop(state);
+    let primary_model = if cfg.embed_only {
+        cfg.embed_alias.as_deref().unwrap_or(&cfg.alias)
+    } else {
+        &cfg.alias
+    };
     let det_field = if cfg.deterministic {
         ",\"deterministic\":true"
     } else {
         ""
     };
+    let embed_field = match (cfg.embed_alias.as_deref(), cfg.embed_dim) {
+        (Some(ea), Some(dim)) => format!(",\"embed_model\":{},\"embed_dim\":{dim}", q(ea)),
+        (Some(ea), None) => format!(",\"embed_model\":{}", q(ea)),
+        _ => String::new(),
+    };
     format!(
-        "{{\"status\":\"ok\",\"model\":{},\"ctx_size\":{},\"speculative\":{}{det_field},\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue}}}",
-        q(&cfg.alias),
+        "{{\"status\":\"ok\",\"model\":{},\"ctx_size\":{},\"speculative\":{}{det_field}{embed_field},\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue}}}",
+        q(primary_model),
         cfg.ctx_size,
         cfg.speculative
     )
@@ -4387,17 +4465,26 @@ pub fn health_json(cfg: &ServeConfig, queue: &ServeQueue) -> String {
 /// `/v1/models`' answer.
 #[must_use]
 pub fn models_json(cfg: &ServeConfig) -> String {
-    match &cfg.fast_alias {
-        Some(fast) => format!(
-            "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"owned_by\":\"slipstone\"}},{{\"id\":{},\"object\":\"model\",\"owned_by\":\"slipstone\"}}]}}",
-            q(&cfg.alias),
-            q(fast)
-        ),
-        None => format!(
-            "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"owned_by\":\"slipstone\"}}]}}",
+    let mut entries = Vec::with_capacity(3);
+    if !cfg.embed_only && !cfg.alias.is_empty() {
+        entries.push(format!(
+            "{{\"id\":{},\"object\":\"model\",\"owned_by\":\"slipstone\"}}",
             q(&cfg.alias)
-        ),
+        ));
     }
+    if let Some(fast) = cfg.fast_alias.as_deref() {
+        entries.push(format!(
+            "{{\"id\":{},\"object\":\"model\",\"owned_by\":\"slipstone\"}}",
+            q(fast)
+        ));
+    }
+    if let Some(embed) = cfg.embed_alias.as_deref() {
+        entries.push(format!(
+            "{{\"id\":{},\"object\":\"model\",\"owned_by\":\"slipstone\"}}",
+            q(embed)
+        ));
+    }
+    format!("{{\"object\":\"list\",\"data\":[{}]}}", entries.join(","))
 }
 
 fn snapshot_stats_field(counts: &Counts) -> String {
@@ -4528,11 +4615,27 @@ fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String 
         counts.adapter_requests.load(Ordering::Relaxed),
         counts.adapters_loaded.load(Ordering::Relaxed),
     );
+    let embeddings_field = cfg.embed_alias.as_deref().map_or_else(String::new, |ea| {
+        format!(
+            ",\"embeddings\":{{\"model\":{},\"dim\":{},\"backend\":{},\"requests\":{},\"inputs\":{},\"tokens\":{}}}",
+            q(ea),
+            cfg.embed_dim.unwrap_or(0),
+            q(cfg.embed_backend.as_deref().unwrap_or("unknown")),
+            counts.embed_requests.load(Ordering::Relaxed),
+            counts.embed_inputs.load(Ordering::Relaxed),
+            counts.embed_tokens.load(Ordering::Relaxed),
+        )
+    });
+    let primary_model = if cfg.embed_only {
+        cfg.embed_alias.as_deref().unwrap_or(&cfg.alias)
+    } else {
+        &cfg.alias
+    };
 
     format!(
-        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"deterministic\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{cache_policy_field}{adapters_field}{x402_field},\"memory\":{{{}}}}}",
+        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"deterministic\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{cache_policy_field}{adapters_field}{embeddings_field}{x402_field},\"memory\":{{{}}}}}",
         q(env!("CARGO_PKG_VERSION")),
-        q(&cfg.alias),
+        q(primary_model),
         cfg.ctx_size,
         cfg.speculative,
         cfg.deterministic,
@@ -4591,11 +4694,15 @@ fn linger_close(stream: &mut TcpStream) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-/// Whether `method` on `path` is a generation request (`POST` to
-/// `/v1/responses` or `/v1/chat/completions`).
+/// Whether `method` on `path` is a queued model-execution request (`POST` to
+/// `/v1/responses`, `/v1/chat/completions`, or `/v1/embeddings`).
 #[must_use]
 pub fn is_generation(method: &str, path: &str) -> bool {
-    method == "POST" && matches!(path, "/v1/responses" | "/v1/chat/completions")
+    method == "POST"
+        && matches!(
+            path,
+            "/v1/responses" | "/v1/chat/completions" | "/v1/embeddings"
+        )
 }
 
 /// The refusal for a request no route answers: `404` for an unknown
@@ -4606,10 +4713,16 @@ pub fn is_generation(method: &str, path: &str) -> bool {
 pub fn route_refusal(method: &str, path: &str) -> Option<HttpError> {
     match (method, path) {
         ("GET", "/health" | "/v1/models" | "/v1/stats")
-        | ("POST", "/v1/responses" | "/v1/chat/completions") => None,
-        (_, "/health" | "/v1/models" | "/v1/stats" | "/v1/responses" | "/v1/chat/completions") => {
-            Some(http_err(405, "method", "method not allowed"))
-        }
+        | ("POST", "/v1/responses" | "/v1/chat/completions" | "/v1/embeddings") => None,
+        (
+            _,
+            "/health"
+            | "/v1/models"
+            | "/v1/stats"
+            | "/v1/responses"
+            | "/v1/chat/completions"
+            | "/v1/embeddings",
+        ) => Some(http_err(405, "method", "method not allowed")),
         _ => Some(http_err(404, "not_found", "no such path")),
     }
 }
@@ -4672,7 +4785,41 @@ fn accept_one(
         "/v1/stats" => {
             let _ = write_json(&mut stream, 200, &stats_json(cfg, queue, counts));
         }
+        "/v1/embeddings" => {
+            if cfg.embed_alias.is_none() {
+                return refuse(
+                    &mut stream,
+                    &http_err(
+                        501,
+                        "embeddings_unsupported",
+                        "embeddings are not enabled; start slipstone serve with --embed-model <dir>",
+                    ),
+                );
+            }
+            return submit_embed_job(
+                stream,
+                peer_probe,
+                slot,
+                parse_gate,
+                verify_gate,
+                head,
+                cfg,
+                queue,
+                tx,
+                counts,
+            );
+        }
         _ => {
+            if cfg.embed_only {
+                return refuse(
+                    &mut stream,
+                    &http_err(
+                        501,
+                        "generation_unsupported",
+                        "server is running in embedding-only mode without --model",
+                    ),
+                );
+            }
             return submit_job(
                 stream,
                 peer_probe,
@@ -4976,6 +5123,517 @@ fn submit_job(
     }
 }
 
+/// Parse and validate an OpenAI-compatible `POST /v1/embeddings` JSON body.
+///
+/// # Errors
+///
+/// Returns `501` if no embedding model is configured, `404` if `model` does not
+/// match `cfg.embed_alias`, or `400` on malformed JSON, duplicate keys, unknown
+/// parameters, or out-of-range `input` / `dimensions` / `encoding_format`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "strict OpenAI /v1/embeddings schema validation"
+)]
+pub fn parse_embed_request(
+    body: &[u8],
+    cfg: &ServeConfig,
+) -> Result<ParsedEmbedRequest, HttpError> {
+    let Some(expected_alias) = cfg.embed_alias.as_deref() else {
+        return Err(http_err(
+            501,
+            "embeddings_unsupported",
+            "embeddings are not enabled; start slipstone serve with --embed-model <dir>",
+        ));
+    };
+    let text = std::str::from_utf8(body)
+        .map_err(|_| http_err(400, "invalid_request_error", "request body is not UTF-8"))?;
+    let doc = go_json::parse(text)
+        .map_err(|e| http_err(400, "invalid_request_error", format!("invalid JSON: {e}")))?;
+    let Json::Object(members) = &doc else {
+        return Err(http_err(
+            400,
+            "invalid_request_error",
+            "request body must be a JSON object",
+        ));
+    };
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(members.len());
+    for (k, _) in members {
+        if !seen.insert(k.as_str()) {
+            return Err(http_err(
+                400,
+                "invalid_request_error",
+                format!("duplicate JSON key {k:?}"),
+            ));
+        }
+        if !matches!(
+            k.as_str(),
+            "model" | "input" | "dimensions" | "encoding_format" | "user"
+        ) {
+            return Err(http_err(
+                400,
+                "invalid_request_error",
+                format!("unsupported parameter {k:?}"),
+            ));
+        }
+    }
+    let get = |key: &str| members.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+
+    let model = match get("model") {
+        Some(Json::String(s)) if !s.is_empty() => s.clone(),
+        _ => {
+            return Err(http_err(
+                400,
+                "invalid_request_error",
+                "model must be a non-empty string",
+            ));
+        }
+    };
+    if model != expected_alias {
+        return Err(http_err(
+            404,
+            "model_not_found",
+            format!("model {model:?} not found (expected {expected_alias:?})"),
+        ));
+    }
+
+    let inputs: Vec<String> = match get("input") {
+        Some(Json::String(s)) => {
+            if s.len() > crate::embed::MAX_EMBED_INPUT_BYTES {
+                return Err(http_err(
+                    400,
+                    "invalid_request_error",
+                    format!(
+                        "input byte length {} exceeds maximum {}",
+                        s.len(),
+                        crate::embed::MAX_EMBED_INPUT_BYTES
+                    ),
+                ));
+            }
+            vec![s.clone()]
+        }
+        Some(Json::Array(arr)) => {
+            if arr.is_empty() {
+                return Err(http_err(
+                    400,
+                    "invalid_request_error",
+                    "input array must contain at least 1 string",
+                ));
+            }
+            if arr.len() > crate::embed::MAX_EMBED_BATCH {
+                return Err(http_err(
+                    400,
+                    "invalid_request_error",
+                    format!(
+                        "input batch size {} exceeds maximum {}",
+                        arr.len(),
+                        crate::embed::MAX_EMBED_BATCH
+                    ),
+                ));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let Json::String(s) = item else {
+                    return Err(http_err(
+                        400,
+                        "invalid_request_error",
+                        format!("input[{idx}] must be a string"),
+                    ));
+                };
+                if s.len() > crate::embed::MAX_EMBED_INPUT_BYTES {
+                    return Err(http_err(
+                        400,
+                        "invalid_request_error",
+                        format!(
+                            "input[{idx}] byte length {} exceeds maximum {}",
+                            s.len(),
+                            crate::embed::MAX_EMBED_INPUT_BYTES
+                        ),
+                    ));
+                }
+                out.push(s.clone());
+            }
+            out
+        }
+        _ => {
+            return Err(http_err(
+                400,
+                "invalid_request_error",
+                "input must be a string or a non-empty array of strings",
+            ));
+        }
+    };
+
+    let dimensions = match get("dimensions") {
+        None | Some(Json::Null) => None,
+        Some(Json::Number(n)) => {
+            let d = n.parse::<usize>().map_err(|_| {
+                http_err(
+                    400,
+                    "invalid_request_error",
+                    "dimensions must be a positive integer",
+                )
+            })?;
+            let max_d = cfg.embed_dim.unwrap_or(usize::MAX);
+            if d == 0 || d > max_d {
+                return Err(http_err(
+                    400,
+                    "invalid_request_error",
+                    format!("dimensions {d} out of range 1..={max_d}"),
+                ));
+            }
+            Some(d)
+        }
+        Some(_) => {
+            return Err(http_err(
+                400,
+                "invalid_request_error",
+                "dimensions must be a positive integer",
+            ));
+        }
+    };
+
+    let encoding_format = match get("encoding_format") {
+        None | Some(Json::Null) => crate::embed::EmbedEncodingFormat::Float,
+        Some(Json::String(s)) if s == "float" => crate::embed::EmbedEncodingFormat::Float,
+        Some(Json::String(s)) if s == "base64" => crate::embed::EmbedEncodingFormat::Base64,
+        Some(_) => {
+            return Err(http_err(
+                400,
+                "invalid_request_error",
+                "encoding_format must be \"float\" or \"base64\"",
+            ));
+        }
+    };
+
+    if let Some(u) = get("user")
+        && !matches!(u, Json::Null | Json::String(_))
+    {
+        return Err(http_err(
+            400,
+            "invalid_request_error",
+            "user must be a string",
+        ));
+    }
+
+    Ok(ParsedEmbedRequest {
+        model,
+        inputs,
+        dimensions,
+        encoding_format,
+    })
+}
+
+/// Format an OpenAI-compatible `POST /v1/embeddings` JSON response body.
+#[must_use]
+pub fn format_embed_response_json(
+    model: &str,
+    out: &crate::embed::EmbedOutput,
+    format: crate::embed::EmbedEncodingFormat,
+) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(
+        out.embeddings
+            .len()
+            .saturating_mul(out.embedding_dim.saturating_mul(12)),
+    );
+    s.push_str("{\"object\":\"list\",\"data\":[");
+    for (idx, vec) in out.embeddings.iter().enumerate() {
+        if idx > 0 {
+            s.push(',');
+        }
+        let _ = write!(
+            s,
+            "{{\"object\":\"embedding\",\"index\":{idx},\"embedding\":"
+        );
+        match format {
+            crate::embed::EmbedEncodingFormat::Float => {
+                s.push('[');
+                for (j, &v) in vec.iter().enumerate() {
+                    if j > 0 {
+                        s.push(',');
+                    }
+                    let _ = write!(s, "{v}");
+                }
+                s.push(']');
+            }
+            crate::embed::EmbedEncodingFormat::Base64 => {
+                let b64 = crate::embed::encode_f32_base64(vec);
+                s.push_str(&q(&b64));
+            }
+        }
+        s.push('}');
+    }
+    let _ = write!(
+        s,
+        "],\"model\":{},\"usage\":{{\"prompt_tokens\":{},\"total_tokens\":{}}}}}",
+        q(model),
+        out.prompt_tokens,
+        out.prompt_tokens
+    );
+    s
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "embedding body read, validation, optional x402 verification, and FIFO queue admission"
+)]
+fn submit_embed_job(
+    mut stream: TcpStream,
+    peer_probe: PeerProbe,
+    slot: ConnectionSlot,
+    parse_gate: &ParseGate,
+    verify_gate: &VerifyGate,
+    head: RequestHead,
+    cfg: &ServeConfig,
+    queue: &Arc<ServeQueue>,
+    tx: &mpsc::Sender<Control>,
+    counts: &Counts,
+) {
+    let refuse = |stream: &mut TcpStream, e: &HttpError| {
+        counts.refused.fetch_add(1, Ordering::Relaxed);
+        answer_error(stream, e);
+    };
+    let unavailable = |stream: &mut TcpStream, reason| {
+        match reason {
+            AdmissionRefusal::Full => &counts.busy,
+            AdmissionRefusal::ShuttingDown => &counts.refused,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+        queue.answer_unavailable(stream, reason);
+    };
+    let refuse_verify_busy = |stream: &mut TcpStream| {
+        counts.refused.fetch_add(1, Ordering::Relaxed);
+        let e = http_err(
+            503,
+            "x402_verify_busy",
+            "too many concurrent x402 payment verifications; try again",
+        );
+        let _ = write_json_with(stream, e.status, &error_json(&e), "Retry-After: 1\r\n");
+        linger_close(stream);
+    };
+    if let Some(reason) = queue.unavailable() {
+        return unavailable(&mut stream, reason);
+    }
+    let req = match read_body(
+        &mut Deadline::new(&stream, BODY_DEADLINE).while_serving(queue),
+        head,
+    ) {
+        Ok(r) => r,
+        Err(_) if queue.is_shutting_down() => return refuse(&mut stream, &shutting_down_error()),
+        Err(e) => return refuse(&mut stream, &e),
+    };
+    let Some(parse_permit) = parse_gate.acquire(queue) else {
+        return refuse(&mut stream, &shutting_down_error());
+    };
+    let payment_signature = req.payment_signature.clone();
+    let parsed = parse_embed_request(&req.body, cfg);
+    drop(req);
+    drop(parse_permit);
+    let request = match parsed {
+        Ok(r) => r,
+        Err(e) => return refuse(&mut stream, &e),
+    };
+    if peer_probe.disconnected(&stream) {
+        counts.cancelled.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let payment = if let Some(ref xcfg) = cfg.x402 {
+        let resource_path = "/v1/embeddings";
+        let mime_type = "application/json";
+        let required_amount = match xcfg.required_amount(0) {
+            Ok(a) => a,
+            Err(e) => return refuse(&mut stream, &http_err(500, "x402_config_error", e)),
+        };
+        let Some(raw_sig) = payment_signature.as_deref() else {
+            counts.x402.record_challenge();
+            counts.refused.fetch_add(1, Ordering::Relaxed);
+            answer_payment_required(
+                &mut stream,
+                xcfg,
+                resource_path,
+                mime_type,
+                &request.model,
+                required_amount,
+                "PAYMENT-SIGNATURE header is required",
+            );
+            return;
+        };
+        let parsed_pay = match crate::x402::parse_payment_signature(raw_sig, xcfg, required_amount)
+        {
+            Ok(p) => p,
+            Err(reason) => {
+                counts.x402.record_rejected();
+                counts.x402.record_challenge();
+                counts.refused.fetch_add(1, Ordering::Relaxed);
+                answer_payment_required(
+                    &mut stream,
+                    xcfg,
+                    resource_path,
+                    mime_type,
+                    &request.model,
+                    required_amount,
+                    reason,
+                );
+                return;
+            }
+        };
+        let admission_budget_s = xcfg.admission_expiry_budget_s(cfg.queue_timeout);
+        if let Err(reason) = parsed_pay
+            .check_validity_window(crate::x402::current_unix_seconds(), admission_budget_s)
+        {
+            counts.x402.record_rejected();
+            counts.x402.record_challenge();
+            counts.refused.fetch_add(1, Ordering::Relaxed);
+            answer_payment_required(
+                &mut stream,
+                xcfg,
+                resource_path,
+                mime_type,
+                &request.model,
+                required_amount,
+                reason,
+            );
+            return;
+        }
+        let Some(verify_permit) = verify_gate.try_acquire() else {
+            return refuse_verify_busy(&mut stream);
+        };
+        let reservation = match counts
+            .x402_ledger
+            .try_reserve(parsed_pay.payload_digest, parsed_pay.auth_claim_key)
+        {
+            Ok(r) => r,
+            Err(crate::x402::ReserveError::Duplicate(reason)) => {
+                drop(verify_permit);
+                counts.x402.record_rejected();
+                counts.x402.record_challenge();
+                counts.refused.fetch_add(1, Ordering::Relaxed);
+                answer_payment_required(
+                    &mut stream,
+                    xcfg,
+                    resource_path,
+                    mime_type,
+                    &request.model,
+                    required_amount,
+                    reason,
+                );
+                return;
+            }
+            Err(crate::x402::ReserveError::CapacityExceeded) => {
+                drop(verify_permit);
+                return refuse_verify_busy(&mut stream);
+            }
+        };
+        let verify_res = crate::x402::verify_with_facilitator(
+            xcfg,
+            &parsed_pay,
+            &|| queue.is_shutting_down(),
+            &|| peer_probe.disconnected(&stream),
+        );
+        drop(verify_permit);
+        match verify_res {
+            Ok(crate::x402::VerifyOutcome::Valid) => {
+                counts.x402.record_verified();
+                Some(crate::x402::VerifiedPayment {
+                    parsed: parsed_pay,
+                    resource_path: resource_path.to_owned(),
+                    mime_type: mime_type.to_owned(),
+                    model_alias: request.model.clone(),
+                    reservation,
+                })
+            }
+            Ok(crate::x402::VerifyOutcome::Invalid) => {
+                reservation.release();
+                counts.x402.record_rejected();
+                counts.x402.record_challenge();
+                counts.refused.fetch_add(1, Ordering::Relaxed);
+                answer_payment_required(
+                    &mut stream,
+                    xcfg,
+                    resource_path,
+                    mime_type,
+                    &request.model,
+                    required_amount,
+                    crate::x402::REASON_VERIFY_REJECTED,
+                );
+                return;
+            }
+            Err(crate::x402::FacilitatorError::ClientDisconnected) => {
+                reservation.release();
+                counts.cancelled.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            Err(crate::x402::FacilitatorError::ShuttingDown) => {
+                reservation.release();
+                return refuse(&mut stream, &shutting_down_error());
+            }
+            Err(e) => {
+                reservation.release();
+                counts.x402.record_facilitator_error();
+                eprintln!("x402 /verify failed: {e}");
+                return refuse(
+                    &mut stream,
+                    &http_err(
+                        502,
+                        "x402_facilitator_error",
+                        "local x402 facilitator unavailable or returned an invalid response",
+                    ),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    if peer_probe.disconnected(&stream) {
+        drop(payment);
+        counts.cancelled.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let lease = match queue.admit() {
+        QueueOutcome::Acquired(lease) => lease,
+        QueueOutcome::Refused(reason) => {
+            drop(payment);
+            return unavailable(&mut stream, reason);
+        }
+        QueueOutcome::Queued(ticket, enqueued_at) => {
+            counts.queued.fetch_add(1, Ordering::Relaxed);
+            match queue.wait(ticket, enqueued_at, cfg.queue_timeout, &stream, &peer_probe) {
+                Ok(lease) => lease,
+                Err(WaitError::ShuttingDown) => {
+                    drop(payment);
+                    return refuse(&mut stream, &shutting_down_error());
+                }
+                Err(WaitError::Disconnected) => {
+                    drop(payment);
+                    counts.cancelled.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Err(WaitError::TimedOut) => {
+                    drop(payment);
+                    counts.timed_out.fetch_add(1, Ordering::Relaxed);
+                    return refuse(
+                        &mut stream,
+                        &http_err(503, "queue_timeout", "timed out waiting for the model"),
+                    );
+                }
+            }
+        }
+    };
+    let job = Box::new(EmbedJob {
+        stream,
+        peer_probe,
+        request,
+        payment,
+        lease,
+        slot,
+    });
+    if let Err(mpsc::SendError(Control::Embed(job))) = tx.send(Control::Embed(job)) {
+        refuse_embed_job(*job, counts);
+    }
+}
+
 /// Whether a request for `path` with the `Authorization` value `sent` may
 /// go on: always without a `key`, and always for `/health`; else only with
 /// `Bearer <key>`.
@@ -5037,6 +5695,9 @@ struct Counts {
     timing_padded_requests: AtomicU64,
     adapter_requests: AtomicU64,
     adapters_loaded: AtomicUsize,
+    embed_requests: AtomicU64,
+    embed_inputs: AtomicU64,
+    embed_tokens: AtomicU64,
     x402: crate::x402::X402Stats,
     x402_ledger: Arc<crate::x402::PaymentLedger>,
 }
@@ -5071,6 +5732,9 @@ impl Counts {
             timing_padded_requests: AtomicU64::new(0),
             adapter_requests: AtomicU64::new(0),
             adapters_loaded: AtomicUsize::new(0),
+            embed_requests: AtomicU64::new(0),
+            embed_inputs: AtomicU64::new(0),
+            embed_tokens: AtomicU64::new(0),
             x402: crate::x402::X402Stats::default(),
             x402_ledger: Arc::new(crate::x402::PaymentLedger::new()),
         }
@@ -5232,6 +5896,27 @@ pub fn serve_shared<M: Model>(
     listener: TcpListener,
     cfg: &ServeConfig,
     model: &mut M,
+    control: (mpsc::Sender<Control>, mpsc::Receiver<Control>),
+    queue: &Arc<ServeQueue>,
+) -> io::Result<ServeStats> {
+    serve_shared_with_embedder(listener, cfg, model, None, control, queue)
+}
+
+/// [`serve_shared`] with an optional co-hosted or standalone text embedding
+/// model (`POST /v1/embeddings`) running on the same FIFO worker thread.
+///
+/// # Errors
+///
+/// As [`serve`].
+#[allow(
+    clippy::too_many_lines,
+    reason = "server accept, control, and FIFO generation/embedding worker loop"
+)]
+pub fn serve_shared_with_embedder<'a, 'e, M: Model>(
+    listener: TcpListener,
+    cfg: &ServeConfig,
+    model: &mut M,
+    mut embedder: Option<&'a mut (dyn crate::embed::EmbedModel + 'e)>,
     (tx, control): (mpsc::Sender<Control>, mpsc::Receiver<Control>),
     queue: &Arc<ServeQueue>,
 ) -> io::Result<ServeStats> {
@@ -5239,7 +5924,7 @@ pub fn serve_shared<M: Model>(
         xcfg.validate_with_queue_timeout(cfg.queue_timeout)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
-    if cfg.deterministic && !model.supports_deterministic() {
+    if cfg.deterministic && !cfg.embed_only && !model.supports_deterministic() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "--deterministic is not supported by this backend",
@@ -5248,7 +5933,7 @@ pub fn serve_shared<M: Model>(
     listener.set_nonblocking(true)?;
     let counts = Counts::new();
     thread::scope(|scope| {
-        let (jobs, ready) = mpsc::channel();
+        let (jobs, ready) = mpsc::channel::<QueuedWork>();
         let counts = &counts;
         let acceptor = thread::Builder::new()
             .name("serve-accept".to_owned())
@@ -5258,9 +5943,14 @@ pub fn serve_shared<M: Model>(
         let dispatch = thread::Builder::new()
             .name("serve-control".to_owned())
             .spawn_scoped(scope, move || {
-                while let Ok(Control::Job(job)) = control.recv() {
-                    if let Err(mpsc::SendError(job)) = jobs.send(job) {
-                        refuse_job(*job, counts);
+                while let Ok(msg) = control.recv() {
+                    let work = match msg {
+                        Control::Job(job) => QueuedWork::Generate(job),
+                        Control::Embed(ejob) => QueuedWork::Embed(ejob),
+                        Control::Shutdown => break,
+                    };
+                    if let Err(mpsc::SendError(work)) = jobs.send(work) {
+                        refuse_work(work, counts);
                         break;
                     }
                 }
@@ -5272,8 +5962,10 @@ pub fn serve_shared<M: Model>(
                     .join()
                     .map_err(|_| io::Error::other("the acceptor thread panicked"));
                 for msg in control.try_iter() {
-                    if let Control::Job(job) = msg {
-                        refuse_job(*job, counts);
+                    match msg {
+                        Control::Job(job) => refuse_job(*job, counts),
+                        Control::Embed(ejob) => refuse_embed_job(*ejob, counts),
+                        Control::Shutdown => {}
                     }
                 }
                 accept_result
@@ -5285,23 +5977,43 @@ pub fn serve_shared<M: Model>(
         counts.update_gpu_memory(model.gpu_memory());
         counts.update_snapshot_stats(model.snapshot_stats());
         let mut generations = 0;
-        for job in ready {
+        for work in ready {
             if queue.is_shutting_down() {
-                refuse_job(*job, counts);
+                refuse_work(work, counts);
                 continue;
             }
-            match run_job(*job, cfg, model, &ids, &mut sessions, queue, counts) {
-                JobOutcome::Generated => generations += 1,
-                JobOutcome::Refused => {
-                    counts.refused.fetch_add(1, Ordering::Relaxed);
+            match work {
+                QueuedWork::Generate(job) => {
+                    match run_job(*job, cfg, model, &ids, &mut sessions, queue, counts) {
+                        JobOutcome::Generated => generations += 1,
+                        JobOutcome::Refused => {
+                            counts.refused.fetch_add(1, Ordering::Relaxed);
+                        }
+                        JobOutcome::Cancelled => {
+                            counts.cancelled.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    counts
+                        .active_sessions
+                        .store(sessions.len(), Ordering::Relaxed);
                 }
-                JobOutcome::Cancelled => {
-                    counts.cancelled.fetch_add(1, Ordering::Relaxed);
+                QueuedWork::Embed(ejob) => {
+                    let emb_ref: Option<&mut (dyn crate::embed::EmbedModel + '_)> =
+                        match embedder.as_mut() {
+                            Some(e) => Some(&mut **e),
+                            None => None,
+                        };
+                    match run_embed_job(*ejob, cfg, emb_ref, queue, counts) {
+                        JobOutcome::Generated => generations += 1,
+                        JobOutcome::Refused => {
+                            counts.refused.fetch_add(1, Ordering::Relaxed);
+                        }
+                        JobOutcome::Cancelled => {
+                            counts.cancelled.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
-            counts
-                .active_sessions
-                .store(sessions.len(), Ordering::Relaxed);
         }
         dispatch
             .join()
@@ -5370,6 +6082,199 @@ fn accept_connections(
         }
         drop(listener);
     });
+}
+
+fn refuse_work(work: QueuedWork, counts: &Counts) {
+    match work {
+        QueuedWork::Generate(job) => refuse_job(*job, counts),
+        QueuedWork::Embed(ejob) => refuse_embed_job(*ejob, counts),
+    }
+}
+
+fn refuse_embed_job(job: EmbedJob, counts: &Counts) {
+    counts.refused.fetch_add(1, Ordering::Relaxed);
+    let EmbedJob {
+        mut stream,
+        payment,
+        lease,
+        slot: _slot,
+        ..
+    } = job;
+    drop(payment);
+    drop(lease);
+    let e = shutting_down_error();
+    let _ = write_json(&mut stream, e.status, &error_json(&e));
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "embedding execution, disconnect guard, optional x402 settlement, and OpenAI JSON reply"
+)]
+fn run_embed_job(
+    job: EmbedJob,
+    cfg: &ServeConfig,
+    embedder: Option<&mut (dyn crate::embed::EmbedModel + '_)>,
+    queue: &Arc<ServeQueue>,
+    counts: &Counts,
+) -> JobOutcome {
+    let EmbedJob {
+        slot: _slot,
+        mut stream,
+        peer_probe,
+        request,
+        mut payment,
+        lease,
+    } = job;
+    if peer_probe.disconnected(&stream) {
+        drop(payment);
+        drop(lease);
+        return JobOutcome::Cancelled;
+    }
+    let Some(embedder) = embedder else {
+        drop(payment);
+        drop(lease);
+        answer_error(
+            &mut stream,
+            &http_err(
+                501,
+                "embeddings_unsupported",
+                "embeddings are not enabled on this server",
+            ),
+        );
+        return JobOutcome::Refused;
+    };
+    let out = match embedder.embed(&request.inputs, request.dimensions) {
+        Ok(o) => o,
+        Err(msg) => {
+            drop(payment);
+            drop(lease);
+            let (status, code) = if msg.contains("exceeds max_seq_len") {
+                (400, "context_length_exceeded")
+            } else if msg.contains("exceeds maximum") || msg.contains("outside 1..=") {
+                (400, "invalid_request_error")
+            } else {
+                (500, "embed_error")
+            };
+            answer_error(&mut stream, &http_err(status, code, msg));
+            return JobOutcome::Refused;
+        }
+    };
+    if peer_probe.disconnected(&stream) {
+        drop(payment);
+        drop(lease);
+        return JobOutcome::Cancelled;
+    }
+    let payment_header = if let (Some(xcfg), Some(vp)) = (cfg.x402.as_ref(), payment.take()) {
+        if let Err(reason) = vp.parsed.check_validity_window(
+            crate::x402::current_unix_seconds(),
+            xcfg.settle_expiry_budget_s(),
+        ) {
+            vp.reservation.release();
+            counts.x402.record_rejected();
+            counts.x402.record_challenge();
+            drop(lease);
+            answer_payment_required(
+                &mut stream,
+                xcfg,
+                &vp.resource_path,
+                &vp.mime_type,
+                &vp.model_alias,
+                vp.parsed.amount,
+                reason,
+            );
+            return JobOutcome::Refused;
+        }
+        match crate::x402::settle_with_facilitator(
+            xcfg,
+            &vp.parsed,
+            &|| queue.is_shutting_down(),
+            &|| peer_probe.disconnected(&stream),
+        ) {
+            Ok(crate::x402::SettleOutcome::Settled(receipt)) => {
+                vp.reservation.mark_settled();
+                counts.x402.record_settled(vp.parsed.amount);
+                if peer_probe.disconnected(&stream) {
+                    drop(lease);
+                    return JobOutcome::Cancelled;
+                }
+                receipt.response_header_line
+            }
+            Ok(crate::x402::SettleOutcome::Rejected) => {
+                vp.reservation.release();
+                counts.x402.record_rejected();
+                counts.x402.record_challenge();
+                drop(lease);
+                answer_payment_required(
+                    &mut stream,
+                    xcfg,
+                    &vp.resource_path,
+                    &vp.mime_type,
+                    &vp.model_alias,
+                    vp.parsed.amount,
+                    crate::x402::REASON_SETTLE_REJECTED,
+                );
+                return JobOutcome::Refused;
+            }
+            Err((crate::x402::FacilitatorError::ClientDisconnected, sent)) => {
+                if sent {
+                    vp.reservation.mark_ambiguous();
+                } else {
+                    vp.reservation.release();
+                }
+                drop(lease);
+                return JobOutcome::Cancelled;
+            }
+            Err((crate::x402::FacilitatorError::ShuttingDown, sent)) => {
+                if sent {
+                    vp.reservation.mark_ambiguous();
+                } else {
+                    vp.reservation.release();
+                }
+                drop(lease);
+                answer_error(&mut stream, &shutting_down_error());
+                return JobOutcome::Refused;
+            }
+            Err((e, sent)) => {
+                if sent {
+                    vp.reservation.mark_ambiguous();
+                } else {
+                    vp.reservation.release();
+                }
+                counts.x402.record_facilitator_error();
+                eprintln!("x402 /settle failed on /v1/embeddings (sent={sent}): {e}");
+                drop(lease);
+                let msg = if sent {
+                    "local x402 facilitator settlement failed after transmission; payment outcome may be ambiguous"
+                } else {
+                    "local x402 facilitator unavailable before settlement"
+                };
+                answer_error(&mut stream, &http_err(502, "x402_facilitator_error", msg));
+                return JobOutcome::Refused;
+            }
+        }
+    } else {
+        String::new()
+    };
+
+    let body = format_embed_response_json(&request.model, &out, request.encoding_format);
+    let usage_hdr = format!(
+        "X-Slipstone-Usage: {{\"prompt_tokens\":{},\"total_tokens\":{},\"inputs\":{},\"dimensions\":{}}}\r\n{payment_header}",
+        out.prompt_tokens,
+        out.prompt_tokens,
+        out.embeddings.len(),
+        out.embedding_dim
+    );
+    let _ = write_json_with(&mut stream, 200, &body, &usage_hdr);
+    let _ = stream.shutdown(Shutdown::Both);
+    counts.embed_requests.fetch_add(1, Ordering::Relaxed);
+    counts
+        .embed_inputs
+        .fetch_add(out.embeddings.len() as u64, Ordering::Relaxed);
+    counts
+        .embed_tokens
+        .fetch_add(out.prompt_tokens as u64, Ordering::Relaxed);
+    drop(lease);
+    JobOutcome::Generated
 }
 
 fn refuse_job(job: Job, counts: &Counts) {

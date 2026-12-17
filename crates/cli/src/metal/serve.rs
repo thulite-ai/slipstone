@@ -975,6 +975,8 @@ struct ServeOpts {
     api_key: Option<String>,
     /// Optional `x402` v2 seller middleware (off by default).
     x402: Option<slipstone_engine::x402::X402Config>,
+    /// Optional co-hosted `EmbeddingGemma-2` text embedding model (`/v1/embeddings`).
+    embed: Option<crate::embed_cli::EmbedCoHostOpts>,
 }
 
 fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
@@ -1100,7 +1102,7 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
     model.spec_stats = wire::SpeculativeStats::default();
     eprintln!("warm-up in {:.1} s", warm.elapsed().as_secs_f64());
     let speculative = o.decode != Decode::Plain;
-    let cfg_s = ServeConfig {
+    let mut cfg_s = ServeConfig {
         alias: o.alias.clone(),
         fast_alias: o.fast_alias.clone(),
         ctx_size: a.ctx,
@@ -1117,6 +1119,11 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
         public_system_cache: false,
         prefix_timing_floor_ms: o.prefix_timing_floor_ms,
         deterministic: false,
+        ..ServeConfig::default()
+    };
+    let mut embedder = match &o.embed {
+        Some(eo) => Some(eo.load_into_config(&mut cfg_s).map_err(bad)?),
+        None => None,
     };
     let queue = Arc::new(wire::ServeQueue::new(cfg_s.max_queue));
     let public =
@@ -1172,8 +1179,16 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
     );
     let signals =
         wire::ShutdownWatcher::spawn(tx.clone()).map_err(|e| bad(format!("signals: {e}")))?;
-    let stats = wire::serve_shared(listener, &cfg_s, &mut model, (tx, rx), &queue);
+    let stats = wire::serve_shared_with_embedder(
+        listener,
+        &cfg_s,
+        &mut model,
+        embedder.as_deref_mut(),
+        (tx, rx),
+        &queue,
+    );
     drop(signals);
+    drop(embedder);
     drop(front);
     let stats = stats.map_err(|e| bad(format!("serve: {e}")))?;
     eprintln!(
@@ -1836,10 +1851,12 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
         think_budget: wire::default_think_budget(),
         api_key: None,
         x402: None,
+        embed: None,
     };
     let mut listen = "127.0.0.1:8080".to_owned();
     let mut allow_remote = false;
     let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
+    let mut embed = crate::embed_cli::EmbedCoHostBuilder::default();
     let mut draft = String::new();
     let mut think_max_fraction: Option<String> = None;
     let mut think_reserve_tokens: Option<String> = None;
@@ -1931,10 +1948,14 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
             }
             _ => match x402.take_flag(flag.as_str(), &mut value) {
                 Ok(true) => Ok(()),
-                Ok(false) => value().map(|v| {
-                    own.push(flag.clone());
-                    own.push(v);
-                }),
+                Ok(false) => match embed.take_flag(flag.as_str(), &mut value) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => value().map(|v| {
+                        own.push(flag.clone());
+                        own.push(v);
+                    }),
+                    Err(e) => Err(e),
+                },
                 Err(e) => Err(e),
             },
         };
@@ -1949,6 +1970,7 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
             o.api_key = wire::resolve_api_key(o.api_key.take(), env_key.as_deref())?;
             wire::remote_needs_key(a, o.api_key.as_deref())?;
             o.x402 = x402.build_from_env()?;
+            o.embed = embed.build()?;
             Ok(a)
         }) {
             Ok(a) => o.listen = a,

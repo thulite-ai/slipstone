@@ -2398,6 +2398,7 @@ fn parse_serve(
     let mut allow_remote = false;
     let mut api_key = None;
     let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
+    let mut embed = crate::embed_cli::EmbedCoHostBuilder::default();
     let mut rest = Vec::new();
     let mut ctx_given = false;
     let mut it = args.iter();
@@ -2493,7 +2494,9 @@ fn parse_serve(
                         .cloned()
                         .ok_or_else(|| format!("{flag} needs a value"))
                 };
-                if !x402.take_flag(flag.as_str(), &mut next)? {
+                if !x402.take_flag(flag.as_str(), &mut next)?
+                    && !embed.take_flag(flag.as_str(), &mut next)?
+                {
                     return Err(format!("serve: unknown argument {flag}"));
                 }
             }
@@ -2518,6 +2521,7 @@ fn parse_serve(
         think_reserve_tokens.as_deref(),
     )?;
     let x402 = x402.build_from_env()?;
+    let embed = embed.build()?;
     Ok((
         a,
         run::serve::ServeOpts {
@@ -2535,6 +2539,7 @@ fn parse_serve(
             think_budget,
             api_key,
             x402,
+            embed,
         },
     ))
 }
