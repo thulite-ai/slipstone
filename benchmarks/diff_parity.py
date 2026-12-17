@@ -160,6 +160,74 @@ def finite_logprob(val: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {val}")
+
+
+def top1_token_key(entry: dict[str, Any]) -> tuple[int, ...] | None:
+    """Return the token key with the highest finite logprob in `top_logprobs`."""
+    tops = entry.get("top_logprobs")
+    if not isinstance(tops, list) or not tops:
+        return None
+    best_key: tuple[int, ...] | None = None
+    best_lp = -math.inf
+    for item in tops:
+        if not isinstance(item, dict):
+            return None
+        lp = finite_logprob(item.get("logprob"))
+        if lp is None:
+            return None
+        if best_key is None or lp > best_lp:
+            best_lp = lp
+            best_key = token_key(item)
+    return best_key
+
+
+def logprob_records_exact_equal(
+    ref_resp: dict[str, Any],
+    cand_resp: dict[str, Any],
+    *,
+    require_top_logprobs: bool,
+) -> bool:
+    """Exact unrounded comparison of chosen token IDs, chosen logprobs, and
+    ordered `top_logprobs` records across two responses."""
+    _, ref_recs, _ = extract_token_records(ref_resp)
+    _, cand_recs, _ = extract_token_records(cand_resp)
+    if not ref_recs or len(ref_recs) != len(cand_recs):
+        return False
+    for r, c in zip(ref_recs, cand_recs):
+        if not isinstance(r, dict) or not isinstance(c, dict):
+            return False
+        if token_key(r) != token_key(c):
+            return False
+        r_lp = finite_logprob(r.get("logprob"))
+        c_lp = finite_logprob(c.get("logprob"))
+        if r_lp is None or c_lp is None or r_lp != c_lp:
+            return False
+        r_tops = r.get("top_logprobs")
+        c_tops = c.get("top_logprobs")
+        if require_top_logprobs:
+            if not isinstance(r_tops, list) or not isinstance(c_tops, list) or not r_tops:
+                return False
+        else:
+            r_tops = r_tops or []
+            c_tops = c_tops or []
+            if not isinstance(r_tops, list) or not isinstance(c_tops, list):
+                return False
+        if len(r_tops) != len(c_tops):
+            return False
+        for rt, ct in zip(r_tops, c_tops):
+            if not isinstance(rt, dict) or not isinstance(ct, dict):
+                return False
+            if token_key(rt) != token_key(ct):
+                return False
+            rt_lp = finite_logprob(rt.get("logprob"))
+            ct_lp = finite_logprob(ct.get("logprob"))
+            if rt_lp is None or ct_lp is None or rt_lp != ct_lp:
+                return False
+    return True
+
+
 def top_distribution(
     entry: dict[str, Any], require_top_logprobs: bool = False
 ) -> dict[tuple[int, ...], float] | None:
@@ -315,7 +383,11 @@ def validate_json_schema(value: Any, schema: dict[str, Any]) -> bool:
         if not (isinstance(value, int) and not isinstance(value, bool)):
             return False
     elif want_type == "number":
-        if not (isinstance(value, (int, float)) and not isinstance(value, bool)):
+        if not (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+        ):
             return False
     elif want_type == "boolean":
         if not isinstance(value, bool):
@@ -362,6 +434,8 @@ def validate_json_schema(value: Any, schema: dict[str, Any]) -> bool:
             if not isinstance(schema["pattern"], str) or re.search(schema["pattern"], value) is None:
                 return False
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        if not math.isfinite(float(value)):
+            return False
         if "minimum" in schema and value < schema["minimum"]:
             return False
         if "maximum" in schema and value > schema["maximum"]:
@@ -445,7 +519,19 @@ def compare_responses(
             cm = argmax_margin(c)
             div_skl = kl_vals[-1] if kl_vals else float("inf")
             div_cos = cos_vals[-1] if cos_vals else 0.0
-            near_tie = (m is not None and m < 0.05) and math.isfinite(div_skl) and div_cos >= 0.99
+            r_top1 = top1_token_key(r)
+            c_top1 = top1_token_key(c)
+            near_tie = (
+                r_top1 is not None
+                and c_top1 is not None
+                and r_top1 != c_top1
+                and r_key == r_top1
+                and c_key == c_top1
+                and (m is not None and m < 0.05)
+                and (cm is not None and cm < 0.05)
+                and math.isfinite(div_skl)
+                and div_cos >= 0.99
+            )
             first_div_diag = {
                 "step": i,
                 "ref_token": str(r.get("token", "")),
@@ -473,13 +559,13 @@ def compare_responses(
     json_valid: bool | None = None
     if expect_json or json_schema is not None:
         try:
-            parsed_json = json.loads(cand_text)
+            parsed_json = json.loads(cand_text, parse_constant=_reject_json_constant)
             json_valid = (
                 validate_json_schema(parsed_json, json_schema)
                 if isinstance(json_schema, dict)
                 else True
             )
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError):
             json_valid = False
 
     warm_cache_hit = (not require_warm_cache) or (cand_cached > 0)
@@ -489,7 +575,7 @@ def compare_responses(
         "ref_tokens": n_ref,
         "cand_tokens": n_cand,
         "scored_positions": len(kl_vals),
-        "teacher_forced_steps": len(kl_vals),
+        "prefix_aligned_steps": len(kl_vals),
         "has_scored_tokens": has_scored_tokens,
         "exact_token_match_rate": round(exact_rate, 6),
         "first_divergence_pos": first_div,
@@ -521,7 +607,7 @@ def parse_sweep_lengths(spec: str | None) -> list[int]:
     seen: set[int] = set()
     for raw in spec.split(","):
         tok = raw.strip()
-        if not tok or not tok.isdigit():
+        if not tok or not (tok.isascii() and tok.isdigit()):
             raise ValueError(f"invalid sweep length {raw!r}: expected positive integer")
         n = int(tok)
         if n < 64 or n > 262_144:
@@ -534,16 +620,28 @@ def parse_sweep_lengths(spec: str | None) -> list[int]:
 
 
 def build_sweep_prompts(lengths: list[int]) -> list[dict[str, Any]]:
-    """Build deterministic multi-length long-context recall prompts (~N tokens each)."""
+    """Build deterministic multi-length long-context recall prompts (~N tokens each)
+    with strictly distinct horizons for every target length in 64..=262144."""
     prompts: list[dict[str, Any]] = []
     for target_tokens in lengths:
-        # Each reference entry is ~14 tokens (`entry_0000: code=K123, sector=4\n`).
-        n_rows = max(4, (target_tokens - 48) // 14)
+        # Base overhead is ~28 tokens; each entry line is ~8 tokens; remainder
+        # uses deterministic 1-token filler words so every distinct horizon
+        # (including 64 vs 100) produces a distinct prompt length and payload.
+        budget = max(8, target_tokens - 28)
+        n_rows = max(2, budget // 8)
+        rem_words = budget - n_rows * 8
         probe_idx = n_rows // 2
         lines = [
-            f"entry_{i:04d}: code=K{(i * 73 + 19) % 997:03d}, sector={(i % 7) + 1}"
+            f"e{i:04d}=K{(i * 73 + 19) % 997:03d}:S{(i % 7) + 1}"
             for i in range(n_rows)
         ]
+        tail = " ".join(f"w{k}" for k in range(rem_words)) if rem_words > 0 else ""
+        sys_content = (
+            f"You are a precise systems engineer (horizon={target_tokens}). "
+            "Reference table:\n"
+            + "\n".join(lines)
+            + (f"\n{tail}" if tail else "")
+        )
         prompts.append(
             {
                 "id": f"sweep_len_{target_tokens}",
@@ -551,14 +649,13 @@ def build_sweep_prompts(lengths: list[int]) -> list[dict[str, Any]]:
                 "messages": [
                     {
                         "role": "system",
-                        "content": "You are a precise systems engineer. Reference table:\n"
-                        + "\n".join(lines),
+                        "content": sys_content,
                     },
                     {
                         "role": "user",
                         "content": (
-                            f"Report the exact code and sector for entry_{probe_idx:04d} "
-                            "and entry_0000 in one concise sentence."
+                            f"Report the exact code and sector for e{probe_idx:04d} "
+                            "and e0000 in one concise sentence."
                         ),
                     },
                 ],
@@ -1038,7 +1135,7 @@ def run_self_test() -> int:
             except ValueError:
                 pass
 
-        # Verify divergence diagnostics (`near_tie_flip` + teacher_forced_steps).
+        # Verify divergence diagnostics (`near_tie_flip` + prefix_aligned_steps).
         near_tie_ref = {
             "choices": [
                 {
@@ -1084,26 +1181,162 @@ def run_self_test() -> int:
         )
         nt_diag = nt_res.get("first_divergence_diagnostics")
         if (
-            nt_res.get("teacher_forced_steps") != 1
+            nt_res.get("prefix_aligned_steps") != 1
             or not isinstance(nt_diag, dict)
             or nt_diag.get("near_tie_flip") is not True
         ):
             print(f"SELF-TEST FAIL (near_tie_flip diag): {nt_res}", file=sys.stderr)
             return 1
 
-        # Verify sweep-length prompt generation and negative validation.
-        sweeps = parse_sweep_lengths("256,1024")
-        sweep_prompts = build_sweep_prompts(sweeps)
-        if len(sweep_prompts) != 2 or sweep_prompts[0]["id"] != "sweep_len_256":
-            print("SELF-TEST FAIL (sweep prompts)", file=sys.stderr)
+        # Negative control: identical distribution with a different sampled choice
+        # (no rank inversion) must NOT be labeled `near_tie_flip`.
+        same_dist_cand = {
+            "choices": [
+                {
+                    "message": {"content": "B"},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "B",
+                                "bytes": [66],
+                                "logprob": -0.70,
+                                "top_logprobs": [
+                                    {"token": "A", "bytes": [65], "logprob": -0.68},
+                                    {"token": "B", "bytes": [66], "logprob": -0.70},
+                                ],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        sd_res = compare_responses(
+            "same_dist_diff_sample", near_tie_ref, same_dist_cand, require_top_logprobs=True
+        )
+        sd_diag = sd_res.get("first_divergence_diagnostics")
+        if not isinstance(sd_diag, dict) or sd_diag.get("near_tie_flip") is not False:
+            print(f"SELF-TEST FAIL (false positive near_tie_flip): {sd_res}", file=sys.stderr)
             return 1
-        for bad_sweep in ("0", "32", "256,256", "abc", "300000"):
+
+        # Negative control: NaN/Infinity JSON values must fail JSON & schema checks.
+        nan_resp = {
+            "choices": [
+                {
+                    "message": {"content": '{"score": NaN}'},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "{",
+                                "bytes": [123],
+                                "logprob": -0.1,
+                                "top_logprobs": [{"token": "{", "bytes": [123], "logprob": -0.1}],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        nan_res = compare_responses(
+            "nan_json_probe",
+            nan_resp,
+            nan_resp,
+            expect_json=True,
+            json_schema={"type": "object", "properties": {"score": {"type": "number"}}},
+            require_top_logprobs=True,
+        )
+        if nan_res.get("json_valid") is not False or validate_json_schema(
+            float("nan"), {"type": "number"}
+        ):
+            print(f"SELF-TEST FAIL (NaN JSON accepted): {nan_res}", file=sys.stderr)
+            return 1
+
+        # Verify sweep-length prompt generation (including distinct 64 vs 100) and
+        # negative validation (including non-ASCII Unicode digits).
+        sweeps = parse_sweep_lengths("64,100,256,1024")
+        sweep_prompts = build_sweep_prompts(sweeps)
+        if (
+            len(sweep_prompts) != 4
+            or sweep_prompts[0]["id"] != "sweep_len_64"
+            or sweep_prompts[0]["messages"][0]["content"]
+            == sweep_prompts[1]["messages"][0]["content"]
+            or len(sweep_prompts[1]["messages"][0]["content"])
+            <= len(sweep_prompts[0]["messages"][0]["content"])
+        ):
+            print("SELF-TEST FAIL (sweep prompts 64 vs 100)", file=sys.stderr)
+            return 1
+        for bad_sweep in ("0", "32", "256,256", "abc", "300000", "\u0662\u0665\u0666"):
             try:
                 parse_sweep_lengths(bad_sweep)
                 print(f"SELF-TEST FAIL (bad sweep accepted): {bad_sweep}", file=sys.stderr)
                 return 1
             except ValueError:
                 pass
+
+        # Verify repeatability rejects empty prompt suites and numerical logprob drift.
+        try:
+            run_repeatability(
+                cand_url=urls[0],
+                cand_model="mock-a",
+                cand_api_key=None,
+                prompts=[],
+                max_tokens=64,
+                top_logprobs=5,
+                temperature=0.0,
+                seed=42,
+                trials=2,
+                reasoning_effort="none",
+            )
+            print("SELF-TEST FAIL (empty repeatability suite accepted)", file=sys.stderr)
+            return 1
+        except ValueError:
+            pass
+
+        lp_hi = {
+            "choices": [
+                {
+                    "message": {"content": "A"},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "A",
+                                "bytes": [65],
+                                "logprob": math.log(0.95),
+                                "top_logprobs": [
+                                    {"token": "A", "bytes": [65], "logprob": math.log(0.95)},
+                                    {"token": "B", "bytes": [66], "logprob": math.log(0.05)},
+                                ],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        lp_lo = {
+            "choices": [
+                {
+                    "message": {"content": "A"},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "A",
+                                "bytes": [65],
+                                "logprob": math.log(0.05),
+                                "top_logprobs": [
+                                    {"token": "A", "bytes": [65], "logprob": math.log(0.05)},
+                                    {"token": "B", "bytes": [66], "logprob": math.log(0.95)},
+                                ],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        if logprob_records_exact_equal(lp_hi, lp_lo, require_top_logprobs=True):
+            print("SELF-TEST FAIL (repeatability logprob drift accepted)", file=sys.stderr)
+            return 1
+        if not logprob_records_exact_equal(lp_hi, lp_hi, require_top_logprobs=True):
+            print("SELF-TEST FAIL (identical logprobs rejected)", file=sys.stderr)
+            return 1
 
         # Verify validate_ref_doc rejects mismatched sweep_lengths.
         try:
@@ -1148,6 +1381,49 @@ def run_self_test() -> int:
             print(f"SELF-TEST FAIL (repeatability): {rep_summary}", file=sys.stderr)
             return 1
 
+        # Negative control: live repeatability server returning identical tokens
+        # with drifting logprobs (0.95 vs 0.05) MUST fail `run_repeatability`.
+        toggle_state = {"n": 0}
+
+        class ToggleLpHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                toggle_state["n"] += 1
+                resp = lp_hi if (toggle_state["n"] % 2 == 1) else lp_lo
+                encoded = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        toggle_srv = socketserver.TCPServer(("127.0.0.1", 0), ToggleLpHandler)
+        threading.Thread(target=toggle_srv.serve_forever, daemon=True).start()
+        servers.append(toggle_srv)
+        thost, tport = toggle_srv.server_address
+        rep_drift_ok, rep_drift_summary = run_repeatability(
+            cand_url=f"http://{thost}:{tport}",
+            cand_model="mock-drift-lp",
+            cand_api_key=None,
+            prompts=prompts[:1],
+            max_tokens=16,
+            top_logprobs=2,
+            temperature=0.0,
+            seed=42,
+            trials=2,
+            reasoning_effort="none",
+        )
+        if rep_drift_ok:
+            print(
+                f"SELF-TEST FAIL (repeatability accepted drifting logprobs): {rep_drift_summary}",
+                file=sys.stderr,
+            )
+            return 1
+
         print(
             json.dumps(
                 {
@@ -1189,6 +1465,8 @@ def run_repeatability(
     `seed + 1` finite sanity probe."""
     if trials < 2 or trials > 16:
         raise ValueError(f"--trials {trials} outside supported range 2..=16")
+    if not prompts:
+        raise ValueError("repeatability requires at least one prompt")
     results: list[dict[str, Any]] = []
     all_ok = True
     for idx, item in enumerate(prompts):
@@ -1216,10 +1494,15 @@ def run_repeatability(
                 json_schema=schema,
                 require_top_logprobs=top_logprobs > 0,
             )
+            exact_lp = logprob_records_exact_equal(
+                base, again, require_top_logprobs=top_logprobs > 0
+            )
+            cmp["exact_logprobs_match"] = exact_lp
             trial_ok = (
                 cmp["has_scored_tokens"]
                 and cmp["exact_token_match_rate"] == 1.0
                 and cmp["text_identical"]
+                and exact_lp
                 and cmp["json_valid"] is not False
             )
             all_ok = all_ok and trial_ok

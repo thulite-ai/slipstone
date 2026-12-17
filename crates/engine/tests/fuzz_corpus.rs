@@ -2,8 +2,8 @@
 //! mutation fuzzing harness covering all 10 untrusted parser surfaces in
 //! `slipstone-engine` and `slipstone-text`.
 //!
-//! Runs automatically in `cargo test` (`500` deterministic mutations per target
-//! = `5,000` executions, `< 2 s`) and provides an ignored deep campaign
+//! Runs automatically in `cargo test` (`1,000` deterministic mutations per target
+//! = `10,000` executions, `< 1 s`) and provides an ignored deep campaign
 //! (`50,000` mutations per target = `500,000` executions) runnable in release
 //! mode (`overflow-checks = true`) without external dependencies:
 //!

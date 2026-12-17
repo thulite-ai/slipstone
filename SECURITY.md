@@ -48,7 +48,13 @@ Only the latest release gets fixes.
   sessions (disabled by default at `0`, IDs drawn from the OS CSPRNG) are
   scoped to the server instance; do not share a single `slipstone serve`
   instance across mutually untrusted tenants whose prompt prefixes, sessions,
-  or image presence must remain hidden from one another. On Bonsai, the
+  or image presence must remain hidden from one another. When opt-in
+  `--soft-reset-watermark` / `--soft-reset-keep-tail` rollover is enabled
+  (off by default), resumed `/v1/responses` sessions that cross the watermark
+  discard older turns past the verified immutable system/BOS/effort prefix
+  (failing closed if that boundary cannot be verified, and never severing
+  active or delayed tool-call/output pairs); operators who require full
+  untruncated session history should leave rollover disabled (`0`). On Bonsai, the
   optional `X-Slipstone-Scope: <64-hex>` header isolates live GPU
   continuation, RAM/disk `.slipsnap` prefix hydration, and `/v1/responses`
   sessions by exact scope digest (Inkling 2 fails closed with `501`).

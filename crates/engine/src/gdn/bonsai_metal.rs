@@ -5768,6 +5768,15 @@ impl Model for BonsaiMetalServeModel {
         )
     }
 
+    fn session_prefix_len(&self, turn: &Turn, prompt_tokens: &[u32]) -> Option<usize> {
+        let (system, _, _) = render_system_segments(&self.opts, turn);
+        if system.is_empty() {
+            return Some(0);
+        }
+        crate::inkling2::serve::exact_prefix_len(&self.tok.encode_segments(&system), prompt_tokens)
+            .filter(|&n| n < prompt_tokens.len())
+    }
+
     fn set_system_prefix_hint(&mut self, len: Option<usize>) {
         self.system_prefix_hint = len;
     }
@@ -5923,7 +5932,7 @@ impl Model for BonsaiMetalServeModel {
         _need_end_sampling: bool,
         after_system_only: bool,
         turn: &Turn,
-    ) -> Result<(String, Vec<u32>, usize), HttpError> {
+    ) -> Result<(String, Vec<u32>, Option<usize>), HttpError> {
         let close_prev = !after_system_only;
         let (segs, slot) = render_delta_segments_with(&self.opts, turn, close_prev)?;
         *self.plain_slot.borrow_mut() = slot;
@@ -5932,9 +5941,9 @@ impl Model for BonsaiMetalServeModel {
         let tokens = self.tok.encode_segments(&segs);
         let turn_start_offset = if close_prev {
             let close_ids = self.tok.encode("<|im_end|>\n");
-            crate::inkling2::serve::verified_prefix_len(&close_ids, &tokens).unwrap_or(0)
+            crate::inkling2::serve::exact_prefix_len(&close_ids, &tokens)
         } else {
-            0
+            Some(0)
         };
         Ok((text, tokens, turn_start_offset))
     }

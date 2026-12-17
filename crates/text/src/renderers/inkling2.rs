@@ -389,6 +389,29 @@ impl Inkling2Renderer {
         Ok(count)
     }
 
+    /// Render the complete immutable session prefix for Inkling 2: tool
+    /// declarations, leading system messages, AND the per-session reasoning
+    /// effort frame (`EFFORT_LINE_OPEN + effort + <|end_message|>`), which
+    /// [`Self::render_delta_segments`] does not re-emit on resumed turns.
+    ///
+    /// # Errors
+    ///
+    /// A tool schema, leading system message, or reasoning effort cannot be rendered.
+    pub fn render_session_prefix_segments(
+        &mut self,
+        messages: &[Message],
+        tools: &[Tool],
+        think: Option<&ThinkValue>,
+    ) -> Result<Vec<PromptSegment>, Error> {
+        let mut out = PromptBuilder::default();
+        let _ = self.append_system_prefix_segments(&mut out, messages, tools)?;
+        let effort = inkling2_effort(think)?;
+        out.push_control(EFFORT_LINE_OPEN);
+        out.push_control(effort);
+        out.push_control("<|end_message|>");
+        Ok(out.segments)
+    }
+
     /// Render the tool declarations and leading system messages before the
     /// per-request reasoning effort frame.
     ///

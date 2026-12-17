@@ -37,6 +37,12 @@ use crate::sha256::{SHA256_BYTES, Sha256};
 /// Maximum permitted LoRA rank (covers r = 4, 8, 16, 32, 64).
 pub const MAX_LORA_RANK: usize = 64;
 
+/// Maximum permitted transformer layer index in a LoRA adapter.
+const MAX_LORA_LAYER: usize = 256;
+
+/// Maximum permitted non-rank projection dimension in a LoRA adapter.
+const MAX_LORA_DIM: usize = 131_072;
+
 /// Maximum permitted adapter file size (1 GiB safety bound).
 pub const MAX_LORA_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -1054,6 +1060,8 @@ fn load_peft_weights_from_reader<R: Read + Seek>(
     // Collect (layer, target) -> (A tensor, B tensor).
     let mut pending_a: Vec<(usize, LoraTarget, usize, usize, Vec<f32>)> = Vec::new();
     let mut pending_b: Vec<(usize, LoraTarget, usize, usize, Vec<f32>)> = Vec::new();
+    let mut cumulative_raw_bytes: u64 = 0;
+    let payload_len = file_len.saturating_sub(data_base);
 
     for (tname, meta) in tensors {
         if tname == "__metadata__" {
@@ -1062,6 +1070,30 @@ fn load_peft_weights_from_reader<R: Read + Seek>(
         let Some((layer, target, is_a)) = parse_peft_tensor_name(tname) else {
             return Err(format!("unsupported PEFT LoRA tensor {tname:?}"));
         };
+        if layer > MAX_LORA_LAYER {
+            return Err(format!(
+                "tensor {tname}: layer index {layer} exceeds max {MAX_LORA_LAYER}"
+            ));
+        }
+        if is_a {
+            if pending_a
+                .iter()
+                .any(|(l, t, _, _, _)| *l == layer && *t == target)
+            {
+                return Err(format!(
+                    "duplicate PEFT lora_A for layer {layer} {}",
+                    target.tag()
+                ));
+            }
+        } else if pending_b
+            .iter()
+            .any(|(l, t, _, _, _)| *l == layer && *t == target)
+        {
+            return Err(format!(
+                "duplicate PEFT lora_B for layer {layer} {}",
+                target.tag()
+            ));
+        }
         let Json::Object(tfields) = meta else {
             return Err(format!("tensor {tname}: malformed metadata"));
         };
@@ -1085,6 +1117,17 @@ fn load_peft_weights_from_reader<R: Read + Seek>(
             &[r, c] if r > 0 && c > 0 => (r, c),
             _ => return Err(format!("tensor {tname}: expected 2D shape, got {shape:?}")),
         };
+        let (rank_dim, proj_dim) = if is_a { (rows, cols) } else { (cols, rows) };
+        if rank_dim > MAX_LORA_RANK {
+            return Err(format!(
+                "tensor {tname}: rank {rank_dim} exceeds max {MAX_LORA_RANK}"
+            ));
+        }
+        if proj_dim > MAX_LORA_DIM {
+            return Err(format!(
+                "tensor {tname}: projection dim {proj_dim} exceeds max {MAX_LORA_DIM}"
+            ));
+        }
         let (off0, off1) = match tget("data_offsets") {
             Some(Json::Array(arr)) if arr.len() == 2 => {
                 let parse_u64 = |j: Option<&Json>| match j {
@@ -1121,6 +1164,14 @@ fn load_peft_weights_from_reader<R: Read + Seek>(
         if off1.saturating_sub(off0) != expect_bytes {
             return Err(format!("tensor {tname}: byte length mismatch"));
         }
+        cumulative_raw_bytes = cumulative_raw_bytes
+            .checked_add(expect_bytes)
+            .ok_or_else(|| "PEFT adapter total tensor bytes overflow".to_owned())?;
+        if cumulative_raw_bytes > payload_len {
+            return Err(format!(
+                "tensor {tname}: cumulative tensor bytes ({cumulative_raw_bytes}) exceed file payload ({payload_len})"
+            ));
+        }
         let raw_len = usize::try_from(expect_bytes).map_err(|_| "len overflow".to_owned())?;
         let mut raw = vec![0_u8; raw_len];
         f.seek(SeekFrom::Start(data_base.saturating_add(off0)))
@@ -1129,26 +1180,8 @@ fn load_peft_weights_from_reader<R: Read + Seek>(
             .map_err(|e| format!("tensor {tname}: read: {e}"))?;
         let vals = decode_tensor_f32(&raw, dtype)?;
         if is_a {
-            if pending_a
-                .iter()
-                .any(|(l, t, _, _, _)| *l == layer && *t == target)
-            {
-                return Err(format!(
-                    "duplicate PEFT lora_A for layer {layer} {}",
-                    target.tag()
-                ));
-            }
             pending_a.push((layer, target, rows, cols, vals));
         } else {
-            if pending_b
-                .iter()
-                .any(|(l, t, _, _, _)| *l == layer && *t == target)
-            {
-                return Err(format!(
-                    "duplicate PEFT lora_B for layer {layer} {}",
-                    target.tag()
-                ));
-            }
             pending_b.push((layer, target, rows, cols, vals));
         }
     }
@@ -1500,15 +1533,58 @@ pub fn load_gguf_adapter_from_reader<R: Read + Seek>(
 
     let mut pending_a: Vec<(usize, LoraTarget, usize, usize, Vec<f32>)> = Vec::new();
     let mut pending_b: Vec<(usize, LoraTarget, usize, usize, Vec<f32>)> = Vec::new();
+    let mut cumulative_raw_bytes: u64 = 0;
+    let payload_len = file_len.saturating_sub(data_base);
 
     for info in &infos {
         let Some((layer, target, is_a)) = parse_gguf_lora_name(&info.name) else {
             return Err(format!("unsupported GGUF LoRA tensor {:?}", info.name));
         };
+        if layer > MAX_LORA_LAYER {
+            return Err(format!(
+                "gguf tensor {}: layer index {layer} exceeds max {MAX_LORA_LAYER}",
+                info.name
+            ));
+        }
+        if is_a {
+            if pending_a
+                .iter()
+                .any(|(l, t, _, _, _)| *l == layer && *t == target)
+            {
+                return Err(format!(
+                    "duplicate GGUF lora_a for layer {layer} {}",
+                    target.tag()
+                ));
+            }
+        } else if pending_b
+            .iter()
+            .any(|(l, t, _, _, _)| *l == layer && *t == target)
+        {
+            return Err(format!(
+                "duplicate GGUF lora_b for layer {layer} {}",
+                target.tag()
+            ));
+        }
         let &[d0, d1] = info.dims.as_slice() else {
             return Err(format!("gguf tensor {}: expected 2D", info.name));
         };
         let (ne0, ne1) = (d0, d1);
+        // GGUF stores `ne0` as columns and `ne1` as rows:
+        // - `lora_a`: `ne0 = in_dim, ne1 = rank`
+        // - `lora_b`: `ne0 = rank, ne1 = out_dim`
+        let (rank_dim, proj_dim) = if is_a { (ne1, ne0) } else { (ne0, ne1) };
+        if rank_dim > MAX_LORA_RANK {
+            return Err(format!(
+                "gguf tensor {}: rank {rank_dim} exceeds max {MAX_LORA_RANK}",
+                info.name
+            ));
+        }
+        if proj_dim > MAX_LORA_DIM {
+            return Err(format!(
+                "gguf tensor {}: projection dim {proj_dim} exceeds max {MAX_LORA_DIM}",
+                info.name
+            ));
+        }
         let dtype = match info.ggml_type {
             0 => "F32",
             1 => "F16",
@@ -1527,14 +1603,24 @@ pub fn load_gguf_adapter_from_reader<R: Read + Seek>(
         let byte_len = n_elems
             .checked_mul(elem_bytes)
             .ok_or_else(|| format!("gguf tensor {}: byte len overflow", info.name))?;
+        let byte_len_u64 = u64::try_from(byte_len).map_err(|_| "len overflow".to_owned())?;
         let start = data_base
             .checked_add(info.offset)
             .ok_or_else(|| format!("gguf tensor {}: offset overflow", info.name))?;
         let end = start
-            .checked_add(u64::try_from(byte_len).map_err(|_| "len overflow".to_owned())?)
+            .checked_add(byte_len_u64)
             .ok_or_else(|| format!("gguf tensor {}: end overflow", info.name))?;
         if end > file_len {
             return Err(format!("gguf tensor {}: data past EOF", info.name));
+        }
+        cumulative_raw_bytes = cumulative_raw_bytes
+            .checked_add(byte_len_u64)
+            .ok_or_else(|| "gguf adapter total tensor bytes overflow".to_owned())?;
+        if cumulative_raw_bytes > payload_len {
+            return Err(format!(
+                "gguf tensor {}: cumulative tensor bytes ({cumulative_raw_bytes}) exceed file payload ({payload_len})",
+                info.name
+            ));
         }
         let mut raw = vec![0_u8; byte_len];
         f.seek(SeekFrom::Start(start))
@@ -1542,30 +1628,9 @@ pub fn load_gguf_adapter_from_reader<R: Read + Seek>(
         f.read_exact(&mut raw)
             .map_err(|e| format!("gguf tensor {}: read: {e}", info.name))?;
         let vals = decode_tensor_f32(&raw, dtype)?;
-        // GGUF stores `ne0` as fastest-varying (columns) and `ne1` as rows:
-        // - `lora_a`: `ne0 = in_dim, ne1 = rank` -> already row-major `[rank, in_dim]`.
-        // - `lora_b`: `ne0 = rank, ne1 = out_dim` -> already row-major `[out_dim, rank]`.
         if is_a {
-            if pending_a
-                .iter()
-                .any(|(l, t, _, _, _)| *l == layer && *t == target)
-            {
-                return Err(format!(
-                    "duplicate GGUF lora_a for layer {layer} {}",
-                    target.tag()
-                ));
-            }
             pending_a.push((layer, target, ne1, ne0, vals));
         } else {
-            if pending_b
-                .iter()
-                .any(|(l, t, _, _, _)| *l == layer && *t == target)
-            {
-                return Err(format!(
-                    "duplicate GGUF lora_b for layer {layer} {}",
-                    target.tag()
-                ));
-            }
             pending_b.push((layer, target, ne1, ne0, vals));
         }
     }
@@ -1776,6 +1841,9 @@ fn skip_gguf_value<R: Read + Seek>(
             let count = read_u64_le(f)?;
             if count > 1_000_000 {
                 return Err("gguf array value too large".to_owned());
+            }
+            if count > 0 && depth >= 4 {
+                return Err("gguf metadata nesting too deep".to_owned());
             }
             if let Some(sz) = gguf_scalar_size(elem_t) {
                 let total = count
@@ -2454,5 +2522,67 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gguf_skip_rejects_depth_four_nonempty_scalar_array_and_overlapping_tensors() {
+        // Depth-4 nonempty scalar array must still fail closed on nesting depth.
+        let mut buf = Vec::new();
+        let push_s = |v: &mut Vec<u8>, s: &str| {
+            v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            v.extend_from_slice(s.as_bytes());
+        };
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3_u32.to_le_bytes());
+        buf.extend_from_slice(&1_u64.to_le_bytes()); // 1 tensor (nonzero so KV loop executes)
+        buf.extend_from_slice(&1_u64.to_le_bytes()); // 1 kv
+        push_s(&mut buf, "nested");
+        buf.extend_from_slice(&9_u32.to_le_bytes()); // depth 0: array
+        for _ in 0..4 {
+            buf.extend_from_slice(&9_u32.to_le_bytes()); // elem_t = array
+            buf.extend_from_slice(&1_u64.to_le_bytes()); // count = 1
+        }
+        buf.extend_from_slice(&4_u32.to_le_bytes()); // depth 4: elem_t = u32 (scalar)
+        buf.extend_from_slice(&1_u64.to_le_bytes()); // count = 1 (nonempty)
+        buf.extend_from_slice(&7_u32.to_le_bytes());
+        let len = buf.len() as u64;
+        let err =
+            load_gguf_adapter_from_reader(std::io::Cursor::new(&buf), len, "nested").unwrap_err();
+        assert!(
+            err.contains("nesting too deep"),
+            "expected depth rejection, got: {err}"
+        );
+
+        // Overlapping tensor offsets in a tiny file must fail closed before host amplification.
+        let mut ov = Vec::new();
+        ov.extend_from_slice(b"GGUF");
+        ov.extend_from_slice(&3_u32.to_le_bytes());
+        ov.extend_from_slice(&2_u64.to_le_bytes()); // 2 tensors sharing same 32-byte payload
+        ov.extend_from_slice(&2_u64.to_le_bytes());
+        push_s(&mut ov, "general.type");
+        ov.extend_from_slice(&8_u32.to_le_bytes());
+        push_s(&mut ov, "adapter");
+        push_s(&mut ov, "adapter.type");
+        ov.extend_from_slice(&8_u32.to_le_bytes());
+        push_s(&mut ov, "lora");
+        for name in ["blk.0.attn_q.weight.lora_a", "blk.0.attn_q.weight.lora_b"] {
+            push_s(&mut ov, name);
+            ov.extend_from_slice(&2_u32.to_le_bytes());
+            ov.extend_from_slice(&2_u64.to_le_bytes());
+            ov.extend_from_slice(&4_u64.to_le_bytes());
+            ov.extend_from_slice(&0_u32.to_le_bytes()); // F32 (32 bytes)
+            ov.extend_from_slice(&0_u64.to_le_bytes()); // BOTH point at offset 0!
+        }
+        while ov.len() % 32 != 0 {
+            ov.push(0);
+        }
+        ov.extend_from_slice(&[0_u8; 32]); // payload only holds 1 tensor, not 2
+        let ov_len = ov.len() as u64;
+        let ov_err = load_gguf_adapter_from_reader(std::io::Cursor::new(&ov), ov_len, "overlap")
+            .unwrap_err();
+        assert!(
+            ov_err.contains("exceed file payload"),
+            "expected cumulative payload rejection, got: {ov_err}"
+        );
     }
 }

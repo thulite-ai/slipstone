@@ -1281,6 +1281,69 @@ mod tests {
                 }
             }
         }
+
+        // Verify unrounded FP32 activations undergo IEEE BF16 round-to-nearest-even
+        // (not truncation) inside `embed_bf16_gemm_tc_f32`.
+        let (rows, cols, seq) = (64_usize, 64_usize, 16_usize);
+        let w_ones = vec![0x3f80_u16; rows * cols]; // 1.0_bf16
+        let rtne_cases = [
+            f32::from_bits(0x3f80_8000), // exact tie, even LSB -> 1.0 (0x3f80)
+            f32::from_bits(0x3f81_8000), // exact tie, odd LSB -> 1.0 + 2^-6 (0x3f82), trunc gives 0x3f81
+            f32::from_bits(0x3f80_ffff), // above midpoint -> 1.0 + 2^-7 (0x3f81), trunc gives 0x3f80
+            f32::from_bits(0xbf81_8000), // negative exact tie, odd LSB -> -(1.0 + 2^-6) (0xbf82)
+        ];
+        let mut x_unrounded = Vec::with_capacity(seq * cols);
+        for t in 0..seq {
+            for k in 0..cols {
+                x_unrounded.push(rtne_cases[(t + k) % rtne_cases.len()]);
+            }
+        }
+        let d_w = DeviceSlice::upload(&ctx, &w_ones).unwrap();
+        let d_x = DeviceSlice::upload(&ctx, &x_unrounded).unwrap();
+        let d_y_tc = DeviceSlice::<f32>::zeroed(&ctx, seq * rows).unwrap();
+        kernels
+            .go(
+                K_BF16_GEMM_TC,
+                &stream,
+                LaunchDims {
+                    grid: [(rows >> 6) as u32, seq.div_ceil(64) as u32, 1],
+                    block: [128, 1, 1],
+                    shared_mem_bytes: 0,
+                },
+                &[
+                    d_w.arg(),
+                    d_x.arg(),
+                    d_y_tc.arg(),
+                    Arg::U32(rows as u32),
+                    Arg::U32(cols as u32),
+                    Arg::U32(seq as u32),
+                ],
+            )
+            .unwrap();
+        let y_rtne = d_y_tc.read_on(&stream).unwrap();
+        let f32_to_bf16_rtne = |v: f32| -> f32 {
+            let bits = v.to_bits();
+            let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+            f32::from_bits(rounded & 0xffff_0000)
+        };
+        let f32_to_bf16_trunc = |v: f32| -> f32 { f32::from_bits(v.to_bits() & 0xffff_0000) };
+        for t in 0..seq {
+            let expected_rtne: f64 = (0..cols)
+                .map(|k| f64::from(f32_to_bf16_rtne(x_unrounded[t * cols + k])))
+                .sum();
+            let expected_trunc: f64 = (0..cols)
+                .map(|k| f64::from(f32_to_bf16_trunc(x_unrounded[t * cols + k])))
+                .sum();
+            assert!(
+                (expected_rtne - expected_trunc).abs() > 0.1,
+                "test vector must separate RTNE from truncation"
+            );
+            let got = f64::from(y_rtne[t * rows]);
+            assert!(
+                (got - expected_rtne).abs() < 1e-4,
+                "CUDA TC RTNE mismatch at token {t}: got={got} rtne={expected_rtne} trunc={expected_trunc}"
+            );
+        }
     }
 
     #[test]

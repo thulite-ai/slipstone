@@ -36,7 +36,7 @@ crates**.
 No nightly toolchain or external crates required:
 
 ```sh
-# Fast deterministic corpus + 5,000 mutations (~1 s; runs in CI)
+# Fast deterministic corpus + 10,000 mutations (< 1 s; runs in CI)
 cargo test --locked -p slipstone-engine --test fuzz_corpus
 
 # Deep 500,000-mutation campaign (release mode with overflow-checks = true)

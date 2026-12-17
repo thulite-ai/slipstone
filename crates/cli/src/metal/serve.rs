@@ -448,14 +448,60 @@ impl Metal2<'_> {
         Ok(())
     }
 
+    fn softcap_in_place(logits: &mut [f32], cap: f32) {
+        if cap > 0.0 {
+            for l in logits {
+                *l = cap * (*l / cap).tanh();
+            }
+        }
+    }
+
+    /// Pick the next token for Metal host-readback decoding and leave `logits`
+    /// soft-capped in place for exact `f64` log-probability computation.
+    ///
+    /// For plain greedy requests (`sampler.plain_greedy()`), ranks **raw**
+    /// logits before softcapping so enabling `logprobs` preserves the exact
+    /// greedy winner of Metal's device `argmax_chunks`/`argmax_final` kernel
+    /// and `guided_steps` (which both rank raw logits prior to softcapping).
+    #[allow(clippy::too_many_arguments, reason = "explicit step decode state")]
+    fn select_metal_token_and_cap(
+        logits: &mut [f32],
+        cap: f32,
+        guide: Option<&mut AnswerGuide>,
+        pieces: &[Vec<u8>],
+        eos: &dyn Fn(u32) -> bool,
+        sampler: &Sampler,
+        history: &History,
+        pos: u64,
+    ) -> Result<u32, Refusal> {
+        if sampler.plain_greedy() {
+            let tok = match guide {
+                Some(g) => g
+                    .pick(logits, pieces, eos)
+                    .ok_or_else(|| bad("no token the schema allows"))?,
+                None => sampler.pick(logits, pos),
+            };
+            Self::softcap_in_place(logits, cap);
+            return Ok(tok);
+        }
+        Self::softcap_in_place(logits, cap);
+        let scores = history.penalize(sampler, logits);
+        match guide {
+            Some(g) => sample_guided_scores(g, &scores, pieces, eos, sampler, pos)
+                .ok_or_else(|| bad("no token the schema allows")),
+            None => Ok(sampler.pick_scores(&scores, pos)),
+        }
+    }
+
     /// Decode up to `limit` tokens drawn on the host under `sampler`, after
-    /// the last pass (the prompt's, or the previous token's): each pass's one
-    /// kept row of raw head logits soft-capped (as the greedy argmax ranks
-    /// them), penalized by `history`, held to `guide` when given, and drawn at
-    /// the token's absolute position under the request's seed; then one plain
-    /// pass a token (a drafter's rounds propose greedy tokens, so they sit
-    /// out). When `logprobs_top_k` is `Some(k)`, computes exact `f64`
-    /// per-token log-probabilities over the step's soft-capped logits.
+    /// the last pass (the prompt's, or the previous token's): for plain greedy
+    /// requests with `logprobs`, ranks raw head logits before softcapping to
+    /// match device greedy argmax identically; for sampled/penalized requests,
+    /// soft-caps logits, applies `history` penalties, holds to `guide` when
+    /// given, and draws at the token's absolute position under the request's
+    /// seed; then one plain pass a token (a drafter's rounds propose greedy
+    /// tokens, so they sit out). When `logprobs_top_k` is `Some(k)`, computes
+    /// exact `f64` per-token log-probabilities over the step's soft-capped logits.
     fn decode_sampled(
         &mut self,
         limit: usize,
@@ -473,18 +519,17 @@ impl Metal2<'_> {
         let mut count = 0_usize;
         loop {
             let mut logits = self.engine.logits(0)?;
-            if cap > 0.0 {
-                for l in &mut logits {
-                    *l = cap * (*l / cap).tanh();
-                }
-            }
-            let scores = history.penalize(sampler, &logits);
             let pos = u64::try_from(self.engine.pos()).map_err(|_| bad("a position past u64"))?;
-            let tok = match guide.as_deref_mut() {
-                Some(g) => sample_guided_scores(g, &scores, &self.pieces, eos, sampler, pos)
-                    .ok_or_else(|| bad("no token the schema allows"))?,
-                None => sampler.pick_scores(&scores, pos),
-            };
+            let tok = Self::select_metal_token_and_cap(
+                &mut logits,
+                cap,
+                guide.as_deref_mut(),
+                &self.pieces,
+                &eos,
+                sampler,
+                &history,
+                pos,
+            )?;
             let lp = logprobs_top_k.filter(|_| !eos(tok)).map(|top_k| {
                 compute_token_logprob(&logits, tok, top_k, |id| {
                     tokenizer.decode_bytes(&[id.cast_signed()])
@@ -878,6 +923,16 @@ impl Model for Metal2<'_> {
         })
     }
 
+    fn session_prefix_len(&self, turn: &wire::Turn, prompt_tokens: &[u32]) -> Option<usize> {
+        wire::inkling_session_prefix_len_segments(turn, prompt_tokens, |segments| {
+            let t = &self.text.tokenizer;
+            t.encode_segments(segments, t.add_bos())
+                .into_iter()
+                .map(|id| u32::try_from(id).map_err(|_| format!("token {id}")))
+                .collect()
+        })
+    }
+
     fn set_system_prefix_hint(&mut self, prefix_len: Option<usize>) {
         self.system_prefix_hint = prefix_len;
     }
@@ -1033,7 +1088,7 @@ impl Model for Metal2<'_> {
         need_end_sampling: bool,
         after_system_only: bool,
         turn: &wire::Turn,
-    ) -> Result<(String, Vec<u32>, usize), wire::HttpError> {
+    ) -> Result<(String, Vec<u32>, Option<usize>), wire::HttpError> {
         let close = need_end_sampling && !after_system_only;
         let (text, segments) = turn.render_delta_segments(close)?;
         let t = &self.text.tokenizer;
@@ -1059,9 +1114,9 @@ impl Model for Metal2<'_> {
                 .into_iter()
                 .filter_map(|id| u32::try_from(id).ok())
                 .collect();
-            wire::verified_prefix_len(&close_ids, &tokens).unwrap_or(0)
+            wire::exact_prefix_len(&close_ids, &tokens)
         } else {
-            0
+            Some(0)
         };
         Ok((text, tokens, turn_start_offset))
     }
@@ -2231,4 +2286,47 @@ pub(crate) fn check_main(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
     report(check(&o), out.as_deref())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_greedy_logprobs_ranks_raw_logits_before_softcap() {
+        // Adjacent FP32 logits around 30.0 divide to the exact same FP32 value
+        // under `x / 30.0`, so softcapping before argmax ties them and picks
+        // token 0, whereas Metal device `argmax_chunks` ranks raw logits and
+        // picks token 1.
+        let lo = f32::from_bits(0x41f0_0001);
+        let hi = f32::from_bits(0x41f0_0002);
+        let cap = 30.0_f32;
+        assert!(hi > lo);
+        assert_eq!((lo / cap).to_bits(), (hi / cap).to_bits());
+
+        let mut logits = vec![lo, hi];
+        let sampler = SamplingOptions::default().resolve(None, 0);
+        assert!(sampler.plain_greedy());
+        let history = History::default();
+        let eos = |_t: u32| false;
+        let tok = Metal2::select_metal_token_and_cap(
+            &mut logits,
+            cap,
+            None,
+            &[],
+            &eos,
+            &sampler,
+            &history,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            tok, 1,
+            "plain greedy with logprobs must preserve device raw-logit winner"
+        );
+        // Logits are soft-capped in place afterward for exact logprob scoring.
+        let expected_cap = cap * (hi / cap).tanh();
+        assert!((logits[1] - expected_cap).abs() < 1e-6);
+    }
 }

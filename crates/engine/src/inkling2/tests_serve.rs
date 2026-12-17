@@ -9328,6 +9328,14 @@ fn soft_reset_watermark_rollover_preserves_prefix_turn_boundaries_tool_pairs_and
             let ids: Vec<u32> = sys.bytes().map(u32::from).collect();
             verified_prefix_len(&ids, prompt)
         }
+        fn session_prefix_len(&self, turn: &Turn, prompt: &[u32]) -> Option<usize> {
+            let sys = Self::render_sys(turn);
+            if sys.is_empty() {
+                return Some(0);
+            }
+            let ids: Vec<u32> = sys.bytes().map(u32::from).collect();
+            exact_prefix_len(&ids, prompt).filter(|&n| n < prompt.len())
+        }
         fn tokenize_delta(
             &self,
             _need_end_sampling: bool,
@@ -9341,14 +9349,12 @@ fn soft_reset_watermark_rollover_preserves_prefix_turn_boundaries_tool_pairs_and
             _need_end_sampling: bool,
             after_system_only: bool,
             turn: &Turn,
-        ) -> Result<(String, Vec<u32>, usize), HttpError> {
+        ) -> Result<(String, Vec<u32>, Option<usize>), HttpError> {
             let mut out = String::new();
-            let offset = if after_system_only {
-                0
-            } else {
+            let close_prev = !after_system_only;
+            if close_prev {
                 out.push_str(CLOSE_PREV);
-                CLOSE_PREV.len()
-            };
+            }
             for m in &turn.messages {
                 if m.role == "tool" {
                     out.push_str("<|im_start|>user\n<tool_response>");
@@ -9362,6 +9368,12 @@ fn soft_reset_watermark_rollover_preserves_prefix_turn_boundaries_tool_pairs_and
             }
             out.push_str("<|im_start|>assistant\n");
             let toks: Vec<u32> = out.bytes().map(u32::from).collect();
+            let offset = if close_prev {
+                let close_ids: Vec<u32> = CLOSE_PREV.bytes().map(u32::from).collect();
+                exact_prefix_len(&close_ids, &toks)
+            } else {
+                Some(0)
+            };
             Ok((out, toks, offset))
         }
         fn generate(
@@ -9656,6 +9668,15 @@ fn soft_reset_preserves_leading_bos_when_no_system_prefix_exists() {
         fn bos_prefix_len(&self, prompt: &[u32]) -> usize {
             usize::from(prompt.first() == Some(&BOS))
         }
+        fn session_prefix_len(&self, turn: &Turn, prompt: &[u32]) -> Option<usize> {
+            inkling_session_prefix_len_segments(turn, prompt, |segments| {
+                let mut out = vec![BOS];
+                for seg in segments {
+                    out.extend(seg.as_str().bytes().map(|b| u32::from(b) + 100));
+                }
+                Ok(out)
+            })
+        }
         fn last_generated_tokens(&self) -> Option<&[u32]> {
             Some(&self.last_gen)
         }
@@ -9672,6 +9693,25 @@ fn soft_reset_preserves_leading_bos_when_no_system_prefix_exists() {
             let (text, _) = turn.render_delta_segments(need_end_sampling)?;
             let toks: Vec<u32> = text.bytes().map(|b| u32::from(b) + 100).collect();
             Ok((text, toks))
+        }
+        fn tokenize_delta_for_session(
+            &self,
+            need_end_sampling: bool,
+            after_system_only: bool,
+            turn: &Turn,
+        ) -> Result<(String, Vec<u32>, Option<usize>), HttpError> {
+            let close = need_end_sampling && !after_system_only;
+            let (text, toks) = self.tokenize_delta(close, turn)?;
+            let offset = if close {
+                let close_ids: Vec<u32> = "<|content_model_end_sampling|>"
+                    .bytes()
+                    .map(|b| u32::from(b) + 100)
+                    .collect();
+                exact_prefix_len(&close_ids, &toks)
+            } else {
+                Some(0)
+            };
+            Ok((text, toks, offset))
         }
         fn generate(
             &mut self,
@@ -9762,7 +9802,8 @@ fn soft_reset_preserves_leading_bos_when_no_system_prefix_exists() {
         .unwrap()
         .to_owned();
 
-    // Turn 2 crosses watermark -> drops Turn 1, MUST keep leading BOS token!
+    // Turn 2 crosses watermark -> drops Turn 1, MUST keep leading BOS AND
+    // Inkling 2's reasoning effort frame (`EFFORT_LINE_OPEN + effort + <|end_message|>`).
     let (s2, h2, _) = post(&format!(
         r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id1}","input":[{{"role":"user","content":"SECOND_USER_PAYLOAD_0123456789_0123456789_0123456789"}}]}}"#
     ));
@@ -9773,18 +9814,682 @@ fn soft_reset_preserves_leading_bos_when_no_system_prefix_exists() {
     assert_eq!(
         p2.first().copied(),
         Some(BOS),
-        "BOS token must be preserved across rollover when system_prefix_len is None"
+        "BOS token must be preserved across rollover"
     );
     let decoded: String = p2[1..]
         .iter()
         .map(|&t| char::from((t - 100) as u8))
         .collect();
     assert!(
-        decoded.starts_with("<|message_user|>"),
-        "prompt after BOS must begin cleanly with <|message_user|>: {decoded:?}"
+        decoded.contains("Thinking effort level:")
+            && decoded.contains("<|end_message|><|message_user|>"),
+        "Inkling 2 reasoning effort frame must survive rollover cleanly before <|message_user|>: {decoded:?}"
     );
     assert!(!decoded.contains("FIRST_USER_PAYLOAD"), "{decoded:?}");
 
     stop.send(Control::Shutdown).unwrap();
     h.join().unwrap();
+}
+
+#[test]
+fn soft_reset_delayed_tool_output_never_orphans_call_and_generation_error_does_not_count() {
+    struct DelayedToolModel {
+        prompts: Arc<Mutex<Vec<String>>>,
+        last_gen: Vec<u32>,
+        fail_next: Arc<AtomicBool>,
+    }
+
+    impl Model for DelayedToolModel {
+        fn dialect(&self) -> PromptDialect {
+            PromptDialect::Qwen35
+        }
+        fn supports_token_sessions(&self) -> bool {
+            true
+        }
+        fn last_generated_tokens(&self) -> Option<&[u32]> {
+            Some(&self.last_gen)
+        }
+        fn render_turn(&self, turn: &Turn) -> Result<String, HttpError> {
+            let mut out = String::new();
+            for m in &turn.messages {
+                if m.role == "system" {
+                    out.push_str("<s>");
+                    out.push_str(&m.content);
+                    out.push_str("</s>");
+                }
+            }
+            for m in &turn.messages {
+                if m.role != "system" {
+                    out.push_str("<u>");
+                    out.push_str(&m.content);
+                    out.push_str("</u>");
+                }
+            }
+            out.push_str("<a>");
+            Ok(out)
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+        fn session_prefix_len(&self, turn: &Turn, prompt: &[u32]) -> Option<usize> {
+            let mut s = String::new();
+            for m in &turn.messages {
+                if m.role == "system" {
+                    s.push_str("<s>");
+                    s.push_str(&m.content);
+                    s.push_str("</s>");
+                }
+            }
+            if s.is_empty() {
+                return Some(0);
+            }
+            let ids: Vec<u32> = s.bytes().map(u32::from).collect();
+            exact_prefix_len(&ids, prompt).filter(|&n| n < prompt.len())
+        }
+        fn tokenize_delta_for_session(
+            &self,
+            _need_end_sampling: bool,
+            after_system_only: bool,
+            turn: &Turn,
+        ) -> Result<(String, Vec<u32>, Option<usize>), HttpError> {
+            let mut out = String::new();
+            let close_prev = !after_system_only;
+            if close_prev {
+                out.push_str("</a>");
+            }
+            for m in &turn.messages {
+                if m.role == "tool" {
+                    out.push_str("<t>");
+                    out.push_str(&m.content);
+                    out.push_str("</t>");
+                } else {
+                    out.push_str("<u>");
+                    out.push_str(&m.content);
+                    out.push_str("</u>");
+                }
+            }
+            out.push_str("<a>");
+            let toks: Vec<u32> = out.bytes().map(u32::from).collect();
+            let off = if close_prev {
+                let c: Vec<u32> = b"</a>".iter().copied().map(u32::from).collect();
+                exact_prefix_len(&c, &toks)
+            } else {
+                Some(0)
+            };
+            Ok((out, toks, off))
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!()
+        }
+        fn generate_cancellable(
+            &mut self,
+            prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err("injected generation error".to_owned());
+            }
+            let mut text = String::new();
+            for &id in prompt {
+                match id {
+                    500 => text.push_str("<tool_call>"),
+                    501 => text.push_str("</tool_call>"),
+                    b => text.push(char::from(b as u8)),
+                }
+            }
+            self.prompts.lock().unwrap().push(text.clone());
+            self.last_gen.clear();
+            let pieces: Vec<(&[u8], bool)> = if text.ends_with("CALL_A</u><a>") {
+                let mut p: Vec<(&[u8], bool)> = vec![(b"<tool_call>", true)];
+                for b in br#"{"name":"get_temp","arguments":{"city":"Oslo"}}"#.chunks(1) {
+                    p.push((b, false));
+                }
+                p.push((b"</tool_call>", true));
+                p
+            } else {
+                b"OK".chunks(1).map(|b| (b, false)).collect()
+            };
+            for &(piece, is_special) in &pieces {
+                if piece == b"<tool_call>" {
+                    self.last_gen.push(500);
+                } else if piece == b"</tool_call>" {
+                    self.last_gen.push(501);
+                } else {
+                    self.last_gen.push(u32::from(piece[0]));
+                }
+                if !sink(StreamSinkEvent::Token(piece, Some(is_special))) {
+                    break;
+                }
+            }
+            Ok(Generated {
+                tokens: self.last_gen.len(),
+                cached_tokens: 0,
+                first_token_ms: 1.0,
+                decode_ms: 1.0,
+                ended: true,
+            })
+        }
+    }
+
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let prompts_srv = Arc::clone(&prompts);
+    let fail_srv = Arc::clone(&fail_next);
+    let h = thread::spawn(move || {
+        let mut cfg = config();
+        cfg.ctx_size = 512;
+        cfg.max_output_tokens = 64;
+        cfg.max_sessions = 4;
+        cfg.soft_reset_watermark = 210;
+        cfg.soft_reset_keep_tail = 145;
+        let mut m = DelayedToolModel {
+            prompts: prompts_srv,
+            last_gen: Vec::new(),
+            fail_next: fail_srv,
+        };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    let post = |body: &str| {
+        let req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (st, head, raw_body) = raw_exchange(addr, req.as_bytes());
+        let decoded = if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            dechunk(&raw_body).unwrap()
+        } else {
+            raw_body
+        };
+        (st, head, decoded)
+    };
+    let stats = || -> Json {
+        let (_, _, raw) = raw_exchange(
+            addr,
+            b"GET /v1/stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        go_json::parse(&String::from_utf8(raw).unwrap()).unwrap()
+    };
+
+    let tools = r#"[{"type":"function","name":"get_temp","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]"#;
+
+    // Turn 0: short (< 16-token) system prompt "SYS" + user turn 0.
+    let (s0, _, b0) = post(&format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"tools":{tools},"input":[{{"role":"system","content":"SYS"}},{{"role":"user","content":"TURN0_DROP_ME_1234567890"}}]}} "#
+    ));
+    assert_eq!(s0, 200);
+    let id0 = at_str(&response_completed_json(&b0), &["id"])
+        .unwrap()
+        .to_owned();
+
+    // Turn A: triggers tool call `c_a`.
+    let (sa, _, ba) = post(&format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id0}","input":[{{"role":"user","content":"CALL_A"}}]}} "#
+    ));
+    assert_eq!(sa, 200);
+    let resp_a = response_completed_json(&ba);
+    let id_a = at_str(&resp_a, &["id"]).unwrap().to_owned();
+    let call_id = at_str(&resp_a, &["output", "0", "call_id"])
+        .unwrap()
+        .to_owned();
+
+    // Turn B: intervening ordinary user turn BEFORE answering `c_a`.
+    let (sb, _, bb) = post(&format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id_a}","input":[{{"role":"user","content":"INTERVENING_B_12345"}}]}} "#
+    ));
+    assert_eq!(sb, 200);
+    let id_b = at_str(&response_completed_json(&bb), &["id"])
+        .unwrap()
+        .to_owned();
+
+    // Turn C: delayed `function_call_output` for `c_a`! Must invalidate boundary B
+    // so a subsequent rollover can NEVER drop Turn A while keeping Turn C's output.
+    let (sc, _, bc) = post(&format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id_b}","input":[{{"type":"function_call_output","call_id":"{call_id}","output":"DELAYED_OUT_C"}}]}} "#
+    ));
+    assert_eq!(sc, 200);
+    let id_c = at_str(&response_completed_json(&bc), &["id"])
+        .unwrap()
+        .to_owned();
+
+    // Inject a generation failure during a rollover attempt on Turn D: soft_resets
+    // counter MUST remain 0 because generation never completed!
+    fail_next.store(true, Ordering::SeqCst);
+    let pad_d = "D".repeat(70);
+    let (sd_fail, _, _) = post(&format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id_c}","input":[{{"role":"user","content":"{pad_d}"}}]}}"#
+    ));
+    assert_eq!(sd_fail, 200);
+    assert!(
+        matches!(
+            at(&stats(), &["soft_resets", "count"]),
+            Some(Json::Number(n)) if n == "0"
+        ),
+        "errored rollover generation must NOT increment soft_resets.count"
+    );
+
+    // Now run Turn D cleanly -> crosses watermark -> triggers rollover!
+    // Notice `p + (len(B + C)) + len(D) = 10 + 64 + 80 = 154` fits within
+    // `target_prompt = 10 + 145 = 155`, so BEFORE pruning boundary B the
+    // server would have cut at B, dropping CALL_A while keeping DELAYED_OUT_C!
+    // With boundary B invalidated by delayed output C, rollover MUST NOT cut at
+    // B: it drops Turn 0 + A + B + C together (`!contains(DELAYED_OUT_C)`),
+    // while keeping short `< 16`-token system prompt `<s>SYS</s>`.
+    let (sd, hd, _) = post(&format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id_c}","input":[{{"role":"user","content":"{pad_d}"}}]}}"#
+    ));
+    assert_eq!(sd, 200);
+    assert!(header_value_ci(&hd, "X-Slipstone-Soft-Reset").is_some());
+    assert!(matches!(
+        at(&stats(), &["soft_resets", "count"]),
+        Some(Json::Number(n)) if n == "1"
+    ));
+    let last_p = prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        last_p.starts_with("<s>SYS</s>"),
+        "short < 16-token system prompt must survive rollover: {last_p:?}"
+    );
+    assert!(
+        !last_p.contains("</a></a>"),
+        "no duplicated closing marker: {last_p:?}"
+    );
+    assert!(
+        !last_p.contains("DELAYED_OUT_C") && !last_p.contains("CALL_A"),
+        "boundary B must be pruned so delayed tool output C can never survive without CALL_A: {last_p:?}"
+    );
+
+    stop.send(Control::Shutdown).unwrap();
+    h.join().unwrap();
+}
+
+#[test]
+fn soft_reset_fails_closed_when_system_prefix_boundary_unverified() {
+    struct UnverifiedSysModel {
+        last_gen: Vec<u32>,
+    }
+    impl Model for UnverifiedSysModel {
+        fn dialect(&self) -> PromptDialect {
+            PromptDialect::Qwen35
+        }
+        fn supports_token_sessions(&self) -> bool {
+            true
+        }
+        fn last_generated_tokens(&self) -> Option<&[u32]> {
+            Some(&self.last_gen)
+        }
+        fn system_prefix_len(&self, _turn: &Turn, _prompt: &[u32]) -> Option<usize> {
+            None
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+        fn tokenize_delta(
+            &self,
+            _need_end_sampling: bool,
+            turn: &Turn,
+        ) -> Result<(String, Vec<u32>), HttpError> {
+            let mut s = String::new();
+            for m in &turn.messages {
+                s.push_str(&m.content);
+            }
+            let ids = s.bytes().map(u32::from).collect();
+            Ok((s, ids))
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!()
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            self.last_gen = b"ok".iter().copied().map(u32::from).collect();
+            for b in b"ok".chunks(1) {
+                if !sink(StreamSinkEvent::Token(b, Some(false))) {
+                    break;
+                }
+            }
+            Ok(Generated {
+                tokens: self.last_gen.len(),
+                cached_tokens: 0,
+                first_token_ms: 1.0,
+                decode_ms: 1.0,
+                ended: true,
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let h = thread::spawn(move || {
+        let mut cfg = config();
+        cfg.ctx_size = 256;
+        cfg.max_output_tokens = 32;
+        cfg.max_sessions = 4;
+        cfg.soft_reset_watermark = 160;
+        cfg.soft_reset_keep_tail = 80;
+        let mut m = UnverifiedSysModel {
+            last_gen: Vec::new(),
+        };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    let post = |body: &str| {
+        let req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (st, head, raw_body) = raw_exchange(addr, req.as_bytes());
+        let decoded = if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            dechunk(&raw_body).unwrap()
+        } else {
+            raw_body
+        };
+        (st, head, decoded)
+    };
+
+    let (s1, _, b1) = post(&format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"input":[{{"role":"system","content":"SECRET_RULE"}},{{"role":"user","content":"hello"}}]}}"#
+    ));
+    assert_eq!(s1, 200);
+    let id1 = at_str(&response_completed_json(&b1), &["id"])
+        .unwrap()
+        .to_owned();
+
+    // Exceed ctx_size: because system prefix boundary was unverified, rollover
+    // MUST fail closed with 400 context_length_exceeded instead of dropping SECRET_RULE!
+    let big = "X".repeat(200);
+    let (s2, h2, b2) = post(&format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id1}","input":[{{"role":"user","content":"{big}"}}]}}"#
+    ));
+    assert_eq!(s2, 400, "{}", String::from_utf8_lossy(&b2));
+    assert!(header_value_ci(&h2, "X-Slipstone-Soft-Reset").is_none());
+
+    stop.send(Control::Shutdown).unwrap();
+    h.join().unwrap();
+}
+
+#[test]
+fn logprobs_stop_sequence_never_leaks_partially_matched_token() {
+    struct StopLpModel {
+        tokens: Vec<(&'static [u8], f64)>,
+    }
+    impl Model for StopLpModel {
+        fn dialect(&self) -> PromptDialect {
+            PromptDialect::Qwen35
+        }
+        fn supports_logprobs(&self) -> bool {
+            true
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!()
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            for (idx, &(piece, lp)) in self.tokens.iter().enumerate() {
+                let rec = TokenLogprob {
+                    chosen: crate::sampling::TokenLogprobEntry {
+                        token_id: idx as u32,
+                        bytes: piece.to_vec(),
+                        logprob: lp,
+                    },
+                    top: vec![],
+                };
+                if !sink(StreamSinkEvent::TokenLogprob(piece, Some(false), &rec)) {
+                    break;
+                }
+            }
+            Ok(Generated {
+                tokens: self.tokens.len(),
+                cached_tokens: 0,
+                first_token_ms: 1.0,
+                decode_ms: 1.0,
+                ended: true,
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let h = thread::spawn(move || {
+        let cfg = config();
+        let mut m = StopLpModel {
+            tokens: vec![(b"Hi ", -0.1), (b"Hello", -0.2), (b"!", -0.3)],
+        };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    // Stop sequence `"lo"` cuts inside single token `"Hello"`: visible content
+    // is `"Hi Hel"`, and `logprobs.content` MUST NOT leak `"Hello"`.
+    let body = format!(
+        r#"{{"model":"{ALIAS}","stream":false,"logprobs":true,"stop":["lo"],"messages":[{{"role":"user","content":"go"}}]}}"#
+    );
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (st, _, raw) = raw_exchange(addr, req.as_bytes());
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&raw));
+    let doc = go_json::parse(&String::from_utf8(raw).unwrap()).unwrap();
+    assert_eq!(
+        at_str(&doc, &["choices", "0", "message", "content"]),
+        Some("Hi Hel")
+    );
+    let Some(Json::Array(lps)) = at(&doc, &["choices", "0", "logprobs", "content"]) else {
+        panic!("missing logprobs.content: {doc:?}");
+    };
+    assert_eq!(
+        lps.len(),
+        1,
+        "partially stopped token Hello must not leak: {lps:?}"
+    );
+    assert_eq!(at_str(&lps[0], &["token"]), Some("Hi "));
+
+    // Non-matching stop sequence `"lox"` briefly holds `"lo"` of `"Hello"` then
+    // releases everything once `"!"` arrives: all 3 token logprobs MUST appear.
+    let body2 = format!(
+        r#"{{"model":"{ALIAS}","stream":false,"logprobs":true,"stop":["lox"],"messages":[{{"role":"user","content":"go"}}]}}"#
+    );
+    let req2 = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body2}",
+        body2.len()
+    );
+    let (st2, _, raw2) = raw_exchange(addr, req2.as_bytes());
+    assert_eq!(st2, 200, "{}", String::from_utf8_lossy(&raw2));
+    let doc2 = go_json::parse(&String::from_utf8(raw2).unwrap()).unwrap();
+    assert_eq!(
+        at_str(&doc2, &["choices", "0", "message", "content"]),
+        Some("Hi Hello!")
+    );
+    let Some(Json::Array(lps2)) = at(&doc2, &["choices", "0", "logprobs", "content"]) else {
+        panic!("missing logprobs.content: {doc2:?}");
+    };
+    assert_eq!(
+        lps2.len(),
+        3,
+        "unstopped tokens must all emit logprobs: {lps2:?}"
+    );
+
+    stop.send(Control::Shutdown).unwrap();
+    h.join().unwrap();
+}
+
+#[test]
+fn inkling2_real_tokenizer_preserves_short_system_and_effort_and_finds_one_token_closer() {
+    use slipstone_text::renderers::PromptSegment;
+    use slipstone_text::tokenizer::{TokenizerConfig, load_from_bytes_with_config};
+
+    // Build a genuine SentencePiece BPE `slipstone_text::Tokenizer` covering all
+    // 256 byte-fallback tokens + `▁` + Inkling 2's control tokens, matching Cuda2 / Metal2.
+    let mut vocab_entries = Vec::new();
+    let mut id = 0_usize;
+    vocab_entries.push(format!(r#""<bos>":{id}"#));
+    id += 1;
+    vocab_entries.push(format!(r#""▁":{id}"#));
+    id += 1;
+    for b in 0..256_usize {
+        vocab_entries.push(format!(r#""<0x{b:02X}>":{id}"#));
+        id += 1;
+    }
+    let specials = [
+        "<|message_system|>",
+        "<|message_user|>",
+        "<|message_model|>",
+        "<|message_tool|>",
+        "<|content_text|>",
+        "<|content_thinking|>",
+        "<|content_xml|>",
+        "<|content_invoke_tool_json|>",
+        "<|content_model_end_sampling|>",
+        "<|end_message|>",
+    ];
+    let mut added_entries = Vec::new();
+    for sp in specials {
+        added_entries.push(format!(
+            r#"{{"id":{id},"content":"{sp}","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}}"#
+        ));
+        id += 1;
+    }
+    let tok_json = format!(
+        r#"{{"version":"1.0","added_tokens":[{}],"normalizer":null,"pre_tokenizer":{{"type":"Metaspace","replacement":"▁","prepend_scheme":"first","split":true}},"decoder":{{"type":"Sequence","decoders":[{{"type":"Replace","pattern":{{"String":"▁"}},"content":" "}},{{"type":"ByteFallback"}}]}},"model":{{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":true,"ignore_merges":false,"vocab":{{{}}},"merges":[]}}}}"#,
+        added_entries.join(","),
+        vocab_entries.join(",")
+    );
+    let cfg = TokenizerConfig {
+        tokenizer_config_json: br#"{"bos_token":"<bos>","add_bos_token":true}"#.to_vec(),
+        ..TokenizerConfig::default()
+    };
+    let tok = load_from_bytes_with_config(tok_json.as_bytes(), Some(&cfg)).unwrap();
+
+    let encode_segs = |segments: &[PromptSegment], add_bos: bool| -> Result<Vec<u32>, String> {
+        tok.encode_segments(segments, add_bos)
+            .into_iter()
+            .map(|x| u32::try_from(x).map_err(|_| format!("token {x}")))
+            .collect()
+    };
+
+    let mut serve_cfg = config();
+    serve_cfg.alias = "inkling".to_owned();
+    serve_cfg.max_sessions = 4;
+    // Short system prompt + high reasoning effort: `inkling_session_prefix_len_segments`
+    // must preserve BOS + short system message + the entire effort frame.
+    let turn = parse_turn_for(
+        br#"{"model":"inkling","stream":true,"store":true,"max_output_tokens":32,"reasoning":{"effort":"high"},"input":[{"role":"system","content":"Hi"},{"role":"user","content":"ping"}]}"#,
+        &serve_cfg,
+    )
+    .unwrap();
+    let full_segs = turn.render_segments().unwrap();
+    let full_ids = encode_segs(&full_segs, tok.add_bos()).unwrap();
+    let sess_pref =
+        inkling_session_prefix_len_segments(&turn, &full_ids, |s| encode_segs(s, tok.add_bos()))
+            .expect("inkling_session_prefix_len_segments must verify short system + effort");
+    let sys_only =
+        inkling_system_prefix_len_segments(&turn, &full_ids, |s| encode_segs(s, tok.add_bos()));
+    assert!(
+        sys_only.is_none_or(|n| sess_pref > n),
+        "session prefix ({sess_pref}) must extend past system-only ({sys_only:?}) to include the reasoning effort frame"
+    );
+    let prefix_decoded = tok.decode(
+        &full_ids[..sess_pref]
+            .iter()
+            .map(|&x| x.cast_signed())
+            .collect::<Vec<_>>(),
+    );
+    assert!(
+        prefix_decoded.contains("<|message_system|>")
+            && prefix_decoded.contains("Hi")
+            && prefix_decoded.contains("Thinking effort level:")
+            && prefix_decoded.ends_with("<|end_message|>"),
+        "preserved prefix must retain system + effort frame: {prefix_decoded:?}"
+    );
+    let after_decoded = tok.decode(
+        &full_ids[sess_pref..]
+            .iter()
+            .map(|&x| x.cast_signed())
+            .collect::<Vec<_>>(),
+    );
+    assert!(
+        after_decoded.starts_with("<|message_user|>"),
+        "remainder after session prefix must open user turn cleanly: {after_decoded:?}"
+    );
+
+    // 1-token `<|content_model_end_sampling|>` closer on delta turn:
+    // `verified_prefix_len` returns None (1 < 16), while `exact_prefix_len` returns Some(1).
+    let delta_turn = parse_turn_for(
+        br#"{"model":"inkling","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"resp_1","input":[{"role":"user","content":"next"}]}"#,
+        &serve_cfg,
+    )
+    .unwrap();
+    let (_, delta_segs) = delta_turn.render_delta_segments(true).unwrap();
+    let delta_ids = encode_segs(&delta_segs, false).unwrap();
+    let close_ids = encode_segs(
+        &[PromptSegment::Control(
+            "<|content_model_end_sampling|>".to_owned(),
+        )],
+        false,
+    )
+    .unwrap();
+    assert_eq!(close_ids.len(), 1);
+    assert_eq!(verified_prefix_len(&close_ids, &delta_ids), None);
+    let off = exact_prefix_len(&close_ids, &delta_ids)
+        .expect("exact_prefix_len must locate 1-token <|content_model_end_sampling|> closer");
+    assert_eq!(off, 1);
+    let turn_tail = tok.decode(
+        &delta_ids[off..]
+            .iter()
+            .map(|&x| x.cast_signed())
+            .collect::<Vec<_>>(),
+    );
+    assert!(
+        turn_tail.starts_with("<|message_user|>"),
+        "slicing past exact closer must begin cleanly at <|message_user|>: {turn_tail:?}"
+    );
+    assert!(!turn_tail.contains("<|content_model_end_sampling|>"));
 }

@@ -1084,6 +1084,16 @@ impl Model for Cuda2<'_> {
         })
     }
 
+    fn session_prefix_len(&self, turn: &wire::Turn, prompt_tokens: &[u32]) -> Option<usize> {
+        wire::inkling_session_prefix_len_segments(turn, prompt_tokens, |segments| {
+            let t = &self.text.tokenizer;
+            t.encode_segments(segments, t.add_bos())
+                .into_iter()
+                .map(|i| u32::try_from(i).map_err(|_| format!("token {i}")))
+                .collect()
+        })
+    }
+
     fn set_system_prefix_hint(&mut self, prefix_len: Option<usize>) {
         self.system_prefix_hint = prefix_len;
     }
@@ -1253,7 +1263,7 @@ impl Model for Cuda2<'_> {
         need_end_sampling: bool,
         after_system_only: bool,
         turn: &wire::Turn,
-    ) -> Result<(String, Vec<u32>, usize), wire::HttpError> {
+    ) -> Result<(String, Vec<u32>, Option<usize>), wire::HttpError> {
         let close = need_end_sampling && !after_system_only;
         let (text, segments) = turn.render_delta_segments(close)?;
         let t = &self.text.tokenizer;
@@ -1279,9 +1289,9 @@ impl Model for Cuda2<'_> {
                 .into_iter()
                 .filter_map(|i| u32::try_from(i).ok())
                 .collect();
-            wire::verified_prefix_len(&close_ids, &tokens).unwrap_or(0)
+            wire::exact_prefix_len(&close_ids, &tokens)
         } else {
-            0
+            Some(0)
         };
         Ok((text, tokens, turn_start_offset))
     }

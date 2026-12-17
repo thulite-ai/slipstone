@@ -1339,6 +1339,15 @@ impl Model for BonsaiServeModel<'_> {
         )
     }
 
+    fn session_prefix_len(&self, turn: &Turn, prompt_tokens: &[u32]) -> Option<usize> {
+        let (system, _, _) = render_system_segments(&self.opts, turn);
+        if system.is_empty() {
+            return Some(0);
+        }
+        crate::inkling2::serve::exact_prefix_len(&self.tok.encode_segments(&system), prompt_tokens)
+            .filter(|&n| n < prompt_tokens.len())
+    }
+
     fn set_system_prefix_hint(&mut self, prefix_len: Option<usize>) {
         self.system_prefix_hint = prefix_len;
     }
@@ -1453,7 +1462,7 @@ impl Model for BonsaiServeModel<'_> {
         _need_end_sampling: bool,
         after_system_only: bool,
         turn: &Turn,
-    ) -> Result<(String, Vec<u32>, usize), HttpError> {
+    ) -> Result<(String, Vec<u32>, Option<usize>), HttpError> {
         let close_prev = !after_system_only;
         let (segs, slot) = render_delta_segments_with(&self.opts, turn, close_prev)?;
         *self.plain_slot.borrow_mut() = slot;
@@ -1462,9 +1471,9 @@ impl Model for BonsaiServeModel<'_> {
         let tokens = self.tok.encode_segments(&segs);
         let turn_start_offset = if close_prev {
             let close_ids = self.tok.encode("<|im_end|>\n");
-            crate::inkling2::serve::verified_prefix_len(&close_ids, &tokens).unwrap_or(0)
+            crate::inkling2::serve::exact_prefix_len(&close_ids, &tokens)
         } else {
-            0
+            Some(0)
         };
         Ok((text, tokens, turn_start_offset))
     }
@@ -3537,5 +3546,67 @@ Thanks.<|im_end|>
         assert!(!super::guided_draft_stands(
             64, 64, false, false, b"ok", false, &guide
         ));
+    }
+
+    #[test]
+    fn bonsai_real_tokenizer_exact_prefix_and_delta_close_offset_no_duplicate_tags() {
+        let tok = crate::gdn::bonsai_tok::BonsaiTokenizer::from_test_bpe(
+            &[("sy", "st"), ("syst", "em"), ("us", "er"), ("Hi", "!")],
+            &[
+                "<|im_start|>",
+                "<|im_end|>",
+                "<think>",
+                "</think>",
+                "<tool_call>",
+                "</tool_call>",
+            ],
+        );
+        let opts = BonsaiServeOpts::default();
+        // Short system prompt (< 16 tokens) would be dropped by `verified_prefix_len`,
+        // but `exact_prefix_len` preserves it intact.
+        let t1 = turn("none", vec![msg("system", "Hi!"), msg("user", "ok")], &[]);
+        let (sys_segs, _, _) = super::render_system_segments(&opts, &t1);
+        let (full_segs, _) = super::render_turn_segments(&opts, &t1);
+        let sys_ids = tok.encode_segments(&sys_segs);
+        let full_ids = tok.encode_segments(&full_segs);
+        assert!(
+            sys_ids.len() < 16,
+            "fixture must exercise short < 16-token system prefix (got {})",
+            sys_ids.len()
+        );
+        assert_eq!(
+            crate::inkling2::serve::verified_prefix_len(&sys_ids, &full_ids),
+            None
+        );
+        assert_eq!(
+            crate::inkling2::serve::exact_prefix_len(&sys_ids, &full_ids),
+            Some(sys_ids.len())
+        );
+
+        // Delta closing prefix `<|im_end|>\n` is 2 tokens (< 16), so `exact_prefix_len`
+        // must locate the exact turn-start offset so compacted rollovers never duplicate
+        // `<|im_end|>\n<|im_end|>\n`.
+        let t2 = turn("none", vec![msg("user", "second")], &[]);
+        let (delta_segs, _) = super::render_delta_segments_with(&opts, &t2, true).unwrap();
+        let delta_ids = tok.encode_segments(&delta_segs);
+        let close_ids = tok.encode("<|im_end|>\n");
+        assert_eq!(close_ids.len(), 2, "expected <|im_end|> + newline");
+        assert_eq!(
+            crate::inkling2::serve::verified_prefix_len(&close_ids, &delta_ids),
+            None
+        );
+        let off = crate::inkling2::serve::exact_prefix_len(&close_ids, &delta_ids).unwrap();
+        assert_eq!(off, close_ids.len());
+        let mut compacted = sys_ids.clone();
+        compacted.extend_from_slice(&delta_ids[off..]);
+        let decoded = tok.decode(&compacted);
+        assert!(
+            decoded.starts_with("<|im_start|>system\nHi!<|im_end|>\n<|im_start|>user\nsecond"),
+            "compacted prompt must keep short system prompt with zero duplicated <|im_end|>: {decoded:?}"
+        );
+        assert!(
+            !decoded.contains("<|im_end|>\n<|im_end|>\n"),
+            "must never duplicate closing tag: {decoded:?}"
+        );
     }
 }

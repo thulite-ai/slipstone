@@ -1046,12 +1046,19 @@ mod tests {
             .library(msl::SOURCE, (3, 2))
             .expect("compile embed MSL 3.2");
         let scalar_pipe = lib.raw_pipeline("embed_bf16_gemm_f32").unwrap();
-        let Ok(mpp_lib) = dev.library(msl::MPP_SOURCE, (4, 0)) else {
-            return;
+        let mpp_lib = match dev.library(msl::MPP_SOURCE, (4, 0)) {
+            Ok(l) => l,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SLIPSTONE_REQUIRE_METAL").is_none(),
+                    "SLIPSTONE_REQUIRE_METAL set but embed MPP MSL 4.0 failed to compile: {e}"
+                );
+                return;
+            }
         };
-        let Ok(mpp_pipe) = mpp_lib.raw_pipeline("embed_bf16_gemm_mpp_f32") else {
-            return;
-        };
+        let mpp_pipe = mpp_lib
+            .raw_pipeline("embed_bf16_gemm_mpp_f32")
+            .expect("compile embed_bf16_gemm_mpp_f32 pipeline");
         for &(rows, cols, seq) in &[
             (64_usize, 64_usize, 1_usize),
             (64, 64, 4),
@@ -1130,6 +1137,66 @@ mod tests {
                     );
                 }
             }
+        }
+
+        // Verify unrounded FP32 activations undergo IEEE BF16 round-to-nearest-even
+        // (not truncation) inside `embed_bf16_gemm_mpp_f32`.
+        let (rows, cols, seq) = (64_usize, 64_usize, 16_usize);
+        let w_ones = vec![0x3f80_u16; rows * cols]; // 1.0_bf16
+        let rtne_cases = [
+            f32::from_bits(0x3f80_8000), // exact tie, even LSB -> 1.0 (0x3f80)
+            f32::from_bits(0x3f81_8000), // exact tie, odd LSB -> 1.0 + 2^-6 (0x3f82), trunc gives 0x3f81
+            f32::from_bits(0x3f80_ffff), // above midpoint -> 1.0 + 2^-7 (0x3f81), trunc gives 0x3f80
+            f32::from_bits(0xbf81_8000), // negative exact tie, odd LSB -> -(1.0 + 2^-6) (0xbf82)
+        ];
+        let mut x_unrounded = Vec::with_capacity(seq * cols);
+        for t in 0..seq {
+            for k in 0..cols {
+                x_unrounded.push(rtne_cases[(t + k) % rtne_cases.len()]);
+            }
+        }
+        let d_w = upload_u16(&dev, &w_ones, "rtne w").unwrap();
+        let d_x = upload_f32(&dev, &x_unrounded, "rtne x").unwrap();
+        let d_y_mpp = dev.buffer(seq * rows * 4).unwrap();
+        let p = pack_u32s(&[rows as u32, cols as u32, seq as u32]);
+        let mut cmd = dev.batch().unwrap();
+        cmd.dispatch(&RawDispatch {
+            pipeline: &mpp_pipe,
+            grid: [rows.div_ceil(64) as u32, seq.div_ceil(32) as u32, 1],
+            block: [128, 1, 1],
+            args: &[
+                Arg::Buffer(&d_w),
+                Arg::Buffer(&d_x),
+                Arg::Buffer(&d_y_mpp),
+                Arg::Bytes(&p),
+            ],
+            threadgroup_mem: &[],
+        })
+        .unwrap();
+        cmd.finish().unwrap();
+        let y_rtne = download_f32(&d_y_mpp, seq * rows, "rtne").unwrap();
+        let f32_to_bf16_rtne = |v: f32| -> f32 {
+            let bits = v.to_bits();
+            let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+            f32::from_bits(rounded & 0xffff_0000)
+        };
+        let f32_to_bf16_trunc = |v: f32| -> f32 { f32::from_bits(v.to_bits() & 0xffff_0000) };
+        for t in 0..seq {
+            let expected_rtne: f64 = (0..cols)
+                .map(|k| f64::from(f32_to_bf16_rtne(x_unrounded[t * cols + k])))
+                .sum();
+            let expected_trunc: f64 = (0..cols)
+                .map(|k| f64::from(f32_to_bf16_trunc(x_unrounded[t * cols + k])))
+                .sum();
+            assert!(
+                (expected_rtne - expected_trunc).abs() > 0.1,
+                "test vector must separate RTNE from truncation"
+            );
+            let got = f64::from(y_rtne[t * rows]);
+            assert!(
+                (got - expected_rtne).abs() < 1e-4,
+                "Metal MPP RTNE mismatch at token {t}: got={got} rtne={expected_rtne} trunc={expected_trunc}"
+            );
         }
     }
 

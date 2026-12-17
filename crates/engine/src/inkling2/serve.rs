@@ -3667,6 +3667,28 @@ pub trait Model {
         None
     }
 
+    /// Exact token boundary of the immutable session prefix (leading BOS,
+    /// tool declarations, system messages of any length, and dialect-specific
+    /// session headers such as Inkling 2's reasoning effort frame) that must
+    /// never be dropped by watermark soft context rollover. Unlike
+    /// [`Self::system_prefix_len`], this has no 16-token cache-eligibility floor.
+    ///
+    /// Returns `None` when a required immutable prefix cannot be verified
+    /// against `prompt_tokens`; soft context rollover fails closed in that case.
+    fn session_prefix_len(&self, turn: &Turn, prompt_tokens: &[u32]) -> Option<usize> {
+        let has_prefix = !turn.tools.is_empty()
+            || turn
+                .messages
+                .iter()
+                .any(|m| matches!(m.role.as_str(), "system" | "developer"))
+            || self.dialect() == PromptDialect::Inkling2;
+        match self.system_prefix_len(turn, prompt_tokens) {
+            Some(n) => Some(n),
+            None if !has_prefix => Some(self.bos_prefix_len(prompt_tokens)),
+            None => None,
+        }
+    }
+
     /// Number of leading BOS tokens prepended to every prompt when no explicit
     /// system/tools prefix exists (default `0`). Used by watermark soft context
     /// rollover so leading BOS framing is preserved when `system_prefix_len` is `None`.
@@ -3697,12 +3719,14 @@ pub trait Model {
     /// Tokenize a follow-up `/v1/responses` turn (`previous_response_id`) and
     /// return `(delta_text, delta_tokens, turn_start_offset)`:
     /// - When `after_system_only` is `false`, `need_end_sampling` closes the
-    ///   preceding assistant turn if needed and `turn_start_offset` is the
-    ///   number of leading assistant-closing tokens in `delta_tokens`.
+    ///   preceding assistant turn if needed and `turn_start_offset` is
+    ///   `Some(offset)` giving the exact verified start of the new user/tool
+    ///   turn inside `delta_tokens`, or `None` if a closing prefix could not
+    ///   be verified (failing closed by not recording a rollover cut).
     /// - When `after_system_only` is `true` (soft context rollover dropped all
     ///   prior non-system turns and starts directly after the closed system
     ///   prefix or BOS), omit leading assistant-closing tokens and return
-    ///   `turn_start_offset == 0`.
+    ///   `Some(0)`.
     ///
     /// # Errors
     ///
@@ -3712,9 +3736,10 @@ pub trait Model {
         need_end_sampling: bool,
         after_system_only: bool,
         turn: &Turn,
-    ) -> Result<(String, Vec<u32>, usize), HttpError> {
-        let (text, tokens) = self.tokenize_delta(need_end_sampling && !after_system_only, turn)?;
-        Ok((text, tokens, 0))
+    ) -> Result<(String, Vec<u32>, Option<usize>), HttpError> {
+        let close = need_end_sampling && !after_system_only;
+        let (text, tokens) = self.tokenize_delta(close, turn)?;
+        Ok((text, tokens, (!close).then_some(0)))
     }
 
     /// Optional cumulative speculative decoding counters for `GET /v1/stats`.
@@ -3890,6 +3915,15 @@ pub fn parse_queue_timeout(value: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("--queue-timeout-s: expected 1..={MAX_QUEUE_TIMEOUT_SECS} seconds"))
 }
 
+/// Exact token-prefix boundary verification with no cache-eligibility minimum
+/// length. Used for short assistant-closing markers (`<|im_end|>\n`,
+/// `<|content_model_end_sampling|>`) and short immutable session prefixes.
+#[must_use]
+pub fn exact_prefix_len(prefix: &[u32], prompt: &[u32]) -> Option<usize> {
+    (!prefix.is_empty() && prefix.len() <= prompt.len() && prompt.starts_with(prefix))
+        .then_some(prefix.len())
+}
+
 /// Token boundary of a rendered system frame, verified against the actual
 /// prompt. Tokenization may merge across a boundary, so a text match alone
 /// is insufficient.
@@ -3897,6 +3931,21 @@ pub fn parse_queue_timeout(value: &str) -> Result<Duration, String> {
 pub fn verified_prefix_len(prefix: &[u32], prompt: &[u32]) -> Option<usize> {
     (prefix.len() >= 16 && prefix.len() < prompt.len() && prompt.starts_with(prefix))
         .then_some(prefix.len())
+}
+
+/// Verify the complete immutable session prefix (BOS + tools + leading system
+/// messages of any length + reasoning effort frame) for an Inkling 2 model.
+#[must_use]
+pub fn inkling_session_prefix_len_segments(
+    turn: &Turn,
+    prompt: &[u32],
+    tokenize: impl FnOnce(&[PromptSegment]) -> Result<Vec<u32>, String>,
+) -> Option<usize> {
+    let segments = Inkling2Renderer::new(false)
+        .render_session_prefix_segments(&turn.messages, &turn.tools, turn.think().as_ref())
+        .ok()?;
+    let ids = tokenize(&segments).ok()?;
+    exact_prefix_len(&ids, prompt).filter(|&n| n < prompt.len())
 }
 
 /// Verify the leading system/tool boundary for an Inkling 2 model.
@@ -4065,8 +4114,12 @@ struct SessionEntry {
     effort: Option<String>,
     system_prefix_len: Option<usize>,
     /// Leading prefix tokens always preserved across soft context rollovers
-    /// (`system_prefix_len` if present, otherwise leading BOS length).
+    /// (`session_prefix_len` if present, otherwise leading BOS length).
     preserved_prefix_len: usize,
+    /// Whether this session has a verified immutable prefix boundary safe for
+    /// watermark soft context rollover (fails closed to `false` if a turn had
+    /// system/tools/effort framing whose token boundary could not be verified).
+    can_soft_reset: bool,
     /// Strictly ascending token offsets (`preserved_prefix_len < b < tokens.len()`)
     /// marking clean user-turn starts safe for soft context rollover without
     /// tearing framing or severing tool calls from tool outputs.
@@ -6598,7 +6651,7 @@ fn run_job<M: Model>(
     let mut prior_call_names: Vec<(String, String, usize)> = Vec::new();
     let mut answered_call_ids: Vec<String> = Vec::new();
     let mut session_turn_boundaries: Vec<usize> = Vec::new();
-    let mut resumed_preserved_prefix: Option<usize> = None;
+    let mut resumed_preserved_prefix: Option<(usize, bool)> = None;
     let mut soft_reset_info: Option<(usize, usize)> = None;
     let mut prefix_hint = PrefixHint::Compute;
     let mut resumed_id: Option<String> = None;
@@ -6766,6 +6819,7 @@ fn run_job<M: Model>(
                 turn.max_output_tokens
             };
             let needs_soft_reset = cfg.soft_reset_watermark > 0
+                && prev.can_soft_reset
                 && (candidate_len > cfg.soft_reset_watermark
                     || candidate_len.saturating_add(effective_min_out) > cfg.ctx_size);
 
@@ -6796,9 +6850,9 @@ fn run_job<M: Model>(
                     );
                     compacted.extend_from_slice(prefix);
                     compacted.extend_from_slice(tail);
-                    let new_turn_b = compacted
-                        .len()
-                        .saturating_add(turn_start_offset.min(delta_tokens.len()));
+                    let new_turn_b = turn_start_offset
+                        .filter(|&off| off < delta_tokens.len())
+                        .map(|off| compacted.len().saturating_add(off));
                     compacted.extend_from_slice(&delta_tokens);
                     session_turn_boundaries = prev
                         .turn_boundaries
@@ -6807,8 +6861,16 @@ fn run_job<M: Model>(
                         .filter(|&b| b > cut && b < prev.tokens.len())
                         .map(|b| p.saturating_add(b.saturating_sub(cut)))
                         .collect();
-                    if !has_tool_output && new_turn_b > p && new_turn_b < compacted.len() {
-                        session_turn_boundaries.push(new_turn_b);
+                    if let Some(mk) = must_keep_from {
+                        let mk_rebased = p.saturating_add(mk.saturating_sub(cut));
+                        session_turn_boundaries.retain(|&b| b <= mk_rebased);
+                    }
+                    if !has_tool_output
+                        && let Some(b) = new_turn_b
+                        && b > p
+                        && b < compacted.len()
+                    {
+                        session_turn_boundaries.push(b);
                     }
                     prior_call_names = prev
                         .call_names
@@ -6870,9 +6932,9 @@ fn run_job<M: Model>(
                     );
                     compacted.extend_from_slice(prefix);
                     compacted.extend_from_slice(tail);
-                    let new_turn_b = compacted
-                        .len()
-                        .saturating_add(turn_start_offset.min(delta_tokens.len()));
+                    let new_turn_b = turn_start_offset
+                        .filter(|&off| off < delta_tokens.len())
+                        .map(|off| compacted.len().saturating_add(off));
                     compacted.extend_from_slice(&delta_tokens);
                     session_turn_boundaries = prev
                         .turn_boundaries
@@ -6881,8 +6943,16 @@ fn run_job<M: Model>(
                         .filter(|&b| b > cut && b < prev.tokens.len())
                         .map(|b| p.saturating_add(b.saturating_sub(cut)))
                         .collect();
-                    if !has_tool_output && new_turn_b > p && new_turn_b < compacted.len() {
-                        session_turn_boundaries.push(new_turn_b);
+                    if let Some(mk) = must_keep_from {
+                        let mk_rebased = p.saturating_add(mk.saturating_sub(cut));
+                        session_turn_boundaries.retain(|&b| b <= mk_rebased);
+                    }
+                    if !has_tool_output
+                        && let Some(b) = new_turn_b
+                        && b > p
+                        && b < compacted.len()
+                    {
+                        session_turn_boundaries.push(b);
                     }
                     prior_call_names = prev
                         .call_names
@@ -6899,13 +6969,20 @@ fn run_job<M: Model>(
                 } else {
                     let mut full = Vec::with_capacity(candidate_len);
                     full.extend_from_slice(&prev.tokens);
-                    let new_turn_b = full
-                        .len()
-                        .saturating_add(turn_start_offset.min(delta_tokens.len()));
+                    let new_turn_b = turn_start_offset
+                        .filter(|&off| off < delta_tokens.len())
+                        .map(|off| full.len().saturating_add(off));
                     full.extend_from_slice(&delta_tokens);
                     session_turn_boundaries = prev.turn_boundaries;
-                    if !has_tool_output && new_turn_b > p && new_turn_b < full.len() {
-                        session_turn_boundaries.push(new_turn_b);
+                    if let Some(mk) = must_keep_from {
+                        session_turn_boundaries.retain(|&b| b <= mk);
+                    }
+                    if !has_tool_output
+                        && let Some(b) = new_turn_b
+                        && b > p
+                        && b < full.len()
+                    {
+                        session_turn_boundaries.push(b);
                     }
                     prior_call_names = prev.call_names;
                     full
@@ -6913,18 +6990,25 @@ fn run_job<M: Model>(
             } else {
                 let mut full = Vec::with_capacity(candidate_len);
                 full.extend_from_slice(&prev.tokens);
-                let new_turn_b = full
-                    .len()
-                    .saturating_add(turn_start_offset.min(delta_tokens.len()));
+                let new_turn_b = turn_start_offset
+                    .filter(|&off| off < delta_tokens.len())
+                    .map(|off| full.len().saturating_add(off));
                 full.extend_from_slice(&delta_tokens);
                 session_turn_boundaries = prev.turn_boundaries;
-                if !has_tool_output && new_turn_b > p && new_turn_b < full.len() {
-                    session_turn_boundaries.push(new_turn_b);
+                if let Some(mk) = must_keep_from {
+                    session_turn_boundaries.retain(|&b| b <= mk);
+                }
+                if !has_tool_output
+                    && let Some(b) = new_turn_b
+                    && b > p
+                    && b < full.len()
+                {
+                    session_turn_boundaries.push(b);
                 }
                 prior_call_names = prev.call_names;
                 full
             };
-            resumed_preserved_prefix = Some(p);
+            resumed_preserved_prefix = Some((p, prev.can_soft_reset));
             prefix_hint = PrefixHint::Inherit(prev.system_prefix_len);
             resumed_id = Some(prev_id);
             return Ok((delta_text, tokens));
@@ -7144,12 +7228,6 @@ fn run_job<M: Model>(
     } else {
         Out::Whole(&stream, extra)
     };
-    if let Some((dropped, _)) = soft_reset_info {
-        counts.soft_resets.fetch_add(1, Ordering::Relaxed);
-        counts
-            .soft_reset_dropped_tokens
-            .fetch_add(dropped as u64, Ordering::Relaxed);
-    }
     model.set_fast_mode(turn.fast_mode);
     model.set_sampling(&turn.sampling);
     model.set_scope_digest(effective_scope);
@@ -7197,6 +7275,12 @@ fn run_job<M: Model>(
     counts.update_gpu_memory(model.gpu_memory());
     counts.update_snapshot_stats(model.snapshot_stats());
     if let Some(m) = metrics {
+        if alive && let Some((dropped, _)) = soft_reset_info {
+            counts.soft_resets.fetch_add(1, Ordering::Relaxed);
+            counts
+                .soft_reset_dropped_tokens
+                .fetch_add(dropped as u64, Ordering::Relaxed);
+        }
         counts.record_generation(
             tokens.len(),
             m.cached_tokens,
@@ -7227,12 +7311,14 @@ fn run_job<M: Model>(
                 let drop_n = answered_call_ids.len().saturating_sub(TOOL_INPUT_MAX);
                 answered_call_ids.drain(..drop_n);
             }
-            let preserved_prefix_len = resumed_preserved_prefix
-                .unwrap_or_else(|| {
-                    done.system_prefix_len
-                        .unwrap_or_else(|| model.bos_prefix_len(&tokens))
-                })
-                .min(full.len());
+            let (preserved_prefix_len, can_soft_reset) = match resumed_preserved_prefix {
+                Some((p, ok)) => (p.min(full.len()), ok),
+                None => match model.session_prefix_len(&turn, &tokens) {
+                    Some(n) if n < tokens.len() => (n.min(full.len()), true),
+                    // Fail closed: never drop unverified system/tools/effort framing.
+                    _ => (0, false),
+                },
+            };
             sessions.insert(SessionEntry {
                 id: done.id,
                 scope_digest: effective_scope,
@@ -7246,6 +7332,7 @@ fn run_job<M: Model>(
                 effort: turn.effort,
                 system_prefix_len: done.system_prefix_len,
                 preserved_prefix_len,
+                can_soft_reset,
                 turn_boundaries: session_turn_boundaries,
                 call_names: prior_call_names,
                 answered_call_ids,
@@ -7863,8 +7950,11 @@ struct Answer<'a> {
 }
 
 impl Answer<'_> {
-    /// Drain logprob records corresponding to the next `released_bytes` bytes
-    /// released from `self.stop`.
+    /// Drain logprob records whose entire token falls within the next
+    /// `released_bytes` bytes released from `self.stop`. A token split across
+    /// a stop boundary stays held until its remaining bytes release (or is
+    /// discarded if a stop sequence cuts it), preventing stop-sequence text
+    /// from leaking via `logprobs.content`.
     fn drain_stop_lps(&mut self, mut released_bytes: usize) -> Vec<TokenLogprob> {
         let mut out = Vec::new();
         while released_bytes > 0 {
@@ -7877,9 +7967,8 @@ impl Answer<'_> {
                     out.append(&mut lps);
                 }
             } else {
-                if let Some((n, lps)) = self.stop_held_lps.front_mut() {
+                if let Some((n, _)) = self.stop_held_lps.front_mut() {
                     *n = n.saturating_sub(released_bytes);
-                    out.append(lps);
                 }
                 released_bytes = 0;
             }
