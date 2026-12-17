@@ -4202,7 +4202,11 @@ impl GdnMetalKernels {
     ) -> Result<(), Refusal> {
         let kn = "bonsai_embed_q2_k_b";
         let bs = tok_ids.len();
-        if bs == 0 || bs > MAX_METAL_BATCH || vocab == 0 || hidden == 0 || !hidden.is_multiple_of(QK_K)
+        if bs == 0
+            || bs > MAX_METAL_BATCH
+            || vocab == 0
+            || hidden == 0
+            || !hidden.is_multiple_of(QK_K)
         {
             return Err(shape(
                 kn,
@@ -4255,10 +4259,7 @@ impl GdnMetalKernels {
     ) -> Result<(), Refusal> {
         let kn = "q3_k_gemv_b";
         if rows == 0 || k == 0 || !k.is_multiple_of(QK_K) || bs == 0 {
-            return Err(shape(
-                kn,
-                "rows > 0, k positive multiple of 256, batch > 0",
-            ));
+            return Err(shape(kn, "rows > 0, k positive multiple of 256, batch > 0"));
         }
         let nb = k / QK_K;
         let row_bytes = nb.checked_mul(Q3_K_BLOCK_BYTES).ok_or(Refusal::Size)?;
@@ -4303,10 +4304,7 @@ impl GdnMetalKernels {
     ) -> Result<(), Refusal> {
         let kn = "tq1_0_gemv_b";
         if rows == 0 || k == 0 || !k.is_multiple_of(QK_K) || bs == 0 {
-            return Err(shape(
-                kn,
-                "rows > 0, k positive multiple of 256, batch > 0",
-            ));
+            return Err(shape(kn, "rows > 0, k positive multiple of 256, batch > 0"));
         }
         let nb = k / QK_K;
         let row_bytes = nb.checked_mul(TQ1_0_BLOCK_BYTES).ok_or(Refusal::Size)?;
@@ -7141,7 +7139,13 @@ mod tests {
             let bs = 3_usize;
             let x: Vec<f32> = (0..bs * width).map(|_| next_f32(&mut seed)).collect();
             let signs: Vec<f32> = (0..width)
-                .map(|_| if next_u8(&mut seed) & 1 == 0 { 1.0 } else { -1.0 })
+                .map(|_| {
+                    if next_u8(&mut seed) & 1 == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                })
                 .collect();
             let buf_x = upload_f32(&dev, &x);
             let buf_s = upload_f32(&dev, &signs);
@@ -7298,7 +7302,10 @@ mod tests {
                         .map(|(a, c)| (a - c).abs())
                         .fold(0.0_f32, f32::max);
                     let mag = want.iter().map(|v| v.abs()).fold(1.0_f32, f32::max);
-                    assert!(err_v / mag < 1e-5, "metal tq1 gemv bs={bs} b={b} err={err_v}");
+                    assert!(
+                        err_v / mag < 1e-5,
+                        "metal tq1 gemv bs={bs} b={b} err={err_v}"
+                    );
                     let err_m = got_m[b * rows..(b + 1) * rows]
                         .iter()
                         .zip(&want)
@@ -7330,7 +7337,9 @@ mod tests {
                 wb_f.push(f16_to_f32(bb));
             }
             let x: Vec<f32> = (0..bs * hid).map(|_| next_f32(&mut seed)).collect();
-            let ssm_a: Vec<f32> = (0..nv).map(|_| -(0.1 + next_f32(&mut seed).abs())).collect();
+            let ssm_a: Vec<f32> = (0..nv)
+                .map(|_| -(0.1 + next_f32(&mut seed).abs()))
+                .collect();
             let dt_b: Vec<f32> = (0..nv).map(|_| next_f32(&mut seed) * 0.5).collect();
             let b_wa = dev.buffer(wa_b.len()).unwrap();
             b_wa.upload(&wa_b).unwrap();

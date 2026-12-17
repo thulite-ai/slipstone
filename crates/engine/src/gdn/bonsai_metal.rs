@@ -252,7 +252,15 @@ fn upload_trunk_linear(
         TrunkLinearFormat::Ptq1_0 => GGML_TYPE_PTQ1_0,
         TrunkLinearFormat::Tq1_0 => GGML_TYPE_TQ1_0,
     };
-    upload_raw(dev, gguf, f, name, expected_type, expected_dims, total_bytes)
+    upload_raw(
+        dev,
+        gguf,
+        f,
+        name,
+        expected_type,
+        expected_dims,
+        total_bytes,
+    )
 }
 
 struct GdnLayerWeights {
@@ -488,9 +496,9 @@ impl GdnLayerState {
         if bank == 0 {
             Ok(&self.conv_hist0)
         } else {
-            self.conv_hist1.as_ref().ok_or_else(|| {
-                shape("bonsai_metal_gdn", "secondary GDN conv bank requires MTP")
-            })
+            self.conv_hist1
+                .as_ref()
+                .ok_or_else(|| shape("bonsai_metal_gdn", "secondary GDN conv bank requires MTP"))
         }
     }
 
@@ -498,9 +506,9 @@ impl GdnLayerState {
         if bank == 0 {
             Ok(&self.ssm_state0)
         } else {
-            self.ssm_state1.as_ref().ok_or_else(|| {
-                shape("bonsai_metal_gdn", "secondary GDN ssm bank requires MTP")
-            })
+            self.ssm_state1
+                .as_ref()
+                .ok_or_else(|| shape("bonsai_metal_gdn", "secondary GDN ssm bank requires MTP"))
         }
     }
 
@@ -921,10 +929,16 @@ impl BonsaiMetalEngine {
                 Err(shape("bonsai_metal_load", msg))
             }
         };
-        let (s5120_vec, signs_5120) =
-            load_signs(5120, "missing or invalid 5120 Hadamard signs", &mut gpu_bytes)?;
-        let (_s6144_vec, signs_6144) =
-            load_signs(6144, "missing or invalid 6144 Hadamard signs", &mut gpu_bytes)?;
+        let (s5120_vec, signs_5120) = load_signs(
+            5120,
+            "missing or invalid 5120 Hadamard signs",
+            &mut gpu_bytes,
+        )?;
+        let (_s6144_vec, signs_6144) = load_signs(
+            6144,
+            "missing or invalid 6144 Hadamard signs",
+            &mut gpu_bytes,
+        )?;
         let (_s17408_vec, signs_17408) = load_signs(
             17408,
             "missing or invalid 17408 Hadamard signs",
@@ -1851,11 +1865,7 @@ impl BonsaiMetalEngine {
         let gdn_bytes: usize = self
             .gdn_states
             .iter()
-            .map(|st| {
-                st.conv_hist0
-                    .bytes()
-                    .saturating_add(st.ssm_state0.bytes())
-            })
+            .map(|st| st.conv_hist0.bytes().saturating_add(st.ssm_state0.bytes()))
             .sum();
         let kv_layers = self.attn_kv.len() + usize::from(self.mtp.is_some());
         let kv_per_tok = kv_layers
@@ -1995,8 +2005,7 @@ impl BonsaiMetalEngine {
             }
             TrunkLinearFormat::Tq1_0 => {
                 if bs == 1 {
-                    self.kernels
-                        .encode_tq1_0_gemv_b(batch, w, x, y, rows, k, 1)
+                    self.kernels.encode_tq1_0_gemv_b(batch, w, x, y, rows, k, 1)
                 } else {
                     self.kernels
                         .encode_tq1_0_gemm_b(batch, w, x, y, rows, k, bs)
@@ -2151,11 +2160,7 @@ impl BonsaiMetalEngine {
         }
     }
 
-    fn encode_head_linear(
-        &self,
-        batch: &mut CommandBatch<'_>,
-        bs: usize,
-    ) -> Result<(), Refusal> {
+    fn encode_head_linear(&self, batch: &mut CommandBatch<'_>, bs: usize) -> Result<(), Refusal> {
         let hid = self.cfg.hidden;
         let head_in = if self.head_rotated {
             self.kernels.encode_fwht_1024_mode_b(
@@ -3964,15 +3969,7 @@ impl BonsaiMetalEngine {
                     } else {
                         (&self.scratch.gdn_decay, &self.scratch.gdn_beta)
                     };
-                    self.encode_trunk_linear(
-                        batch,
-                        &w.attn_qkv,
-                        x_in,
-                        qkv_dst,
-                        conv_c,
-                        hid,
-                        bs,
-                    )?;
+                    self.encode_trunk_linear(batch, &w.attn_qkv, x_in, qkv_dst, conv_c, hid, bs)?;
                     self.maybe_apply_lora(
                         batch,
                         layer_idx,
@@ -7940,7 +7937,11 @@ mod tests {
             return;
         };
         let path = PathBuf::from(path_os);
-        assert!(path.exists(), "Loyal 6GB GGUF missing at {}", path.display());
+        assert!(
+            path.exists(),
+            "Loyal 6GB GGUF missing at {}",
+            path.display()
+        );
         let dev = Device::open().unwrap();
         let t0 = Instant::now();
         let mut engine = BonsaiMetalEngine::load(dev, &path, 4096).unwrap();
@@ -7999,9 +8000,8 @@ mod tests {
         let raw = engine.snapshot_raw(head, scope).unwrap();
         assert!(!raw.layout.has_mtp);
         assert!(raw.pending_h.is_empty() && raw.mtp_kv_k.is_empty() && raw.mtp_kv_v.is_empty());
-        let comp =
-            crate::snapshot::encode_slipsnap(&raw, crate::snapshot::CodecProfile::Lossless)
-                .unwrap();
+        let comp = crate::snapshot::encode_slipsnap(&raw, crate::snapshot::CodecProfile::Lossless)
+            .unwrap();
         let (_hdr, dec_raw) = crate::snapshot::decode_slipsnap(
             &comp.bytes,
             &engine.model_fingerprint(),
@@ -8019,7 +8019,10 @@ mod tests {
         let mut rest_logits = vec![0.0_f32; engine.config().vocab_size];
         engine.read_logits(&mut rest_logits).unwrap();
         assert_eq!(rest_tok, live_tok);
-        assert_eq!(rest_logits, live_logits, "lossless .slipsnap must be bit-exact");
+        assert_eq!(
+            rest_logits, live_logits,
+            "lossless .slipsnap must be bit-exact"
+        );
 
         // 512-token batched MPP prefill benchmark.
         engine.reset().unwrap();

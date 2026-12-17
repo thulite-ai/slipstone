@@ -102,10 +102,7 @@ impl Tq1CudaKernels {
             .map(|e| (e.name.to_owned(), e.params.to_vec()))
             .collect();
         if declared != expected {
-            return Err(shape(
-                "tq1_ptx",
-                "the .entry lists differ from TQ1_ENTRIES",
-            ));
+            return Err(shape("tq1_ptx", "the .entry lists differ from TQ1_ENTRIES"));
         }
         let module = ctx.load_approved(&TQ1_PTX)?;
         let f = TQ1_ENTRIES
@@ -345,11 +342,7 @@ impl Tq1CudaKernels {
         k: usize,
         batch: usize,
     ) -> Result<(), Refusal> {
-        if rows == 0
-            || !rows.is_multiple_of(64)
-            || k == 0
-            || !k.is_multiple_of(QK_K)
-            || batch == 0
+        if rows == 0 || !rows.is_multiple_of(64) || k == 0 || !k.is_multiple_of(QK_K) || batch == 0
         {
             return Err(shape(
                 "tq1_0_gemm_tc",
@@ -523,7 +516,13 @@ mod tests {
             let batch = 3_usize;
             let x: Vec<f32> = (0..batch * width).map(|_| pseudo_f32(&mut seed)).collect();
             let signs: Vec<f32> = (0..width)
-                .map(|_| if pseudo_u8(&mut seed) & 1 == 0 { 1.0 } else { -1.0 })
+                .map(|_| {
+                    if pseudo_u8(&mut seed) & 1 == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                })
                 .collect();
             let d_x = DeviceSlice::upload(&ctx, &x).unwrap();
             let d_s = DeviceSlice::upload(&ctx, &signs).unwrap();
@@ -534,8 +533,10 @@ mod tests {
                 HadamardSignMode::Explicit,
                 HadamardSignMode::ExplicitPost,
             ] {
-                k.fwht_1024_mode(&stream, &d_x, &d_s, &mut d_out, width, batch, mode, gdn_perm)
-                    .unwrap();
+                k.fwht_1024_mode(
+                    &stream, &d_x, &d_s, &mut d_out, width, batch, mode, gdn_perm,
+                )
+                .unwrap();
                 let got = d_out.read_on(&stream).unwrap();
 
                 for b in 0..batch {
@@ -592,14 +593,25 @@ mod tests {
         let d_ids = DeviceSlice::upload(&ctx, &tok_ids).unwrap();
         let mut d_out = DeviceSlice::<f32>::scratch(&ctx, tok_ids.len() * hidden).unwrap();
 
-        k.embed_lookup_q2_k(&stream, &d_w, &d_ids, &mut d_out, vocab, hidden, tok_ids.len())
-            .unwrap();
+        k.embed_lookup_q2_k(
+            &stream,
+            &d_w,
+            &d_ids,
+            &mut d_out,
+            vocab,
+            hidden,
+            tok_ids.len(),
+        )
+        .unwrap();
         let got = d_out.read_on(&stream).unwrap();
 
         for (bi, &tid) in tok_ids.iter().enumerate() {
             let slice = &got[bi * hidden..(bi + 1) * hidden];
             if (tid as usize) >= vocab {
-                assert!(slice.iter().all(|&v| v == 0.0), "OOB token must yield zeros");
+                assert!(
+                    slice.iter().all(|&v| v == 0.0),
+                    "OOB token must yield zeros"
+                );
             } else {
                 let row = &raw[tid as usize * row_bytes..(tid as usize + 1) * row_bytes];
                 let want = dequantize_row_q2_k(row, hidden).unwrap();
@@ -778,7 +790,9 @@ mod tests {
             wb_f32.push(crate::gdn::ptq1::f16_to_f32(b_bits));
         }
         let x: Vec<f32> = (0..batch * k).map(|_| pseudo_f32(&mut seed)).collect();
-        let ssm_a: Vec<f32> = (0..nv).map(|_| -(0.1 + pseudo_f32(&mut seed).abs())).collect();
+        let ssm_a: Vec<f32> = (0..nv)
+            .map(|_| -(0.1 + pseudo_f32(&mut seed).abs()))
+            .collect();
         let dt_bias: Vec<f32> = (0..nv).map(|_| pseudo_f32(&mut seed) * 0.5).collect();
 
         let d_wa = DeviceSlice::upload(&ctx, &wa_bytes).unwrap();
@@ -826,8 +840,14 @@ mod tests {
 
         // 1. Direct Buffer::subslice alignment, bounds, overlap, and disjoint isolation.
         let parent = ctx.alloc(1024).unwrap();
-        assert!(parent.subslice(1, 256).is_err(), "unaligned offset must fail");
-        assert!(parent.subslice(0, 0).is_err(), "zero-length subslice must fail");
+        assert!(
+            parent.subslice(1, 256).is_err(),
+            "unaligned offset must fail"
+        );
+        assert!(
+            parent.subslice(0, 0).is_err(),
+            "zero-length subslice must fail"
+        );
         assert!(
             parent.subslice(768, 512).is_err(),
             "past-end subslice must fail"
@@ -835,7 +855,10 @@ mod tests {
         let a = parent.subslice(0, 200).unwrap();
         let b = parent.subslice(256, 200).unwrap();
         let overlap = parent.subslice(0, 512).unwrap();
-        assert!(!a.is_same(&b), "disjoint subslices must not report aliasing");
+        assert!(
+            !a.is_same(&b),
+            "disjoint subslices must not report aliasing"
+        );
         assert!(a.is_same(&overlap) && b.is_same(&overlap));
         assert!(a.is_same(&parent));
         // Absolute-offset range overlap across sub-views with different base offsets:

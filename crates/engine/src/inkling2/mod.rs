@@ -708,7 +708,9 @@ impl DeviceArenaPlan {
         if bytes == 0 {
             return Err(Refusal::Size);
         }
-        let aligned = bytes.checked_next_multiple_of(ARENA_ALIGN).ok_or(Refusal::Size)?;
+        let aligned = bytes
+            .checked_next_multiple_of(ARENA_ALIGN)
+            .ok_or(Refusal::Size)?;
         if let Some(last) = self.slab_sizes.last_mut()
             && let Some(next) = last.checked_add(aligned)
             && next <= self.max_slab_bytes

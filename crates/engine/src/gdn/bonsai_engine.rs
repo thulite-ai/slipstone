@@ -185,7 +185,10 @@ fn upload_ptq1_pack16(
         .get(name)
         .ok_or_else(|| shape("bonsai_load", format!("missing PTQ1_0 tensor {name}")))?;
     if entry.ggml_type != GGML_TYPE_PTQ1_0 {
-        return Err(shape("bonsai_load", format!("expected PTQ1_0 tensor {name}")));
+        return Err(shape(
+            "bonsai_load",
+            format!("expected PTQ1_0 tensor {name}"),
+        ));
     }
     if entry.dims != expected_dims {
         return Err(shape(
@@ -316,7 +319,9 @@ fn upload_trunk_linear(
 ) -> Result<DeviceSlice<u8>, Refusal> {
     match fmt {
         TrunkLinearFormat::Ptq1_0 => upload_ptq1_pack16(arena, gguf, f, name, expected_dims),
-        TrunkLinearFormat::Tq1_0 => upload_raw(arena, gguf, f, name, GGML_TYPE_TQ1_0, expected_dims),
+        TrunkLinearFormat::Tq1_0 => {
+            upload_raw(arena, gguf, f, name, GGML_TYPE_TQ1_0, expected_dims)
+        }
     }
 }
 
@@ -1315,7 +1320,9 @@ impl BonsaiCudaEngine {
                     let head_bytes = DRAFT_HEAD_ROWS * head_row_bytes;
                     let head_packed = output_packed
                         .get(..head_bytes)
-                        .ok_or_else(|| shape("bonsai_load", "vocabulary smaller than the draft head"))?
+                        .ok_or_else(|| {
+                            shape("bonsai_load", "vocabulary smaller than the draft head")
+                        })?
                         .to_vec();
                     let head_w = arena.upload(&head_packed)?;
                     let head_rows = DraftRows::new(cfg.vocab_size, DRAFT_HEAD_ROWS);
@@ -6045,9 +6052,7 @@ impl BonsaiCudaEngine {
             if raw.mtp_kv_k.len() != layer_b || raw.mtp_kv_v.len() != layer_b {
                 return Err(shape("bonsai_restore_raw", "mtp kv byte length mismatch"));
             }
-        } else if !raw.pending_h.is_empty()
-            || !raw.mtp_kv_k.is_empty()
-            || !raw.mtp_kv_v.is_empty()
+        } else if !raw.pending_h.is_empty() || !raw.mtp_kv_k.is_empty() || !raw.mtp_kv_v.is_empty()
         {
             return Err(shape(
                 "bonsai_restore_raw",
@@ -6520,7 +6525,11 @@ mod tests {
         };
         let path_buf = std::path::PathBuf::from(path_os);
         let path = path_buf.as_path();
-        assert!(path.exists(), "Loyal 6GB GGUF missing at {}", path.display());
+        assert!(
+            path.exists(),
+            "Loyal 6GB GGUF missing at {}",
+            path.display()
+        );
         let cuda = Cuda::load().unwrap();
         let dev = cuda.device(0).unwrap();
         let ctx = dev.context().unwrap();
@@ -6590,7 +6599,10 @@ mod tests {
             cur2 = eng.step_plain(&stream, cur2).unwrap();
             toks2.push(cur2);
         }
-        assert_eq!(toks, toks2, ".slipsnap restore must match fresh prefill bit-for-bit");
+        assert_eq!(
+            toks, toks2,
+            ".slipsnap restore must match fresh prefill bit-for-bit"
+        );
 
         // Measure 512-token Tensor Core prefill speed (warm + timed)
         let mut long_p = Vec::with_capacity(512);

@@ -1255,11 +1255,7 @@ impl Buffer {
         // SAFETY: the host side is a live slice of source.len() bytes; the
         // device side is this buffer view, at least that long (checked above).
         latch.check("cuMemcpyHtoD_v2", unsafe {
-            (self.alloc.ctx.table().memcpy_htod)(
-                self.ptr(),
-                source.as_ptr().cast(),
-                source.len(),
-            )
+            (self.alloc.ctx.table().memcpy_htod)(self.ptr(), source.as_ptr().cast(), source.len())
         })?;
         // SAFETY: the null stream is this current context's legacy default
         // stream, the one the copy above was queued on; no capture runs
@@ -1294,11 +1290,7 @@ impl Buffer {
         // SAFETY: the host side is a live, exclusively borrowed slice of
         // out.len() bytes; the device side is at least that long.
         latch.check("cuMemcpyDtoH_v2", unsafe {
-            (self.alloc.ctx.table().memcpy_dtoh)(
-                out.as_mut_ptr().cast(),
-                self.ptr(),
-                out.len(),
-            )
+            (self.alloc.ctx.table().memcpy_dtoh)(out.as_mut_ptr().cast(), self.ptr(), out.len())
         })
     }
 

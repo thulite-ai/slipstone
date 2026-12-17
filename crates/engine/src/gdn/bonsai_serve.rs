@@ -1011,14 +1011,7 @@ impl<'a> BonsaiServeModel<'a> {
             ),
             None => None,
         };
-        Self::build(
-            engine,
-            stream,
-            tok,
-            opts,
-            disk_store,
-            adapter_store,
-        )
+        Self::build(engine, stream, tok, opts, disk_store, adapter_store)
     }
 
     /// Wrap a loaded [`BonsaiCudaEngine`] and [`BonsaiTokenizer`] for serving

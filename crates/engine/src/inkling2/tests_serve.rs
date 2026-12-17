@@ -10525,17 +10525,11 @@ fn chat_template_kwargs_enable_thinking_maps_and_fails_closed() {
     assert_eq!(opts_on.ignored.len(), 0);
 
     // 3. null / empty object accepted cleanly.
-    let (t_null, _) = chat::parse_chat(
-        req(r#","chat_template_kwargs":null"#).as_bytes(),
-        &cfg,
-    )
-    .unwrap();
+    let (t_null, _) =
+        chat::parse_chat(req(r#","chat_template_kwargs":null"#).as_bytes(), &cfg).unwrap();
     assert_eq!(t_null.effort, None);
-    let (t_empty, _) = chat::parse_chat(
-        req(r#","chat_template_kwargs":{}"#).as_bytes(),
-        &cfg,
-    )
-    .unwrap();
+    let (t_empty, _) =
+        chat::parse_chat(req(r#","chat_template_kwargs":{}"#).as_bytes(), &cfg).unwrap();
     assert_eq!(t_empty.effort, None);
 
     // 4. Compatible reasoning_effort + enable_thinking pairs succeed.
