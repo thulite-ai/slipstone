@@ -34,9 +34,9 @@ use slipstone_text::go_json::{self, Json};
 use slipstone_text::renderers::PromptSegment;
 use slipstone_text::think_budget::ThinkBudgetConfig;
 
-use super::NanbeigeKvSnapshot;
 use super::config::NanbeigeConfig;
 use super::tok::NanbeigeTokenizer;
+use super::{NanbeigeKvQuant, NanbeigeKvSnapshot};
 use crate::Refusal;
 use crate::inkling2::schema::AnswerGuide;
 use crate::inkling2::serve::{
@@ -86,6 +86,9 @@ pub struct NanbeigeServeOpts {
     pub adapter_dir: Option<std::path::PathBuf>,
     /// Maximum resident LoRA adapters cached in RAM (`--max-adapters`, default `8`).
     pub max_adapters: usize,
+    /// Enable lossless sampled DFlash2 speculative decoding (`--sampled-draft`)
+    /// via exact full-vocabulary `f64` Leviathan/Chen rejection sampling.
+    pub sampled_draft: bool,
 }
 
 impl Default for NanbeigeServeOpts {
@@ -103,6 +106,7 @@ impl Default for NanbeigeServeOpts {
             total_gpu_bytes: 0,
             adapter_dir: None,
             max_adapters: crate::lora::DEFAULT_MAX_ADAPTERS,
+            sampled_draft: false,
         }
     }
 }
@@ -115,6 +119,10 @@ pub trait NanbeigeBackend {
     fn tokenizer(&self) -> &NanbeigeTokenizer;
     /// Configured KV sequence capacity.
     fn ctx_cap(&self) -> usize;
+    /// Active KV cache storage precision (`F16` or `Q8_0`).
+    fn kv_quant(&self) -> NanbeigeKvQuant {
+        NanbeigeKvQuant::F16
+    }
     /// Current KV sequence position.
     fn pos(&self) -> usize;
     /// GPU memory used by target + drafter in bytes.
@@ -157,6 +165,20 @@ pub trait NanbeigeBackend {
         &mut self,
         anchor_token: u32,
     ) -> Result<(Vec<u32>, usize, usize), Refusal>;
+    /// One lossless sampled DFlash2 speculative decode round (exact `f64`
+    /// Leviathan/Chen rejection sampling) -> `(emitted, drafted, accepted)`.
+    fn step_dflash2_sampled(
+        &mut self,
+        anchor_token: u32,
+        sampler: &Sampler,
+        history: &History,
+    ) -> Result<(Vec<u32>, usize, usize), Refusal> {
+        let _ = self.step_decode(anchor_token)?;
+        let logits = self.read_last_logits()?;
+        let scores = history.penalize(sampler, &logits);
+        let next = sampler.pick_scores(&scores, self.pos() as u64);
+        Ok((vec![next], 0, 0))
+    }
     /// Read the most recently computed single-token logits (`[vocab]`).
     fn read_last_logits(&self) -> Result<Vec<f32>, Refusal>;
     /// Export lossless FP16 KV snapshot for `0..self.pos()`.
@@ -197,6 +219,9 @@ impl NanbeigeBackend for NanbeigeCudaBackend {
     }
     fn ctx_cap(&self) -> usize {
         self.engine.ctx_cap()
+    }
+    fn kv_quant(&self) -> NanbeigeKvQuant {
+        self.engine.kv_quant()
     }
     fn pos(&self) -> usize {
         self.engine.pos()
@@ -271,6 +296,23 @@ impl NanbeigeBackend for NanbeigeCudaBackend {
             Ok((vec![tok], 0, 0))
         }
     }
+    fn step_dflash2_sampled(
+        &mut self,
+        anchor_token: u32,
+        sampler: &Sampler,
+        history: &History,
+    ) -> Result<(Vec<u32>, usize, usize), Refusal> {
+        if let Some(ref mut d) = self.drafter {
+            self.engine
+                .step_dflash2_sampled(anchor_token, d, sampler, history, &self.stream)
+        } else {
+            let _ = self.engine.step_decode(anchor_token, &self.stream)?;
+            let logits = self.engine.read_last_logits(&self.stream)?;
+            let scores = history.penalize(sampler, &logits);
+            let next = sampler.pick_scores(&scores, self.engine.pos() as u64);
+            Ok((vec![next], 0, 0))
+        }
+    }
     fn read_last_logits(&self) -> Result<Vec<f32>, Refusal> {
         self.engine.read_last_logits(&self.stream)
     }
@@ -310,6 +352,9 @@ impl NanbeigeBackend for NanbeigeMetalBackend {
     }
     fn ctx_cap(&self) -> usize {
         self.engine.ctx_cap()
+    }
+    fn kv_quant(&self) -> NanbeigeKvQuant {
+        self.engine.kv_quant()
     }
     fn pos(&self) -> usize {
         self.engine.pos()
@@ -375,6 +420,23 @@ impl NanbeigeBackend for NanbeigeMetalBackend {
         } else {
             let tok = self.engine.step_decode(anchor_token)?;
             Ok((vec![tok], 0, 0))
+        }
+    }
+    fn step_dflash2_sampled(
+        &mut self,
+        anchor_token: u32,
+        sampler: &Sampler,
+        history: &History,
+    ) -> Result<(Vec<u32>, usize, usize), Refusal> {
+        if let Some(ref mut d) = self.drafter {
+            self.engine
+                .step_dflash2_sampled(anchor_token, d, sampler, history)
+        } else {
+            let _ = self.engine.step_decode(anchor_token)?;
+            let logits = self.engine.read_last_logits()?;
+            let scores = history.penalize(sampler, &logits);
+            let next = sampler.pick_scores(&scores, self.engine.pos() as u64);
+            Ok((vec![next], 0, 0))
         }
     }
     fn read_last_logits(&self) -> Result<Vec<f32>, Refusal> {
@@ -779,7 +841,11 @@ impl<B: NanbeigeBackend> NanbeigeServeModel<B> {
             return false;
         }
         let cap_bytes = self.opts.prefix_ram_mib.saturating_mul(1024 * 1024);
-        let Some(need_bytes) = self.backend.config().kv_cache_bytes(tokens.len()) else {
+        let Some(need_bytes) = self
+            .backend
+            .config()
+            .kv_cache_bytes_for(tokens.len(), self.backend.kv_quant())
+        else {
             return false;
         };
         if need_bytes > cap_bytes {
@@ -1210,8 +1276,8 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
             && !self.backend.has_active_lora()
             && !self.deterministic
             && guide.is_none()
-            && plain_greedy
-            && self.logprobs_top_k.is_none();
+            && self.logprobs_top_k.is_none()
+            && (plain_greedy || self.opts.sampled_draft);
 
         // 1. Scoped prefix-cache lookup (leave >= 1 tail token to compute next logits).
         let eff_scope = self.effective_scope();
@@ -1531,7 +1597,13 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
                 self.clear_drafter_live();
             }
             if dflash2_active && max.saturating_sub(emitted_count) >= 2 {
-                let (round_toks, nd, na) = match self.backend.step_dflash2_greedy(cur_tok) {
+                let step_res = if plain_greedy {
+                    self.backend.step_dflash2_greedy(cur_tok)
+                } else {
+                    self.backend
+                        .step_dflash2_sampled(cur_tok, &sampler, &history)
+                };
+                let (round_toks, nd, na) = match step_res {
                     Ok(r) => r,
                     Err(e) => {
                         self.clear_drafter_live();
@@ -1674,12 +1746,14 @@ mod tests {
         cfg: NanbeigeConfig,
         tok: NanbeigeTokenizer,
         ctx_cap: usize,
+        kv_quant: NanbeigeKvQuant,
         pos: usize,
         has_drafter: bool,
         import_calls: usize,
         prefill_tokens_total: usize,
         prefill_dflash_calls: usize,
         dflash_step_calls: usize,
+        dflash_sampled_step_calls: usize,
         next_tok: u32,
         logits: Vec<f32>,
         active_lora: Option<[u8; 32]>,
@@ -1730,12 +1804,14 @@ mod tests {
                 cfg,
                 tok,
                 ctx_cap: 4096,
+                kv_quant: NanbeigeKvQuant::F16,
                 pos: 0,
                 has_drafter,
                 import_calls: 0,
                 prefill_tokens_total: 0,
                 prefill_dflash_calls: 0,
                 dflash_step_calls: 0,
+                dflash_sampled_step_calls: 0,
                 next_tok: 3,
                 logits,
                 active_lora: None,
@@ -1752,6 +1828,9 @@ mod tests {
         }
         fn ctx_cap(&self) -> usize {
             self.ctx_cap
+        }
+        fn kv_quant(&self) -> NanbeigeKvQuant {
+            self.kv_quant
         }
         fn pos(&self) -> usize {
             self.pos
@@ -1832,20 +1911,40 @@ mod tests {
             self.pos += 2;
             Ok((vec![self.next_tok, self.next_tok], 2, 1))
         }
+        fn step_dflash2_sampled(
+            &mut self,
+            _anchor_token: u32,
+            sampler: &Sampler,
+            history: &History,
+        ) -> Result<(Vec<u32>, usize, usize), Refusal> {
+            self.dflash_sampled_step_calls += 1;
+            let scores = history.penalize(sampler, &self.logits);
+            let t0 = sampler.pick_scores(&scores, (self.pos + 1) as u64);
+            let mut h2 = history.clone();
+            h2.push(t0);
+            let scores2 = h2.penalize(sampler, &self.logits);
+            let t1 = sampler.pick_scores(&scores2, (self.pos + 2) as u64);
+            self.pos += 2;
+            Ok((vec![t0, t1], 2, 1))
+        }
         fn read_last_logits(&self) -> Result<Vec<f32>, Refusal> {
             Ok(self.logits.clone())
         }
         fn export_kv_snapshot(&self) -> Result<NanbeigeKvSnapshot, Refusal> {
-            // Allocate minimal valid marker bytes; real backends allocate `kv_cache_bytes`.
+            // Allocate minimal valid marker bytes; real backends allocate `kv_cache_bytes_for`.
             Ok(NanbeigeKvSnapshot {
                 seq_len: self.pos,
                 total_layers: self.cfg.total_layers(),
                 kv_width: self.cfg.kv_width(),
+                kv_quant: self.kv_quant,
                 k_bytes: vec![0_u8; self.pos],
                 v_bytes: vec![0_u8; self.pos],
             })
         }
         fn import_kv_snapshot(&mut self, snap: &NanbeigeKvSnapshot) -> Result<(), Refusal> {
+            if snap.kv_quant != self.kv_quant {
+                return Err(crate::inkling2::shape("mock_snapshot", "kv_quant mismatch"));
+            }
             self.import_calls += 1;
             self.pos = snap.seq_len;
             Ok(())
@@ -1855,6 +1954,9 @@ mod tests {
             snap: &NanbeigeKvSnapshot,
             copy_len: usize,
         ) -> Result<(), Refusal> {
+            if snap.kv_quant != self.kv_quant {
+                return Err(crate::inkling2::shape("mock_snapshot", "kv_quant mismatch"));
+            }
             self.import_calls += 1;
             self.pos = copy_len.min(snap.seq_len);
             Ok(())
@@ -1889,6 +1991,9 @@ mod tests {
         fn ctx_cap(&self) -> usize {
             self.inner.ctx_cap()
         }
+        fn kv_quant(&self) -> NanbeigeKvQuant {
+            self.inner.kv_quant()
+        }
         fn pos(&self) -> usize {
             self.inner.pos()
         }
@@ -1915,6 +2020,14 @@ mod tests {
         }
         fn step_dflash2_greedy(&mut self, a: u32) -> Result<(Vec<u32>, usize, usize), Refusal> {
             self.inner.step_dflash2_greedy(a)
+        }
+        fn step_dflash2_sampled(
+            &mut self,
+            a: u32,
+            sampler: &Sampler,
+            history: &History,
+        ) -> Result<(Vec<u32>, usize, usize), Refusal> {
+            self.inner.step_dflash2_sampled(a, sampler, history)
         }
         fn read_last_logits(&self) -> Result<Vec<f32>, Refusal> {
             self.reads.set(self.reads.get() + 1);
@@ -2224,5 +2337,113 @@ mod tests {
         assert!(model.backend.dflash_step_calls > base_df_calls);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sampled_dflash2_and_q8_0_kv_snapshot_guard() {
+        let prompt = vec![3_u32; 20];
+
+        // 1. Without `--sampled-draft`, temperature > 0 stays on single-token decode.
+        let mut off_model = NanbeigeServeModel::new(
+            CountingBackend::new(true),
+            NanbeigeServeOpts {
+                prefix_slots: 0,
+                sampled_draft: false,
+                seed: Some(7),
+                ..NanbeigeServeOpts::default()
+            },
+        );
+        off_model.set_sampling(&SamplingOptions {
+            temperature: Some(0.8),
+            top_p: Some(0.95),
+            ..SamplingOptions::default()
+        });
+        let _ = off_model
+            .generate_cancellable(&prompt, 5, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(off_model.backend.inner.dflash_step_calls, 0);
+        assert_eq!(off_model.backend.inner.dflash_sampled_step_calls, 0);
+
+        // 2. With `--sampled-draft`, temperature > 0 dispatches `step_dflash2_sampled`
+        //    (and never `step_dflash2_greedy`) and records speculative stats.
+        let mut on_model = NanbeigeServeModel::new(
+            CountingBackend::new(true),
+            NanbeigeServeOpts {
+                prefix_slots: 0,
+                sampled_draft: true,
+                seed: Some(7),
+                ..NanbeigeServeOpts::default()
+            },
+        );
+        on_model.set_sampling(&SamplingOptions {
+            temperature: Some(0.8),
+            top_p: Some(0.95),
+            ..SamplingOptions::default()
+        });
+        let g = on_model
+            .generate_cancellable(&prompt, 5, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(g.tokens, 5);
+        assert_eq!(on_model.backend.inner.dflash_step_calls, 0);
+        assert!(on_model.backend.inner.dflash_sampled_step_calls > 0);
+        assert!(on_model.spec_rounds > 0);
+
+        // 3. `logprobs` and `--deterministic` still disable sampled DFlash2.
+        let prev_sampled = on_model.backend.inner.dflash_sampled_step_calls;
+        on_model.set_logprobs_request(Some(5));
+        let _ = on_model
+            .generate_cancellable(&prompt, 4, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(
+            on_model.backend.inner.dflash_sampled_step_calls,
+            prev_sampled
+        );
+        on_model.set_logprobs_request(None);
+        on_model.set_deterministic(true);
+        let _ = on_model
+            .generate_cancellable(&prompt, 4, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(
+            on_model.backend.inner.dflash_sampled_step_calls,
+            prev_sampled
+        );
+
+        // 4. Q8_0 KV cache uses `kv_cache_bytes_for` (~53.1% of FP16) in RAM cap
+        //    check: 20 tokens = 3.44 MiB FP16 vs 1.83 MiB Q8_0, so a 2 MiB ceiling
+        //    blocks FP16 export but allows Q8_0 export!
+        let mut f16_be = CountingBackend::new(false);
+        f16_be.inner.kv_quant = NanbeigeKvQuant::F16;
+        let mut m_f16 = NanbeigeServeModel::new(
+            f16_be,
+            NanbeigeServeOpts {
+                prefix_slots: 4,
+                prefix_ram_mib: 2,
+                ..NanbeigeServeOpts::default()
+            },
+        );
+        let _ = m_f16
+            .generate_cancellable(&prompt, 1, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(m_f16.backend.exports.get(), 0);
+
+        let mut q8_be = CountingBackend::new(false);
+        q8_be.inner.kv_quant = NanbeigeKvQuant::Q8_0;
+        let mut m_q8 = NanbeigeServeModel::new(
+            q8_be,
+            NanbeigeServeOpts {
+                prefix_slots: 4,
+                prefix_ram_mib: 2,
+                ..NanbeigeServeOpts::default()
+            },
+        );
+        let _ = m_q8
+            .generate_cancellable(&prompt, 1, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(m_q8.backend.exports.get(), 1);
+
+        // 5. Importing a Q8_0 snapshot into an FP16 backend fails closed.
+        let q8_snap = m_q8.backend.export_kv_snapshot().unwrap();
+        assert_eq!(q8_snap.kv_quant, NanbeigeKvQuant::Q8_0);
+        assert!(m_f16.backend.import_kv_snapshot(&q8_snap).is_err());
     }
 }

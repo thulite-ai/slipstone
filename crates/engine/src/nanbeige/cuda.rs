@@ -41,10 +41,13 @@ use crate::ffi::cuda::{
 use crate::inkling2::weights::GgufFile;
 use crate::inkling2::{DeviceArena, DeviceArenaPlan, DeviceSlice, EntrySpec, parse_entries, shape};
 
-use super::config::{DFlash2GgufConfig, NanbeigeConfig};
+use super::config::{DFlash2GgufConfig, NanbeigeConfig, NanbeigeKvQuant};
 use super::quant::{GgmlQuantKind, GgmlQuantMatrix, read_gguf_f32_vec};
 use super::tok::NanbeigeTokenizer;
-use super::{open_pinned_gguf, ptx_ops, ptx_quant, verify_and_fingerprint_pinned_gguf};
+use super::{
+    DraftSlotProposal, dflash2_selector_sample_host, open_pinned_gguf, ptx_ops, ptx_quant,
+    verify_and_fingerprint_pinned_gguf,
+};
 
 use KernelParam::{F32, Pointer as P, U32};
 
@@ -190,7 +193,7 @@ pub const QUANT_ENTRIES: [EntrySpec; 20] = [
 ];
 
 /// Every `.entry` of [`NANBEIGE_OPS_PTX`], in source order.
-pub const OPS_ENTRIES: [EntrySpec; 16] = [
+pub const OPS_ENTRIES: [EntrySpec; 18] = [
     EntrySpec {
         name: "nb_rmsnorm_f32",
         params: P_RMS,
@@ -254,6 +257,14 @@ pub const OPS_ENTRIES: [EntrySpec; 16] = [
     EntrySpec {
         name: "nb_lora_project_b_add_f32",
         params: P_LORA_B,
+    },
+    EntrySpec {
+        name: "nb_rope_kv_norm_q8_0_f32",
+        params: P_ROPE_KV,
+    },
+    EntrySpec {
+        name: "nb_gqa_attn_splitk_q8_0_f32",
+        params: P_ATTN_SK,
     },
 ];
 
@@ -330,6 +341,8 @@ pub struct NanbeigeCudaKernels {
     topk16_s2: Function,
     lora_project_a: Function,
     lora_project_b_add: Function,
+    rope_kv_norm_q8_0: Function,
+    attn_splitk_q8_0: Function,
 }
 
 impl NanbeigeCudaKernels {
@@ -397,6 +410,10 @@ impl NanbeigeCudaKernels {
         let lora_project_a = mod_ops.function_typed("nb_lora_project_a_f32", P_LORA_A.to_vec())?;
         let lora_project_b_add =
             mod_ops.function_typed("nb_lora_project_b_add_f32", P_LORA_B.to_vec())?;
+        let rope_kv_norm_q8_0 =
+            mod_ops.function_typed("nb_rope_kv_norm_q8_0_f32", P_ROPE_KV.to_vec())?;
+        let attn_splitk_q8_0 =
+            mod_ops.function_typed("nb_gqa_attn_splitk_q8_0_f32", P_ATTN_SK.to_vec())?;
 
         Ok(Self {
             _mod_quant: mod_quant,
@@ -437,6 +454,8 @@ impl NanbeigeCudaKernels {
             topk16_s2,
             lora_project_a,
             lora_project_b_add,
+            rope_kv_norm_q8_0,
+            attn_splitk_q8_0,
         })
     }
 
@@ -776,6 +795,54 @@ impl NanbeigeCudaKernels {
         self.rope_kv_norm.launch_dims(Some(stream), dims, &args)
     }
 
+    /// Launch fused `NORM` RoPE on `Q` and `K` + symmetric `Q8_0` KV cache store.
+    pub fn rope_kv_norm_q8_0(
+        &self,
+        stream: &Stream,
+        q: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        inv_freq: &Buffer,
+        pos_ptr: &Buffer,
+        batch: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        layer_slot: usize,
+        ctx_cap: usize,
+    ) -> Result<(), Refusal> {
+        if head_dim == 0 || !head_dim.is_multiple_of(32) || head_dim > 256 {
+            return Err(shape(
+                "nanbeige rope_kv_norm_q8_0",
+                format!("unsupported head_dim {head_dim} for Q8_0 KV"),
+            ));
+        }
+        let dims = LaunchDims {
+            grid: [u32_of(n_heads)?, u32_of(batch)?, 1],
+            block: [u32_of(head_dim / 2)?, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let args = [
+            Arg::Buffer(q),
+            Arg::Buffer(k),
+            Arg::Buffer(v),
+            Arg::Buffer(k_cache),
+            Arg::Buffer(v_cache),
+            Arg::Buffer(inv_freq),
+            Arg::Buffer(pos_ptr),
+            Arg::U32(u32_of(batch)?),
+            Arg::U32(u32_of(n_heads)?),
+            Arg::U32(u32_of(n_kv_heads)?),
+            Arg::U32(u32_of(head_dim)?),
+            Arg::U32(u32_of(layer_slot)?),
+            Arg::U32(u32_of(ctx_cap)?),
+        ];
+        self.rope_kv_norm_q8_0
+            .launch_dims(Some(stream), dims, &args)
+    }
+
     /// Launch Split-K GQA FlashAttention + combine over FP16 KV cache.
     pub fn gqa_attn(
         &self,
@@ -829,6 +896,83 @@ impl NanbeigeCudaKernels {
             Arg::U32(u32::from(causal)),
         ];
         self.attn_splitk
+            .launch_dims(Some(stream), dims_sk, &args_sk)?;
+        if n_splits == 1 {
+            return Ok(());
+        }
+
+        let dims_cb = LaunchDims {
+            grid: [u32_of(n_heads)?, u32_of(batch)?, 1],
+            block: [128, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let args_cb = [
+            Arg::Buffer(part_o),
+            Arg::Buffer(part_m),
+            Arg::Buffer(part_l),
+            Arg::Buffer(out),
+            Arg::U32(u32_of(batch)?),
+            Arg::U32(u32_of(n_heads)?),
+            Arg::U32(u32_of(head_dim)?),
+            Arg::U32(u32_of(n_splits)?),
+        ];
+        self.attn_combine
+            .launch_dims(Some(stream), dims_cb, &args_cb)
+    }
+
+    /// Launch Split-K GQA FlashAttention + combine over symmetric `Q8_0` KV cache.
+    pub fn gqa_attn_q8_0(
+        &self,
+        stream: &Stream,
+        q: &Buffer,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        part_o: &Buffer,
+        part_m: &Buffer,
+        part_l: &Buffer,
+        out: &Buffer,
+        pos_ptr: &Buffer,
+        batch: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        layer_slot: usize,
+        ctx_cap: usize,
+        n_splits: usize,
+        causal: bool,
+    ) -> Result<(), Refusal> {
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(32) {
+            return Err(shape(
+                "nanbeige gqa_attn_q8_0",
+                format!("unsupported head_dim {head_dim} for Q8_0 KV"),
+            ));
+        }
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let dims_sk = LaunchDims {
+            grid: [u32_of(n_heads)?, u32_of(n_splits)?, u32_of(batch)?],
+            block: [32, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let dst_po = if n_splits == 1 { out } else { part_o };
+        let args_sk = [
+            Arg::Buffer(q),
+            Arg::Buffer(k_cache),
+            Arg::Buffer(v_cache),
+            Arg::Buffer(dst_po),
+            Arg::Buffer(part_m),
+            Arg::Buffer(part_l),
+            Arg::Buffer(pos_ptr),
+            Arg::U32(u32_of(batch)?),
+            Arg::U32(u32_of(n_heads)?),
+            Arg::U32(u32_of(n_kv_heads)?),
+            Arg::U32(u32_of(head_dim)?),
+            Arg::U32(u32_of(layer_slot)?),
+            Arg::U32(u32_of(ctx_cap)?),
+            Arg::U32(u32_of(n_splits)?),
+            Arg::F32(scale),
+            Arg::U32(u32::from(causal)),
+        ];
+        self.attn_splitk_q8_0
             .launch_dims(Some(stream), dims_sk, &args_sk)?;
         if n_splits == 1 {
             return Ok(());
@@ -1237,6 +1381,7 @@ pub struct NanbeigeCudaEngine {
     tokenizer: NanbeigeTokenizer,
     fingerprint: Option<[u8; 32]>,
     ctx_cap: usize,
+    kv_quant: NanbeigeKvQuant,
     pos: usize,
     vram_bytes: usize,
     token_embd: DevQuantMatrix,
@@ -1274,6 +1419,29 @@ impl NanbeigeCudaEngine {
         ctx: &Context,
         gguf_path: &Path,
         ctx_cap: usize,
+        compute_fingerprint: bool,
+    ) -> Result<Self, Refusal> {
+        Self::load_with_options(
+            ctx,
+            gguf_path,
+            ctx_cap,
+            NanbeigeKvQuant::F16,
+            compute_fingerprint,
+        )
+    }
+
+    /// Load a `Nanbeige` GGUF model directly onto NVIDIA CUDA with explicit
+    /// KV cache storage precision (`F16` or `Q8_0`) and optional SHA-256
+    /// checkpoint fingerprinting.
+    ///
+    /// # Errors
+    /// Returns [`Refusal`] on invalid GGUF metadata/shapes, file mutation,
+    /// CUDA JIT failure, or insufficient VRAM.
+    pub fn load_with_options(
+        ctx: &Context,
+        gguf_path: &Path,
+        ctx_cap: usize,
+        kv_quant: NanbeigeKvQuant,
         compute_fingerprint: bool,
     ) -> Result<Self, Refusal> {
         let (mut gguf, stamp) = open_pinned_gguf(gguf_path)?;
@@ -1454,11 +1622,11 @@ impl NanbeigeCudaEngine {
         }
         let inv_freq = arena.upload(&inv_freq_bytes)?;
 
-        // KV cache across all `total_layers = n_layers * num_loops` logical layers (FP16).
+        // KV cache across all `total_layers = n_layers * num_loops` logical layers.
+        let kv_row_bytes = kv_quant.row_bytes(kvw).ok_or(Refusal::Size)?;
         let kv_one_bytes = total_layers
             .checked_mul(ctx_cap)
-            .and_then(|v| v.checked_mul(kvw))
-            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_mul(kv_row_bytes))
             .ok_or(Refusal::Size)?;
         let k_cache = DeviceSlice::<u8>::scratch(ctx, kv_one_bytes)?;
         let v_cache = DeviceSlice::<u8>::scratch(ctx, kv_one_bytes)?;
@@ -1525,6 +1693,7 @@ impl NanbeigeCudaEngine {
             tokenizer,
             fingerprint,
             ctx_cap,
+            kv_quant,
             pos: 0,
             vram_bytes,
             token_embd,
@@ -1569,6 +1738,12 @@ impl NanbeigeCudaEngine {
     #[must_use]
     pub const fn ctx_cap(&self) -> usize {
         self.ctx_cap
+    }
+
+    /// Configured KV cache storage precision (`F16` or `Q8_0`).
+    #[must_use]
+    pub const fn kv_quant(&self) -> NanbeigeKvQuant {
+        self.kv_quant
     }
 
     /// Approximate total GPU VRAM bytes allocated for weights, KV cache, and scratch.
@@ -1854,42 +2029,82 @@ impl NanbeigeCudaEngine {
                 batch,
             )?;
 
-            k.rope_kv_norm(
-                stream,
-                s.q.buffer(),
-                s.k.buffer(),
-                s.v.buffer(),
-                self.k_cache.buffer(),
-                self.v_cache.buffer(),
-                self.inv_freq.buffer(),
-                s.d_pos.buffer(),
-                batch,
-                self.cfg.n_heads,
-                self.cfg.n_kv_heads,
-                self.cfg.head_dim,
-                il,
-                self.ctx_cap,
-            )?;
-
-            k.gqa_attn(
-                stream,
-                s.q.buffer(),
-                self.k_cache.buffer(),
-                self.v_cache.buffer(),
-                s.part_o.buffer(),
-                s.part_m.buffer(),
-                s.part_l.buffer(),
-                s.attn_out.buffer(),
-                s.d_pos.buffer(),
-                batch,
-                self.cfg.n_heads,
-                self.cfg.n_kv_heads,
-                self.cfg.head_dim,
-                il,
-                self.ctx_cap,
-                n_splits,
-                true,
-            )?;
+            match self.kv_quant {
+                NanbeigeKvQuant::F16 => {
+                    k.rope_kv_norm(
+                        stream,
+                        s.q.buffer(),
+                        s.k.buffer(),
+                        s.v.buffer(),
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        self.inv_freq.buffer(),
+                        s.d_pos.buffer(),
+                        batch,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                    )?;
+                    k.gqa_attn(
+                        stream,
+                        s.q.buffer(),
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        s.part_o.buffer(),
+                        s.part_m.buffer(),
+                        s.part_l.buffer(),
+                        s.attn_out.buffer(),
+                        s.d_pos.buffer(),
+                        batch,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                        n_splits,
+                        true,
+                    )?;
+                }
+                NanbeigeKvQuant::Q8_0 => {
+                    k.rope_kv_norm_q8_0(
+                        stream,
+                        s.q.buffer(),
+                        s.k.buffer(),
+                        s.v.buffer(),
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        self.inv_freq.buffer(),
+                        s.d_pos.buffer(),
+                        batch,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                    )?;
+                    k.gqa_attn_q8_0(
+                        stream,
+                        s.q.buffer(),
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        s.part_o.buffer(),
+                        s.part_m.buffer(),
+                        s.part_l.buffer(),
+                        s.attn_out.buffer(),
+                        s.d_pos.buffer(),
+                        batch,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                        n_splits,
+                        true,
+                    )?;
+                }
+            }
 
             k.gemm(
                 stream,
@@ -2294,13 +2509,86 @@ impl NanbeigeCudaEngine {
         Ok((emitted, n_draft, accepted))
     }
 
-    /// Export all `total_layers` FP16 KV cache slices for positions `0..self.pos`.
+    /// Execute one full lossless sampled **`DFlash2`** speculative decode round
+    /// using exact full-vocabulary `f64` Leviathan/Chen rejection sampling.
+    pub fn step_dflash2_sampled(
+        &mut self,
+        anchor_token: u32,
+        drafter: &mut DFlash2CudaDrafter,
+        sampler: &crate::sampling::Sampler,
+        history: &crate::sampling::History,
+        stream: &Stream,
+    ) -> Result<(Vec<u32>, usize, usize), Refusal> {
+        let bs = drafter.cfg.block_size;
+        let max_avail = self.ctx_cap.saturating_sub(self.pos);
+        if max_avail < bs || self.pos + bs > drafter.ctx_cap {
+            let _ = self.step_decode(anchor_token, stream)?;
+            let logits = self.read_last_logits(stream)?;
+            let scores = history.penalize(sampler, &logits);
+            let next = sampler.pick_scores(&scores, self.pos as u64);
+            return Ok((vec![next], 0, 0));
+        }
+
+        let pos0 = self.pos;
+        let proposals = drafter.draft_block_sampled(anchor_token, pos0, self, sampler, stream)?;
+        let n_draft = proposals.len();
+
+        let mut verify_toks = Vec::with_capacity(1 + n_draft);
+        verify_toks.push(anchor_token);
+        for p in &proposals {
+            verify_toks.push(p.token);
+        }
+
+        let tap_layers = drafter.cfg.target_layers.clone();
+        let _ = self.verify_batch_with_taps(&verify_toks, &tap_layers, stream)?;
+        let verify_logits = self.read_batch_logits(verify_toks.len(), stream)?;
+        let vocab = self.cfg.vocab_size;
+
+        let mut hist = history.clone();
+        let mut emitted = Vec::with_capacity(1 + n_draft);
+        let mut accepted = 0_usize;
+        for (i, prop) in proposals.iter().enumerate() {
+            let row = &verify_logits[i * vocab..(i + 1) * vocab];
+            let scores = hist.penalize(sampler, row);
+            let (tok, ok) = sampler.verify_speculative_scores(
+                &scores,
+                prop.token,
+                (&prop.probs, &prop.cand_ids),
+                (pos0 + 1 + i) as u64,
+            );
+            emitted.push(tok);
+            hist.push(tok);
+            if ok {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        if accepted == n_draft {
+            let bonus_row = &verify_logits[n_draft * vocab..(n_draft + 1) * vocab];
+            let scores = hist.penalize(sampler, bonus_row);
+            let bonus = sampler.pick_scores(&scores, (pos0 + 1 + n_draft) as u64);
+            emitted.push(bonus);
+        }
+
+        let committed = 1 + accepted;
+        self.pos = pos0 + committed;
+
+        if let Some(ref taps_buf) = self.scratch.taps {
+            drafter.inject_context(pos0, committed, taps_buf.buffer(), &self.kernels, stream)?;
+        }
+
+        Ok((emitted, n_draft, accepted))
+    }
+
+    /// Export all `total_layers` KV cache slices for positions `0..self.pos`.
     pub fn export_kv_snapshot(&self, stream: &Stream) -> Result<NanbeigeKvSnapshot, Refusal> {
         let total_layers = self.cfg.total_layers();
         let kvw = self.cfg.kv_width();
+        let row_bytes = self.kv_quant.row_bytes(kvw).ok_or(Refusal::Size)?;
         let seq_len = self.pos;
-        let layer_bytes = seq_len * kvw * 2;
-        let cap_layer_bytes = self.ctx_cap * kvw * 2;
+        let layer_bytes = seq_len.checked_mul(row_bytes).ok_or(Refusal::Size)?;
+        let cap_layer_bytes = self.ctx_cap.checked_mul(row_bytes).ok_or(Refusal::Size)?;
         let mut k_bytes = vec![0_u8; total_layers * layer_bytes];
         let mut v_bytes = vec![0_u8; total_layers * layer_bytes];
         if seq_len > 0 {
@@ -2318,12 +2606,13 @@ impl NanbeigeCudaEngine {
             seq_len,
             total_layers,
             kv_width: kvw,
+            kv_quant: self.kv_quant,
             k_bytes,
             v_bytes,
         })
     }
 
-    /// Restore an exact FP16 KV snapshot across all `total_layers` logical layers.
+    /// Restore an exact KV snapshot across all `total_layers` logical layers.
     pub fn import_kv_snapshot(
         &mut self,
         snap: &NanbeigeKvSnapshot,
@@ -2332,8 +2621,8 @@ impl NanbeigeCudaEngine {
         self.import_kv_snapshot_prefix(snap, snap.seq_len, stream)
     }
 
-    /// Restore the first `copy_len <= snap.seq_len` positions of an exact FP16
-    /// KV snapshot across all `total_layers` logical layers.
+    /// Restore the first `copy_len <= snap.seq_len` positions of a KV snapshot
+    /// across all `total_layers` logical layers (rejecting any `kv_quant` mismatch).
     pub fn import_kv_snapshot_prefix(
         &mut self,
         snap: &NanbeigeKvSnapshot,
@@ -2342,6 +2631,16 @@ impl NanbeigeCudaEngine {
     ) -> Result<(), Refusal> {
         let total_layers = self.cfg.total_layers();
         let kvw = self.cfg.kv_width();
+        if snap.kv_quant != self.kv_quant {
+            return Err(shape(
+                "nanbeige snapshot",
+                format!(
+                    "snapshot kv_quant {} != engine kv_quant {}",
+                    snap.kv_quant.as_str(),
+                    self.kv_quant.as_str()
+                ),
+            ));
+        }
         if snap.total_layers != total_layers || snap.kv_width != kvw {
             return Err(shape(
                 "nanbeige snapshot",
@@ -2360,20 +2659,14 @@ impl NanbeigeCudaEngine {
                 ),
             ));
         }
-        let layer_bytes = snap
-            .seq_len
-            .checked_mul(kvw)
-            .and_then(|v| v.checked_mul(2))
-            .ok_or(Refusal::Size)?;
-        let copy_bytes = copy_len
-            .checked_mul(kvw)
-            .and_then(|v| v.checked_mul(2))
-            .ok_or(Refusal::Size)?;
+        let row_bytes = self.kv_quant.row_bytes(kvw).ok_or(Refusal::Size)?;
+        let layer_bytes = snap.seq_len.checked_mul(row_bytes).ok_or(Refusal::Size)?;
+        let copy_bytes = copy_len.checked_mul(row_bytes).ok_or(Refusal::Size)?;
         let expected_bytes = total_layers.checked_mul(layer_bytes).ok_or(Refusal::Size)?;
         if snap.k_bytes.len() != expected_bytes || snap.v_bytes.len() != expected_bytes {
             return Err(shape("nanbeige snapshot", "truncated K/V snapshot buffers"));
         }
-        let cap_layer_bytes = self.ctx_cap * kvw * 2;
+        let cap_layer_bytes = self.ctx_cap.checked_mul(row_bytes).ok_or(Refusal::Size)?;
         if copy_bytes > 0 {
             stream.synchronize()?;
             for il in 0..total_layers {
@@ -3147,14 +3440,17 @@ impl DFlash2CudaDrafter {
         )
     }
 
-    /// Propose `block_size - 1` draft tokens starting from `anchor_token` at `pos0`.
-    pub fn draft_block(
+    #[allow(
+        clippy::type_complexity,
+        reason = "internal tuple of (unary_vals, cand_ids, gates) host buffers"
+    )]
+    fn draft_block_raw(
         &mut self,
         anchor_token: u32,
         pos0: usize,
         target: &NanbeigeCudaEngine,
         stream: &Stream,
-    ) -> Result<Vec<u32>, Refusal> {
+    ) -> Result<(Vec<f32>, Vec<u32>, Vec<f32>), Refusal> {
         let bs = self.cfg.block_size;
         let n_slots = bs - 1;
         let top_k = self.cfg.selector_top_k;
@@ -3213,7 +3509,19 @@ impl DFlash2CudaDrafter {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
+        Ok((unary_vals, cand_ids, gates))
+    }
 
+    /// Propose `block_size - 1` greedy draft tokens starting from `anchor_token` at `pos0`.
+    pub fn draft_block(
+        &mut self,
+        anchor_token: u32,
+        pos0: usize,
+        target: &NanbeigeCudaEngine,
+        stream: &Stream,
+    ) -> Result<Vec<u32>, Refusal> {
+        let (unary_vals, cand_ids, gates) =
+            self.draft_block_raw(anchor_token, pos0, target, stream)?;
         dflash2_selector_walk_host(
             &self.cfg,
             anchor_token,
@@ -3222,6 +3530,31 @@ impl DFlash2CudaDrafter {
             &gates,
             &self.selector_predecessor,
             &self.selector_successor,
+        )
+    }
+
+    /// Propose `block_size - 1` sampled draft tokens with exact `Q` distributions
+    /// starting from `anchor_token` at `pos0`.
+    pub fn draft_block_sampled(
+        &mut self,
+        anchor_token: u32,
+        pos0: usize,
+        target: &NanbeigeCudaEngine,
+        sampler: &crate::sampling::Sampler,
+        stream: &Stream,
+    ) -> Result<Vec<DraftSlotProposal>, Refusal> {
+        let (unary_vals, cand_ids, gates) =
+            self.draft_block_raw(anchor_token, pos0, target, stream)?;
+        dflash2_selector_sample_host(
+            &self.cfg,
+            anchor_token,
+            &unary_vals,
+            &cand_ids,
+            &gates,
+            &self.selector_predecessor,
+            &self.selector_successor,
+            sampler,
+            (pos0 + 1) as u64,
         )
     }
 }
@@ -4165,6 +4498,218 @@ mod tests {
                 standalone[..],
                 "DFlash2 speculative tokens diverged from standalone greedy!"
             );
+        }
+    }
+
+    #[test]
+    fn cuda_q8_0_kv_rope_and_gqa_match_f64_reference() {
+        let Ok(cuda) = Cuda::load() else {
+            return;
+        };
+        let Ok(ctx) = cuda.device(0).and_then(|d| d.context()) else {
+            return;
+        };
+        let stream = ctx.stream().unwrap();
+        let kernels = NanbeigeCudaKernels::load(&ctx).unwrap();
+
+        let batch = 5_usize;
+        let n_heads = 12_usize;
+        let n_kv_heads = 4_usize;
+        let head_dim = 128_usize;
+        let ctx_cap = 32_usize;
+        let layer_slot = 1_usize;
+        let total_layers = 2_usize;
+        let kvw = n_kv_heads * head_dim;
+        let row_bytes = NanbeigeKvQuant::Q8_0.row_bytes(kvw).unwrap();
+        assert_eq!(row_bytes, (kvw / 32) * 34);
+
+        // Include a subnormal-scale position (token 2, scale ~ 1e-12 -> f16 0.0)
+        // to prove zero-scale Q8_0 clamping produces exact 0.0 with zero NaNs.
+        let mut q_host = vec![0.0_f32; batch * n_heads * head_dim];
+        let mut k_host = vec![0.0_f32; batch * kvw];
+        let mut v_host = vec![0.0_f32; batch * kvw];
+        for b in 0..batch {
+            let amp = if b == 2 { 1e-12_f32 } else { 0.15_f32 };
+            for i in 0..n_heads * head_dim {
+                q_host[b * n_heads * head_dim + i] =
+                    ((((b * 31 + i * 7 + 3) % 29) as f32) - 14.0) * 0.05;
+            }
+            for i in 0..kvw {
+                k_host[b * kvw + i] = ((((b * 17 + i * 11 + 5) % 23) as f32) - 11.0) * amp;
+                v_host[b * kvw + i] = ((((b * 13 + i * 19 + 1) % 27) as f32) - 13.0) * amp;
+            }
+        }
+
+        let inv_freq_bytes = precompute_inv_freq_f64(head_dim, 120_000_000.0);
+        let d_inv = ctx.alloc(inv_freq_bytes.len()).unwrap();
+        d_inv.upload(&inv_freq_bytes).unwrap();
+        let d_pos = ctx.alloc(4).unwrap();
+        let pos0 = 3_usize;
+        d_pos.upload(&(pos0 as u32).to_le_bytes()).unwrap();
+
+        let to_le = |s: &[f32]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let d_q = ctx.alloc(q_host.len() * 4).unwrap();
+        let d_k = ctx.alloc(k_host.len() * 4).unwrap();
+        let d_v = ctx.alloc(v_host.len() * 4).unwrap();
+        d_q.upload(&to_le(&q_host)).unwrap();
+        d_k.upload(&to_le(&k_host)).unwrap();
+        d_v.upload(&to_le(&v_host)).unwrap();
+
+        let kv_bytes = total_layers * ctx_cap * row_bytes;
+        let d_kc = ctx.alloc(kv_bytes).unwrap();
+        let d_vc = ctx.alloc(kv_bytes).unwrap();
+        d_kc.upload(&vec![0_u8; kv_bytes]).unwrap();
+        d_vc.upload(&vec![0_u8; kv_bytes]).unwrap();
+
+        // Populate prefix positions 0..pos0 with clean Q8_0 data via the kernel itself.
+        let mut q_pre = vec![0.0_f32; pos0 * n_heads * head_dim];
+        let mut k_pre = vec![0.0_f32; pos0 * kvw];
+        let mut v_pre = vec![0.0_f32; pos0 * kvw];
+        for i in 0..q_pre.len() {
+            q_pre[i] = (((i * 5 + 1) % 19) as f32 - 9.0) * 0.04;
+        }
+        for i in 0..k_pre.len() {
+            k_pre[i] = (((i * 3 + 7) % 17) as f32 - 8.0) * 0.08;
+            v_pre[i] = (((i * 9 + 2) % 21) as f32 - 10.0) * 0.08;
+        }
+        let d_qp = ctx.alloc(q_pre.len() * 4).unwrap();
+        let d_kp = ctx.alloc(k_pre.len() * 4).unwrap();
+        let d_vp = ctx.alloc(v_pre.len() * 4).unwrap();
+        d_qp.upload(&to_le(&q_pre)).unwrap();
+        d_kp.upload(&to_le(&k_pre)).unwrap();
+        d_vp.upload(&to_le(&v_pre)).unwrap();
+        let d_pos0 = ctx.alloc(4).unwrap();
+        d_pos0.upload(&0_u32.to_le_bytes()).unwrap();
+        kernels
+            .rope_kv_norm_q8_0(
+                &stream, &d_qp, &d_kp, &d_vp, &d_kc, &d_vc, &d_inv, &d_pos0, pos0, n_heads,
+                n_kv_heads, head_dim, layer_slot, ctx_cap,
+            )
+            .unwrap();
+        kernels
+            .rope_kv_norm_q8_0(
+                &stream, &d_q, &d_k, &d_v, &d_kc, &d_vc, &d_inv, &d_pos, batch, n_heads,
+                n_kv_heads, head_dim, layer_slot, ctx_cap,
+            )
+            .unwrap();
+        stream.synchronize().unwrap();
+
+        // Download rotated Q and raw Q8_0 K/V cache bytes, dequantize Q8_0 blocks on host,
+        // and compare both Q8_0 quantization fidelity AND GQA attention against exact f64.
+        let mut q_rot_bytes = vec![0_u8; q_host.len() * 4];
+        d_q.download(&mut q_rot_bytes).unwrap();
+        let q_rot: Vec<f32> = q_rot_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        let mut kc_bytes = vec![0_u8; kv_bytes];
+        let mut vc_bytes = vec![0_u8; kv_bytes];
+        d_kc.download(&mut kc_bytes).unwrap();
+        d_vc.download(&mut vc_bytes).unwrap();
+
+        let total_seq = pos0 + batch;
+        let dequant_row = |buf: &[u8], pos: usize| -> Vec<f64> {
+            let off = (layer_slot * ctx_cap + pos) * row_bytes;
+            let row = &buf[off..off + row_bytes];
+            let mut out = Vec::with_capacity(kvw);
+            for blk in row.chunks_exact(34) {
+                let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
+                let d = f64::from(crate::gdn::ptq1::f16_to_f32(d_bits));
+                for &qb in &blk[2..] {
+                    out.push(d * f64::from(qb.cast_signed()));
+                }
+            }
+            out
+        };
+
+        // Verify subnormal row (pos0 + 2) quantized cleanly to exact zeros (no NaN/inf).
+        let sub_k = dequant_row(&kc_bytes, pos0 + 2);
+        let sub_v = dequant_row(&vc_bytes, pos0 + 2);
+        assert!(sub_k.iter().all(|&x| x == 0.0));
+        assert!(sub_v.iter().all(|&x| x == 0.0));
+
+        // Verify rotated K at normal row (pos0 + 1) matches f64 RoPE within Q8_0 step tolerance.
+        let mut k_ref = k_host[kvw..2 * kvw].to_vec();
+        apply_rope_norm(&mut k_ref, n_kv_heads, head_dim, pos0 + 1, 120_000_000.0);
+        let k_dq = dequant_row(&kc_bytes, pos0 + 1);
+        let mut max_q_err = 0.0_f64;
+        for (a, b) in k_dq.iter().zip(k_ref.iter()) {
+            max_q_err = max_q_err.max((a - f64::from(*b)).abs());
+        }
+        assert!(
+            max_q_err < 0.025,
+            "Q8_0 RoPE K quant error too large: {max_q_err}"
+        );
+
+        let k_deq: Vec<Vec<f64>> = (0..total_seq).map(|p| dequant_row(&kc_bytes, p)).collect();
+        let v_deq: Vec<Vec<f64>> = (0..total_seq).map(|p| dequant_row(&vc_bytes, p)).collect();
+
+        let max_splits = 16_usize;
+        let d_po = ctx
+            .alloc(batch * n_heads * max_splits * head_dim * 4)
+            .unwrap();
+        let d_pm = ctx.alloc(batch * n_heads * max_splits * 4).unwrap();
+        let d_pl = ctx.alloc(batch * n_heads * max_splits * 4).unwrap();
+        let d_out = ctx.alloc(batch * n_heads * head_dim * 4).unwrap();
+
+        let scale = 1.0_f64 / (head_dim as f64).sqrt();
+        let group = n_heads / n_kv_heads;
+
+        for &causal in &[true, false] {
+            for &n_splits in &[1_usize, 4, 16] {
+                kernels
+                    .gqa_attn_q8_0(
+                        &stream, &d_q, &d_kc, &d_vc, &d_po, &d_pm, &d_pl, &d_out, &d_pos, batch,
+                        n_heads, n_kv_heads, head_dim, layer_slot, ctx_cap, n_splits, causal,
+                    )
+                    .unwrap();
+                stream.synchronize().unwrap();
+                let mut out_bytes = vec![0_u8; batch * n_heads * head_dim * 4];
+                d_out.download(&mut out_bytes).unwrap();
+                let got: Vec<f32> = out_bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+
+                for b in 0..batch {
+                    let kv_len = if causal { pos0 + b + 1 } else { total_seq };
+                    for h in 0..n_heads {
+                        let kvh = h / group;
+                        let q_off = (b * n_heads + h) * head_dim;
+                        let mut scores = Vec::with_capacity(kv_len);
+                        let mut max_s = f64::NEG_INFINITY;
+                        for t in 0..kv_len {
+                            let mut dot = 0.0_f64;
+                            for d in 0..head_dim {
+                                dot += f64::from(q_rot[q_off + d]) * k_deq[t][kvh * head_dim + d];
+                            }
+                            let s = dot * scale;
+                            max_s = max_s.max(s);
+                            scores.push(s);
+                        }
+                        let mut denom = 0.0_f64;
+                        let mut acc = vec![0.0_f64; head_dim];
+                        for (t, &s) in scores.iter().enumerate() {
+                            let w = (s - max_s).exp();
+                            denom += w;
+                            for d in 0..head_dim {
+                                acc[d] += w * v_deq[t][kvh * head_dim + d];
+                            }
+                        }
+                        for d in 0..head_dim {
+                            let ref_v = acc[d] / denom;
+                            let g = got[q_off + d];
+                            assert!(g.is_finite(), "non-finite GQA Q8_0 output");
+                            let err = (f64::from(g) - ref_v).abs();
+                            assert!(
+                                err < 2e-4,
+                                "CUDA GQA Q8_0 mismatch causal={causal} splits={n_splits} b={b} h={h} d={d} got={g} ref={ref_v} err={err}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

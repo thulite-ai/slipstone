@@ -65,12 +65,13 @@ stderr.
   --think LEVEL     none, low, medium, high or xhigh (Metal Bonsai `run`
                     toggles thinking off for `none` and on otherwise)
   --ctx-size N      context window (default 32768 Bonsai, 131072 Inkling CUDA,
-                    262144 Inkling Metal)
+                    262144 Inkling Metal, 16384 Nanbeige)
+  --kv-quant MODE   Nanbeige: KV cache precision (`f16` default or `q8_0` ~47% smaller)
   --draft-len N     Bonsai: speculative MTP draft length (0..=7, default 7)
   --no-draft-adapt  Bonsai (Metal): keep fixed --draft-len instead of adapting
   --no-mtp          Bonsai (Metal): skip loading blk.64 MTP weights and KV cache
-  --sample          Bonsai: enable model-recommended sampling
-  --sampled-draft   Bonsai (Metal): Leviathan/Chen sampled MTP verification
+  --sample          Bonsai/Nanbeige: enable model-recommended sampling
+  --sampled-draft   Bonsai (Metal) / Nanbeige: Leviathan/Chen sampled verification
   --tree-draft      Bonsai (Metal): Twig-8A tree verification (8 nodes, depth <= 4)
   --scan-policy M   opt-in pre-flight metadata supply-chain scan (`off`, `warn`,
                     `strict`; default `off`; `strict` blocks High/Critical)
@@ -103,7 +104,8 @@ bounded FIFO for waiting requests:
   --alias <name>        model name clients send (default bonsai-2.5-27b or
                         inkling-2-mini; requests with another name get 404)
   --ctx-size N          context window (default 262144 CUDA / Inkling Metal,
-                        65536 Bonsai Metal; use 196608 for Inkling on 16 GB CUDA)
+                        65536 Bonsai Metal, 32768 Nanbeige; use 196608 for Inkling on 16 GB CUDA)
+  --kv-quant MODE       Nanbeige: KV cache precision (`f16` default or `q8_0` ~47% smaller)
   --max-output-tokens N longest reply
   --draft-gguf <gguf>   Nanbeige: official DFlash2 drafter GGUF; Inkling: dspark drafter GGUF
   --dflash2-dir <dir>   Inkling (Metal): the DFlash2 speculative drafter folder
@@ -121,7 +123,7 @@ bounded FIFO for waiting requests:
                         (per-request sampling fields apply either way)
   --presence-penalty F  Bonsai/Loyal: server-default presence_penalty (-2.0..=2.0,
                         default 0.0; e.g. 1.5 for Loyal 6GB tool calls)
-  --sampled-draft       Bonsai: Leviathan/Chen sampled MTP verification
+  --sampled-draft       Bonsai/Nanbeige: Leviathan/Chen sampled speculative verification
   --tree-draft          Bonsai (Metal): Twig-8A tree verification (8 nodes, depth <= 4)
   --prefix-slots N      Bonsai: host-pinned / unified KV prefix cache slots
   --prefix-ram-mib N    Bonsai: pinned host / unified RAM cap in MiB for prefix
@@ -202,8 +204,9 @@ Loads the model, runs the built-in prompts and prints a Markdown table of
 the timings and checks. `--out` writes the full JSON. Exit 0 when every
 check passed, 1 when one failed, 2 when the run was refused.
 
-  Nanbeige (CUDA/Metal): looped Transformer prefill/decode, KV snapshot parity,
-    and optional DFlash2 lossless speculative speedup (`--draft-gguf`).
+  Nanbeige (CUDA/Metal): looped Transformer prefill/decode, KV snapshot parity
+    (`--kv-quant f16|q8_0`), and optional DFlash2 speculative speedup (`--draft-gguf`,
+    `--sampled-draft`).
   Bonsai (CUDA/Metal): prefill and decode speed, parity checks, and
     speculative MTP acceptance (`--sampled-draft`, and `--tree-draft` on Metal).
   Inkling (CUDA): the three-prompt suite; --speculative-suite with

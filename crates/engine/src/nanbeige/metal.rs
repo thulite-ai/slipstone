@@ -23,7 +23,7 @@
 
 use std::path::Path;
 
-use super::config::{DFlash2GgufConfig, NanbeigeConfig};
+use super::config::{DFlash2GgufConfig, NanbeigeConfig, NanbeigeKvQuant};
 use super::msl;
 use super::quant::{
     GGML_Q4_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_BYTES, GGML_Q6_K_BLOCK_BYTES, GGML_Q8_0_BLOCK_BYTES,
@@ -31,8 +31,8 @@ use super::quant::{
 };
 use super::tok::NanbeigeTokenizer;
 use super::{
-    NanbeigeKvSnapshot, dflash2_selector_walk_host, open_pinned_gguf,
-    verify_and_fingerprint_pinned_gguf,
+    DraftSlotProposal, NanbeigeKvSnapshot, dflash2_selector_sample_host,
+    dflash2_selector_walk_host, open_pinned_gguf, verify_and_fingerprint_pinned_gguf,
 };
 use crate::Refusal;
 use crate::ffi::metal::{Arg, Buffer, CommandBatch, Device, Pipeline, RawDispatch};
@@ -90,6 +90,8 @@ const TOPK16_STAGE1: usize = 31;
 const TOPK16_STAGE2: usize = 32;
 const LORA_PROJECT_A: usize = 33;
 const LORA_PROJECT_B_ADD: usize = 34;
+const ROPE_KV_NORM_Q8_0: usize = 35;
+const GQA_SPLITK_Q8_0: usize = 36;
 
 fn u32_of(v: usize) -> Result<u32, Refusal> {
     u32::try_from(v).map_err(|_| Refusal::Size)
@@ -549,6 +551,64 @@ impl NanbeigeMetalKernels {
         })
     }
 
+    /// Interleaved `NORM` RoPE `(2i, 2i+1)` on Q/K + symmetric `Q8_0` KV cache store.
+    pub fn rope_kv_norm_q8_0(
+        &self,
+        cb: &mut CommandBatch<'_>,
+        q: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        cos_sin: &Buffer,
+        batch: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        layer_idx: usize,
+        ctx_cap: usize,
+        pos0: usize,
+    ) -> Result<(), Refusal> {
+        let kn = "nb_rope_kv_norm_q8_0";
+        let half_d = head_dim / 2;
+        if head_dim == 0 || !head_dim.is_multiple_of(32) || half_d > 256 {
+            return Err(shape(
+                kn,
+                format!("unsupported head_dim {head_dim} for Q8_0 KV"),
+            ));
+        }
+        check_bytes(
+            kn,
+            "cos_sin",
+            batch.checked_mul(half_d).and_then(|v| v.checked_mul(8)),
+            cos_sin.bytes(),
+        )?;
+        let params = pack_u32s(&[
+            u32_of(batch)?,
+            u32_of(n_heads)?,
+            u32_of(n_kv_heads)?,
+            u32_of(head_dim)?,
+            u32_of(layer_idx)?,
+            u32_of(ctx_cap)?,
+            u32_of(pos0)?,
+        ]);
+        cb.dispatch(&RawDispatch {
+            pipeline: self.pipe(ROPE_KV_NORM_Q8_0)?,
+            grid: [u32_of(n_heads + n_kv_heads)?, u32_of(batch)?, 1],
+            block: [u32_of(half_d)?, 1, 1],
+            args: &[
+                Arg::Buffer(q),
+                Arg::Buffer(k),
+                Arg::Buffer(v),
+                Arg::Buffer(k_cache),
+                Arg::Buffer(v_cache),
+                Arg::Buffer(cos_sin),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
     /// DFlash2 per-head Q/K RMSNorm + `NEOX` half-split RoPE `(i, i + half)` + FP16 KV store.
     pub fn head_norm_rope_neox_kv(
         &self,
@@ -652,6 +712,81 @@ impl NanbeigeMetalKernels {
         ]);
         cb.dispatch(&RawDispatch {
             pipeline: self.pipe(GQA_SPLITK)?,
+            grid: [u32_of(n_splits)?, u32_of(n_heads)?, u32_of(batch)?],
+            block: [128, 1, 1],
+            args: &[
+                Arg::Buffer(q),
+                Arg::Buffer(k_cache),
+                Arg::Buffer(v_cache),
+                Arg::Buffer(part_o),
+                Arg::Buffer(part_m),
+                Arg::Buffer(part_l),
+                Arg::Bytes(&split_params),
+            ],
+            threadgroup_mem: &[],
+        })?;
+
+        let comb_params = pack_u32s(&[
+            u32_of(batch)?,
+            u32_of(n_heads)?,
+            u32_of(head_dim)?,
+            u32_of(n_splits)?,
+        ]);
+        cb.dispatch(&RawDispatch {
+            pipeline: self.pipe(GQA_COMBINE)?,
+            grid: [u32_of(n_heads)?, u32_of(batch)?, 1],
+            block: [128, 1, 1],
+            args: &[
+                Arg::Buffer(part_o),
+                Arg::Buffer(part_m),
+                Arg::Buffer(part_l),
+                Arg::Buffer(out),
+                Arg::Bytes(&comb_params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Split-K GQA FlashAttention over symmetric `Q8_0` KV cache.
+    pub fn gqa_attn_q8_0(
+        &self,
+        cb: &mut CommandBatch<'_>,
+        q: &Buffer,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        part_o: &Buffer,
+        part_m: &Buffer,
+        part_l: &Buffer,
+        out: &Buffer,
+        batch: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        layer_idx: usize,
+        ctx_cap: usize,
+        pos0: usize,
+        n_splits: usize,
+        causal: bool,
+    ) -> Result<(), Refusal> {
+        let kn = "nb_gqa_attn_q8_0";
+        if head_dim != 128 || n_splits == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+            return Err(shape(kn, "invalid GQA geometry"));
+        }
+        let total_kv_len = pos0.checked_add(batch).ok_or(Refusal::Size)?;
+        let split_params = pack_u32s(&[
+            u32_of(batch)?,
+            u32_of(n_heads)?,
+            u32_of(n_kv_heads)?,
+            u32_of(head_dim)?,
+            u32_of(layer_idx)?,
+            u32_of(ctx_cap)?,
+            u32_of(pos0)?,
+            u32_of(n_splits)?,
+            u32::from(causal),
+            u32_of(total_kv_len)?,
+        ]);
+        cb.dispatch(&RawDispatch {
+            pipeline: self.pipe(GQA_SPLITK_Q8_0)?,
             grid: [u32_of(n_splits)?, u32_of(n_heads)?, u32_of(batch)?],
             block: [128, 1, 1],
             args: &[
@@ -1030,6 +1165,7 @@ pub struct NanbeigeMetalEngine {
     tok: NanbeigeTokenizer,
     fingerprint: Option<[u8; 32]>,
     ctx_cap: usize,
+    kv_quant: NanbeigeKvQuant,
     pos: usize,
     vram_bytes: usize,
     token_embd: MetalQuantMatrix,
@@ -1062,6 +1198,29 @@ impl NanbeigeMetalEngine {
         device: Device,
         gguf_path: &Path,
         ctx_cap: usize,
+        compute_fingerprint: bool,
+    ) -> Result<Self, Refusal> {
+        Self::load_with_options(
+            device,
+            gguf_path,
+            ctx_cap,
+            NanbeigeKvQuant::F16,
+            compute_fingerprint,
+        )
+    }
+
+    /// Stream a `Nanbeige` GGUF into Apple Silicon unified GPU memory with
+    /// explicit KV cache storage precision (`F16` or `Q8_0`) and optional
+    /// inode-pinned SHA-256 checkpoint fingerprinting.
+    ///
+    /// # Errors
+    /// Returns [`Refusal`] on GGUF validation, file mutation, Metal compilation,
+    /// or allocation failure.
+    pub fn load_with_options(
+        device: Device,
+        gguf_path: &Path,
+        ctx_cap: usize,
+        kv_quant: NanbeigeKvQuant,
         compute_fingerprint: bool,
     ) -> Result<Self, Refusal> {
         let (mut gguf, stamp) = open_pinned_gguf(gguf_path)?;
@@ -1173,7 +1332,10 @@ impl NanbeigeMetalEngine {
             Some(lm)
         };
 
-        let kv_one_bytes = cfg.kv_cache_bytes(ctx_cap).ok_or(Refusal::Size)? / 2;
+        let kv_one_bytes = cfg
+            .kv_cache_bytes_for(ctx_cap, kv_quant)
+            .ok_or(Refusal::Size)?
+            / 2;
         let k_cache = alloc_zeroed(&device, kv_one_bytes, &mut vram_bytes)?;
         let v_cache = alloc_zeroed(&device, kv_one_bytes, &mut vram_bytes)?;
 
@@ -1215,6 +1377,7 @@ impl NanbeigeMetalEngine {
             tok,
             fingerprint,
             ctx_cap,
+            kv_quant,
             pos: 0,
             vram_bytes,
             token_embd,
@@ -1274,6 +1437,12 @@ impl NanbeigeMetalEngine {
     #[must_use]
     pub const fn ctx_cap(&self) -> usize {
         self.ctx_cap
+    }
+
+    /// Configured KV cache storage precision (`F16` or `Q8_0`).
+    #[must_use]
+    pub const fn kv_quant(&self) -> NanbeigeKvQuant {
+        self.kv_quant
     }
 
     /// Current KV sequence length.
@@ -1506,42 +1675,82 @@ impl NanbeigeMetalEngine {
                 batch,
             )?;
 
-            k.rope_kv_norm(
-                cb,
-                &s.q,
-                &s.k,
-                &s.v,
-                &self.k_cache,
-                &self.v_cache,
-                &s.cos_sin,
-                batch,
-                self.cfg.n_heads,
-                self.cfg.n_kv_heads,
-                self.cfg.head_dim,
-                il,
-                self.ctx_cap,
-                pos0,
-            )?;
-
-            k.gqa_attn(
-                cb,
-                &s.q,
-                &self.k_cache,
-                &self.v_cache,
-                &s.part_o,
-                &s.part_m,
-                &s.part_l,
-                &s.attn_out,
-                batch,
-                self.cfg.n_heads,
-                self.cfg.n_kv_heads,
-                self.cfg.head_dim,
-                il,
-                self.ctx_cap,
-                pos0,
-                n_splits,
-                true,
-            )?;
+            match self.kv_quant {
+                NanbeigeKvQuant::F16 => {
+                    k.rope_kv_norm(
+                        cb,
+                        &s.q,
+                        &s.k,
+                        &s.v,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.cos_sin,
+                        batch,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                        pos0,
+                    )?;
+                    k.gqa_attn(
+                        cb,
+                        &s.q,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.part_o,
+                        &s.part_m,
+                        &s.part_l,
+                        &s.attn_out,
+                        batch,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                        pos0,
+                        n_splits,
+                        true,
+                    )?;
+                }
+                NanbeigeKvQuant::Q8_0 => {
+                    k.rope_kv_norm_q8_0(
+                        cb,
+                        &s.q,
+                        &s.k,
+                        &s.v,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.cos_sin,
+                        batch,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                        pos0,
+                    )?;
+                    k.gqa_attn_q8_0(
+                        cb,
+                        &s.q,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.part_o,
+                        &s.part_m,
+                        &s.part_l,
+                        &s.attn_out,
+                        batch,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                        pos0,
+                        n_splits,
+                        true,
+                    )?;
+                }
+            }
 
             k.gemm(cb, &lw.attn_output, &s.attn_out, &s.proj_out, batch)?;
             self.maybe_apply_lora(
@@ -1854,12 +2063,83 @@ impl NanbeigeMetalEngine {
         Ok((emitted, n_draft, accepted))
     }
 
-    /// Export all `total_layers` FP16 KV cache slices for positions `0..self.pos`.
+    /// Execute one full lossless sampled **`DFlash2`** speculative decode round
+    /// using exact full-vocabulary `f64` Leviathan/Chen rejection sampling.
+    pub fn step_dflash2_sampled(
+        &mut self,
+        anchor_token: u32,
+        drafter: &mut DFlash2MetalDrafter,
+        sampler: &crate::sampling::Sampler,
+        history: &crate::sampling::History,
+    ) -> Result<(Vec<u32>, usize, usize), Refusal> {
+        let bs = drafter.cfg.block_size;
+        let max_avail = self.ctx_cap.saturating_sub(self.pos);
+        if max_avail < bs || self.pos + bs > drafter.ctx_cap {
+            let _ = self.step_decode(anchor_token)?;
+            let logits = self.read_last_logits()?;
+            let scores = history.penalize(sampler, &logits);
+            let next = sampler.pick_scores(&scores, self.pos as u64);
+            return Ok((vec![next], 0, 0));
+        }
+
+        let pos0 = self.pos;
+        let proposals = drafter.draft_block_sampled(anchor_token, pos0, self, sampler)?;
+        let n_draft = proposals.len();
+
+        let mut verify_toks = Vec::with_capacity(1 + n_draft);
+        verify_toks.push(anchor_token);
+        for p in &proposals {
+            verify_toks.push(p.token);
+        }
+
+        let tap_layers = drafter.cfg.target_layers.clone();
+        let _ = self.verify_batch_with_taps(&verify_toks, &tap_layers)?;
+        let verify_logits = self.read_batch_logits(verify_toks.len())?;
+        let vocab = self.cfg.vocab_size;
+
+        let mut hist = history.clone();
+        let mut emitted = Vec::with_capacity(1 + n_draft);
+        let mut accepted = 0_usize;
+        for (i, prop) in proposals.iter().enumerate() {
+            let row = &verify_logits[i * vocab..(i + 1) * vocab];
+            let scores = hist.penalize(sampler, row);
+            let (tok, ok) = sampler.verify_speculative_scores(
+                &scores,
+                prop.token,
+                (&prop.probs, &prop.cand_ids),
+                (pos0 + 1 + i) as u64,
+            );
+            emitted.push(tok);
+            hist.push(tok);
+            if ok {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        if accepted == n_draft {
+            let bonus_row = &verify_logits[n_draft * vocab..(n_draft + 1) * vocab];
+            let scores = hist.penalize(sampler, bonus_row);
+            let bonus = sampler.pick_scores(&scores, (pos0 + 1 + n_draft) as u64);
+            emitted.push(bonus);
+        }
+
+        let committed = 1 + accepted;
+        self.pos = pos0 + committed;
+
+        if let Some(ref taps_buf) = self.scratch.taps {
+            drafter.inject_context(pos0, committed, taps_buf, self)?;
+        }
+
+        Ok((emitted, n_draft, accepted))
+    }
+
+    /// Export all `total_layers` KV cache slices for positions `0..self.pos`.
     pub fn export_kv_snapshot(&self) -> Result<NanbeigeKvSnapshot, Refusal> {
         let total_layers = self.cfg.total_layers();
         let kv_width = self.cfg.kv_width();
         let seq_len = self.pos;
-        let row_bytes = kv_width.checked_mul(2).ok_or(Refusal::Size)?;
+        let row_bytes = self.kv_quant.row_bytes(kv_width).ok_or(Refusal::Size)?;
         let layer_stride = self.ctx_cap.checked_mul(row_bytes).ok_or(Refusal::Size)?;
         let active_layer_bytes = seq_len.checked_mul(row_bytes).ok_or(Refusal::Size)?;
         let total_bytes = total_layers
@@ -1883,6 +2163,7 @@ impl NanbeigeMetalEngine {
             seq_len,
             total_layers,
             kv_width,
+            kv_quant: self.kv_quant,
             k_bytes,
             v_bytes,
         })
@@ -1894,12 +2175,23 @@ impl NanbeigeMetalEngine {
     }
 
     /// Restore the first `copy_len <= snap.seq_len` positions of a previously
-    /// exported [`NanbeigeKvSnapshot`] into unified GPU memory.
+    /// exported [`NanbeigeKvSnapshot`] into unified GPU memory (rejecting any
+    /// `kv_quant` mismatch fail-closed).
     pub fn import_kv_snapshot_prefix(
         &mut self,
         snap: &NanbeigeKvSnapshot,
         copy_len: usize,
     ) -> Result<(), Refusal> {
+        if snap.kv_quant != self.kv_quant {
+            return Err(shape(
+                "nanbeige_metal import",
+                format!(
+                    "KV snapshot kv_quant {} != engine kv_quant {}",
+                    snap.kv_quant.as_str(),
+                    self.kv_quant.as_str()
+                ),
+            ));
+        }
         if snap.total_layers != self.cfg.total_layers() || snap.kv_width != self.cfg.kv_width() {
             return Err(shape("nanbeige_metal import", "KV snapshot shape mismatch"));
         }
@@ -1912,7 +2204,10 @@ impl NanbeigeMetalEngine {
                 ),
             ));
         }
-        let row_bytes = snap.kv_width.checked_mul(2).ok_or(Refusal::Size)?;
+        let row_bytes = self
+            .kv_quant
+            .row_bytes(snap.kv_width)
+            .ok_or(Refusal::Size)?;
         let layer_stride = self.ctx_cap.checked_mul(row_bytes).ok_or(Refusal::Size)?;
         let active_layer_bytes = snap.seq_len.checked_mul(row_bytes).ok_or(Refusal::Size)?;
         let copy_layer_bytes = copy_len.checked_mul(row_bytes).ok_or(Refusal::Size)?;
@@ -2370,13 +2665,16 @@ impl DFlash2MetalDrafter {
         Ok(())
     }
 
-    /// Propose `block_size - 1` draft tokens starting from `anchor_token` at `pos0`.
-    pub fn draft_block(
+    #[allow(
+        clippy::type_complexity,
+        reason = "internal tuple of (unary_vals, cand_ids, gates) host buffers"
+    )]
+    fn draft_block_raw(
         &mut self,
         anchor_token: u32,
         pos0: usize,
         target: &NanbeigeMetalEngine,
-    ) -> Result<Vec<u32>, Refusal> {
+    ) -> Result<(Vec<f32>, Vec<u32>, Vec<f32>), Refusal> {
         let bs = self.cfg.block_size;
         let n_slots = bs - 1;
         let top_k = self.cfg.selector_top_k;
@@ -2584,6 +2882,17 @@ impl DFlash2MetalDrafter {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
 
+        Ok((unary_vals, cand_ids, gates))
+    }
+
+    /// Propose `block_size - 1` greedy draft tokens starting from `anchor_token` at `pos0`.
+    pub fn draft_block(
+        &mut self,
+        anchor_token: u32,
+        pos0: usize,
+        target: &NanbeigeMetalEngine,
+    ) -> Result<Vec<u32>, Refusal> {
+        let (unary_vals, cand_ids, gates) = self.draft_block_raw(anchor_token, pos0, target)?;
         dflash2_selector_walk_host(
             &self.cfg,
             anchor_token,
@@ -2592,6 +2901,29 @@ impl DFlash2MetalDrafter {
             &gates,
             &self.selector_predecessor,
             &self.selector_successor,
+        )
+    }
+
+    /// Propose `block_size - 1` sampled draft tokens with exact `Q` distributions
+    /// starting from `anchor_token` at `pos0`.
+    pub fn draft_block_sampled(
+        &mut self,
+        anchor_token: u32,
+        pos0: usize,
+        target: &NanbeigeMetalEngine,
+        sampler: &crate::sampling::Sampler,
+    ) -> Result<Vec<DraftSlotProposal>, Refusal> {
+        let (unary_vals, cand_ids, gates) = self.draft_block_raw(anchor_token, pos0, target)?;
+        dflash2_selector_sample_host(
+            &self.cfg,
+            anchor_token,
+            &unary_vals,
+            &cand_ids,
+            &gates,
+            &self.selector_predecessor,
+            &self.selector_successor,
+            sampler,
+            (pos0 + 1) as u64,
         )
     }
 }
@@ -3129,6 +3461,185 @@ mod tests {
                         "metal lora mismatch b={bi} o={o} gpu={} ref={acc} err={err}",
                         got[bi * out_dim + o]
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn metal_q8_0_kv_rope_and_gqa_match_f64_reference() {
+        let Ok(dev) = Device::open() else {
+            return;
+        };
+        let kernels = NanbeigeMetalKernels::compile(&dev).unwrap();
+
+        let batch = 5_usize;
+        let n_heads = 12_usize;
+        let n_kv_heads = 4_usize;
+        let head_dim = 128_usize;
+        let ctx_cap = 32_usize;
+        let layer_idx = 1_usize;
+        let total_layers = 2_usize;
+        let pos0 = 3_usize;
+        let kvw = n_kv_heads * head_dim;
+        let row_bytes = NanbeigeKvQuant::Q8_0.row_bytes(kvw).unwrap();
+
+        let mut q_host = vec![0.0_f32; batch * n_heads * head_dim];
+        let mut k_host = vec![0.0_f32; batch * kvw];
+        let mut v_host = vec![0.0_f32; batch * kvw];
+        for b in 0..batch {
+            let amp = if b == 2 { 1e-12_f32 } else { 0.15_f32 };
+            for i in 0..n_heads * head_dim {
+                q_host[b * n_heads * head_dim + i] =
+                    ((((b * 31 + i * 7 + 3) % 29) as f32) - 14.0) * 0.05;
+            }
+            for i in 0..kvw {
+                k_host[b * kvw + i] = ((((b * 17 + i * 11 + 5) % 23) as f32) - 11.0) * amp;
+                v_host[b * kvw + i] = ((((b * 13 + i * 19 + 1) % 27) as f32) - 13.0) * amp;
+            }
+        }
+
+        let mut q_pre = vec![0.0_f32; pos0 * n_heads * head_dim];
+        let mut k_pre = vec![0.0_f32; pos0 * kvw];
+        let mut v_pre = vec![0.0_f32; pos0 * kvw];
+        for i in 0..q_pre.len() {
+            q_pre[i] = (((i * 5 + 1) % 19) as f32 - 9.0) * 0.04;
+        }
+        for i in 0..k_pre.len() {
+            k_pre[i] = (((i * 3 + 7) % 17) as f32 - 8.0) * 0.08;
+            v_pre[i] = (((i * 9 + 2) % 21) as f32 - 10.0) * 0.08;
+        }
+
+        let cos_sin_host = precompute_rope_cos_sin_f64(ctx_cap, head_dim, 120_000_000.0);
+        let mut dummy = 0_usize;
+        let b_cs = upload_f32_buf(&dev, &cos_sin_host, &mut dummy).unwrap();
+        let b_qp = upload_f32_buf(&dev, &q_pre, &mut dummy).unwrap();
+        let b_kp = upload_f32_buf(&dev, &k_pre, &mut dummy).unwrap();
+        let b_vp = upload_f32_buf(&dev, &v_pre, &mut dummy).unwrap();
+        let b_q = upload_f32_buf(&dev, &q_host, &mut dummy).unwrap();
+        let b_k = upload_f32_buf(&dev, &k_host, &mut dummy).unwrap();
+        let b_v = upload_f32_buf(&dev, &v_host, &mut dummy).unwrap();
+
+        let kv_bytes = total_layers * ctx_cap * row_bytes;
+        let b_kc = alloc_buf(&dev, kv_bytes, &mut dummy).unwrap();
+        let b_vc = alloc_buf(&dev, kv_bytes, &mut dummy).unwrap();
+
+        let mut cb = dev.batch().unwrap();
+        kernels
+            .rope_kv_norm_q8_0(
+                &mut cb, &b_qp, &b_kp, &b_vp, &b_kc, &b_vc, &b_cs, pos0, n_heads, n_kv_heads,
+                head_dim, layer_idx, ctx_cap, 0,
+            )
+            .unwrap();
+        kernels
+            .rope_kv_norm_q8_0(
+                &mut cb, &b_q, &b_k, &b_v, &b_kc, &b_vc, &b_cs, batch, n_heads, n_kv_heads,
+                head_dim, layer_idx, ctx_cap, pos0,
+            )
+            .unwrap();
+        cb.commit_and_wait().unwrap();
+
+        let mut q_rot_raw = vec![0_u8; q_host.len() * 4];
+        b_q.download(&mut q_rot_raw).unwrap();
+        let q_rot: Vec<f32> = q_rot_raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        let mut kc_bytes = vec![0_u8; kv_bytes];
+        let mut vc_bytes = vec![0_u8; kv_bytes];
+        b_kc.download(&mut kc_bytes).unwrap();
+        b_vc.download(&mut vc_bytes).unwrap();
+
+        let total_seq = pos0 + batch;
+        let dequant_row = |buf: &[u8], pos: usize| -> Vec<f64> {
+            let off = (layer_idx * ctx_cap + pos) * row_bytes;
+            let row = &buf[off..off + row_bytes];
+            let mut out = Vec::with_capacity(kvw);
+            for blk in row.chunks_exact(34) {
+                let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
+                let d = f64::from(crate::gdn::ptq1::f16_to_f32(d_bits));
+                for &qb in &blk[2..] {
+                    out.push(d * f64::from(qb.cast_signed()));
+                }
+            }
+            out
+        };
+
+        assert!(dequant_row(&kc_bytes, pos0 + 2).iter().all(|&x| x == 0.0));
+        assert!(dequant_row(&vc_bytes, pos0 + 2).iter().all(|&x| x == 0.0));
+
+        let k_deq: Vec<Vec<f64>> = (0..total_seq).map(|p| dequant_row(&kc_bytes, p)).collect();
+        let v_deq: Vec<Vec<f64>> = (0..total_seq).map(|p| dequant_row(&vc_bytes, p)).collect();
+
+        let max_splits = 16_usize;
+        let b_po = alloc_buf(
+            &dev,
+            batch * n_heads * max_splits * head_dim * 4,
+            &mut dummy,
+        )
+        .unwrap();
+        let b_pm = alloc_buf(&dev, batch * n_heads * max_splits * 4, &mut dummy).unwrap();
+        let b_pl = alloc_buf(&dev, batch * n_heads * max_splits * 4, &mut dummy).unwrap();
+        let b_out = alloc_buf(&dev, batch * n_heads * head_dim * 4, &mut dummy).unwrap();
+
+        let scale = 1.0_f64 / (head_dim as f64).sqrt();
+        let group = n_heads / n_kv_heads;
+
+        for &causal in &[true, false] {
+            for &n_splits in &[1_usize, 4, 16] {
+                let mut cb = dev.batch().unwrap();
+                kernels
+                    .gqa_attn_q8_0(
+                        &mut cb, &b_q, &b_kc, &b_vc, &b_po, &b_pm, &b_pl, &b_out, batch, n_heads,
+                        n_kv_heads, head_dim, layer_idx, ctx_cap, pos0, n_splits, causal,
+                    )
+                    .unwrap();
+                cb.commit_and_wait().unwrap();
+
+                let mut out_raw = vec![0_u8; batch * n_heads * head_dim * 4];
+                b_out.download(&mut out_raw).unwrap();
+                let got: Vec<f32> = out_raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+
+                for b in 0..batch {
+                    let kv_len = if causal { pos0 + b + 1 } else { total_seq };
+                    for h in 0..n_heads {
+                        let kvh = h / group;
+                        let q_off = (b * n_heads + h) * head_dim;
+                        let mut scores = Vec::with_capacity(kv_len);
+                        let mut max_s = f64::NEG_INFINITY;
+                        for t in 0..kv_len {
+                            let mut dot = 0.0_f64;
+                            for d in 0..head_dim {
+                                dot += f64::from(q_rot[q_off + d]) * k_deq[t][kvh * head_dim + d];
+                            }
+                            let s = dot * scale;
+                            max_s = max_s.max(s);
+                            scores.push(s);
+                        }
+                        let mut denom = 0.0_f64;
+                        let mut acc = vec![0.0_f64; head_dim];
+                        for (t, &s) in scores.iter().enumerate() {
+                            let w = (s - max_s).exp();
+                            denom += w;
+                            for d in 0..head_dim {
+                                acc[d] += w * v_deq[t][kvh * head_dim + d];
+                            }
+                        }
+                        for d in 0..head_dim {
+                            let ref_v = acc[d] / denom;
+                            let g = got[q_off + d];
+                            assert!(g.is_finite(), "non-finite Metal GQA Q8_0 output");
+                            let err = (f64::from(g) - ref_v).abs();
+                            assert!(
+                                err < 2e-4,
+                                "Metal GQA Q8_0 mismatch causal={causal} splits={n_splits} b={b} h={h} d={d} got={g} ref={ref_v} err={err}"
+                            );
+                        }
+                    }
                 }
             }
         }

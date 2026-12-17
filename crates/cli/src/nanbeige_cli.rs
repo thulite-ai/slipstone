@@ -23,7 +23,9 @@ use slipstone_engine::Refusal;
 use slipstone_engine::inkling2::serve::{
     self as wire, Control, ServeConfig, ServeQueue, ShutdownWatcher, serve_shared_with_embedder,
 };
+use slipstone_engine::nanbeige::NanbeigeKvQuant;
 use slipstone_engine::nanbeige::serve::{NanbeigeBackend, NanbeigeServeModel, NanbeigeServeOpts};
+use slipstone_engine::sampling::History;
 use slipstone_engine::scan::ScanPolicy;
 use slipstone_engine::x402::X402CliBuilder;
 
@@ -60,6 +62,7 @@ fn open_backend(
     model_path: &Path,
     draft_path: Option<&Path>,
     ctx_size: usize,
+    kv_quant: NanbeigeKvQuant,
     cuda_driver: Option<&Path>,
     compute_fingerprint: bool,
 ) -> Result<
@@ -82,9 +85,14 @@ fn open_backend(
     let total_mem = dev.total_memory().unwrap_or(0) as u64;
     let ctx = dev.context().map_err(|e| format!("CUDA context: {e}"))?;
     let stream = ctx.stream().map_err(|e| format!("CUDA stream: {e}"))?;
-    let engine =
-        NanbeigeCudaEngine::load_with_fingerprint(&ctx, model_path, ctx_size, compute_fingerprint)
-            .map_err(|e| format!("load Nanbeige CUDA engine: {e}"))?;
+    let engine = NanbeigeCudaEngine::load_with_options(
+        &ctx,
+        model_path,
+        ctx_size,
+        kv_quant,
+        compute_fingerprint,
+    )
+    .map_err(|e| format!("load Nanbeige CUDA engine: {e}"))?;
     let drafter = match draft_path {
         Some(dp) => Some(
             DFlash2CudaDrafter::load(&ctx, dp, engine.config(), ctx_size)
@@ -108,6 +116,7 @@ fn open_backend(
     model_path: &Path,
     draft_path: Option<&Path>,
     ctx_size: usize,
+    kv_quant: NanbeigeKvQuant,
     _cuda_driver: Option<&Path>,
     compute_fingerprint: bool,
 ) -> Result<
@@ -125,9 +134,14 @@ fn open_backend(
     let dev = Device::open().map_err(|e| format!("Metal device open: {e}"))?;
     let dev_name = dev.name().unwrap_or_else(|_| "Apple Silicon".to_owned());
     let total_mem = dev.words().map_or(0, |w| w.working_set);
-    let engine =
-        NanbeigeMetalEngine::load_with_fingerprint(dev, model_path, ctx_size, compute_fingerprint)
-            .map_err(|e| format!("load Nanbeige Metal engine: {e}"))?;
+    let engine = NanbeigeMetalEngine::load_with_options(
+        dev,
+        model_path,
+        ctx_size,
+        kv_quant,
+        compute_fingerprint,
+    )
+    .map_err(|e| format!("load Nanbeige Metal engine: {e}"))?;
     let drafter = match draft_path {
         Some(dp) => Some(
             DFlash2MetalDrafter::load(engine.device(), dp, engine.config(), ctx_size)
@@ -200,6 +214,11 @@ fn parse_f32(flag: &str, v: &str) -> Result<f32, String> {
 }
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+fn parse_kv_quant(v: &str) -> Result<NanbeigeKvQuant, String> {
+    NanbeigeKvQuant::parse(v).map_err(|e| format!("--kv-quant: {e}"))
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
     let mut gguf: Option<PathBuf> = None;
     let mut draft_gguf: Option<PathBuf> = None;
@@ -208,6 +227,10 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
     let mut max_tokens: usize = 512;
     let mut think_level = String::from("medium");
     let mut ctx_size: usize = DEFAULT_RUN_CTX;
+    let mut kv_quant = NanbeigeKvQuant::F16;
+    let mut use_sample = false;
+    let mut sampled_draft = false;
+    let mut seed: Option<u64> = None;
     let mut deterministic = false;
     let mut cuda_driver: Option<PathBuf> = None;
 
@@ -230,6 +253,20 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
             "--ctx-size" => need()
                 .and_then(|v| parse_usize("--ctx-size", &v))
                 .map(|n| ctx_size = n),
+            "--kv-quant" => need()
+                .and_then(|v| parse_kv_quant(&v))
+                .map(|q| kv_quant = q),
+            "--sample" => {
+                use_sample = true;
+                Ok(())
+            }
+            "--sampled-draft" => {
+                sampled_draft = true;
+                Ok(())
+            }
+            "--seed" => need()
+                .and_then(|v| parse_u64("--seed", &v))
+                .map(|s| seed = Some(s)),
             "--deterministic" => {
                 deterministic = true;
                 Ok(())
@@ -267,6 +304,7 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
         &model_path,
         draft_gguf.as_deref(),
         ctx_size,
+        kv_quant,
         cuda_driver.as_deref(),
         false,
     ) {
@@ -278,13 +316,18 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
     };
     let load_s = t_load.elapsed().as_secs_f64();
     eprintln!(
-        "nanbeige: loaded in {load_s:.2}s via {backend_label} ({} physical x {} loops = {} KV layers, {:.2} GiB GPU mem{})",
+        "nanbeige: loaded in {load_s:.2}s via {backend_label} ({} physical x {} loops = {} KV layers, kv={}, {:.2} GiB GPU mem{})",
         backend.config().n_layers,
         backend.config().num_loops,
         backend.config().total_layers(),
+        backend.kv_quant().as_str(),
         backend.used_gpu_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
         if backend.has_drafter() {
-            ", DFlash2 enabled"
+            if sampled_draft {
+                ", DFlash2 sampled enabled"
+            } else {
+                ", DFlash2 enabled"
+            }
         } else {
             ""
         }
@@ -294,9 +337,23 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
         backend
             .tokenizer()
             .encode_single_turn(system.as_deref(), &prompt_text, enable_thinking);
-    let use_dflash2 = backend.has_drafter() && !deterministic;
+    let sampler = if use_sample {
+        let d = backend.config().sampling;
+        let params = slipstone_engine::gdn::bonsai_sample::SampleParams {
+            temp: d.temperature,
+            top_p: d.top_p,
+            top_k: d.top_k,
+            min_p: 0.0,
+        };
+        slipstone_engine::sampling::SamplingOptions::default()
+            .resolve(Some(params), seed.unwrap_or(0x517C_C1B7_2722_0A95))
+    } else {
+        slipstone_engine::sampling::SamplingOptions::default().resolve(None, 0)
+    };
+    let plain_greedy = sampler.plain_greedy();
+    let use_dflash2 = backend.has_drafter() && !deterministic && (plain_greedy || sampled_draft);
     let t_prefill = Instant::now();
-    let first = match if use_dflash2 {
+    let first_greedy = match if use_dflash2 {
         backend.prefill_with_dflash2(&prompt_ids)
     } else {
         backend.prefill(&prompt_ids, deterministic)
@@ -307,6 +364,20 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let mut history = History::new(&prompt_ids, &[]);
+    let first = if plain_greedy {
+        first_greedy
+    } else {
+        let logits = match backend.read_last_logits() {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("slipstone run: read_last_logits failed: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let scores = history.penalize(&sampler, &logits);
+        sampler.pick_scores(&scores, backend.pos() as u64)
+    };
     let prefill_s = t_prefill.elapsed().as_secs_f64();
 
     let mut generated = Vec::with_capacity(max_tokens);
@@ -316,10 +387,16 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
 
     if max_tokens > 0 && !backend.tokenizer().is_stop(first) {
         generated.push(first);
+        history.push(first);
         let mut cur = first;
         while generated.len() < max_tokens && backend.pos() + 1 < backend.ctx_cap() {
             if use_dflash2 && max_tokens - generated.len() >= 2 {
-                match backend.step_dflash2_greedy(cur) {
+                let step = if plain_greedy {
+                    backend.step_dflash2_greedy(cur)
+                } else {
+                    backend.step_dflash2_sampled(cur, &sampler, &history)
+                };
+                match step {
                     Ok((toks, nd, na)) => {
                         drafted_total += nd;
                         accepted_total += na;
@@ -330,6 +407,7 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
                                 break;
                             }
                             generated.push(t);
+                            history.push(t);
                             cur = t;
                             if generated.len() >= max_tokens {
                                 stopped = true;
@@ -347,11 +425,25 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
                 }
             } else {
                 match backend.step_decode(cur) {
-                    Ok(t) => {
+                    Ok(t_greedy) => {
+                        let t = if plain_greedy {
+                            t_greedy
+                        } else {
+                            let logits = match backend.read_last_logits() {
+                                Ok(l) => l,
+                                Err(e) => {
+                                    eprintln!("slipstone run: read_last_logits failed: {e}");
+                                    return ExitCode::from(2);
+                                }
+                            };
+                            let scores = history.penalize(&sampler, &logits);
+                            sampler.pick_scores(&scores, backend.pos() as u64)
+                        };
                         if backend.tokenizer().is_stop(t) {
                             break;
                         }
                         generated.push(t);
+                        history.push(t);
                         cur = t;
                     }
                     Err(e) => {
@@ -409,9 +501,11 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
     let mut api_key: Option<String> = None;
     let mut alias = String::from("nanbeige4.3-3b");
     let mut ctx_size: usize = DEFAULT_SERVE_CTX;
+    let mut kv_quant = NanbeigeKvQuant::F16;
     let mut max_output_tokens: Option<usize> = None;
     let mut thinking_cap: Option<usize> = Some(14_336);
     let mut use_recommended_sample = false;
+    let mut sampled_draft = false;
     let mut presence_penalty: f32 = 0.0;
     let mut seed: Option<u64> = None;
     let mut prefix_slots: usize = 4;
@@ -467,6 +561,9 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
             "--ctx-size" => need()
                 .and_then(|v| parse_usize("--ctx-size", &v))
                 .map(|n| ctx_size = n),
+            "--kv-quant" => need()
+                .and_then(|v| parse_kv_quant(&v))
+                .map(|q| kv_quant = q),
             "--max-output-tokens" => need()
                 .and_then(|v| parse_usize("--max-output-tokens", &v))
                 .map(|n| max_output_tokens = Some(n)),
@@ -475,6 +572,10 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
                 .map(|n| thinking_cap = if n == 0 { None } else { Some(n) }),
             "--sample" => {
                 use_recommended_sample = true;
+                Ok(())
+            }
+            "--sampled-draft" => {
+                sampled_draft = true;
                 Ok(())
             }
             "--presence-penalty" => need()
@@ -655,6 +756,7 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
         &model_path,
         draft_gguf.as_deref(),
         ctx_size,
+        kv_quant,
         cuda_driver.as_deref(),
         true,
     ) {
@@ -692,6 +794,7 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
         total_gpu_bytes,
         adapter_dir,
         max_adapters,
+        sampled_draft,
     };
 
     let mut cfg = ServeConfig {
@@ -731,10 +834,15 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
     };
     let bound = listener.local_addr().unwrap_or(listen);
     eprintln!(
-        "slipstone {} Nanbeige server listening on http://{bound} (alias={alias}, ctx={ctx_size}, backend={backend_label}, loaded={load_s:.2}s{})",
+        "slipstone {} Nanbeige server listening on http://{bound} (alias={alias}, ctx={ctx_size}, kv={}, backend={backend_label}, loaded={load_s:.2}s{})",
         env!("CARGO_PKG_VERSION"),
+        backend.kv_quant().as_str(),
         if backend.has_drafter() {
-            ", DFlash2=on"
+            if sampled_draft {
+                ", DFlash2=sampled"
+            } else {
+                ", DFlash2=on"
+            }
         } else {
             ""
         }
@@ -792,6 +900,8 @@ fn bench_cmd(args: &[String], out_json: Option<&str>, scan_policy: ScanPolicy) -
     let mut gguf: Option<PathBuf> = None;
     let mut draft_gguf: Option<PathBuf> = None;
     let mut ctx_size: usize = 4096;
+    let mut kv_quant = NanbeigeKvQuant::F16;
+    let mut sampled_draft = false;
     let mut max_tokens: usize = 128;
     let mut cuda_driver: Option<PathBuf> = None;
     let mut out_path = out_json.map(PathBuf::from);
@@ -809,6 +919,13 @@ fn bench_cmd(args: &[String], out_json: Option<&str>, scan_policy: ScanPolicy) -
             "--ctx-size" => need()
                 .and_then(|v| parse_usize("--ctx-size", &v))
                 .map(|n| ctx_size = n),
+            "--kv-quant" => need()
+                .and_then(|v| parse_kv_quant(&v))
+                .map(|q| kv_quant = q),
+            "--sampled-draft" => {
+                sampled_draft = true;
+                Ok(())
+            }
             "--max-tokens" => need()
                 .and_then(|v| parse_usize("--max-tokens", &v))
                 .map(|n| max_tokens = n),
@@ -845,6 +962,7 @@ fn bench_cmd(args: &[String], out_json: Option<&str>, scan_policy: ScanPolicy) -
         &model_path,
         draft_gguf.as_deref(),
         ctx_size,
+        kv_quant,
         cuda_driver.as_deref(),
         false,
     ) {
@@ -969,6 +1087,77 @@ fn bench_cmd(args: &[String], out_json: Option<&str>, scan_policy: ScanPolicy) -
         }
     }
 
+    // 4. Optional sampled DFlash2 (Leviathan/Chen) throughput & acceptance check
+    let mut dflash2_sampled_tps = 0.0_f64;
+    let mut dflash2_sampled_accept_pct = 0.0_f64;
+    if backend.has_drafter() && sampled_draft {
+        let d = backend.config().sampling;
+        let params = slipstone_engine::gdn::bonsai_sample::SampleParams {
+            temp: d.temperature.max(0.6),
+            top_p: d.top_p,
+            top_k: d.top_k,
+            min_p: 0.0,
+        };
+        let sampler = slipstone_engine::sampling::SamplingOptions::default()
+            .resolve(Some(params), 0x0000_0000_0000_002A);
+        backend.reset();
+        let _ = match backend.prefill_with_dflash2(&prompt_ids) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("slipstone bench: DFlash2 sampled prefill failed: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let mut hist = History::new(&prompt_ids, &[]);
+        let first_logits = match backend.read_last_logits() {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("slipstone bench: read_last_logits failed: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let scores = hist.penalize(&sampler, &first_logits);
+        let first_s = sampler.pick_scores(&scores, backend.pos() as u64);
+        let mut s_toks = vec![first_s];
+        hist.push(first_s);
+        let mut anchor = first_s;
+        let mut drafted = 0_usize;
+        let mut accepted = 0_usize;
+        let ts0 = Instant::now();
+        while s_toks.len() < max_tokens && backend.pos() + 1 < backend.ctx_cap() {
+            match backend.step_dflash2_sampled(anchor, &sampler, &hist) {
+                Ok((emitted, nd, na)) => {
+                    drafted += nd;
+                    accepted += na;
+                    let mut stop = false;
+                    for &t in &emitted {
+                        s_toks.push(t);
+                        hist.push(t);
+                        anchor = t;
+                        if backend.tokenizer().is_stop(t) || s_toks.len() >= max_tokens {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    if stop {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("slipstone bench: DFlash2 sampled decode failed: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        let spec_s = ts0.elapsed().as_secs_f64();
+        dflash2_sampled_tps = (s_toks.len().saturating_sub(1)) as f64 / spec_s.max(1e-9);
+        dflash2_sampled_accept_pct = if drafted > 0 {
+            100.0 * accepted as f64 / drafted as f64
+        } else {
+            0.0
+        };
+    }
+
     let all_ok = snap_ok && dflash2_exact;
     println!("| Metric | Value |");
     println!("| --- | --- |");
@@ -979,6 +1168,7 @@ fn bench_cmd(args: &[String], out_json: Option<&str>, scan_policy: ScanPolicy) -
         backend.config().num_loops,
         backend.config().total_layers()
     );
+    println!("| KV cache | {} |", backend.kv_quant().as_str());
     println!("| Load time | {load_s:.2} s |");
     println!(
         "| GPU memory | {:.2} GiB |",
@@ -1005,14 +1195,22 @@ fn bench_cmd(args: &[String], out_json: Option<&str>, scan_policy: ScanPolicy) -
             "| DFlash2 lossless parity | {} |",
             if dflash2_exact { "PASS" } else { "FAIL" }
         );
+        if sampled_draft {
+            println!(
+                "| DFlash2 sampled decode | {dflash2_sampled_tps:.1} tok/s ({:.2}x, accept {dflash2_sampled_accept_pct:.1}%) |",
+                dflash2_sampled_tps / standalone_tps.max(1e-9)
+            );
+        }
     }
 
     if let Some(ref p) = out_path {
         let escaped_backend = escape_json_str(&backend_label);
+        let kv_str = backend.kv_quant().as_str();
         let json = format!(
-            "{{\n  \"backend\": \"{escaped_backend}\",\n  \"load_s\": {load_s:.4},\n  \"gpu_bytes\": {},\n  \"prefill_tok_s\": {prefill_tps:.2},\n  \"standalone_decode_tok_s\": {standalone_tps:.2},\n  \"kv_snapshot_parity\": {snap_ok},\n  \"dflash2_enabled\": {},\n  \"dflash2_decode_tok_s\": {dflash2_tps:.2},\n  \"dflash2_accept_pct\": {dflash2_accept_pct:.2},\n  \"dflash2_lossless_parity\": {dflash2_exact},\n  \"pass\": {all_ok}\n}}\n",
+            "{{\n  \"backend\": \"{escaped_backend}\",\n  \"kv_quant\": \"{kv_str}\",\n  \"load_s\": {load_s:.4},\n  \"gpu_bytes\": {},\n  \"prefill_tok_s\": {prefill_tps:.2},\n  \"standalone_decode_tok_s\": {standalone_tps:.2},\n  \"kv_snapshot_parity\": {snap_ok},\n  \"dflash2_enabled\": {},\n  \"dflash2_decode_tok_s\": {dflash2_tps:.2},\n  \"dflash2_accept_pct\": {dflash2_accept_pct:.2},\n  \"dflash2_lossless_parity\": {dflash2_exact},\n  \"dflash2_sampled_enabled\": {},\n  \"dflash2_sampled_decode_tok_s\": {dflash2_sampled_tps:.2},\n  \"dflash2_sampled_accept_pct\": {dflash2_sampled_accept_pct:.2},\n  \"pass\": {all_ok}\n}}\n",
             backend.used_gpu_bytes(),
-            backend.has_drafter()
+            backend.has_drafter(),
+            backend.has_drafter() && sampled_draft
         );
         if let Err(e) = File::create(p).and_then(|mut f| f.write_all(json.as_bytes())) {
             eprintln!("slipstone bench: write {}: {e}", p.display());

@@ -82,6 +82,56 @@ fn kv_u32_array<R: Read + Seek>(gguf: &GgufFile<R>, key: &str) -> Option<Vec<u32
     }
 }
 
+/// KV cache storage precision for `Nanbeige` target engines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NanbeigeKvQuant {
+    /// Lossless IEEE-754 FP16 KV cache (`2 bytes/elem`; `176 KiB/tok` on Nanbeige4.3-3B).
+    #[default]
+    F16,
+    /// Symmetric blockwise 8-bit `Q8_0` KV cache (`34 bytes / 32 elems`; `93.5 KiB/tok`
+    /// on Nanbeige4.3-3B — `1.88x` smaller KV footprint).
+    Q8_0,
+}
+
+impl NanbeigeKvQuant {
+    /// Parse a CLI `--kv-quant` value (`f16` or `q8_0`).
+    ///
+    /// # Errors
+    /// Returns a human-readable error for any unrecognized token.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" => Ok(Self::F16),
+            "q8_0" | "q8" => Ok(Self::Q8_0),
+            other => Err(format!(
+                "invalid --kv-quant {other:?} (expected f16 or q8_0)"
+            )),
+        }
+    }
+
+    /// Stable wire/CLI name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+        }
+    }
+
+    /// Byte size of one `(layer, pos)` K or V row of `kv_width` elements.
+    #[must_use]
+    pub const fn row_bytes(self, kv_width: usize) -> Option<usize> {
+        match self {
+            Self::F16 => kv_width.checked_mul(2),
+            Self::Q8_0 => {
+                if !kv_width.is_multiple_of(32) {
+                    return None;
+                }
+                (kv_width / 32).checked_mul(34)
+            }
+        }
+    }
+}
+
 /// Optional recommended sampling defaults embedded in the GGUF header.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NanbeigeSamplingDefaults {
@@ -359,10 +409,17 @@ impl NanbeigeConfig {
     /// `total_layers()`) for `ctx_len` positions.
     #[must_use]
     pub fn kv_cache_bytes(&self, ctx_len: usize) -> Option<usize> {
+        self.kv_cache_bytes_for(ctx_len, NanbeigeKvQuant::F16)
+    }
+
+    /// Checked KV cache byte footprint (both K and V across all
+    /// `total_layers()`) for `ctx_len` positions in storage format `kv_quant`.
+    #[must_use]
+    pub fn kv_cache_bytes_for(&self, ctx_len: usize, kv_quant: NanbeigeKvQuant) -> Option<usize> {
+        let row_bytes = kv_quant.row_bytes(self.kv_width())?;
         self.total_layers()
             .checked_mul(ctx_len)?
-            .checked_mul(self.kv_width())?
-            .checked_mul(2)? // f16 bytes
+            .checked_mul(row_bytes)?
             .checked_mul(2) // K + V
     }
 }

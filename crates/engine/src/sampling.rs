@@ -548,9 +548,184 @@ impl Sampler {
         };
         chain_f64(scores, cfg, uniform(self.seed, pos), true, &mut |_| true).unwrap_or(0)
     }
-}
+    /// Compute exact `f64` normalized sampling probabilities over already-sorted
+    /// (descending) finite logits `vals` under this sampler's `(temperature, top_k,
+    /// top_p, min_p)`.
+    #[must_use]
+    pub fn probs_over_sorted_f64(&self, vals: &[f64]) -> Vec<f64> {
+        if vals.is_empty() {
+            return Vec::new();
+        }
+        if self.greedy() {
+            let mut out = vec![0.0_f64; vals.len()];
+            if let Some(first) = out.first_mut() {
+                *first = 1.0;
+            }
+            return out;
+        }
+        let cfg = Chain {
+            temp: self.temperature,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            min_p: self.min_p,
+        };
+        probs_f64(cfg, vals)
+    }
 
-/// The tokens penalties look at: the last [`REPEAT_WINDOW`] of the prompt and
+    /// Compute the exact filtered, normalized `f64` target distribution `P`
+    /// `(token_id, probability)` over `scores` matching [`Self::pick_scores`].
+    #[must_use]
+    pub fn distribution_f64(&self, scores: &PenalizedLogits<'_>) -> Vec<(u32, f64)> {
+        if self.greedy() {
+            return argmax_f64(scores).map_or_else(Vec::new, |id| vec![(id, 1.0)]);
+        }
+        let cfg = Chain {
+            temp: self.temperature,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            min_p: self.min_p,
+        };
+        distribution_f64_inner(scores, cfg)
+    }
+
+    /// Exact lossless full-vocabulary Leviathan/Chen speculative verification for
+    /// one draft position `pos`.
+    ///
+    /// Accepts `draft_tok` (drawn from normalized `Q = (draft_probs, draft_ids)`)
+    /// with probability `min(1, P(draft_tok) / Q(draft_tok))`, and on rejection
+    /// samples from the exact normalized full-vocabulary residual
+    /// `max(0, P(v) - Q(v))`. For every token `v` in the vocabulary, the marginal
+    /// output distribution equals `P(v)` identically.
+    #[must_use]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exact O(V + K log K) Leviathan/Chen acceptance and residual draw"
+    )]
+    pub fn verify_speculative_scores(
+        &self,
+        scores: &PenalizedLogits<'_>,
+        draft_tok: u32,
+        draft: (&[f64], &[u32]),
+        pos: u64,
+    ) -> (u32, bool) {
+        const ACCEPT_MASK: u64 = 0xA5A5_A5A5_A5A5_A5A5;
+        const RESIDUAL_MASK: u64 = 0x5A5A_5A5A_5A5A_5A5A;
+
+        if self.greedy() {
+            let best = argmax_f64(scores).unwrap_or(0);
+            return (best, best == draft_tok);
+        }
+
+        let dist = self.distribution_f64(scores);
+        if dist.is_empty() {
+            return (0, draft_tok == 0);
+        }
+
+        let (draft_probs, draft_ids) = draft;
+        let mut q_pairs: Vec<(u32, f64)> =
+            Vec::with_capacity(draft_ids.len().min(draft_probs.len()));
+        let mut q_sum = 0.0_f64;
+        for (&id, &qp) in draft_ids.iter().zip(draft_probs.iter()) {
+            if qp.is_finite() && qp > 0.0 {
+                q_pairs.push((id, qp));
+                q_sum += qp;
+            }
+        }
+        q_pairs.sort_unstable_by_key(|&(id, _)| id);
+        let mut q_sorted: Vec<(u32, f64)> = Vec::with_capacity(q_pairs.len());
+        if q_sum > 0.0 {
+            for (id, qp) in q_pairs {
+                let norm = qp / q_sum;
+                if let Some(last) = q_sorted.last_mut()
+                    && last.0 == id
+                {
+                    last.1 += norm;
+                } else {
+                    q_sorted.push((id, norm));
+                }
+            }
+        }
+        let q_lookup = |tok: u32| -> f64 {
+            q_sorted
+                .binary_search_by_key(&tok, |&(id, _)| id)
+                .ok()
+                .and_then(|i| q_sorted.get(i).map(|&(_, q)| q))
+                .unwrap_or(0.0)
+        };
+
+        let p_d = dist
+            .iter()
+            .find(|&&(id, _)| id == draft_tok)
+            .map_or(0.0, |&(_, p)| p);
+        let q_d = q_lookup(draft_tok);
+        let r = uniform(self.seed ^ ACCEPT_MASK, pos);
+        if q_d > 0.0 && (p_d >= q_d || r * q_d < p_d) {
+            return (draft_tok, true);
+        }
+
+        let mut resid = Vec::with_capacity(dist.len());
+        let mut rsum = 0.0_f64;
+        if self.top_k == 0 && self.top_p >= 1.0 && self.min_p <= 0.0 {
+            // `distribution_f64_inner` fast path emits `dist` in strictly ascending `id` order;
+            // merge-walk `q_sorted` in O(V + K) with zero binary searches.
+            let mut qi = 0_usize;
+            for &(id, p) in &dist {
+                while qi < q_sorted.len() && q_sorted.get(qi).is_some_and(|&(qid, _)| qid < id) {
+                    qi += 1;
+                }
+                let q = if let Some(&(qid, qp)) = q_sorted.get(qi)
+                    && qid == id
+                {
+                    qi += 1;
+                    qp
+                } else {
+                    0.0
+                };
+                let diff = (p - q).max(0.0);
+                if diff > 0.0 {
+                    resid.push((id, diff));
+                    rsum += diff;
+                }
+            }
+        } else {
+            for &(id, p) in &dist {
+                let diff = (p - q_lookup(id)).max(0.0);
+                if diff > 0.0 {
+                    resid.push((id, diff));
+                    rsum += diff;
+                }
+            }
+        }
+        let u_res = uniform(self.seed ^ RESIDUAL_MASK, pos);
+        if rsum > 0.0 {
+            let aim = u_res * rsum;
+            let mut run = 0.0_f64;
+            for &(id, w) in &resid {
+                run += w;
+                if aim < run {
+                    return (id, false);
+                }
+            }
+            if let Some(&(id, _)) = resid.last() {
+                return (id, false);
+            }
+        }
+        let p_sum: f64 = dist.iter().map(|&(_, p)| p).sum();
+        let aim = u_res * p_sum;
+        let mut run = 0.0_f64;
+        let mut fallback_id = dist.first().map_or(0, |&(id, _)| id);
+        for &(id, p) in &dist {
+            if p > 0.0 {
+                fallback_id = id;
+            }
+            run += p;
+            if aim < run {
+                return (id, false);
+            }
+        }
+        (fallback_id, false)
+    }
+}
 /// the output, and how often each token was generated.
 #[derive(Clone, Debug, Default)]
 pub struct History {
@@ -1396,6 +1571,208 @@ impl<'a> RankedF64<'a> {
 
 fn weight_f64(v: f64, top: f64, heat: f64) -> f64 {
     ((v - top) / heat).exp()
+}
+
+fn probs_f64(cfg: Chain, vals: &[f64]) -> Vec<f64> {
+    let Some(&top) = vals.first() else {
+        return Vec::new();
+    };
+    let mut kept = if cfg.top_k > 0 {
+        vals.len().min(cfg.top_k)
+    } else {
+        vals.len()
+    };
+    if cfg.top_p < 1.0 {
+        let w1: Vec<f64> = vals
+            .iter()
+            .take(kept)
+            .map(|&v| weight_f64(v, top, 1.0))
+            .collect();
+        let goal = f64::from(cfg.top_p) * w1.iter().sum::<f64>();
+        let mut run = 0.0_f64;
+        let short = w1.iter().take_while(|&&x| {
+            run += x;
+            run < goal
+        });
+        kept = short.count().saturating_add(1).min(kept);
+    }
+    if cfg.min_p > 0.0 {
+        let log_min_p = f64::from(cfg.min_p).ln();
+        kept = vals
+            .iter()
+            .take(kept)
+            .take_while(|&&v| v - top >= log_min_p)
+            .count()
+            .max(1);
+    }
+    let heat = f64::from(cfg.temp);
+    let mut wt: Vec<f64> = vals
+        .iter()
+        .take(kept)
+        .map(|&v| weight_f64(v, top, heat))
+        .collect();
+    let sum: f64 = wt.iter().sum();
+    if sum > 0.0 {
+        for x in &mut wt {
+            *x /= sum;
+        }
+    } else if let Some(first) = wt.first_mut() {
+        *first = 1.0;
+    }
+    wt
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "exact f64 distribution matching chain_f64 over full vocabulary"
+)]
+fn distribution_f64_inner(scores: &PenalizedLogits<'_>, cfg: Chain) -> Vec<(u32, f64)> {
+    let heat = f64::from(cfg.temp);
+    // Fast O(V) zero-sort path when no top_k/top_p/min_p cut is active.
+    if cfg.top_k == 0 && cfg.top_p >= 1.0 && cfg.min_p <= 0.0 {
+        let mut max_v = f64::NEG_INFINITY;
+        let mut any = false;
+        for i in 0..scores.raw.len() {
+            if scores.is_candidate(i) {
+                let v = scores.raw_f64(i);
+                if !any || v > max_v {
+                    max_v = v;
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(scores.raw.len());
+        let mut sum = 0.0_f64;
+        for i in 0..scores.raw.len() {
+            if scores.is_candidate(i)
+                && let Ok(id) = u32::try_from(i)
+            {
+                let v = scores.raw_f64(i);
+                let w = weight_f64(v, max_v, heat);
+                if w > 0.0 {
+                    sum += w;
+                    out.push((id, w));
+                }
+            }
+        }
+        if sum > 0.0 {
+            for &mut (_, ref mut p) in &mut out {
+                *p /= sum;
+            }
+        }
+        return out;
+    }
+
+    let mut ranked = RankedF64::new(scores);
+    let total = ranked.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    if cfg.top_k > 0 && cfg.top_k < total {
+        ranked.ensure(cfg.top_k);
+        let mut ids = Vec::with_capacity(cfg.top_k);
+        let mut vals = Vec::with_capacity(cfg.top_k);
+        for i in 0..cfg.top_k {
+            if let Some(id) = ranked.at(i) {
+                ids.push(id);
+                vals.push(ranked.value(id));
+            }
+        }
+        let ps = probs_f64(cfg, &vals);
+        return ids.into_iter().zip(ps).collect();
+    }
+
+    let cut_p = cfg.top_p < 1.0;
+    let cut_min = cfg.min_p > 0.0;
+    let log_min_p = if cut_min {
+        f64::from(cfg.min_p).ln()
+    } else {
+        f64::NEG_INFINITY
+    };
+    let mut ids = Vec::new();
+    let mut vals = Vec::new();
+    let mut seen = 0_usize;
+    let mut first: Option<f64> = None;
+    let mut rest1 = 0.0_f64;
+    let mut seen1 = 0.0_f64;
+    let mut cum1: Vec<f64> = Vec::new();
+    let mut batch = 64_usize;
+    let kept = loop {
+        let goal = (seen + batch).min(total);
+        while seen < goal {
+            let Some(id) = ranked.at(seen) else {
+                break;
+            };
+            let v = ranked.value(id);
+            if let Some(top) = first {
+                seen1 += weight_f64(v, top, 1.0);
+            } else {
+                first = Some(v);
+                rest1 = ranked.sum_after(seen, |x| weight_f64(x, v, 1.0));
+            }
+            let top = first.unwrap_or(v);
+            cum1.push(cum1.last().copied().unwrap_or(0.0) + weight_f64(v, top, 1.0));
+            ids.push(id);
+            vals.push(v);
+            seen += 1;
+        }
+        batch = batch.saturating_mul(2);
+        let exhausted = seen >= total;
+        let Some(top) = first else {
+            return Vec::new();
+        };
+        let over_floor = vals
+            .iter()
+            .take_while(|&&v| !cut_min || (v - top) >= log_min_p)
+            .count()
+            .max(1);
+        let next_below_floor = cut_min && (over_floor < vals.len() || exhausted);
+        let tol = slack(total);
+        if cut_p {
+            let (lo, hi) = if exhausted {
+                (0.0, 0.0)
+            } else {
+                let rem = (rest1 - seen1).max(0.0);
+                let pad = tol * (1.0 + rest1);
+                ((rem - pad).max(0.0), rem + pad)
+            };
+            let mass = cum1.last().copied().unwrap_or(0.0);
+            let cut_lo = top_p_cut(&cum1, f64::from(cfg.top_p) * (mass + lo), exhausted);
+            let cut_hi = top_p_cut(&cum1, f64::from(cfg.top_p) * (mass + hi), exhausted);
+            match (cut_lo, cut_hi) {
+                (Some(lo), Some(hi)) if lo == hi => {
+                    break if next_below_floor {
+                        lo.min(over_floor)
+                    } else {
+                        lo
+                    };
+                }
+                _ if cut_min && next_below_floor && cut_lo.is_none_or(|lo| lo >= over_floor) => {
+                    break over_floor;
+                }
+                _ if exhausted => break vals.len(),
+                _ => {}
+            }
+        } else if cut_min {
+            if next_below_floor || exhausted {
+                break over_floor;
+            }
+        } else if exhausted {
+            break vals.len();
+        }
+    };
+    let keep = kept.clamp(1, vals.len());
+    let draw_cfg = Chain {
+        temp: cfg.temp,
+        top_k: keep,
+        top_p: 1.0,
+        min_p: 0.0,
+    };
+    let ps = probs_f64(draw_cfg, vals.get(..keep).unwrap_or_default());
+    ids.into_iter().take(keep).zip(ps).collect()
 }
 
 fn pick_f64(cfg: Chain, vals: &[f64], point: f64) -> usize {

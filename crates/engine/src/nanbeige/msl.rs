@@ -60,6 +60,9 @@ pub const ENTRIES: &[&str] = &[
     // Hot-swap LoRA (SLIPSTONE-LORA-SEAM)
     "nb_lora_project_a_f32",
     "nb_lora_project_b_add_f32",
+    // Optional Q8_0 KV cache (34 B / 32 elems) RoPE store & Split-K GQA attention
+    "nb_rope_kv_norm_q8_0_f32",
+    "nb_gqa_attn_splitk_q8_0_f32",
 ];
 
 /// Metal Shading Language source for all 33 Nanbeige + DFlash2 compute kernels.
@@ -1912,6 +1915,195 @@ kernel void nb_lora_project_b_add_f32(
         }
     }
     y[ulong(b) * ulong(p.out_dim) + ulong(o)] += acc;
+}
+
+// ---------------------------------------------------------------------------
+// Optional Q8_0 KV Cache (34 bytes / 32 elems) RoPE Store & Split-K Attention
+// ---------------------------------------------------------------------------
+
+// Grid: (n_heads + n_kv_heads, batch, 1), Threadgroup: (head_dim / 2, 1, 1).
+kernel void nb_rope_kv_norm_q8_0_f32(
+    device float* q [[buffer(0)]],
+    device float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device uchar* k_cache [[buffer(3)]],
+    device uchar* v_cache [[buffer(4)]],
+    device const float2* cos_sin [[buffer(5)]],
+    constant NbRopeKvParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint half_d = p.head_dim / 2u;
+    uint bi = tgid.y;
+    uint h_all = tgid.x;
+    if (bi >= p.batch || tid >= half_d) {
+        return;
+    }
+    float2 cs = cos_sin[ulong(bi) * ulong(half_d) + ulong(tid)];
+    float c = cs.x;
+    float s = cs.y;
+
+    if (h_all < p.n_heads) {
+        ulong off = (ulong(bi) * ulong(p.n_heads) + ulong(h_all)) * ulong(p.head_dim) + ulong(tid) * 2ul;
+        float x0 = q[off];
+        float x1 = q[off + 1ul];
+        q[off] = x0 * c - x1 * s;
+        q[off + 1ul] = x0 * s + x1 * c;
+    } else if (h_all < p.n_heads + p.n_kv_heads) {
+        uint kvh = h_all - p.n_heads;
+        ulong in_off = (ulong(bi) * ulong(p.n_kv_heads) + ulong(kvh)) * ulong(p.head_dim) + ulong(tid) * 2ul;
+        float k0 = k[in_off];
+        float k1 = k[in_off + 1ul];
+        float rk0 = k0 * c - k1 * s;
+        float rk1 = k0 * s + k1 * c;
+        k[in_off] = rk0;
+        k[in_off + 1ul] = rk1;
+
+        float v0 = v[in_off];
+        float v1 = v[in_off + 1ul];
+
+        uint pos = p.pos0 + bi;
+        if (pos < p.ctx_cap) {
+            uint n_blks = p.head_dim >> 5;
+            uint blk = tid >> 4;
+            uint sub = tid & 15u;
+            ulong blk_idx = ((ulong(p.layer_idx) * ulong(p.ctx_cap) + ulong(pos)) * ulong(p.n_kv_heads) + ulong(kvh))
+                          * ulong(n_blks) + ulong(blk);
+            ulong blk_off = blk_idx * 34ul;
+
+            // K 16-lane half-simdgroup amax
+            float ak = max(fabs(rk0), fabs(rk1));
+            ak = max(ak, simd_shuffle_xor(ak, 8u));
+            ak = max(ak, simd_shuffle_xor(ak, 4u));
+            ak = max(ak, simd_shuffle_xor(ak, 2u));
+            ak = max(ak, simd_shuffle_xor(ak, 1u));
+            half dkh = half(ak / 127.0f);
+            float dkf = float(dkh);
+            float idk = (dkf > 0.0f) ? (1.0f / dkf) : 0.0f;
+            int qk0 = clamp(int(rint(rk0 * idk)), -127, 127);
+            int qk1 = clamp(int(rint(rk1 * idk)), -127, 127);
+            if (sub == 0u) {
+                ushort bits = as_type<ushort>(dkh);
+                k_cache[blk_off] = uchar(bits & 0xFFu);
+                k_cache[blk_off + 1ul] = uchar(bits >> 8);
+            }
+            k_cache[blk_off + 2ul + ulong(sub) * 2ul] = uchar(char(qk0));
+            k_cache[blk_off + 3ul + ulong(sub) * 2ul] = uchar(char(qk1));
+
+            // V 16-lane half-simdgroup amax
+            float av = max(fabs(v0), fabs(v1));
+            av = max(av, simd_shuffle_xor(av, 8u));
+            av = max(av, simd_shuffle_xor(av, 4u));
+            av = max(av, simd_shuffle_xor(av, 2u));
+            av = max(av, simd_shuffle_xor(av, 1u));
+            half dvh = half(av / 127.0f);
+            float dvf = float(dvh);
+            float idv = (dvf > 0.0f) ? (1.0f / dvf) : 0.0f;
+            int qv0 = clamp(int(rint(v0 * idv)), -127, 127);
+            int qv1 = clamp(int(rint(v1 * idv)), -127, 127);
+            if (sub == 0u) {
+                ushort bits = as_type<ushort>(dvh);
+                v_cache[blk_off] = uchar(bits & 0xFFu);
+                v_cache[blk_off + 1ul] = uchar(bits >> 8);
+            }
+            v_cache[blk_off + 2ul + ulong(sub) * 2ul] = uchar(char(qv0));
+            v_cache[blk_off + 3ul + ulong(sub) * 2ul] = uchar(char(qv1));
+        }
+    }
+}
+
+// Grid: (n_splits, n_heads, batch), Threadgroup: (128, 1, 1).
+kernel void nb_gqa_attn_splitk_q8_0_f32(
+    device const float* q [[buffer(0)]],
+    device const uchar* k_cache [[buffer(1)]],
+    device const uchar* v_cache [[buffer(2)]],
+    device float* part_o [[buffer(3)]],
+    device float* part_m [[buffer(4)]],
+    device float* part_l [[buffer(5)]],
+    constant NbGqaSplitParams& p [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sg_dot[4];
+    uint split = tgid.x;
+    uint head = tgid.y;
+    uint bi = tgid.z;
+
+    bool active_group = (split < p.n_splits) && (head < p.n_heads) && (bi < p.batch);
+    uint d = tid;
+    bool valid_d = active_group && (d < p.head_dim);
+
+    uint kv_len = (p.causal != 0u) ? (p.pos0 + bi + 1u) : p.total_kv_len;
+    if (kv_len > p.ctx_cap) {
+        kv_len = p.ctx_cap;
+    }
+    uint chunk = (kv_len + p.n_splits - 1u) / p.n_splits;
+    uint t_start = min(split * chunk, kv_len);
+    uint t_end = min(t_start + chunk, kv_len);
+
+    float q_val = 0.0f;
+    if (valid_d) {
+        q_val = q[(ulong(bi) * ulong(p.n_heads) + ulong(head)) * ulong(p.head_dim) + ulong(d)];
+    }
+
+    uint gqa_ratio = p.n_heads / p.n_kv_heads;
+    uint kvh = head / gqa_ratio;
+    float scale = rsqrt(float(p.head_dim));
+    uint n_blks = p.head_dim >> 5;
+    ulong pos_stride = ulong(p.n_kv_heads) * ulong(n_blks) * 34ul;
+    ulong layer_base = ulong(p.layer_idx) * ulong(p.ctx_cap) * pos_stride;
+    ulong head_blk_off = (ulong(kvh) * ulong(n_blks) + ulong(d >> 5)) * 34ul;
+    ulong q_off = 2ul + ulong(d & 31u);
+
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+    float o_val = 0.0f;
+
+    uint n_iters = active_group ? (t_end - t_start) : 0u;
+    for (uint it = 0u; it < n_iters; ++it) {
+        uint t = t_start + it;
+        ulong blk_off = layer_base + ulong(t) * pos_stride + head_blk_off;
+        float k_val = 0.0f;
+        if (valid_d) {
+            ushort s_bits = ushort(k_cache[blk_off]) | (ushort(k_cache[blk_off + 1ul]) << 8);
+            float d_k = float(as_type<half>(s_bits));
+            k_val = float(char(k_cache[blk_off + q_off])) * d_k;
+        }
+        float w_dot = simd_sum(q_val * k_val);
+        if (lane == 0u && sg < 4u) {
+            sg_dot[sg] = w_dot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float score = (sg_dot[0] + sg_dot[1] + sg_dot[2] + sg_dot[3]) * scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_new = max(m_val, score);
+        float alpha = (m_val == -INFINITY) ? 0.0f : exp(m_val - m_new);
+        float p_val = exp(score - m_new);
+        l_val = l_val * alpha + p_val;
+        float v_val = 0.0f;
+        if (valid_d) {
+            ushort s_bits = ushort(v_cache[blk_off]) | (ushort(v_cache[blk_off + 1ul]) << 8);
+            float d_v = float(as_type<half>(s_bits));
+            v_val = float(char(v_cache[blk_off + q_off])) * d_v;
+        }
+        o_val = o_val * alpha + p_val * v_val;
+        m_val = m_new;
+    }
+
+    if (!active_group) {
+        return;
+    }
+    ulong part_idx = (ulong(bi) * ulong(p.n_heads) + ulong(head)) * ulong(p.n_splits) + ulong(split);
+    if (valid_d) {
+        part_o[part_idx * ulong(p.head_dim) + ulong(d)] = o_val;
+    }
+    if (tid == 0u) {
+        part_m[part_idx] = m_val;
+        part_l[part_idx] = l_val;
+    }
 }
 ";
 

@@ -1109,3 +1109,130 @@ fn logprob_kl_and_cosine_identity_and_divergence() {
         "shifted distributions must have cosine < 0.9, got {cos_diff}"
     );
 }
+
+#[test]
+fn verify_speculative_scores_exact_marginal_parity() {
+    use crate::gdn::bonsai_sample::uniform;
+
+    // Include tokens with positive probability in P that are completely ABSENT
+    // from the draft shortlist Q (indices 4 and 5) to prove full-vocabulary
+    // lossless residual sampling.
+    let raw_logits = [2.4_f32, 1.9, 1.3, 0.7, 1.1, 0.4, -5.0, 0.2];
+    let draft_ids: [u32; 4] = [0, 1, 2, 3];
+    let draft_probs: [f64; 4] = [0.55, 0.20, 0.15, 0.10];
+
+    let configs: &[(&str, Sampler, History)] = &[
+        (
+            "full_vocab_no_cuts",
+            Sampler {
+                temperature: 0.85,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                repeat_penalty: 1.0,
+                frequency_penalty: 0.0,
+                presence_penalty: 0.0,
+                seed: 0xDEAD_BEEF_1234_5678,
+            },
+            History::default(),
+        ),
+        (
+            "top_k_top_p_min_p_with_penalties",
+            Sampler {
+                temperature: 0.9,
+                top_k: 6,
+                top_p: 0.95,
+                min_p: 0.05,
+                repeat_penalty: 1.15,
+                frequency_penalty: 0.2,
+                presence_penalty: 0.6,
+                seed: 0xCAFE_BABE_8765_4321,
+            },
+            History::new(&[0, 1], &[0, 0, 2]),
+        ),
+    ];
+
+    let trials: usize = 60_000;
+    for (label, sampler, history) in configs {
+        let scores = history.penalize(sampler, &raw_logits);
+        let target_dist = sampler.distribution_f64(&scores);
+        let p_sum: f64 = target_dist.iter().map(|&(_, p)| p).sum();
+        assert!(
+            (p_sum - 1.0).abs() < 1e-12,
+            "{label}: target distribution must sum to 1, got {p_sum}"
+        );
+
+        let mut target_map = vec![0.0_f64; raw_logits.len()];
+        for &(id, p) in &target_dist {
+            target_map[id as usize] = p;
+        }
+        // Confirm at least one omitted-from-Q token has non-trivial target mass.
+        assert!(
+            target_map[4] > 0.03,
+            "{label}: expected omitted token 4 to carry >3% mass, got {}",
+            target_map[4]
+        );
+
+        let mut counts = vec![0_usize; raw_logits.len()];
+        for t in 0..trials {
+            let pos = t as u64;
+            // Draw draft_tok from Q using an independent SplitMix64 stream.
+            let u = uniform(sampler.seed ^ 0x1111_2222_3333_4444, pos);
+            let mut run = 0.0_f64;
+            let mut d_tok = draft_ids[draft_ids.len() - 1];
+            for (&id, &qp) in draft_ids.iter().zip(draft_probs.iter()) {
+                run += qp;
+                if u < run {
+                    d_tok = id;
+                    break;
+                }
+            }
+            let (emitted, _accepted) =
+                sampler.verify_speculative_scores(&scores, d_tok, (&draft_probs, &draft_ids), pos);
+            counts[emitted as usize] += 1;
+        }
+
+        for (tok, &p) in target_map.iter().enumerate() {
+            let emp = counts[tok] as f64 / trials as f64;
+            if p == 0.0 {
+                assert_eq!(
+                    counts[tok], 0,
+                    "{label}: zero-prob token {tok} must never be emitted"
+                );
+            } else {
+                let se = (p * (1.0 - p) / trials as f64).sqrt();
+                let diff = (emp - p).abs();
+                assert!(
+                    diff <= 4.5 * se + 1e-4,
+                    "{label}: token {tok} empirical={emp:.5} vs exact P={p:.5} (diff={diff:.5}, 4.5*se={:.5})",
+                    4.5 * se
+                );
+            }
+        }
+    }
+
+    // Empty Q shortlist must always reject and sample cleanly from P.
+    let s = &configs[0].1;
+    let scores = History::default().penalize(s, &raw_logits);
+    let (tok, ok) = s.verify_speculative_scores(&scores, 0, (&[], &[]), 99);
+    assert!(!ok);
+    assert!((tok as usize) < raw_logits.len());
+
+    // Greedy mode verifies exact argmax with penalties.
+    let greedy = Sampler {
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        repeat_penalty: 1.0,
+        frequency_penalty: 0.0,
+        presence_penalty: 2.0,
+        seed: 0,
+    };
+    let hist = History::new(&[], &[0]);
+    let g_scores = hist.penalize(&greedy, &raw_logits);
+    let (greedy_tok, greedy_accepted) =
+        greedy.verify_speculative_scores(&g_scores, 0, (&draft_probs, &draft_ids), 7);
+    assert_eq!(greedy_tok, 1, "penalizing token 0 must make token 1 argmax");
+    assert!(!greedy_accepted);
+}

@@ -45,15 +45,16 @@ pub mod reference;
 pub mod serve;
 pub mod tok;
 
-pub use config::{DFlash2GgufConfig, NanbeigeConfig, NanbeigeSamplingDefaults};
+pub use config::{DFlash2GgufConfig, NanbeigeConfig, NanbeigeKvQuant, NanbeigeSamplingDefaults};
 pub use quant::{
     GGML_Q4_K_BLOCK_BYTES, GGML_Q5_K_BLOCK_BYTES, GGML_Q6_K_BLOCK_BYTES, GGML_Q8_0_BLOCK_BYTES,
     GgmlQuantKind, GgmlQuantMatrix, QK_K, QK8_0,
 };
 pub use tok::{NanbeigeSpecialTokens, NanbeigeTokenizer};
 
-/// Exact lossless FP16 KV cache snapshot for warm `.slipsnap` prefix reuse
-/// across both NVIDIA CUDA and Apple Silicon Metal 4 backends.
+/// Exact KV cache snapshot for warm `.slipsnap` prefix reuse across both
+/// NVIDIA CUDA and Apple Silicon Metal 4 backends (tagged by [`NanbeigeKvQuant`]
+/// so `f16` and `q8_0` snapshots never cross-restore).
 #[derive(Clone, Debug)]
 pub struct NanbeigeKvSnapshot {
     /// Number of tokens captured in this snapshot.
@@ -62,10 +63,25 @@ pub struct NanbeigeKvSnapshot {
     pub total_layers: usize,
     /// Elements per position per layer (`n_kv_heads * head_dim`).
     pub kv_width: usize,
-    /// Packed FP16 K bytes (`total_layers * seq_len * kv_width * 2`).
+    /// Storage format (`F16` or `Q8_0`) of `k_bytes` and `v_bytes`.
+    pub kv_quant: NanbeigeKvQuant,
+    /// Packed K bytes (`total_layers * seq_len * kv_quant.row_bytes(kv_width)`).
     pub k_bytes: Vec<u8>,
-    /// Packed FP16 V bytes (`total_layers * seq_len * kv_width * 2`).
+    /// Packed V bytes (`total_layers * seq_len * kv_quant.row_bytes(kv_width)`).
     pub v_bytes: Vec<u8>,
+}
+
+/// One sampled `DFlash2` draft slot proposal together with the exact normalized
+/// proposal distribution `Q` over its `top_k` shortlist for exact Leviathan/Chen
+/// rejection sampling.
+#[derive(Clone, Debug)]
+pub struct DraftSlotProposal {
+    /// Sampled draft token ID for this slot.
+    pub token: u32,
+    /// Candidate token IDs sorted descending by corrected drafter logit.
+    pub cand_ids: Vec<u32>,
+    /// Normalized proposal probabilities `Q(cand_ids[i])` in `f64`.
+    pub probs: Vec<f64>,
 }
 
 /// Shared exact `f64` host low-rank candidate selector walk used by both CUDA
@@ -165,6 +181,145 @@ pub fn dflash2_selector_walk_host(
         prev = best_id;
     }
     Ok(draft)
+}
+
+/// Shared exact `f64` host low-rank candidate selector sampler used by both
+/// CUDA and Metal 4 `DFlash2` drafters for lossless sampled speculative decoding
+/// (`--sampled-draft`).
+///
+/// For each draft slot, computes exact corrected `f64` candidate scores over the
+/// GPU `top_k` shortlist, builds the normalized proposal distribution `Q` under
+/// `sampler`, draws a token with domain-separated `SplitMix64` (`DRAFT_SEED_MASK`),
+/// and returns both the sampled token and exact `(cand_ids, probs)` for
+/// Leviathan/Chen verification against the target model's full-vocabulary `P`.
+///
+/// # Errors
+/// Returns [`Refusal::Shape`] on dimension mismatch or out-of-range anchor token.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "slice lengths validated up front against cfg dimensions"
+)]
+pub fn dflash2_selector_sample_host(
+    cfg: &DFlash2GgufConfig,
+    anchor_token: u32,
+    unary_vals: &[f32],
+    cand_ids: &[u32],
+    gates: &[f32],
+    pred_mat: &GgmlQuantMatrix,
+    succ_mat: &GgmlQuantMatrix,
+    sampler: &crate::sampling::Sampler,
+    start_pos: u64,
+) -> Result<Vec<DraftSlotProposal>, Refusal> {
+    use crate::gdn::bonsai_sample::{DRAFT_SEED_MASK, uniform};
+
+    let n_slots = cfg
+        .block_size
+        .checked_sub(1)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| shape("dflash2 selector", "block_size must be >= 2"))?;
+    let top_k = cfg.selector_top_k;
+    let rank = cfg.selector_rank;
+    let vocab = pred_mat.rows;
+    if succ_mat.rows != vocab || pred_mat.cols != rank || succ_mat.cols != rank {
+        return Err(shape(
+            "dflash2 selector",
+            "selector codebook shape mismatch",
+        ));
+    }
+    let want_cands = n_slots.checked_mul(top_k).ok_or(Refusal::Size)?;
+    let want_gates = n_slots.checked_mul(rank).ok_or(Refusal::Size)?;
+    if unary_vals.len() < want_cands || cand_ids.len() < want_cands || gates.len() < want_gates {
+        return Err(shape("dflash2 selector", "selector input slice too short"));
+    }
+
+    let mut pred_row = vec![0.0_f32; rank];
+    let mut succ_row = vec![0.0_f32; rank];
+    let mut prev = anchor_token;
+    let mut proposals = Vec::with_capacity(n_slots);
+
+    for slot in 0..n_slots {
+        let g = &gates[slot * rank..(slot + 1) * rank];
+        if (prev as usize) >= vocab {
+            return Err(shape(
+                "dflash2 selector",
+                format!("prev token {prev} >= vocab {vocab}"),
+            ));
+        }
+        pred_mat.dequant_row_into(prev as usize, &mut pred_row)?;
+
+        let mut scored: Vec<(u32, f64)> = Vec::with_capacity(top_k);
+        for c in 0..top_k {
+            let cid = cand_ids[slot * top_k + c];
+            if (cid as usize) >= vocab || scored.iter().any(|&(id, _)| id == cid) {
+                continue;
+            }
+            let mut u = f64::from(unary_vals[slot * top_k + c]);
+            if !u.is_finite() {
+                continue;
+            }
+            if cfg.logit_scale != 0.0 {
+                u *= f64::from(cfg.logit_scale);
+            }
+            if cfg.final_logit_softcapping > 0.0 && !cfg.softcap_after_correction {
+                let cap = f64::from(cfg.final_logit_softcapping);
+                u = cap * (u / cap).tanh();
+            }
+            succ_mat.dequant_row_into(cid as usize, &mut succ_row)?;
+            let mut dot = 0.0_f64;
+            for d in 0..rank {
+                dot += f64::from(pred_row[d]) * f64::from(g[d]) * f64::from(succ_row[d]);
+            }
+            let mut score = u + dot;
+            if cfg.final_logit_softcapping > 0.0 && cfg.softcap_after_correction {
+                let cap = f64::from(cfg.final_logit_softcapping);
+                score = cap * (score / cap).tanh();
+            }
+            if score.is_finite() {
+                scored.push((cid, score));
+            }
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let sorted_ids: Vec<u32> = scored.iter().map(|&(id, _)| id).collect();
+        let sorted_vals: Vec<f64> = scored.iter().map(|&(_, s)| s).collect();
+        let probs = sampler.probs_over_sorted_f64(&sorted_vals);
+        let picked_tok = if sorted_ids.is_empty() || probs.is_empty() {
+            0_u32
+        } else if sampler.greedy() {
+            sorted_ids[0]
+        } else {
+            let u = uniform(
+                sampler.seed ^ DRAFT_SEED_MASK,
+                start_pos.saturating_add(slot as u64),
+            );
+            let sum: f64 = probs.iter().sum();
+            let aim = u * sum;
+            let mut run = 0.0_f64;
+            let mut idx = 0_usize;
+            for (i, &p) in probs.iter().enumerate() {
+                if p > 0.0 {
+                    idx = i;
+                }
+                run += p;
+                if aim < run {
+                    idx = i;
+                    break;
+                }
+            }
+            sorted_ids[idx]
+        };
+        let keep_ids = sorted_ids.into_iter().take(probs.len()).collect();
+        proposals.push(DraftSlotProposal {
+            token: picked_tok,
+            cand_ids: keep_ids,
+            probs,
+        });
+        prev = picked_tok;
+    }
+    Ok(proposals)
 }
 
 /// File identity & size/mtime stamp captured from an open GGUF descriptor so
