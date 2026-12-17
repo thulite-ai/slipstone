@@ -285,8 +285,11 @@ impl NanbeigeConfig {
                 self.n_heads, self.n_kv_heads
             )));
         }
-        if self.head_dim == 0 || !self.head_dim.is_multiple_of(2) || self.head_dim > 512 {
-            return Err(bad(format!("invalid head_dim {}", self.head_dim)));
+        if self.head_dim != 128 {
+            return Err(bad(format!(
+                "unsupported head_dim {} (expected 128)",
+                self.head_dim
+            )));
         }
         if self.rope_dim != self.head_dim {
             return Err(bad(format!(
@@ -523,8 +526,11 @@ impl DFlash2GgufConfig {
                 self.n_heads, self.n_kv_heads
             )));
         }
-        if self.head_dim == 0 || !self.head_dim.is_multiple_of(2) || self.head_dim > 512 {
-            return Err(bad_dflash(format!("invalid head_dim {}", self.head_dim)));
+        if self.head_dim != 128 {
+            return Err(bad_dflash(format!(
+                "unsupported head_dim {} (expected 128)",
+                self.head_dim
+            )));
         }
         if self.block_size < 2 || self.block_size > MAX_DFLASH_BLOCK_SIZE {
             return Err(bad_dflash(format!(
@@ -640,5 +646,60 @@ impl DFlash2GgufConfig {
     #[must_use]
     pub const fn max_draft_tokens(&self) -> usize {
         self.block_size.saturating_sub(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_rejects_non_128_head_dim_on_target_and_drafter() {
+        let mut cfg = NanbeigeConfig {
+            model_name: "test".to_owned(),
+            n_layers: 22,
+            num_loops: 2,
+            skip_loop_final_norm: false,
+            hidden_size: 3072,
+            ffn_size: 10_752,
+            n_heads: 48,
+            n_kv_heads: 8,
+            head_dim: 128,
+            rope_dim: 128,
+            rope_theta: 120_000_000.0,
+            rms_norm_eps: 1e-6,
+            vocab_size: 166_144,
+            max_context_length: 524_288,
+            tie_word_embeddings: false,
+            sampling: NanbeigeSamplingDefaults::default(),
+        };
+        assert!(cfg.validate().is_ok());
+        cfg.head_dim = 256;
+        cfg.rope_dim = 256;
+        assert!(cfg.validate().is_err());
+
+        let mut dcfg = DFlash2GgufConfig {
+            n_layers: 5,
+            hidden_size: 3072,
+            ffn_size: 10_752,
+            n_heads: 48,
+            n_kv_heads: 8,
+            head_dim: 128,
+            rope_theta: 10_000_000.0,
+            rms_norm_eps: 1e-6,
+            block_size: 8,
+            mask_token_id: 166_102,
+            target_layers: vec![1, 9, 17, 25, 33, 41],
+            conv_kernel_size: 2,
+            conv_group_size: 128,
+            selector_rank: 256,
+            selector_top_k: 16,
+            logit_scale: 0.0,
+            final_logit_softcapping: 0.0,
+            softcap_after_correction: false,
+        };
+        assert!(dcfg.validate().is_ok());
+        dcfg.head_dim = 256;
+        assert!(dcfg.validate().is_err());
     }
 }

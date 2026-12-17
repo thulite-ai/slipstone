@@ -871,6 +871,12 @@ pub struct DevQuantMatrix {
 impl DevQuantMatrix {
     /// Upload a [`GgmlQuantMatrix`] into `arena`.
     pub fn upload(arena: &mut DeviceArena, host: &GgmlQuantMatrix) -> Result<Self, Refusal> {
+        if host.kind == GgmlQuantKind::F32 {
+            return Err(shape(
+                "nanbeige cuda upload",
+                "F32 matrix weights are unsupported on CUDA",
+            ));
+        }
         Ok(Self {
             kind: host.kind,
             rows: u32_of(host.rows)?,
@@ -970,6 +976,16 @@ impl NanbeigeCudaEngine {
         let data_start = gguf.data_start();
         let cfg = NanbeigeConfig::from_gguf(&gguf)?;
         let tokenizer = NanbeigeTokenizer::from_gguf(&gguf)?;
+        if tokenizer.vocab_size() != cfg.vocab_size {
+            return Err(shape(
+                "nanbeige load",
+                format!(
+                    "tokenizer vocab_size {} != model vocab_size {}",
+                    tokenizer.vocab_size(),
+                    cfg.vocab_size
+                ),
+            ));
+        }
 
         if ctx_cap == 0 || ctx_cap > cfg.max_context_length {
             return Err(shape(
@@ -1930,9 +1946,28 @@ impl DFlash2CudaDrafter {
         target_cfg: &NanbeigeConfig,
         ctx_cap: usize,
     ) -> Result<Self, Refusal> {
-        let mut gguf = GgufFile::open(gguf_path).map_err(Refusal::from)?;
+        let (mut gguf, stamp) = open_pinned_gguf(gguf_path)?;
+        let data_start = gguf.data_start();
         let cfg = DFlash2GgufConfig::from_gguf(&gguf)?;
         cfg.check_compatible(target_cfg)?;
+        if cfg.block_size > MAX_VERIFY_BATCH {
+            return Err(shape(
+                "dflash2 cuda load",
+                format!(
+                    "drafter block_size {} exceeds CUDA MAX_VERIFY_BATCH {MAX_VERIFY_BATCH}",
+                    cfg.block_size
+                ),
+            ));
+        }
+        if cfg.selector_top_k > 16 {
+            return Err(shape(
+                "dflash2 cuda load",
+                format!(
+                    "drafter selector_top_k {} exceeds CUDA topk16 ceiling 16",
+                    cfg.selector_top_k
+                ),
+            ));
+        }
 
         let draft_cap = ctx_cap.checked_add(cfg.block_size).ok_or(Refusal::Size)?;
         let h = cfg.hidden_size;
@@ -2237,6 +2272,9 @@ impl DFlash2CudaDrafter {
             d_toks: sarena.scratch(bs)?,
             d_pos: sarena.scratch(1)?,
         };
+
+        let mut file = gguf.into_reader().into_inner();
+        let _ = verify_and_fingerprint_pinned_gguf(&mut file, data_start, &stamp, false)?;
 
         let scratch_bytes = (MAX_PREFILL_BATCH * (h + 2 * kvw)
             + bs * (4 * h + conv_proj_w + 2 * qw + 2 * kvw + 2 * ffn)

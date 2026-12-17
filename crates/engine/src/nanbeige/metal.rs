@@ -38,7 +38,6 @@ use crate::Refusal;
 use crate::ffi::metal::{Arg, Buffer, CommandBatch, Device, Pipeline, RawDispatch};
 use crate::gdn::metal::rope_cos_sin_batch_bytes;
 use crate::inkling2::shape;
-use crate::inkling2::weights::GgufFile;
 
 /// Maximum batch width for unified quantized GEMM kernels (`B = 1..=8`).
 pub const MAX_METAL_BATCH: usize = 8;
@@ -164,6 +163,12 @@ impl MetalQuantMatrix {
         host: &GgmlQuantMatrix,
         total_bytes: &mut usize,
     ) -> Result<Self, Refusal> {
+        if host.kind == GgmlQuantKind::F32 {
+            return Err(shape(
+                "nanbeige metal upload",
+                "F32 matrix weights are unsupported on Metal",
+            ));
+        }
         let buf = dev.buffer(host.bytes.len())?;
         buf.upload(&host.bytes)?;
         *total_bytes = total_bytes.saturating_add(buf.bytes());
@@ -200,7 +205,7 @@ impl MetalQuantMatrix {
     }
 }
 
-/// Compiled Metal compute pipelines for all 27 Nanbeige + DFlash2 MSL kernels.
+/// Compiled Metal compute pipelines for all 33 Nanbeige + DFlash2 MSL kernels.
 #[derive(Debug)]
 pub struct NanbeigeMetalKernels {
     pipes: Vec<Pipeline>,
@@ -899,7 +904,7 @@ pub struct NanbeigeMetalEngine {
     token_embd: MetalQuantMatrix,
     layers: Vec<NanbeigeMetalLayer>,
     output_norm: Buffer,
-    lm_head: MetalQuantMatrix,
+    output: Option<MetalQuantMatrix>,
     k_cache: Buffer,
     v_cache: Buffer,
     scratch: NanbeigeMetalScratch,
@@ -931,6 +936,16 @@ impl NanbeigeMetalEngine {
         let data_start = gguf.data_start();
         let cfg = NanbeigeConfig::from_gguf(&gguf)?;
         let tok = NanbeigeTokenizer::from_gguf(&gguf)?;
+        if tok.vocab_size() != cfg.vocab_size {
+            return Err(shape(
+                "nanbeige_metal_load",
+                format!(
+                    "tokenizer vocab_size {} != model vocab_size {}",
+                    tok.vocab_size(),
+                    cfg.vocab_size
+                ),
+            ));
+        }
         if ctx_cap == 0 || ctx_cap > cfg.max_context_length {
             return Err(shape(
                 "nanbeige_metal_load",
@@ -1017,9 +1032,14 @@ impl NanbeigeMetalEngine {
             &read_gguf_f32_vec(&mut gguf, "output_norm.weight", h)?,
             &mut vram_bytes,
         )?;
-        let lm_host = GgmlQuantMatrix::read_gguf(&mut gguf, "output.weight", vocab, h)?;
-        let lm_head = MetalQuantMatrix::upload(&device, &lm_host, &mut vram_bytes)?;
-        drop(lm_host);
+        let output = if cfg.tie_word_embeddings {
+            None
+        } else {
+            let lm_host = GgmlQuantMatrix::read_gguf(&mut gguf, "output.weight", vocab, h)?;
+            let lm = MetalQuantMatrix::upload(&device, &lm_host, &mut vram_bytes)?;
+            drop(lm_host);
+            Some(lm)
+        };
 
         let kv_one_bytes = cfg.kv_cache_bytes(ctx_cap).ok_or(Refusal::Size)? / 2;
         let k_cache = alloc_zeroed(&device, kv_one_bytes, &mut vram_bytes)?;
@@ -1068,7 +1088,7 @@ impl NanbeigeMetalEngine {
             token_embd,
             layers,
             output_norm,
-            lm_head,
+            output,
             k_cache,
             v_cache,
             scratch,
@@ -1113,8 +1133,8 @@ impl NanbeigeMetalEngine {
 
     /// Shared quantized output head matrix (reused by DFlash2 drafter).
     #[must_use]
-    pub const fn lm_head(&self) -> &MetalQuantMatrix {
-        &self.lm_head
+    pub fn lm_head(&self) -> &MetalQuantMatrix {
+        self.output.as_ref().unwrap_or(&self.token_embd)
     }
 
     /// Configured KV cache sequence capacity.
@@ -1176,11 +1196,7 @@ impl NanbeigeMetalEngine {
         let h = self.cfg.hidden_size;
         let ffn = self.cfg.ffn_size;
         let eps = self.cfg.rms_norm_eps;
-        let n_splits = if batch == 1 {
-            ATTN_SPLITS_DECODE
-        } else {
-            ATTN_SPLITS_PREFILL
-        };
+        let n_splits = ATTN_SPLITS_DECODE;
 
         k.embed_lookup(cb, &self.token_embd, &s.toks, &s.hidden, batch)?;
 
@@ -1277,7 +1293,7 @@ impl NanbeigeMetalEngine {
                     1,
                     eps,
                 )?;
-                k.gemm(cb, &self.lm_head, &s.last_normed, &s.logits, 1)?;
+                k.gemm(cb, self.lm_head(), &s.last_normed, &s.logits, 1)?;
                 k.argmax(
                     cb,
                     &s.logits,
@@ -1289,7 +1305,7 @@ impl NanbeigeMetalEngine {
                 )?;
             } else {
                 k.rmsnorm(cb, &s.hidden, &self.output_norm, &s.normed, h, batch, eps)?;
-                k.gemm(cb, &self.lm_head, &s.normed, &s.logits, batch)?;
+                k.gemm(cb, self.lm_head(), &s.normed, &s.logits, batch)?;
                 k.argmax(
                     cb,
                     &s.logits,
@@ -1693,9 +1709,28 @@ impl DFlash2MetalDrafter {
         target_cfg: &NanbeigeConfig,
         ctx_cap: usize,
     ) -> Result<Self, Refusal> {
-        let mut gguf = GgufFile::open(gguf_path).map_err(Refusal::from)?;
+        let (mut gguf, stamp) = open_pinned_gguf(gguf_path)?;
+        let data_start = gguf.data_start();
         let cfg = DFlash2GgufConfig::from_gguf(&gguf)?;
         cfg.check_compatible(target_cfg)?;
+        if cfg.block_size > MAX_METAL_BATCH {
+            return Err(shape(
+                "dflash2 metal load",
+                format!(
+                    "drafter block_size {} exceeds Metal MAX_METAL_BATCH {MAX_METAL_BATCH}",
+                    cfg.block_size
+                ),
+            ));
+        }
+        if cfg.selector_top_k != 16 {
+            return Err(shape(
+                "dflash2 metal load",
+                format!(
+                    "drafter selector_top_k {} unsupported on Metal (expected 16)",
+                    cfg.selector_top_k
+                ),
+            ));
+        }
 
         let draft_cap = ctx_cap.checked_add(cfg.block_size).ok_or(Refusal::Size)?;
         let h = cfg.hidden_size;
@@ -1909,6 +1944,9 @@ impl DFlash2MetalDrafter {
             tk_out_idx: alloc_buf(device, n_slots * top_k * 4, &mut vram_bytes)?,
             sel_gate: alloc_buf(device, n_slots * cfg.selector_rank * 4, &mut vram_bytes)?,
         };
+
+        let mut file = gguf.into_reader().into_inner();
+        let _ = verify_and_fingerprint_pinned_gguf(&mut file, data_start, &stamp, false)?;
 
         Ok(Self {
             cfg,

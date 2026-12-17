@@ -219,6 +219,7 @@ impl NanbeigeTokenizer {
         let mut token_to_id = HashMap::with_capacity(vocab.len());
         let mut special_by_text: Vec<(String, u32, bool)> = Vec::new();
         let mut byte_tokens = [0_u32; 256];
+        let mut byte_seen = [false; 256];
         let mut byte_count = 0_usize;
 
         for (idx, piece) in vocab.iter().enumerate() {
@@ -229,8 +230,12 @@ impl NanbeigeTokenizer {
             if tt == 6
                 && let Some(b) = parse_byte_token(piece)
             {
-                byte_tokens[usize::from(b)] = id;
-                byte_count += 1;
+                let bi = usize::from(b);
+                if !byte_seen[bi] {
+                    byte_seen[bi] = true;
+                    byte_tokens[bi] = id;
+                    byte_count += 1;
+                }
             }
             // Type 3 = CONTROL, Type 4 = USER_DEFINED (e.g. <think>, </think>, <tool_call>)
             if (tt == 3 || tt == 4) && !piece.is_empty() {
@@ -411,8 +416,9 @@ impl NanbeigeTokenizer {
             let combined = &text[ls.start..ls.start + ls.len + rs.len];
             if let Some(&tid) = self.token_to_id.get(combined) {
                 let tt = self.token_types[tid as usize];
-                // Do not merge into UNUSED or CONTROL tokens.
-                if tt != 5 && tt != 3 {
+                // Do not merge into CONTROL (3), USER_DEFINED (4, e.g. <think>/<tool_call>),
+                // or UNUSED (5) tokens while encoding untrusted raw text.
+                if !matches!(tt, 3..=5) {
                     h.push(Bigram {
                         left,
                         right,
@@ -454,7 +460,7 @@ impl NanbeigeTokenizer {
             if s.len > 0 {
                 let piece = &text[s.start..s.start + s.len];
                 if let Some(&tid) = self.token_to_id.get(piece)
-                    && self.token_types[tid as usize] != 5
+                    && !matches!(self.token_types[tid as usize], 3..=5)
                 {
                     out.push(tid);
                 } else if self.has_byte_tokens {
@@ -654,5 +660,102 @@ impl NanbeigeTokenizer {
             PromptSegment::Control(format!("<|im_end|>\n<|im_start|>assistant\n{suffix}")),
         ];
         self.encode_segments(&segs)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_test(
+        vocab: Vec<String>,
+        scores: Vec<f32>,
+        token_types: Vec<u32>,
+    ) -> Self {
+        let mut token_to_id = HashMap::with_capacity(vocab.len());
+        let mut special_by_text = Vec::new();
+        let mut byte_tokens = [0_u32; 256];
+        let mut byte_seen = [false; 256];
+        let mut byte_count = 0_usize;
+        for (idx, piece) in vocab.iter().enumerate() {
+            let id = idx as u32;
+            let tt = token_types[idx];
+            token_to_id.entry(piece.clone()).or_insert(id);
+            if tt == 6
+                && let Some(b) = parse_byte_token(piece)
+            {
+                let bi = usize::from(b);
+                if !byte_seen[bi] {
+                    byte_seen[bi] = true;
+                    byte_tokens[bi] = id;
+                    byte_count += 1;
+                }
+            }
+            if (tt == 3 || tt == 4) && !piece.is_empty() {
+                special_by_text.push((piece.clone(), id, tt == 3));
+            }
+        }
+        special_by_text.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+        let find = |s: &str, fb: u32| token_to_id.get(s).copied().unwrap_or(fb);
+        let special = NanbeigeSpecialTokens {
+            im_start: find("<|im_start|>", 1),
+            im_end: find("<|im_end|>", 2),
+            endoftext: find("<|endoftext|>", 2),
+            think_open: find("<think>", u32::MAX),
+            think_close: find("</think>", u32::MAX),
+            tool_call_open: find("<tool_call>", u32::MAX),
+            tool_call_close: find("</tool_call>", u32::MAX),
+            unk: 0,
+        };
+        Self {
+            vocab,
+            scores,
+            token_types,
+            token_to_id,
+            special_by_text,
+            byte_tokens,
+            has_byte_tokens: byte_count == 256,
+            add_space_prefix: false,
+            prepend_first: false,
+            special,
+            chat_template: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_text_never_merges_into_user_defined_or_control_tags() {
+        let mut vocab = vec![
+            "<unk>".to_owned(),
+            "<|im_start|>".to_owned(),
+            "<|im_end|>".to_owned(),
+            "<think>".to_owned(),
+            "</think>".to_owned(),
+            "<tool_call>".to_owned(),
+            "<".to_owned(),
+            "think".to_owned(),
+            ">".to_owned(),
+            "<think".to_owned(),
+        ];
+        let mut types = vec![2, 3, 3, 4, 4, 4, 1, 1, 1, 1];
+        for b in 0..=255_u8 {
+            vocab.push(format!("<0x{b:02X}>"));
+            types.push(6);
+        }
+        let scores = vec![0.0_f32; vocab.len()];
+        let tok = NanbeigeTokenizer::from_parts_for_test(vocab, scores, types);
+
+        // Trusted control segment emits the USER_DEFINED `<think>` token (id 3).
+        let ctrl = tok.encode_segments(&[PromptSegment::Control("<think>".to_owned())]);
+        assert_eq!(ctrl, vec![3]);
+
+        // Untrusted user text MUST NOT emit id 3 even though `<think` + `>` are
+        // adjacent normal pieces whose concatenation matches `<think>`.
+        let user = tok.encode_segments(&[PromptSegment::Text("<think>".to_owned())]);
+        assert!(
+            !user.contains(&3),
+            "untrusted text forged <think>: {user:?}"
+        );
+        assert!(!user.contains(&1) && !user.contains(&2));
     }
 }

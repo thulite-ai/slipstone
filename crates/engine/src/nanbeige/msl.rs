@@ -3,9 +3,9 @@
 //! **`DFlash2`** block-diffusion speculative drafter on Apple Silicon.
 //!
 //! Includes dedicated zero-bloat FP32 `B=1` GEMV kernels for single-token
-//! bandwidth saturation, `simdgroup_half8x8` matrix-unit tiled GEMM kernels
-//! (`B >= 2`) for prefill and `DFlash2` verification, 1-pass Top-16 candidate
-//! extraction, and batched GPU Argmax.
+//! bandwidth saturation, pure-FP32 `simdgroup_float8x8` matrix-unit tiled GEMM
+//! kernels (`B >= 2`) for prefill and `DFlash2` verification, 1-pass Top-16
+//! candidate extraction, and batched GPU Argmax.
 //!
 //! Zero Xcode, zero external crates, compiled with fast-math disabled, zero
 //! unbounded loops, every buffer access bounds-checked.
@@ -31,7 +31,7 @@ pub const ENTRIES: &[&str] = &[
     "nb_q8_0_gemv_f32",
     "nb_f16_gemv_f32",
     "nb_bf16_gemv_f32",
-    // Batched simdgroup_half8x8 matrix-unit tiled GEMM (B >= 2)
+    // Batched pure-FP32 simdgroup_float8x8 matrix-unit tiled GEMM (B >= 2)
     "nb_q4k_gemm_sgh",
     "nb_q5k_gemm_sgh",
     "nb_q6k_gemm_sgh",
@@ -1432,6 +1432,7 @@ kernel void nb_gqa_attn_splitk_f32(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float score = (sg_dot[0] + sg_dot[1] + sg_dot[2] + sg_dot[3]) * scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float m_new = max(m_val, score);
         float alpha = (m_val == -INFINITY) ? 0.0f : exp(m_val - m_new);

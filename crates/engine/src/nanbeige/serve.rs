@@ -608,6 +608,8 @@ pub struct NanbeigeServeModel<B: NanbeigeBackend> {
     last_generated_valid: bool,
     /// Tracks exact committed tokens in the live DFlash2 drafter KV cache (when valid).
     drafter_live_tokens: Vec<u32>,
+    /// Execution scope that owns [`Self::drafter_live_tokens`] (`None` if unowned / invalid).
+    drafter_live_scope: Option<[u8; 32]>,
     /// Cached vocabulary byte pieces for JSON-schema guided decoding.
     vocab_pieces: Vec<Vec<u8>>,
 }
@@ -629,6 +631,14 @@ impl<B: NanbeigeBackend> NanbeigeServeModel<B> {
     pub fn new(backend: B, opts: NanbeigeServeOpts) -> Self {
         let deterministic = opts.deterministic;
         let vocab_pieces = backend.tokenizer().vocab_piece_bytes();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0_u64, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        let pid = u64::from(std::process::id());
+        let mut init_seed = nanos ^ pid.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
+        init_seed = (init_seed ^ (init_seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        init_seed = (init_seed ^ (init_seed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        init_seed ^= init_seed >> 31;
         Self {
             backend,
             opts,
@@ -646,12 +656,18 @@ impl<B: NanbeigeBackend> NanbeigeServeModel<B> {
             deterministic,
             sampling: SamplingOptions::default(),
             logprobs_top_k: None,
-            next_seed: 0x9E37_79B9_7F4A_7C15,
+            next_seed: init_seed,
             last_generated: Vec::new(),
             last_generated_valid: false,
             drafter_live_tokens: Vec::new(),
+            drafter_live_scope: None,
             vocab_pieces,
         }
+    }
+
+    fn clear_drafter_live(&mut self) {
+        self.drafter_live_tokens.clear();
+        self.drafter_live_scope = None;
     }
 
     fn effective_scope(&self) -> Option<[u8; 32]> {
@@ -659,7 +675,10 @@ impl<B: NanbeigeBackend> NanbeigeServeModel<B> {
             CachePolicy::Bypass => None,
             CachePolicy::PublicSystemOnly => {
                 if self.opts.public_system_cache {
-                    Some(public_system_scope_digest())
+                    Some(effective_execution_scope(
+                        public_system_scope_digest(),
+                        self.deterministic,
+                    ))
                 } else {
                     None
                 }
@@ -669,6 +688,70 @@ impl<B: NanbeigeBackend> NanbeigeServeModel<B> {
                 self.deterministic,
             )),
         }
+    }
+
+    fn should_export_prefix(&self, scope: [u8; 32], tokens: &[u32]) -> bool {
+        if self.opts.prefix_slots == 0 || self.opts.prefix_ram_mib == 0 || tokens.len() < 16 {
+            return false;
+        }
+        let cap_bytes = self.opts.prefix_ram_mib.saturating_mul(1024 * 1024);
+        let Some(need_bytes) = self.backend.config().kv_cache_bytes(tokens.len()) else {
+            return false;
+        };
+        if need_bytes > cap_bytes {
+            return false;
+        }
+        !self
+            .prefix_cache
+            .iter()
+            .any(|s| s.scope == scope && s.tokens.as_slice() == tokens)
+    }
+
+    /// Prefill `tokens` in bounded chunks, polling `sink` for client disconnect
+    /// between chunks so long prompts cancel promptly without holding the model.
+    fn prefill_chunked(
+        &mut self,
+        tokens: &[u32],
+        dflash2_active: bool,
+        eff_scope: Option<[u8; 32]>,
+        sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+    ) -> Result<Option<u32>, String> {
+        const PREFILL_POLL_CHUNK: usize = 64;
+        let mut last = 0_u32;
+        let mut off = 0_usize;
+        while off < tokens.len() {
+            if off > 0 && !sink(StreamSinkEvent::Poll) {
+                self.clear_drafter_live();
+                return Ok(None);
+            }
+            let end = (off + PREFILL_POLL_CHUNK).min(tokens.len());
+            let chunk = &tokens[off..end];
+            if dflash2_active {
+                let live_len = self.backend.pos();
+                let prev_prefix = self
+                    .drafter_live_tokens
+                    .get(..live_len)
+                    .unwrap_or(&[])
+                    .to_vec();
+                self.clear_drafter_live();
+                let res = self
+                    .backend
+                    .prefill_with_dflash2(chunk)
+                    .map_err(|e| format!("nanbeige prefill_with_dflash2 failed: {e}"))?;
+                self.drafter_live_tokens = prev_prefix;
+                self.drafter_live_tokens.extend_from_slice(chunk);
+                self.drafter_live_scope = eff_scope;
+                last = res;
+            } else {
+                self.clear_drafter_live();
+                last = self
+                    .backend
+                    .prefill(chunk, self.deterministic)
+                    .map_err(|e| format!("nanbeige prefill failed: {e}"))?;
+            }
+            off = end;
+        }
+        Ok(Some(last))
     }
 
     fn find_best_prefix(
@@ -985,10 +1068,11 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
         self.last_generated_valid = false;
         let t_start = Instant::now();
         let sampler = self.resolve_sampler();
+        let plain_greedy = sampler.plain_greedy();
         let want_dflash2 = self.backend.has_drafter()
             && !self.deterministic
             && guide.is_none()
-            && sampler.greedy()
+            && plain_greedy
             && self.logprobs_top_k.is_none();
 
         // 1. Scoped prefix-cache lookup (leave >= 1 tail token to compute next logits).
@@ -1006,11 +1090,13 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
         if let Some(scope) = eff_scope
             && max_cached >= 16
             && let Some((slot_idx, matched_len)) = self.find_best_prefix(scope, prompt, max_cached)
+            && let Some(slot) = self.prefix_cache.remove(slot_idx)
         {
-            let snap = self.prefix_cache[slot_idx].snap.clone();
-            self.backend
-                .import_kv_snapshot_prefix(&snap, matched_len)
-                .map_err(|e| format!("prefix snapshot restore failed: {e}"))?;
+            let import_res = self
+                .backend
+                .import_kv_snapshot_prefix(&slot.snap, matched_len);
+            self.prefix_cache.push_back(slot);
+            import_res.map_err(|e| format!("prefix snapshot restore failed: {e}"))?;
             cached_tokens = matched_len;
             self.cache_hits = self.cache_hits.saturating_add(1);
             self.cached_tokens_total = self
@@ -1030,16 +1116,23 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
             });
         }
 
-        // Check whether live DFlash2 drafter KV still matches `prompt[..cached_tokens]`.
+        // Check whether live DFlash2 drafter KV still belongs to this exact
+        // execution scope and matches `prompt[..cached_tokens]` (never share
+        // drafter state across distinct `X-Slipstone-Scope` tenants).
         let mut dflash2_active = want_dflash2
             && (cached_tokens == 0
-                || (self.drafter_live_tokens.len() >= cached_tokens
+                || (eff_scope.is_some()
+                    && self.drafter_live_scope == eff_scope
+                    && self.drafter_live_tokens.len() >= cached_tokens
                     && self.drafter_live_tokens[..cached_tokens] == prompt[..cached_tokens]));
+        if !dflash2_active {
+            self.clear_drafter_live();
+        }
 
-        // 2. Prefill uncached prompt tail. When `PublicSystemOnly` is active and
-        // the system prefix extends past `cached_tokens`, split prefill at
-        // `sys_len` so the shared system prefix slot is populated without ever
-        // caching tenant user tokens.
+        // 2. Prefill uncached prompt tail in cancellable chunks. When
+        // `PublicSystemOnly` is active and the system prefix extends past
+        // `cached_tokens`, split prefill at `sys_len` so the shared system
+        // prefix slot is populated without ever caching tenant user tokens.
         let sys_split = match self.cache_policy {
             CachePolicy::PublicSystemOnly if eff_scope.is_some() && self.opts.prefix_slots > 0 => {
                 self.system_prefix_hint
@@ -1050,23 +1143,20 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
         let mut prefill_pos = cached_tokens;
         if let Some(split_at) = sys_split {
             let sys_chunk = &prompt[prefill_pos..split_at];
-            if dflash2_active {
-                let prev_prefix = self.drafter_live_tokens[..prefill_pos].to_vec();
-                self.drafter_live_tokens.clear();
-                let _ = self
-                    .backend
-                    .prefill_with_dflash2(sys_chunk)
-                    .map_err(|e| format!("nanbeige prefill_with_dflash2 failed: {e}"))?;
-                self.drafter_live_tokens = prev_prefix;
-                self.drafter_live_tokens.extend_from_slice(sys_chunk);
-            } else {
-                self.drafter_live_tokens.clear();
-                let _ = self
-                    .backend
-                    .prefill(sys_chunk, self.deterministic)
-                    .map_err(|e| format!("nanbeige prefill failed: {e}"))?;
+            if self
+                .prefill_chunked(sys_chunk, dflash2_active, eff_scope, sink)?
+                .is_none()
+            {
+                return Ok(Generated {
+                    cached_tokens,
+                    first_token_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                    tokens: 0,
+                    decode_ms: 0.0,
+                    ended: false,
+                });
             }
             if let Some(scope) = eff_scope
+                && self.should_export_prefix(scope, &prompt[..split_at])
                 && let Ok(snap) = self.backend.export_kv_snapshot()
             {
                 self.save_prefix_slot(scope, prompt[..split_at].to_vec(), snap);
@@ -1075,28 +1165,22 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
         }
 
         let tail = &prompt[prefill_pos..];
-        let first_greedy = if dflash2_active {
-            let prev_prefix = self.drafter_live_tokens[..prefill_pos].to_vec();
-            self.drafter_live_tokens.clear();
-            let res = self
-                .backend
-                .prefill_with_dflash2(tail)
-                .map_err(|e| format!("nanbeige prefill_with_dflash2 failed: {e}"))?;
-            self.drafter_live_tokens = prev_prefix;
-            self.drafter_live_tokens.extend_from_slice(tail);
-            res
-        } else {
-            self.drafter_live_tokens.clear();
-            self.backend
-                .prefill(tail, self.deterministic)
-                .map_err(|e| format!("nanbeige prefill failed: {e}"))?
+        let Some(first_greedy) = self.prefill_chunked(tail, dflash2_active, eff_scope, sink)?
+        else {
+            return Ok(Generated {
+                cached_tokens,
+                first_token_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                tokens: 0,
+                decode_ms: 0.0,
+                ended: false,
+            });
         };
 
-        // Optionally save warm private prefix snapshot at full prompt boundary.
+        // Optionally save warm private prefix snapshot at full prompt boundary
+        // (checking RAM ceiling BEFORE allocating/downloading GPU KV buffers).
         if self.cache_policy == CachePolicy::Private
             && let Some(scope) = eff_scope
-            && self.opts.prefix_slots > 0
-            && prompt.len() >= 16
+            && self.should_export_prefix(scope, prompt)
             && let Ok(snap) = self.backend.export_kv_snapshot()
         {
             self.save_prefix_slot(scope, prompt.to_vec(), snap);
@@ -1137,8 +1221,8 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
             })
             .or(self.opts.thinking_cap);
 
-        // 3. Pick first token (greedy fast path or host sampling / guide / logprobs).
-        let need_logits = !sampler.greedy() || guide.is_some() || self.logprobs_top_k.is_some();
+        // 3. Pick first token (plain-greedy fast path or host sampling/penalties/guide/logprobs).
+        let need_logits = !plain_greedy || guide.is_some() || self.logprobs_top_k.is_some();
         let mut history = History::new(prompt, &[]);
         let first_logits = if need_logits {
             Some(
@@ -1229,7 +1313,7 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
                 let close_seq = self.backend.tokenizer().encode(think_close_text, true);
                 in_think = false;
                 dflash2_active = false;
-                self.drafter_live_tokens.clear();
+                self.clear_drafter_live();
                 // Feed `cur_tok` + closing tokens sequentially.
                 let mut feed = Vec::with_capacity(1 + close_seq.len());
                 feed.push(cur_tok);
@@ -1304,11 +1388,15 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
             let near_think_cap = in_think
                 && effective_think_cap
                     .is_some_and(|cap| think_tokens_used.saturating_add(16) > cap);
-            if dflash2_active && !near_think_cap && max.saturating_sub(emitted_count) >= 2 {
+            if near_think_cap && dflash2_active {
+                dflash2_active = false;
+                self.clear_drafter_live();
+            }
+            if dflash2_active && max.saturating_sub(emitted_count) >= 2 {
                 let (round_toks, nd, na) = match self.backend.step_dflash2_greedy(cur_tok) {
                     Ok(r) => r,
                     Err(e) => {
-                        self.drafter_live_tokens.clear();
+                        self.clear_drafter_live();
                         return Err(format!("dflash2 decode failed: {e}"));
                     }
                 };
@@ -1324,7 +1412,7 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
                 } else {
                     // Drafter fell back to single-token decode (near ctx_cap).
                     dflash2_active = false;
-                    self.drafter_live_tokens.clear();
+                    self.clear_drafter_live();
                 }
 
                 let mut stopped = false;
@@ -1358,7 +1446,7 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
                     .backend
                     .step_decode(cur_tok)
                     .map_err(|e| format!("nanbeige step_decode failed: {e}"))?;
-                self.drafter_live_tokens.clear();
+                self.clear_drafter_live();
                 let next_logits = if need_logits {
                     Some(
                         self.backend
@@ -1432,5 +1520,392 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
             disk_hits: 0,
             disk_write_errors: 0,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "unit tests with controlled mock backend"
+)]
+mod tests {
+    use super::*;
+    use crate::nanbeige::config::NanbeigeSamplingDefaults;
+
+    struct MockNanbeigeBackend {
+        cfg: NanbeigeConfig,
+        tok: NanbeigeTokenizer,
+        ctx_cap: usize,
+        pos: usize,
+        has_drafter: bool,
+        import_calls: usize,
+        prefill_tokens_total: usize,
+        prefill_dflash_calls: usize,
+        dflash_step_calls: usize,
+        next_tok: u32,
+        logits: Vec<f32>,
+    }
+
+    impl MockNanbeigeBackend {
+        fn new(has_drafter: bool) -> Self {
+            let mut vocab = vec![
+                "<unk>".to_owned(),
+                "<|im_start|>".to_owned(),
+                "<|im_end|>".to_owned(),
+                "a".to_owned(),
+                "b".to_owned(),
+                "c".to_owned(),
+                "d".to_owned(),
+                "e".to_owned(),
+            ];
+            let mut types = vec![2, 3, 3, 1, 1, 1, 1, 1];
+            for b in 0..=255_u8 {
+                vocab.push(format!("<0x{b:02X}>"));
+                types.push(6);
+            }
+            let scores = vec![0.0_f32; vocab.len()];
+            let vocab_len = vocab.len();
+            let tok = NanbeigeTokenizer::from_parts_for_test(vocab, scores, types);
+            let cfg = NanbeigeConfig {
+                model_name: "mock".to_owned(),
+                n_layers: 22,
+                num_loops: 2,
+                skip_loop_final_norm: false,
+                hidden_size: 3072,
+                ffn_size: 10_752,
+                n_heads: 48,
+                n_kv_heads: 8,
+                head_dim: 128,
+                rope_dim: 128,
+                rope_theta: 120_000_000.0,
+                rms_norm_eps: 1e-6,
+                vocab_size: vocab_len,
+                max_context_length: 65_536,
+                tie_word_embeddings: false,
+                sampling: NanbeigeSamplingDefaults::default(),
+            };
+            let mut logits = vec![-10.0_f32; vocab_len];
+            logits[3] = 5.0; // 'a'
+            logits[4] = 4.5; // 'b'
+            Self {
+                cfg,
+                tok,
+                ctx_cap: 4096,
+                pos: 0,
+                has_drafter,
+                import_calls: 0,
+                prefill_tokens_total: 0,
+                prefill_dflash_calls: 0,
+                dflash_step_calls: 0,
+                next_tok: 3,
+                logits,
+            }
+        }
+    }
+
+    impl NanbeigeBackend for MockNanbeigeBackend {
+        fn config(&self) -> &NanbeigeConfig {
+            &self.cfg
+        }
+        fn tokenizer(&self) -> &NanbeigeTokenizer {
+            &self.tok
+        }
+        fn ctx_cap(&self) -> usize {
+            self.ctx_cap
+        }
+        fn pos(&self) -> usize {
+            self.pos
+        }
+        fn used_gpu_bytes(&self) -> u64 {
+            1024
+        }
+        fn has_drafter(&self) -> bool {
+            self.has_drafter
+        }
+        fn reset(&mut self) {
+            self.pos = 0;
+        }
+        fn truncate(&mut self, new_pos: usize) {
+            self.pos = self.pos.min(new_pos);
+        }
+        fn prefill(&mut self, tokens: &[u32], _deterministic: bool) -> Result<u32, Refusal> {
+            self.pos += tokens.len();
+            self.prefill_tokens_total += tokens.len();
+            Ok(self.next_tok)
+        }
+        fn prefill_with_dflash2(&mut self, tokens: &[u32]) -> Result<u32, Refusal> {
+            self.pos += tokens.len();
+            self.prefill_tokens_total += tokens.len();
+            self.prefill_dflash_calls += 1;
+            Ok(self.next_tok)
+        }
+        fn step_decode(&mut self, _token: u32) -> Result<u32, Refusal> {
+            self.pos += 1;
+            Ok(self.next_tok)
+        }
+        fn step_dflash2_greedy(
+            &mut self,
+            _anchor_token: u32,
+        ) -> Result<(Vec<u32>, usize, usize), Refusal> {
+            self.dflash_step_calls += 1;
+            self.pos += 2;
+            Ok((vec![self.next_tok, self.next_tok], 2, 1))
+        }
+        fn read_last_logits(&self) -> Result<Vec<f32>, Refusal> {
+            Ok(self.logits.clone())
+        }
+        fn export_kv_snapshot(&self) -> Result<NanbeigeKvSnapshot, Refusal> {
+            // Allocate minimal valid marker bytes; real backends allocate `kv_cache_bytes`.
+            Ok(NanbeigeKvSnapshot {
+                seq_len: self.pos,
+                total_layers: self.cfg.total_layers(),
+                kv_width: self.cfg.kv_width(),
+                k_bytes: vec![0_u8; self.pos],
+                v_bytes: vec![0_u8; self.pos],
+            })
+        }
+        fn import_kv_snapshot(&mut self, snap: &NanbeigeKvSnapshot) -> Result<(), Refusal> {
+            self.import_calls += 1;
+            self.pos = snap.seq_len;
+            Ok(())
+        }
+        fn import_kv_snapshot_prefix(
+            &mut self,
+            snap: &NanbeigeKvSnapshot,
+            copy_len: usize,
+        ) -> Result<(), Refusal> {
+            self.import_calls += 1;
+            self.pos = copy_len.min(snap.seq_len);
+            Ok(())
+        }
+    }
+
+    // Separate counting wrapper using Cell so `export_kv_snapshot(&self)` and
+    // `read_last_logits(&self)` record exact call counts cleanly.
+    struct CountingBackend {
+        inner: MockNanbeigeBackend,
+        exports: std::cell::Cell<usize>,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl CountingBackend {
+        fn new(has_drafter: bool) -> Self {
+            Self {
+                inner: MockNanbeigeBackend::new(has_drafter),
+                exports: std::cell::Cell::new(0),
+                reads: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl NanbeigeBackend for CountingBackend {
+        fn config(&self) -> &NanbeigeConfig {
+            self.inner.config()
+        }
+        fn tokenizer(&self) -> &NanbeigeTokenizer {
+            self.inner.tokenizer()
+        }
+        fn ctx_cap(&self) -> usize {
+            self.inner.ctx_cap()
+        }
+        fn pos(&self) -> usize {
+            self.inner.pos()
+        }
+        fn used_gpu_bytes(&self) -> u64 {
+            self.inner.used_gpu_bytes()
+        }
+        fn has_drafter(&self) -> bool {
+            self.inner.has_drafter()
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn truncate(&mut self, new_pos: usize) {
+            self.inner.truncate(new_pos);
+        }
+        fn prefill(&mut self, tokens: &[u32], det: bool) -> Result<u32, Refusal> {
+            self.inner.prefill(tokens, det)
+        }
+        fn prefill_with_dflash2(&mut self, tokens: &[u32]) -> Result<u32, Refusal> {
+            self.inner.prefill_with_dflash2(tokens)
+        }
+        fn step_decode(&mut self, token: u32) -> Result<u32, Refusal> {
+            self.inner.step_decode(token)
+        }
+        fn step_dflash2_greedy(&mut self, a: u32) -> Result<(Vec<u32>, usize, usize), Refusal> {
+            self.inner.step_dflash2_greedy(a)
+        }
+        fn read_last_logits(&self) -> Result<Vec<f32>, Refusal> {
+            self.reads.set(self.reads.get() + 1);
+            self.inner.read_last_logits()
+        }
+        fn export_kv_snapshot(&self) -> Result<NanbeigeKvSnapshot, Refusal> {
+            self.exports.set(self.exports.get() + 1);
+            self.inner.export_kv_snapshot()
+        }
+        fn import_kv_snapshot(&mut self, snap: &NanbeigeKvSnapshot) -> Result<(), Refusal> {
+            self.inner.import_kv_snapshot(snap)
+        }
+        fn import_kv_snapshot_prefix(
+            &mut self,
+            snap: &NanbeigeKvSnapshot,
+            copy_len: usize,
+        ) -> Result<(), Refusal> {
+            self.inner.import_kv_snapshot_prefix(snap, copy_len)
+        }
+    }
+
+    #[test]
+    fn prefix_snapshot_ram_cap_checked_before_export_and_skips_duplicates() {
+        // 1 MiB ceiling holds at most ~5 tokens at 180,224 B/token (44 * 1024 * 4 B),
+        // so a 20-token prompt (~3.44 MiB) MUST skip export BEFORE allocating GPU->host buffers.
+        let opts = NanbeigeServeOpts {
+            prefix_slots: 4,
+            prefix_ram_mib: 1,
+            ..NanbeigeServeOpts::default()
+        };
+        let mut model = NanbeigeServeModel::new(CountingBackend::new(false), opts);
+        let prompt = vec![3_u32; 20];
+        let _ = model
+            .generate_cancellable(&prompt, 1, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(
+            model.backend.exports.get(),
+            0,
+            "oversized prompt must never call export_kv_snapshot"
+        );
+
+        // With 16 MiB cap, first request exports once; identical second request hits
+        // cache AND skips redundant re-export.
+        let opts_ok = NanbeigeServeOpts {
+            prefix_slots: 4,
+            prefix_ram_mib: 16,
+            ..NanbeigeServeOpts::default()
+        };
+        let mut model2 = NanbeigeServeModel::new(CountingBackend::new(false), opts_ok);
+        let _ = model2
+            .generate_cancellable(&prompt, 1, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(model2.backend.exports.get(), 1);
+        let gen2 = model2
+            .generate_cancellable(&prompt, 1, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(gen2.cached_tokens, 19);
+        assert_eq!(
+            model2.backend.exports.get(),
+            1,
+            "identical cached (scope, tokens) must not re-export"
+        );
+    }
+
+    #[test]
+    fn dflash2_live_state_is_isolated_across_scopes() {
+        let opts = NanbeigeServeOpts {
+            prefix_slots: 4,
+            prefix_ram_mib: 64,
+            ..NanbeigeServeOpts::default()
+        };
+        let mut model = NanbeigeServeModel::new(CountingBackend::new(true), opts);
+        let scope_a = [0xAA_u8; 32];
+        let scope_b = [0xBB_u8; 32];
+        let shared_prefix = vec![3_u32; 20];
+
+        // 1. Tenant B populates its own cache slot for `shared_prefix`.
+        model.set_scope_digest(scope_b);
+        let _ = model
+            .generate_cancellable(&shared_prefix, 1, None, None, &mut |_| true)
+            .unwrap();
+
+        // 2. Tenant A runs a request with the EXACT same prefix (filling live drafter KV).
+        model.set_scope_digest(scope_a);
+        let mut prompt_a = shared_prefix.clone();
+        prompt_a.push(4);
+        let _ = model
+            .generate_cancellable(&prompt_a, 1, None, None, &mut |_| true)
+            .unwrap();
+
+        // 3. Tenant B probes `shared_prefix + [5]` hitting its own cache slot.
+        //    DFlash2 MUST NOT reuse Tenant A's live drafter state!
+        let before_dflash_prefill = model.backend.inner.prefill_dflash_calls;
+        let before_dflash_step = model.backend.inner.dflash_step_calls;
+        model.set_scope_digest(scope_b);
+        let mut prompt_b = shared_prefix;
+        prompt_b.push(5);
+        let out = model
+            .generate_cancellable(&prompt_b, 4, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(out.cached_tokens, 20);
+        assert_eq!(
+            model.backend.inner.prefill_dflash_calls, before_dflash_prefill,
+            "Tenant B must not reuse Tenant A's live drafter KV"
+        );
+        assert_eq!(
+            model.backend.inner.dflash_step_calls, before_dflash_step,
+            "DFlash2 must not run for Tenant B after another tenant owned live drafter KV"
+        );
+    }
+
+    #[test]
+    fn greedy_request_with_penalties_reads_logits_and_disables_dflash2() {
+        let opts = NanbeigeServeOpts {
+            prefix_slots: 0,
+            presence_penalty: 1.5,
+            ..NanbeigeServeOpts::default()
+        };
+        let mut model = NanbeigeServeModel::new(CountingBackend::new(true), opts);
+        // Prompt contains token 3 ('a'), whose raw logit is 5.0 vs token 4 ('b') at 4.5.
+        // With presence_penalty = 1.5, token 3 drops to 3.5 so token 4 MUST be picked!
+        let prompt = vec![3_u32; 20];
+        let mut emitted = Vec::new();
+        let _ = model
+            .generate_cancellable(&prompt, 3, None, None, &mut |ev| {
+                if let StreamSinkEvent::Token(b, _) = ev {
+                    emitted.extend_from_slice(b);
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(
+            model.backend.inner.dflash_step_calls, 0,
+            "penalized greedy request must disable DFlash2"
+        );
+        assert!(
+            model.backend.reads.get() >= 3,
+            "penalized greedy request must read back logits"
+        );
+        assert_eq!(
+            model.last_generated,
+            vec![3, 4, 3],
+            "OpenAI presence_penalty=1.5 must penalize generated token 3 below token 4 on step 2"
+        );
+        assert_eq!(emitted, b"aba");
+    }
+
+    #[test]
+    fn long_prefill_polls_cancellation_per_chunk_and_clears_drafter_state() {
+        let opts = NanbeigeServeOpts {
+            prefix_slots: 0,
+            ..NanbeigeServeOpts::default()
+        };
+        let mut model = NanbeigeServeModel::new(CountingBackend::new(true), opts);
+        let prompt = vec![3_u32; 256];
+        let mut polls = 0_usize;
+        let out = model
+            .generate_cancellable(&prompt, 4, None, None, &mut |ev| {
+                if matches!(ev, StreamSinkEvent::Poll) {
+                    polls += 1;
+                    // Allow initial poll (1), cancel on first inter-chunk poll (2).
+                    return polls < 2;
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(out.tokens, 0);
+        assert_eq!(
+            model.backend.inner.prefill_tokens_total, 64,
+            "prefill must stop after first 64-token chunk on disconnect"
+        );
+        assert_eq!(model.drafter_live_tokens, Vec::<u32>::new());
+        assert!(model.drafter_live_scope.is_none());
     }
 }
