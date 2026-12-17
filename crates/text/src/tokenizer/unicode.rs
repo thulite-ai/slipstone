@@ -85,6 +85,25 @@ pub(crate) fn is_pc(c: char) -> bool {
     in_table(t::CAT_PC, c as u32)
 }
 
+/// Go's `unicode.IsPrint` / `strconv.IsPrint` (`src/unicode/graphic.go`):
+/// ASCII space (`0x20`) or any rune in Unicode categories `L`, `M`, `N`, `P`,
+/// or `S` using Go 1.26.10's bundled Unicode tables.
+#[must_use]
+pub fn is_go_print(c: char) -> bool {
+    let cp = c as u32;
+    if (0x20..=0x7E).contains(&cp) {
+        return true;
+    }
+    if cp < 0xA1 || cp == 0xAD {
+        return false;
+    }
+    in_table(t::CAT_L, cp)
+        || in_table(t::CAT_M, cp)
+        || in_table(t::CAT_N, cp)
+        || in_table(t::CAT_P, cp)
+        || in_table(t::CAT_S, cp)
+}
+
 /// `unicode.IsSpace` (graphic.go:128-137).
 pub(crate) fn is_space(c: char) -> bool {
     if u32::from(c) <= 0xff {

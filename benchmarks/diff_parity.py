@@ -237,11 +237,41 @@ SUPPORTED_SCHEMA_KEYWORDS = frozenset(
 )
 
 
+def validate_schema_structure(schema: Any) -> bool:
+    """Recursively verify that every schema node (including unevaluated `anyOf`
+    branches and optional `properties`) uses only supported keywords."""
+    if not isinstance(schema, dict):
+        return False
+    if set(schema.keys()) - SUPPORTED_SCHEMA_KEYWORDS:
+        return False
+    if "properties" in schema:
+        props = schema["properties"]
+        if not isinstance(props, dict) or not all(
+            validate_schema_structure(sub) for sub in props.values()
+        ):
+            return False
+    if "additionalProperties" in schema:
+        ap = schema["additionalProperties"]
+        if not isinstance(ap, bool) and not validate_schema_structure(ap):
+            return False
+    if "items" in schema and not validate_schema_structure(schema["items"]):
+        return False
+    for comb in ("anyOf", "oneOf", "allOf"):
+        if comb in schema:
+            subs = schema[comb]
+            if not isinstance(subs, list) or not subs or not all(
+                validate_schema_structure(sub) for sub in subs
+            ):
+                return False
+    return True
+
+
 def validate_json_schema(value: Any, schema: dict[str, Any]) -> bool:
     """Validate a parsed JSON value against a strict JSON Schema validator.
-    Fails closed (returns False) on any unsupported schema keyword."""
-    unknown = set(schema.keys()) - SUPPORTED_SCHEMA_KEYWORDS
-    if unknown:
+    Fails closed (returns False) on any unsupported schema keyword anywhere in
+    the schema tree, and applies type-specific constraints even when `type` is
+    omitted."""
+    if not validate_schema_structure(schema):
         return False
     if "const" in schema and (
         type(value) is not type(schema["const"]) or value != schema["const"]
@@ -253,45 +283,55 @@ def validate_json_schema(value: Any, schema: dict[str, Any]) -> bool:
         ):
             return False
     if "anyOf" in schema:
-        subs = schema["anyOf"]
-        if not isinstance(subs, list) or not any(
-            isinstance(s, dict) and validate_json_schema(value, s) for s in subs
-        ):
+        if not any(validate_json_schema(value, s) for s in schema["anyOf"]):
             return False
     if "oneOf" in schema:
-        subs = schema["oneOf"]
-        if not isinstance(subs, list):
-            return False
-        hits = sum(1 for s in subs if isinstance(s, dict) and validate_json_schema(value, s))
-        if hits != 1:
+        if sum(1 for s in schema["oneOf"] if validate_json_schema(value, s)) != 1:
             return False
     if "allOf" in schema:
-        subs = schema["allOf"]
-        if not isinstance(subs, list) or not all(
-            isinstance(s, dict) and validate_json_schema(value, s) for s in subs
-        ):
+        if not all(validate_json_schema(value, s) for s in schema["allOf"]):
             return False
 
     want_type = schema.get("type")
     if want_type == "object":
         if not isinstance(value, dict):
             return False
+    elif want_type == "array":
+        if not isinstance(value, list):
+            return False
+    elif want_type == "string":
+        if not isinstance(value, str):
+            return False
+    elif want_type == "integer":
+        if not (isinstance(value, int) and not isinstance(value, bool)):
+            return False
+    elif want_type == "number":
+        if not (isinstance(value, (int, float)) and not isinstance(value, bool)):
+            return False
+    elif want_type == "boolean":
+        if not isinstance(value, bool):
+            return False
+    elif want_type == "null":
+        if value is not None:
+            return False
+    elif want_type is not None:
+        return False
+
+    if isinstance(value, dict):
         for req_k in schema.get("required") or []:
             if req_k not in value:
                 return False
         props = schema.get("properties") or {}
-        if schema.get("additionalProperties") is False:
-            for k in value:
-                if k not in props:
+        ap = schema.get("additionalProperties", True)
+        for k, v in value.items():
+            if k in props:
+                if not validate_json_schema(v, props[k]):
                     return False
-        for k, sub in props.items():
-            if k in value and isinstance(sub, dict):
-                if not validate_json_schema(value[k], sub):
-                    return False
-        return True
-    if want_type == "array":
-        if not isinstance(value, list):
-            return False
+            elif ap is False:
+                return False
+            elif isinstance(ap, dict) and not validate_json_schema(v, ap):
+                return False
+    elif isinstance(value, list):
         if "minItems" in schema and len(value) < schema["minItems"]:
             return False
         if "maxItems" in schema and len(value) > schema["maxItems"]:
@@ -300,13 +340,11 @@ def validate_json_schema(value: Any, schema: dict[str, Any]) -> bool:
             seen_items = [json.dumps(el, sort_keys=True) for el in value]
             if len(seen_items) != len(set(seen_items)):
                 return False
-        items_schema = schema.get("items")
-        if isinstance(items_schema, dict):
-            return all(validate_json_schema(el, items_schema) for el in value)
-        return True
-    if want_type == "string":
-        if not isinstance(value, str):
+        if "items" in schema and not all(
+            validate_json_schema(el, schema["items"]) for el in value
+        ):
             return False
+    elif isinstance(value, str):
         if "minLength" in schema and len(value) < schema["minLength"]:
             return False
         if "maxLength" in schema and len(value) > schema["maxLength"]:
@@ -314,21 +352,7 @@ def validate_json_schema(value: Any, schema: dict[str, Any]) -> bool:
         if "pattern" in schema:
             if not isinstance(schema["pattern"], str) or re.search(schema["pattern"], value) is None:
                 return False
-        return True
-    if want_type == "integer":
-        if not (isinstance(value, int) and not isinstance(value, bool)):
-            return False
-    elif want_type == "number":
-        if not (isinstance(value, (int, float)) and not isinstance(value, bool)):
-            return False
-    elif want_type == "boolean":
-        return isinstance(value, bool)
-    elif want_type == "null":
-        return value is None
-    elif want_type is not None:
-        return False
-
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
         if "minimum" in schema and value < schema["minimum"]:
             return False
         if "maximum" in schema and value > schema["maximum"]:
@@ -760,14 +784,20 @@ def run_self_test() -> int:
             0.99,
             1.0,
         )
-        # Missing chosen logprob or missing top_logprobs alternatives must fail closed.
+        # Missing chosen logprob (with valid non-empty top_logprobs) must fail closed independently.
         missing_lp_resp = {
             "choices": [
                 {
                     "message": {"content": "hi"},
                     "logprobs": {
                         "content": [
-                            {"token": "hi", "bytes": [104, 105], "top_logprobs": []}
+                            {
+                                "token": "hi",
+                                "bytes": [104, 105],
+                                "top_logprobs": [
+                                    {"token": "hi", "logprob": -0.01, "bytes": [104, 105]}
+                                ],
+                            }
                         ]
                     },
                 }
@@ -797,10 +827,20 @@ def run_self_test() -> int:
             0.99,
             1.0,
         )
-        # Unsupported schema keyword or violated const/minLength must fail closed.
+        # Unsupported schema keywords (including nested in unevaluated anyOf / absent optional
+        # properties) and implicit-type constraints must all fail closed.
         neg_unknown_kw = validate_json_schema("abc", {"type": "string", "notARealKeyword": 1})
+        neg_nested_anyof = validate_json_schema(
+            "abc",
+            {"anyOf": [{"type": "string"}, {"type": "string", "notARealKeyword": 1}]},
+        )
+        neg_nested_opt = validate_json_schema(
+            {},
+            {"type": "object", "properties": {"opt": {"type": "string", "notARealKeyword": 1}}},
+        )
         neg_const_fail = validate_json_schema("abc", {"type": "string", "const": "xyz"})
-        neg_minlen_fail = validate_json_schema("ab", {"type": "string", "minLength": 3})
+        neg_minlen_fail = validate_json_schema("ab", {"minLength": 3})
+        neg_req_notype_fail = validate_json_schema({}, {"required": ["a"]})
 
         if any(
             [
@@ -812,15 +852,20 @@ def run_self_test() -> int:
                 neg_missing_lp,
                 neg_missing_alts,
                 neg_unknown_kw,
+                neg_nested_anyof,
+                neg_nested_opt,
                 neg_const_fail,
                 neg_minlen_fail,
+                neg_req_notype_fail,
             ]
         ):
             print(
                 f"SELF-TEST FAIL (negative control passed: empty={neg_empty} no_lp={neg_no_lp} "
                 f"fffd={neg_fffd} schema={neg_schema} cache0={neg_cache} "
                 f"missing_lp={neg_missing_lp} missing_alts={neg_missing_alts} "
-                f"unknown_kw={neg_unknown_kw} const={neg_const_fail} minlen={neg_minlen_fail})",
+                f"unknown_kw={neg_unknown_kw} nested_anyof={neg_nested_anyof} "
+                f"nested_opt={neg_nested_opt} const={neg_const_fail} "
+                f"minlen={neg_minlen_fail} req_notype={neg_req_notype_fail})",
                 file=sys.stderr,
             )
             return 1

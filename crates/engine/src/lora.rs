@@ -868,6 +868,14 @@ pub fn load_peft_dir(dir: &Path, name: &str) -> Result<LoraAdapter, String> {
     let Json::Object(members) = &cfg_doc else {
         return Err("adapter_config.json: top-level must be an object".to_owned());
     };
+    {
+        let mut seen_keys = std::collections::HashSet::with_capacity(members.len());
+        for (k, _) in members {
+            if !seen_keys.insert(k.as_str()) {
+                return Err(format!("adapter_config.json: duplicate key {k:?}"));
+            }
+        }
+    }
     let find_field =
         |key: &str| -> Option<&Json> { members.iter().find(|(k, _)| k == key).map(|(_, v)| v) };
     match find_field("peft_type") {
@@ -1917,6 +1925,10 @@ mod tests {
                 "alora-str",
                 r#"{"peft_type":"LORA","r":2,"lora_alpha":4,"invocation_string":"<|alora|>"}"#,
             ),
+            (
+                "alora-dup-key",
+                r#"{"peft_type":"LORA","r":2,"lora_alpha":4,"alora_invocation_tokens":null,"alora_invocation_tokens":[1,2]}"#,
+            ),
         ] {
             let d = root.join(tag);
             write_peft_fixture(&d, 2, 4.0, &[0.1; 8], &[0.2; 8], 4, 4);
@@ -2183,6 +2195,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "multi-case GGUF missing-alpha, alias fallback, dotted name, and aLoRA test"
+    )]
     fn gguf_missing_alpha_is_order_independent_and_rejects_unknown_tensors() {
         let root = temp_dir("gguf-order");
         let build_gguf = |path: &Path, order: &[(u32, usize, &str)]| {
@@ -2275,30 +2291,64 @@ mod tests {
         assert_eq!(resolved_dotted.name, "foo.v1");
         assert!(store.resolve("foo").is_err());
 
-        // GGUF Activated LoRA (`adapter.alora.invocation_tokens`) must fail closed.
-        let alora_gguf = root.join("alora.gguf");
-        let mut abuf = Vec::new();
-        let push_s = |v: &mut Vec<u8>, s: &str| {
-            v.extend_from_slice(&(s.len() as u64).to_le_bytes());
-            v.extend_from_slice(s.as_bytes());
+        // GGUF Activated LoRA (`adapter.alora.invocation_tokens`) must fail closed
+        // on an otherwise 100%-valid GGUF adapter (proving the aLoRA check fires, not EOF).
+        let build_valid_gguf_with_opt_alora = |path: &Path, include_alora: bool| {
+            let mut abuf = Vec::new();
+            let push_s = |v: &mut Vec<u8>, s: &str| {
+                v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                v.extend_from_slice(s.as_bytes());
+            };
+            abuf.extend_from_slice(b"GGUF");
+            abuf.extend_from_slice(&3_u32.to_le_bytes());
+            abuf.extend_from_slice(&2_u64.to_le_bytes());
+            abuf.extend_from_slice(&(if include_alora { 3_u64 } else { 2_u64 }).to_le_bytes());
+            push_s(&mut abuf, "general.type");
+            abuf.extend_from_slice(&8_u32.to_le_bytes());
+            push_s(&mut abuf, "adapter");
+            push_s(&mut abuf, "adapter.type");
+            abuf.extend_from_slice(&8_u32.to_le_bytes());
+            push_s(&mut abuf, "lora");
+            if include_alora {
+                push_s(&mut abuf, "adapter.alora.invocation_tokens");
+                abuf.extend_from_slice(&9_u32.to_le_bytes()); // ARRAY
+                abuf.extend_from_slice(&4_u32.to_le_bytes()); // UINT32
+                abuf.extend_from_slice(&1_u64.to_le_bytes());
+                abuf.extend_from_slice(&42_u32.to_le_bytes());
+            }
+            let a_vals = [0.1_f32; 8];
+            let b_vals = [0.2_f32; 8];
+            let a_bytes: Vec<u8> = a_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let b_bytes: Vec<u8> = b_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            push_s(&mut abuf, "blk.0.attn_q.weight.lora_a");
+            abuf.extend_from_slice(&2_u32.to_le_bytes());
+            abuf.extend_from_slice(&4_u64.to_le_bytes());
+            abuf.extend_from_slice(&2_u64.to_le_bytes());
+            abuf.extend_from_slice(&0_u32.to_le_bytes());
+            abuf.extend_from_slice(&0_u64.to_le_bytes());
+            push_s(&mut abuf, "blk.0.attn_q.weight.lora_b");
+            abuf.extend_from_slice(&2_u32.to_le_bytes());
+            abuf.extend_from_slice(&2_u64.to_le_bytes());
+            abuf.extend_from_slice(&4_u64.to_le_bytes());
+            abuf.extend_from_slice(&0_u32.to_le_bytes());
+            abuf.extend_from_slice(&(a_bytes.len() as u64).to_le_bytes());
+            while abuf.len() % 32 != 0 {
+                abuf.push(0);
+            }
+            abuf.extend_from_slice(&a_bytes);
+            abuf.extend_from_slice(&b_bytes);
+            fs::write(path, abuf).unwrap();
         };
-        abuf.extend_from_slice(b"GGUF");
-        abuf.extend_from_slice(&3_u32.to_le_bytes());
-        abuf.extend_from_slice(&2_u64.to_le_bytes());
-        abuf.extend_from_slice(&3_u64.to_le_bytes());
-        push_s(&mut abuf, "general.type");
-        abuf.extend_from_slice(&8_u32.to_le_bytes());
-        push_s(&mut abuf, "adapter");
-        push_s(&mut abuf, "adapter.type");
-        abuf.extend_from_slice(&8_u32.to_le_bytes());
-        push_s(&mut abuf, "lora");
-        push_s(&mut abuf, "adapter.alora.invocation_tokens");
-        abuf.extend_from_slice(&9_u32.to_le_bytes()); // ARRAY
-        abuf.extend_from_slice(&4_u32.to_le_bytes()); // UINT32
-        abuf.extend_from_slice(&1_u64.to_le_bytes());
-        abuf.extend_from_slice(&42_u32.to_le_bytes());
-        fs::write(&alora_gguf, abuf).unwrap();
-        assert!(load_gguf_adapter(&alora_gguf, "alora").is_err());
+        let valid_base_gguf = root.join("alora-control.gguf");
+        let alora_gguf = root.join("alora.gguf");
+        build_valid_gguf_with_opt_alora(&valid_base_gguf, false);
+        build_valid_gguf_with_opt_alora(&alora_gguf, true);
+        assert!(load_gguf_adapter(&valid_base_gguf, "alora-control").is_ok());
+        let alora_err = load_gguf_adapter(&alora_gguf, "alora").unwrap_err();
+        assert!(
+            alora_err.contains("Activated LoRA"),
+            "expected Activated LoRA error, got: {alora_err}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

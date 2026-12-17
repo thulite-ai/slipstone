@@ -35,6 +35,7 @@ pub use decode::go_lossy;
 #[cfg(test)]
 pub(crate) use load::load_uncovered;
 pub use load::{TokenizerConfig, load_from_bytes, load_from_bytes_with_config};
+pub use unicode::is_go_print;
 pub use utf8_buffer::flush_valid_utf8_prefix;
 
 use added::AddedTokenMatcher;
