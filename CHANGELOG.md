@@ -2,7 +2,7 @@
 
 All notable changes to **slipstone** are documented in this file.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-17
 
 ### Added
 - **Packed varlen GPU batching, CUDA Tensor Core & Apple Metal 4 MPP BF16 GEMM for `EmbeddingGemma-2` (`embed`):**
