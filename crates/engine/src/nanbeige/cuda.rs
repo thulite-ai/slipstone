@@ -102,6 +102,8 @@ const P_HN_ROPE: &[KernelParam] = &[
 const P_CONV: &[KernelParam] = &[P, P, P, P, U32, U32, U32, U32, U32];
 const P_TK1: &[KernelParam] = &[P, P, P, U32, U32, U32];
 const P_TK2: &[KernelParam] = &[P, P, P, P, U32, U32, U32];
+const P_LORA_A: &[KernelParam] = &[P, P, P, U32, U32, U32, F32];
+const P_LORA_B: &[KernelParam] = &[P, P, P, U32, U32, U32];
 
 /// Every `.entry` of [`NANBEIGE_QUANT_PTX`], in source order.
 pub const QUANT_ENTRIES: [EntrySpec; 20] = [
@@ -188,7 +190,7 @@ pub const QUANT_ENTRIES: [EntrySpec; 20] = [
 ];
 
 /// Every `.entry` of [`NANBEIGE_OPS_PTX`], in source order.
-pub const OPS_ENTRIES: [EntrySpec; 14] = [
+pub const OPS_ENTRIES: [EntrySpec; 16] = [
     EntrySpec {
         name: "nb_rmsnorm_f32",
         params: P_RMS,
@@ -244,6 +246,14 @@ pub const OPS_ENTRIES: [EntrySpec; 14] = [
     EntrySpec {
         name: "nb_topk16_stage2_f32",
         params: P_TK2,
+    },
+    EntrySpec {
+        name: "nb_lora_project_a_f32",
+        params: P_LORA_A,
+    },
+    EntrySpec {
+        name: "nb_lora_project_b_add_f32",
+        params: P_LORA_B,
     },
 ];
 
@@ -318,6 +328,8 @@ pub struct NanbeigeCudaKernels {
     dflash2_conv: Function,
     topk16_s1: Function,
     topk16_s2: Function,
+    lora_project_a: Function,
+    lora_project_b_add: Function,
 }
 
 impl NanbeigeCudaKernels {
@@ -382,6 +394,9 @@ impl NanbeigeCudaKernels {
         let dflash2_conv = mod_ops.function_typed("nb_dflash2_conv_f32", P_CONV.to_vec())?;
         let topk16_s1 = mod_ops.function_typed("nb_topk16_stage1_f32", P_TK1.to_vec())?;
         let topk16_s2 = mod_ops.function_typed("nb_topk16_stage2_f32", P_TK2.to_vec())?;
+        let lora_project_a = mod_ops.function_typed("nb_lora_project_a_f32", P_LORA_A.to_vec())?;
+        let lora_project_b_add =
+            mod_ops.function_typed("nb_lora_project_b_add_f32", P_LORA_B.to_vec())?;
 
         Ok(Self {
             _mod_quant: mod_quant,
@@ -420,6 +435,8 @@ impl NanbeigeCudaKernels {
             dflash2_conv,
             topk16_s1,
             topk16_s2,
+            lora_project_a,
+            lora_project_b_add,
         })
     }
 
@@ -1040,6 +1057,59 @@ impl NanbeigeCudaKernels {
         ];
         self.topk16_s2.launch_dims(Some(stream), dims2, &args2)
     }
+
+    /// Accumulate a hot-swap LoRA delta `y += scale * (B @ (A @ x))` in FP32
+    /// without mutating base model weights.
+    pub fn lora_add_f32(
+        &self,
+        stream: &Stream,
+        x: &Buffer,
+        a: &Buffer,
+        b: &Buffer,
+        scratch_h: &Buffer,
+        y: &Buffer,
+        batch: usize,
+        in_dim: usize,
+        out_dim: usize,
+        rank: usize,
+        scale: f32,
+    ) -> Result<(), Refusal> {
+        if batch == 0 || in_dim == 0 || out_dim == 0 || rank == 0 {
+            return Err(shape("nanbeige lora", "zero dimension in lora_add_f32"));
+        }
+        let dims_a = LaunchDims {
+            grid: [u32_of(rank)?, u32_of(batch)?, 1],
+            block: [256, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let args_a = [
+            Arg::Buffer(x),
+            Arg::Buffer(a),
+            Arg::Buffer(scratch_h),
+            Arg::U32(u32_of(batch)?),
+            Arg::U32(u32_of(in_dim)?),
+            Arg::U32(u32_of(rank)?),
+            Arg::F32(scale),
+        ];
+        self.lora_project_a
+            .launch_dims(Some(stream), dims_a, &args_a)?;
+
+        let dims_b = LaunchDims {
+            grid: [u32_of(out_dim.div_ceil(256))?, u32_of(batch)?, 1],
+            block: [256, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let args_b = [
+            Arg::Buffer(scratch_h),
+            Arg::Buffer(b),
+            Arg::Buffer(y),
+            Arg::U32(u32_of(batch)?),
+            Arg::U32(u32_of(out_dim)?),
+            Arg::U32(u32_of(rank)?),
+        ];
+        self.lora_project_b_add
+            .launch_dims(Some(stream), dims_b, &args_b)
+    }
 }
 
 /// Device-resident quantized GGML weight matrix backed by [`DeviceArena`].
@@ -1111,6 +1181,52 @@ struct NanbeigeCudaScratch {
 
 pub use super::{NanbeigeKvSnapshot, dflash2_selector_walk_host};
 
+#[derive(Debug)]
+struct NanbeigeCudaLoraPair {
+    layer: usize,
+    target: crate::lora::LoraTarget,
+    rank: usize,
+    in_dim: usize,
+    out_dim: usize,
+    scale: f32,
+    a: DeviceSlice<f32>,
+    b: DeviceSlice<f32>,
+}
+
+#[derive(Debug)]
+struct NanbeigeCudaLora {
+    digest: [u8; 32],
+    pairs: Vec<NanbeigeCudaLoraPair>,
+    scratch_h: DeviceSlice<f32>,
+}
+
+impl NanbeigeCudaLora {
+    fn find(&self, layer: usize, target: crate::lora::LoraTarget) -> Option<&NanbeigeCudaLoraPair> {
+        self.pairs
+            .binary_search_by_key(&(layer, target), |p| (p.layer, p.target))
+            .ok()
+            .and_then(|idx| self.pairs.get(idx))
+    }
+
+    fn has(&self, layer: usize, target: crate::lora::LoraTarget) -> bool {
+        self.find(layer, target).is_some()
+    }
+
+    fn zeroize(&self) {
+        for p in &self.pairs {
+            let _ = p.a.zero_all_words();
+            let _ = p.b.zero_all_words();
+        }
+        let _ = self.scratch_h.zero_all_words();
+    }
+}
+
+impl Drop for NanbeigeCudaLora {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 /// Complete NVIDIA CUDA PTX runtime for a **`Nanbeige`** Parameter-Free Looped
 /// Transformer.
 #[derive(Debug)]
@@ -1133,6 +1249,7 @@ pub struct NanbeigeCudaEngine {
     scratch: NanbeigeCudaScratch,
     decode_graph: Option<GraphExec>,
     verify_graph: Option<(usize, Vec<usize>, GraphExec)>,
+    active_lora: Option<NanbeigeCudaLora>,
 }
 
 impl NanbeigeCudaEngine {
@@ -1420,6 +1537,7 @@ impl NanbeigeCudaEngine {
             scratch,
             decode_graph: None,
             verify_graph: None,
+            active_lora: None,
         })
     }
 
@@ -1491,6 +1609,150 @@ impl NanbeigeCudaEngine {
     /// Truncate KV sequence position to `new_pos`.
     pub fn truncate(&mut self, new_pos: usize) {
         self.pos = self.pos.min(new_pos);
+    }
+
+    /// Whether a hot-swap LoRA adapter is currently bound to this engine.
+    #[must_use]
+    pub const fn has_active_lora(&self) -> bool {
+        self.active_lora.is_some()
+    }
+
+    /// Content SHA-256 digest of the active LoRA adapter, if any.
+    #[must_use]
+    pub fn active_lora_digest(&self) -> Option<[u8; 32]> {
+        self.active_lora.as_ref().map(|l| l.digest)
+    }
+
+    /// Detach, zeroize, and free any currently active hot-swap LoRA adapter,
+    /// invalidating cached CUDA graphs so base weights execute unmodified.
+    pub fn clear_active_lora(&mut self) {
+        if self.active_lora.is_some() {
+            self.decode_graph = None;
+            self.verify_graph = None;
+            self.active_lora = None;
+        }
+    }
+
+    /// Validate and upload a hot-swap [`crate::lora::LoraAdapter`] onto CUDA VRAM
+    /// (no-op if the same content digest is already active).
+    ///
+    /// Adapters target physical layers `0..n_layers` (`q_proj`, `k_proj`, `v_proj`,
+    /// `o_proj`, `gate_proj`, `up_proj`, `down_proj`) and apply identically across
+    /// every loop iteration, matching Hugging Face PEFT looped forward passes.
+    ///
+    /// # Errors
+    /// Returns [`Refusal::Shape`] on out-of-range layer, unsupported target, or
+    /// mismatched dimensions, or CUDA error on device upload failure.
+    pub fn set_active_lora(&mut self, adapter: &crate::lora::LoraAdapter) -> Result<(), Refusal> {
+        if self
+            .active_lora
+            .as_ref()
+            .is_some_and(|cur| cur.digest == adapter.digest)
+        {
+            return Ok(());
+        }
+        let h = self.cfg.hidden_size;
+        let qw = self.cfg.q_width();
+        let kvw = self.cfg.kv_width();
+        let ffn = self.cfg.ffn_size;
+
+        let mut gpu_pairs = Vec::with_capacity(adapter.pairs.len());
+        for pair in &adapter.pairs {
+            if pair.layer >= self.cfg.n_layers {
+                return Err(shape(
+                    "nanbeige_cuda_lora",
+                    format!(
+                        "layer {} out of bounds (n_layers={})",
+                        pair.layer, self.cfg.n_layers
+                    ),
+                ));
+            }
+            let (exp_in, exp_out) = match pair.target {
+                crate::lora::LoraTarget::QProj => (h, qw),
+                crate::lora::LoraTarget::KProj | crate::lora::LoraTarget::VProj => (h, kvw),
+                crate::lora::LoraTarget::OProj => (qw, h),
+                crate::lora::LoraTarget::GateProj | crate::lora::LoraTarget::UpProj => (h, ffn),
+                crate::lora::LoraTarget::DownProj => (ffn, h),
+                other => {
+                    return Err(shape(
+                        "nanbeige_cuda_lora",
+                        format!("unsupported Nanbeige LoRA target {}", other.tag()),
+                    ));
+                }
+            };
+            if pair.in_dim != exp_in || pair.out_dim != exp_out {
+                return Err(shape(
+                    "nanbeige_cuda_lora",
+                    format!(
+                        "layer {} {} shape [{}x{}] != expected [{}x{}]",
+                        pair.layer,
+                        pair.target.tag(),
+                        pair.in_dim,
+                        pair.out_dim,
+                        exp_in,
+                        exp_out
+                    ),
+                ));
+            }
+            let a_dev = DeviceSlice::upload(&self.ctx, &pair.a)?;
+            let b_dev = DeviceSlice::upload(&self.ctx, &pair.b)?;
+            gpu_pairs.push(NanbeigeCudaLoraPair {
+                layer: pair.layer,
+                target: pair.target,
+                rank: pair.rank,
+                in_dim: pair.in_dim,
+                out_dim: pair.out_dim,
+                scale: pair.scale,
+                a: a_dev,
+                b: b_dev,
+            });
+        }
+        let scratch_h =
+            DeviceSlice::scratch(&self.ctx, MAX_PREFILL_BATCH * crate::lora::MAX_LORA_RANK)?;
+        self.decode_graph = None;
+        self.verify_graph = None;
+        self.active_lora = Some(NanbeigeCudaLora {
+            digest: adapter.digest,
+            pairs: gpu_pairs,
+            scratch_h,
+        });
+        Ok(())
+    }
+
+    fn lora_has(&self, layer: usize, target: crate::lora::LoraTarget) -> bool {
+        self.active_lora
+            .as_ref()
+            .is_some_and(|l| l.has(layer, target))
+    }
+
+    fn maybe_apply_lora(
+        &self,
+        stream: &Stream,
+        layer: usize,
+        target: crate::lora::LoraTarget,
+        x: &Buffer,
+        y: &Buffer,
+        batch: usize,
+    ) -> Result<(), Refusal> {
+        let Some(ref lora) = self.active_lora else {
+            return Ok(());
+        };
+        let Some(pair) = lora.find(layer, target) else {
+            return Ok(());
+        };
+        self.kernels.lora_add_f32(
+            stream,
+            x,
+            pair.a.buffer(),
+            pair.b.buffer(),
+            lora.scratch_h.buffer(),
+            y,
+            batch,
+            pair.in_dim,
+            pair.out_dim,
+            pair.rank,
+            pair.scale,
+        )
     }
 
     fn ensure_taps_buf(&mut self, n_taps: usize) -> Result<(), Refusal> {
@@ -1565,8 +1827,32 @@ impl NanbeigeCudaEngine {
                 eps,
             )?;
             k.gemm(stream, &lw.attn_q, s.normed.buffer(), s.q.buffer(), batch)?;
+            self.maybe_apply_lora(
+                stream,
+                phys,
+                crate::lora::LoraTarget::QProj,
+                s.normed.buffer(),
+                s.q.buffer(),
+                batch,
+            )?;
             k.gemm(stream, &lw.attn_k, s.normed.buffer(), s.k.buffer(), batch)?;
+            self.maybe_apply_lora(
+                stream,
+                phys,
+                crate::lora::LoraTarget::KProj,
+                s.normed.buffer(),
+                s.k.buffer(),
+                batch,
+            )?;
             k.gemm(stream, &lw.attn_v, s.normed.buffer(), s.v.buffer(), batch)?;
+            self.maybe_apply_lora(
+                stream,
+                phys,
+                crate::lora::LoraTarget::VProj,
+                s.normed.buffer(),
+                s.v.buffer(),
+                batch,
+            )?;
 
             k.rope_kv_norm(
                 stream,
@@ -1612,6 +1898,14 @@ impl NanbeigeCudaEngine {
                 s.proj_out.buffer(),
                 batch,
             )?;
+            self.maybe_apply_lora(
+                stream,
+                phys,
+                crate::lora::LoraTarget::OProj,
+                s.attn_out.buffer(),
+                s.proj_out.buffer(),
+                batch,
+            )?;
             k.add_rmsnorm(
                 stream,
                 s.hidden.buffer(),
@@ -1623,9 +1917,12 @@ impl NanbeigeCudaEngine {
                 eps,
             )?;
 
+            let lora_gate_or_up = self.lora_has(phys, crate::lora::LoraTarget::GateProj)
+                || self.lora_has(phys, crate::lora::LoraTarget::UpProj);
             if batch == 1
                 && lw.ffn_gate.kind == GgmlQuantKind::Q4K
                 && lw.ffn_up.kind == GgmlQuantKind::Q4K
+                && !lora_gate_or_up
             {
                 k.gemv_q4k_swiglu(
                     stream,
@@ -1642,7 +1939,23 @@ impl NanbeigeCudaEngine {
                     s.gate.buffer(),
                     batch,
                 )?;
+                self.maybe_apply_lora(
+                    stream,
+                    phys,
+                    crate::lora::LoraTarget::GateProj,
+                    s.normed.buffer(),
+                    s.gate.buffer(),
+                    batch,
+                )?;
                 k.gemm(stream, &lw.ffn_up, s.normed.buffer(), s.up.buffer(), batch)?;
+                self.maybe_apply_lora(
+                    stream,
+                    phys,
+                    crate::lora::LoraTarget::UpProj,
+                    s.normed.buffer(),
+                    s.up.buffer(),
+                    batch,
+                )?;
                 k.swiglu(
                     stream,
                     s.gate.buffer(),
@@ -1654,6 +1967,14 @@ impl NanbeigeCudaEngine {
             k.gemm(
                 stream,
                 &lw.ffn_down,
+                s.gate.buffer(),
+                s.proj_out.buffer(),
+                batch,
+            )?;
+            self.maybe_apply_lora(
+                stream,
+                phys,
+                crate::lora::LoraTarget::DownProj,
                 s.gate.buffer(),
                 s.proj_out.buffer(),
                 batch,
@@ -3634,6 +3955,88 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_lora_add_matches_f64_oracle() {
+        let Ok(cuda) = Cuda::load() else {
+            return;
+        };
+        let Ok(ctx) = cuda.device(0).and_then(|d| d.context()) else {
+            return;
+        };
+        let kernels = NanbeigeCudaKernels::load(&ctx).unwrap();
+        let stream = ctx.stream().unwrap();
+
+        for &(batch, in_dim, out_dim, rank, scale) in &[
+            (1_usize, 512_usize, 384_usize, 16_usize, 0.25_f32),
+            (5, 33, 270, 64, 0.5),
+        ] {
+            let x: Vec<f32> = (0..batch * in_dim)
+                .map(|i| (((i * 13 + 5) % 29) as f32 - 14.0) * 0.04)
+                .collect();
+            let a: Vec<f32> = (0..rank * in_dim)
+                .map(|i| (((i * 7 + 3) % 23) as f32 - 11.0) * 0.03)
+                .collect();
+            let b: Vec<f32> = (0..out_dim * rank)
+                .map(|i| (((i * 11 + 1) % 31) as f32 - 15.0) * 0.02)
+                .collect();
+            let y0: Vec<f32> = (0..batch * out_dim)
+                .map(|i| (((i * 5 + 2) % 19) as f32 - 9.0) * 0.1)
+                .collect();
+
+            let dx = DeviceSlice::<f32>::upload(&ctx, &x).unwrap();
+            let da = DeviceSlice::<f32>::upload(&ctx, &a).unwrap();
+            let db = DeviceSlice::<f32>::upload(&ctx, &b).unwrap();
+            let dy = DeviceSlice::<f32>::upload(&ctx, &y0).unwrap();
+            let dh = DeviceSlice::<f32>::scratch(&ctx, batch * rank).unwrap();
+
+            kernels
+                .lora_add_f32(
+                    &stream,
+                    dx.buffer(),
+                    da.buffer(),
+                    db.buffer(),
+                    dh.buffer(),
+                    dy.buffer(),
+                    batch,
+                    in_dim,
+                    out_dim,
+                    rank,
+                    scale,
+                )
+                .unwrap();
+
+            let mut raw = vec![0_u8; batch * out_dim * 4];
+            dy.buffer().download_on(&stream, &mut raw).unwrap();
+            let got: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+
+            for bi in 0..batch {
+                let mut h_ref = vec![0.0_f64; rank];
+                for r in 0..rank {
+                    let mut acc = 0.0_f64;
+                    for k in 0..in_dim {
+                        acc += f64::from(a[r * in_dim + k]) * f64::from(x[bi * in_dim + k]);
+                    }
+                    h_ref[r] = acc * f64::from(scale);
+                }
+                for o in 0..out_dim {
+                    let mut acc = f64::from(y0[bi * out_dim + o]);
+                    for r in 0..rank {
+                        acc += f64::from(b[o * rank + r]) * h_ref[r];
+                    }
+                    let err = (f64::from(got[bi * out_dim + o]) - acc).abs();
+                    assert!(
+                        err < 1e-4,
+                        "cuda lora mismatch b={bi} o={o} gpu={} ref={acc} err={err}",
+                        got[bi * out_dim + o]
+                    );
                 }
             }
         }

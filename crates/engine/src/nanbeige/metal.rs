@@ -88,6 +88,8 @@ const ARGMAX_STAGE1: usize = 29;
 const ARGMAX_STAGE2: usize = 30;
 const TOPK16_STAGE1: usize = 31;
 const TOPK16_STAGE2: usize = 32;
+const LORA_PROJECT_A: usize = 33;
+const LORA_PROJECT_B_ADD: usize = 34;
 
 fn u32_of(v: usize) -> Result<u32, Refusal> {
     u32::try_from(v).map_err(|_| Refusal::Size)
@@ -844,6 +846,89 @@ impl NanbeigeMetalKernels {
             threadgroup_mem: &[],
         })
     }
+
+    /// Encode hot-swap LoRA delta `y += scale * (B @ (A @ x))` in FP32 without
+    /// mutating base weights.
+    pub fn encode_lora_add_f32(
+        &self,
+        cb: &mut CommandBatch<'_>,
+        x: &Buffer,
+        a: &Buffer,
+        b: &Buffer,
+        scratch_h: &Buffer,
+        y: &Buffer,
+        batch: usize,
+        in_dim: usize,
+        out_dim: usize,
+        rank: usize,
+        scale: f32,
+    ) -> Result<(), Refusal> {
+        if batch == 0 || in_dim == 0 || out_dim == 0 || rank == 0 {
+            return Err(shape("nb_lora", "zero dimension in encode_lora_add_f32"));
+        }
+        check_bytes(
+            "nb_lora",
+            "x",
+            batch.checked_mul(in_dim)?.checked_mul(4),
+            x.bytes(),
+        )?;
+        check_bytes(
+            "nb_lora",
+            "a",
+            rank.checked_mul(in_dim)?.checked_mul(4),
+            a.bytes(),
+        )?;
+        check_bytes(
+            "nb_lora",
+            "b",
+            out_dim.checked_mul(rank)?.checked_mul(4),
+            b.bytes(),
+        )?;
+        check_bytes(
+            "nb_lora",
+            "scratch_h",
+            batch.checked_mul(rank)?.checked_mul(4),
+            scratch_h.bytes(),
+        )?;
+        check_bytes(
+            "nb_lora",
+            "y",
+            batch.checked_mul(out_dim)?.checked_mul(4),
+            y.bytes(),
+        )?;
+
+        let mut params = Vec::with_capacity(20);
+        params.extend_from_slice(&u32_of(batch)?.to_le_bytes());
+        params.extend_from_slice(&u32_of(in_dim)?.to_le_bytes());
+        params.extend_from_slice(&u32_of(out_dim)?.to_le_bytes());
+        params.extend_from_slice(&u32_of(rank)?.to_le_bytes());
+        params.extend_from_slice(&scale.to_le_bytes());
+
+        cb.dispatch(&RawDispatch {
+            pipeline: self.pipe(LORA_PROJECT_A)?,
+            grid: [u32_of(rank)?, u32_of(batch)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(x),
+                Arg::Buffer(a),
+                Arg::Buffer(scratch_h),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })?;
+        cb.dispatch(&RawDispatch {
+            pipeline: self.pipe(LORA_PROJECT_B_ADD)?,
+            grid: [u32_of(out_dim.div_ceil(256))?, u32_of(batch)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(scratch_h),
+                Arg::Buffer(b),
+                Arg::Buffer(y),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -888,6 +973,52 @@ struct NanbeigeMetalScratch {
     taps_layers_cap: usize,
 }
 
+#[derive(Debug)]
+struct NanbeigeMetalLoraPair {
+    layer: usize,
+    target: crate::lora::LoraTarget,
+    rank: usize,
+    in_dim: usize,
+    out_dim: usize,
+    scale: f32,
+    a: Buffer,
+    b: Buffer,
+}
+
+#[derive(Debug)]
+struct NanbeigeMetalLora {
+    digest: [u8; 32],
+    pairs: Vec<NanbeigeMetalLoraPair>,
+    scratch_h: Buffer,
+}
+
+impl NanbeigeMetalLora {
+    fn find(
+        &self,
+        layer: usize,
+        target: crate::lora::LoraTarget,
+    ) -> Option<&NanbeigeMetalLoraPair> {
+        self.pairs
+            .binary_search_by_key(&(layer, target), |p| (p.layer, p.target))
+            .ok()
+            .and_then(|idx| self.pairs.get(idx))
+    }
+
+    fn zeroize(&self) {
+        for p in &self.pairs {
+            let _ = p.a.zero();
+            let _ = p.b.zero();
+        }
+        let _ = self.scratch_h.zero();
+    }
+}
+
+impl Drop for NanbeigeMetalLora {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 /// Complete Apple Silicon Metal 4 runtime for a **`Nanbeige`** Parameter-Free
 /// Looped Transformer (`num_loops` loops over `n_layers` shared weight blocks
 /// with independent per-logical-layer FP16 KV caches).
@@ -908,6 +1039,7 @@ pub struct NanbeigeMetalEngine {
     k_cache: Buffer,
     v_cache: Buffer,
     scratch: NanbeigeMetalScratch,
+    active_lora: Option<NanbeigeMetalLora>,
 }
 
 impl NanbeigeMetalEngine {
@@ -1092,6 +1224,7 @@ impl NanbeigeMetalEngine {
             k_cache,
             v_cache,
             scratch,
+            active_lora: None,
         })
     }
 
@@ -1167,6 +1300,135 @@ impl NanbeigeMetalEngine {
         }
     }
 
+    /// Whether a hot-swap LoRA adapter is currently active on Metal.
+    #[must_use]
+    pub const fn has_active_lora(&self) -> bool {
+        self.active_lora.is_some()
+    }
+
+    /// Content SHA-256 digest of the active LoRA adapter, if any.
+    #[must_use]
+    pub fn active_lora_digest(&self) -> Option<[u8; 32]> {
+        self.active_lora.as_ref().map(|l| l.digest)
+    }
+
+    /// Detach, zeroize, and free any currently active hot-swap LoRA adapter.
+    pub fn clear_active_lora(&mut self) {
+        self.active_lora = None;
+    }
+
+    /// Validate and upload a hot-swap [`crate::lora::LoraAdapter`] onto Metal
+    /// unified memory (no-op if the same content digest is already active).
+    ///
+    /// # Errors
+    /// Returns [`Refusal::Shape`] on layer/target/shape mismatch or Metal
+    /// allocation failure.
+    pub fn set_active_lora(&mut self, adapter: &crate::lora::LoraAdapter) -> Result<(), Refusal> {
+        if self
+            .active_lora
+            .as_ref()
+            .is_some_and(|cur| cur.digest == adapter.digest)
+        {
+            return Ok(());
+        }
+        let h = self.cfg.hidden_size;
+        let qw = self.cfg.q_width();
+        let kvw = self.cfg.kv_width();
+        let ffn = self.cfg.ffn_size;
+
+        let mut gpu_pairs = Vec::with_capacity(adapter.pairs.len());
+        for pair in &adapter.pairs {
+            if pair.layer >= self.cfg.n_layers {
+                return Err(shape(
+                    "nanbeige_metal_lora",
+                    format!(
+                        "layer {} out of bounds (n_layers={})",
+                        pair.layer, self.cfg.n_layers
+                    ),
+                ));
+            }
+            let (exp_in, exp_out) = match pair.target {
+                crate::lora::LoraTarget::QProj => (h, qw),
+                crate::lora::LoraTarget::KProj | crate::lora::LoraTarget::VProj => (h, kvw),
+                crate::lora::LoraTarget::OProj => (qw, h),
+                crate::lora::LoraTarget::GateProj | crate::lora::LoraTarget::UpProj => (h, ffn),
+                crate::lora::LoraTarget::DownProj => (ffn, h),
+                other => {
+                    return Err(shape(
+                        "nanbeige_metal_lora",
+                        format!("unsupported Nanbeige LoRA target {}", other.tag()),
+                    ));
+                }
+            };
+            if pair.in_dim != exp_in || pair.out_dim != exp_out {
+                return Err(shape(
+                    "nanbeige_metal_lora",
+                    format!(
+                        "layer {} {} shape [{}x{}] != expected [{}x{}]",
+                        pair.layer,
+                        pair.target.tag(),
+                        pair.in_dim,
+                        pair.out_dim,
+                        exp_in,
+                        exp_out
+                    ),
+                ));
+            }
+            let mut dummy = 0_usize;
+            let a_buf = upload_f32_buf(&self.device, &pair.a, &mut dummy)?;
+            let b_buf = upload_f32_buf(&self.device, &pair.b, &mut dummy)?;
+            gpu_pairs.push(NanbeigeMetalLoraPair {
+                layer: pair.layer,
+                target: pair.target,
+                rank: pair.rank,
+                in_dim: pair.in_dim,
+                out_dim: pair.out_dim,
+                scale: pair.scale,
+                a: a_buf,
+                b: b_buf,
+            });
+        }
+        let scratch_h = self
+            .device
+            .buffer(MAX_METAL_BATCH * crate::lora::MAX_LORA_RANK * 4)?;
+        self.active_lora = Some(NanbeigeMetalLora {
+            digest: adapter.digest,
+            pairs: gpu_pairs,
+            scratch_h,
+        });
+        Ok(())
+    }
+
+    fn maybe_apply_lora(
+        &self,
+        cb: &mut CommandBatch<'_>,
+        layer: usize,
+        target: crate::lora::LoraTarget,
+        x: &Buffer,
+        y: &Buffer,
+        batch: usize,
+    ) -> Result<(), Refusal> {
+        let Some(ref lora) = self.active_lora else {
+            return Ok(());
+        };
+        let Some(pair) = lora.find(layer, target) else {
+            return Ok(());
+        };
+        self.kernels.encode_lora_add_f32(
+            cb,
+            x,
+            &pair.a,
+            &pair.b,
+            &lora.scratch_h,
+            y,
+            batch,
+            pair.in_dim,
+            pair.out_dim,
+            pair.rank,
+            pair.scale,
+        )
+    }
+
     fn ensure_taps_buf(&mut self, n_taps: usize) -> Result<(), Refusal> {
         if self.scratch.taps.is_some() && self.scratch.taps_layers_cap >= n_taps {
             return Ok(());
@@ -1217,8 +1479,32 @@ impl NanbeigeMetalEngine {
 
             k.rmsnorm(cb, &s.hidden, &lw.attn_norm, &s.normed, h, batch, eps)?;
             k.gemm(cb, &lw.attn_q, &s.normed, &s.q, batch)?;
+            self.maybe_apply_lora(
+                cb,
+                phys,
+                crate::lora::LoraTarget::QProj,
+                &s.normed,
+                &s.q,
+                batch,
+            )?;
             k.gemm(cb, &lw.attn_k, &s.normed, &s.k, batch)?;
+            self.maybe_apply_lora(
+                cb,
+                phys,
+                crate::lora::LoraTarget::KProj,
+                &s.normed,
+                &s.k,
+                batch,
+            )?;
             k.gemm(cb, &lw.attn_v, &s.normed, &s.v, batch)?;
+            self.maybe_apply_lora(
+                cb,
+                phys,
+                crate::lora::LoraTarget::VProj,
+                &s.normed,
+                &s.v,
+                batch,
+            )?;
 
             k.rope_kv_norm(
                 cb,
@@ -1258,6 +1544,14 @@ impl NanbeigeMetalEngine {
             )?;
 
             k.gemm(cb, &lw.attn_output, &s.attn_out, &s.proj_out, batch)?;
+            self.maybe_apply_lora(
+                cb,
+                phys,
+                crate::lora::LoraTarget::OProj,
+                &s.attn_out,
+                &s.proj_out,
+                batch,
+            )?;
             k.add_rmsnorm(
                 cb,
                 &s.hidden,
@@ -1270,9 +1564,33 @@ impl NanbeigeMetalEngine {
             )?;
 
             k.gemm(cb, &lw.ffn_gate, &s.normed, &s.gate, batch)?;
+            self.maybe_apply_lora(
+                cb,
+                phys,
+                crate::lora::LoraTarget::GateProj,
+                &s.normed,
+                &s.gate,
+                batch,
+            )?;
             k.gemm(cb, &lw.ffn_up, &s.normed, &s.up, batch)?;
+            self.maybe_apply_lora(
+                cb,
+                phys,
+                crate::lora::LoraTarget::UpProj,
+                &s.normed,
+                &s.up,
+                batch,
+            )?;
             k.swiglu(cb, &s.gate, &s.up, &s.gate, ffn, batch)?;
             k.gemm(cb, &lw.ffn_down, &s.gate, &s.proj_out, batch)?;
+            self.maybe_apply_lora(
+                cb,
+                phys,
+                crate::lora::LoraTarget::DownProj,
+                &s.gate,
+                &s.proj_out,
+                batch,
+            )?;
             k.add(cb, &s.hidden, &s.proj_out, batch * h)?;
 
             // CRITICAL: inter-loop `output_norm` when `skip_loop_final_norm == false`.
@@ -1963,6 +2281,7 @@ impl DFlash2MetalDrafter {
             k_cache,
             v_cache,
             scratch,
+            active_lora: None,
         })
     }
 
@@ -2742,6 +3061,76 @@ mod tests {
                 &standalone[..],
                 "Metal DFlash2 lossless parity mismatch vs standalone!"
             );
+        }
+    }
+
+    #[test]
+    fn metal_lora_add_matches_f64_oracle() {
+        let Ok(dev) = Device::open() else {
+            return;
+        };
+        let kernels = NanbeigeMetalKernels::compile(&dev).unwrap();
+        for &(batch, in_dim, out_dim, rank, scale) in &[
+            (1_usize, 512_usize, 384_usize, 16_usize, 0.25_f32),
+            (5, 33, 270, 64, 0.5),
+        ] {
+            let x: Vec<f32> = (0..batch * in_dim)
+                .map(|i| (((i * 13 + 5) % 29) as f32 - 14.0) * 0.04)
+                .collect();
+            let a: Vec<f32> = (0..rank * in_dim)
+                .map(|i| (((i * 7 + 3) % 23) as f32 - 11.0) * 0.03)
+                .collect();
+            let b: Vec<f32> = (0..out_dim * rank)
+                .map(|i| (((i * 11 + 1) % 31) as f32 - 15.0) * 0.02)
+                .collect();
+            let y0: Vec<f32> = (0..batch * out_dim)
+                .map(|i| (((i * 5 + 2) % 19) as f32 - 9.0) * 0.1)
+                .collect();
+
+            let mut dummy = 0_usize;
+            let bx = upload_f32_buf(&dev, &x, &mut dummy).unwrap();
+            let ba = upload_f32_buf(&dev, &a, &mut dummy).unwrap();
+            let bb = upload_f32_buf(&dev, &b, &mut dummy).unwrap();
+            let by = upload_f32_buf(&dev, &y0, &mut dummy).unwrap();
+            let bh = alloc_buf(&dev, batch * rank * 4, &mut dummy).unwrap();
+
+            let mut cb = dev.batch().unwrap();
+            kernels
+                .encode_lora_add_f32(
+                    &mut cb, &bx, &ba, &bb, &bh, &by, batch, in_dim, out_dim, rank, scale,
+                )
+                .unwrap();
+            cb.commit_and_wait().unwrap();
+
+            let mut raw = vec![0_u8; batch * out_dim * 4];
+            by.download(&mut raw).unwrap();
+            let got: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+
+            for bi in 0..batch {
+                let mut h_ref = vec![0.0_f64; rank];
+                for r in 0..rank {
+                    let mut acc = 0.0_f64;
+                    for k in 0..in_dim {
+                        acc += f64::from(a[r * in_dim + k]) * f64::from(x[bi * in_dim + k]);
+                    }
+                    h_ref[r] = acc * f64::from(scale);
+                }
+                for o in 0..out_dim {
+                    let mut acc = f64::from(y0[bi * out_dim + o]);
+                    for r in 0..rank {
+                        acc += f64::from(b[o * rank + r]) * h_ref[r];
+                    }
+                    let err = (f64::from(got[bi * out_dim + o]) - acc).abs();
+                    assert!(
+                        err < 1e-4,
+                        "metal lora mismatch b={bi} o={o} gpu={} ref={acc} err={err}",
+                        got[bi * out_dim + o]
+                    );
+                }
+            }
         }
     }
 }

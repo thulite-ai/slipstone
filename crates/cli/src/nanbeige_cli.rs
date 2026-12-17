@@ -424,6 +424,8 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
     let mut max_sessions: usize = 0;
     let mut soft_reset_watermark: usize = 0;
     let mut soft_reset_keep_tail: usize = 0;
+    let mut adapter_dir: Option<PathBuf> = None;
+    let mut max_adapters: usize = slipstone_engine::lora::DEFAULT_MAX_ADAPTERS;
     let mut stdin_shutdown = false;
     let mut cuda_driver: Option<PathBuf> = None;
     let mut x402 = X402CliBuilder::default();
@@ -548,6 +550,17 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
             "--soft-reset-keep-tail" => need()
                 .and_then(|v| parse_usize("--soft-reset-keep-tail", &v))
                 .map(|n| soft_reset_keep_tail = n),
+            "--adapter-dir" => need().and_then(|v| {
+                if v.is_empty() {
+                    Err("--adapter-dir: empty path".to_owned())
+                } else {
+                    adapter_dir = Some(PathBuf::from(v));
+                    Ok(())
+                }
+            }),
+            "--max-adapters" => need()
+                .and_then(|v| slipstone_engine::lora::parse_max_adapters(&v))
+                .map(|n| max_adapters = n),
             "--stdin-shutdown" => {
                 stdin_shutdown = true;
                 Ok(())
@@ -626,6 +639,16 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let adapter_store = match adapter_dir.clone() {
+        Some(dir) => match slipstone_engine::lora::LoraAdapterStore::open(dir, max_adapters) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("slipstone serve: --adapter-dir: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
 
     let t_load = Instant::now();
     let (backend, total_gpu_bytes, backend_label) = match open_backend(
@@ -667,6 +690,8 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
         seed,
         base_digest,
         total_gpu_bytes,
+        adapter_dir,
+        max_adapters,
     };
 
     let mut cfg = ServeConfig {
@@ -739,7 +764,7 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
     }
 
     let queue = Arc::new(ServeQueue::new(cfg.max_queue));
-    let mut model = NanbeigeServeModel::new(backend, opts);
+    let mut model = NanbeigeServeModel::with_adapter_store(backend, opts, adapter_store);
     match serve_shared_with_embedder(
         listener,
         &cfg,

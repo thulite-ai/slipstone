@@ -82,6 +82,10 @@ pub struct NanbeigeServeOpts {
     pub base_digest: Option<[u8; 32]>,
     /// Total GPU VRAM / unified memory bytes reported to `/v1/stats`.
     pub total_gpu_bytes: u64,
+    /// Optional `0700` content-addressed directory of hot-swap LoRA adapters (`--adapter-dir`).
+    pub adapter_dir: Option<std::path::PathBuf>,
+    /// Maximum resident LoRA adapters cached in RAM (`--max-adapters`, default `8`).
+    pub max_adapters: usize,
 }
 
 impl Default for NanbeigeServeOpts {
@@ -97,6 +101,8 @@ impl Default for NanbeigeServeOpts {
             seed: None,
             base_digest: None,
             total_gpu_bytes: 0,
+            adapter_dir: None,
+            max_adapters: crate::lora::DEFAULT_MAX_ADAPTERS,
         }
     }
 }
@@ -118,6 +124,23 @@ pub trait NanbeigeBackend {
     /// Optional inode-pinned base GGUF SHA-256 fingerprint.
     fn model_fingerprint(&self) -> Option<[u8; 32]> {
         None
+    }
+    /// Whether a hot-swap LoRA adapter is currently bound to this backend.
+    fn has_active_lora(&self) -> bool {
+        false
+    }
+    /// Content SHA-256 digest of the currently active LoRA adapter, if any.
+    fn active_lora_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Detach and zeroize any active hot-swap LoRA adapter.
+    fn clear_active_lora(&mut self) {}
+    /// Validate and bind a hot-swap LoRA adapter onto the backend device.
+    fn set_active_lora(&mut self, _adapter: &crate::lora::LoraAdapter) -> Result<(), Refusal> {
+        Err(crate::inkling2::shape(
+            "nanbeige_lora",
+            "hot-swap LoRA unsupported by this backend",
+        ))
     }
     /// Reset target KV position to 0.
     fn reset(&mut self);
@@ -190,6 +213,24 @@ impl NanbeigeBackend for NanbeigeCudaBackend {
     }
     fn model_fingerprint(&self) -> Option<[u8; 32]> {
         self.engine.model_fingerprint()
+    }
+    fn has_active_lora(&self) -> bool {
+        self.engine.has_active_lora()
+    }
+    fn active_lora_digest(&self) -> Option<[u8; 32]> {
+        self.engine.active_lora_digest()
+    }
+    fn clear_active_lora(&mut self) {
+        if self.engine.has_active_lora() {
+            let _ = self.stream.synchronize();
+            self.engine.clear_active_lora();
+        }
+    }
+    fn set_active_lora(&mut self, adapter: &crate::lora::LoraAdapter) -> Result<(), Refusal> {
+        if self.engine.active_lora_digest() != Some(adapter.digest) {
+            let _ = self.stream.synchronize();
+        }
+        self.engine.set_active_lora(adapter)
     }
     fn reset(&mut self) {
         self.engine.reset();
@@ -285,6 +326,18 @@ impl NanbeigeBackend for NanbeigeMetalBackend {
     }
     fn model_fingerprint(&self) -> Option<[u8; 32]> {
         self.engine.model_fingerprint()
+    }
+    fn has_active_lora(&self) -> bool {
+        self.engine.has_active_lora()
+    }
+    fn active_lora_digest(&self) -> Option<[u8; 32]> {
+        self.engine.active_lora_digest()
+    }
+    fn clear_active_lora(&mut self) {
+        self.engine.clear_active_lora();
+    }
+    fn set_active_lora(&mut self, adapter: &crate::lora::LoraAdapter) -> Result<(), Refusal> {
+        self.engine.set_active_lora(adapter)
     }
     fn reset(&mut self) {
         self.engine.reset();
@@ -612,6 +665,8 @@ pub struct NanbeigeServeModel<B: NanbeigeBackend> {
     drafter_live_scope: Option<[u8; 32]>,
     /// Cached vocabulary byte pieces for JSON-schema guided decoding.
     vocab_pieces: Vec<Vec<u8>>,
+    /// Optional fail-closed `0700` hot-swap LoRA adapter store (`--adapter-dir`).
+    adapter_store: Option<crate::lora::LoraAdapterStore>,
 }
 
 impl<B: NanbeigeBackend> core::fmt::Debug for NanbeigeServeModel<B> {
@@ -621,14 +676,42 @@ impl<B: NanbeigeBackend> core::fmt::Debug for NanbeigeServeModel<B> {
             .field("pos", &self.backend.pos())
             .field("has_drafter", &self.backend.has_drafter())
             .field("prefix_entries", &self.prefix_cache.len())
+            .field("adapters_enabled", &self.adapter_store.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl<B: NanbeigeBackend> NanbeigeServeModel<B> {
-    /// Construct a new serving wrapper around `backend`.
+    /// Construct a new serving wrapper around `backend` (without `--adapter-dir`).
     #[must_use]
     pub fn new(backend: B, opts: NanbeigeServeOpts) -> Self {
+        Self::with_adapter_store(backend, opts, None)
+    }
+
+    /// Construct a new serving wrapper around `backend`, validating and opening
+    /// `opts.adapter_dir` fail-closed when configured.
+    ///
+    /// # Errors
+    /// Returns a reason if `opts.adapter_dir` fails `0700` ownership/mode checks.
+    pub fn try_new(backend: B, opts: NanbeigeServeOpts) -> Result<Self, String> {
+        let adapter_store = match opts.adapter_dir.clone() {
+            Some(dir) => Some(
+                crate::lora::LoraAdapterStore::open(dir, opts.max_adapters)
+                    .map_err(|e| format!("--adapter-dir: {e}"))?,
+            ),
+            None => None,
+        };
+        Ok(Self::with_adapter_store(backend, opts, adapter_store))
+    }
+
+    /// Construct a new serving wrapper around `backend` with a pre-opened
+    /// [`crate::lora::LoraAdapterStore`].
+    #[must_use]
+    pub fn with_adapter_store(
+        backend: B,
+        opts: NanbeigeServeOpts,
+        adapter_store: Option<crate::lora::LoraAdapterStore>,
+    ) -> Self {
         let deterministic = opts.deterministic;
         let vocab_pieces = backend.tokenizer().vocab_piece_bytes();
         let nanos = std::time::SystemTime::now()
@@ -662,6 +745,7 @@ impl<B: NanbeigeBackend> NanbeigeServeModel<B> {
             drafter_live_tokens: Vec::new(),
             drafter_live_scope: None,
             vocab_pieces,
+            adapter_store,
         }
     }
 
@@ -671,22 +755,22 @@ impl<B: NanbeigeBackend> NanbeigeServeModel<B> {
     }
 
     fn effective_scope(&self) -> Option<[u8; 32]> {
+        let adapter_digest = self.backend.active_lora_digest();
         match self.cache_policy {
             CachePolicy::Bypass => None,
             CachePolicy::PublicSystemOnly => {
                 if self.opts.public_system_cache {
-                    Some(effective_execution_scope(
-                        public_system_scope_digest(),
-                        self.deterministic,
-                    ))
+                    let base =
+                        effective_execution_scope(public_system_scope_digest(), self.deterministic);
+                    Some(crate::lora::effective_adapter_scope(base, adapter_digest))
                 } else {
                     None
                 }
             }
-            CachePolicy::Private => Some(effective_execution_scope(
-                self.scope_digest,
-                self.deterministic,
-            )),
+            CachePolicy::Private => {
+                let base = effective_execution_scope(self.scope_digest, self.deterministic);
+                Some(crate::lora::effective_adapter_scope(base, adapter_digest))
+            }
         }
     }
 
@@ -957,6 +1041,59 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
             .or_else(|| self.backend.model_fingerprint())
     }
 
+    fn supports_adapters(&self) -> bool {
+        self.adapter_store.is_some()
+    }
+
+    fn resolve_adapter(&mut self, selector: Option<&str>) -> Result<Option<[u8; 32]>, HttpError> {
+        let prev = self.backend.active_lora_digest();
+        let Some(sel) = selector else {
+            if prev.is_some() {
+                self.backend.clear_active_lora();
+                self.clear_drafter_live();
+            }
+            return Ok(None);
+        };
+        let Some(store) = self.adapter_store.as_mut() else {
+            return Err(HttpError {
+                status: 501,
+                code: "adapter_unsupported",
+                message: "X-Slipstone-Adapter requires --adapter-dir".to_owned(),
+            });
+        };
+        let adapter = store.resolve(sel).map_err(|e| {
+            let status = if e.contains("not found") { 404 } else { 400 };
+            let code = if status == 404 {
+                "adapter_not_found"
+            } else {
+                "bad_adapter"
+            };
+            HttpError {
+                status,
+                code,
+                message: e,
+            }
+        })?;
+        let digest = adapter.digest;
+        self.backend
+            .set_active_lora(adapter)
+            .map_err(|e| HttpError {
+                status: 400,
+                code: "bad_adapter",
+                message: format!("adapter incompatible with base model: {e}"),
+            })?;
+        if prev != Some(digest) {
+            self.clear_drafter_live();
+        }
+        Ok(Some(digest))
+    }
+
+    fn loaded_adapters(&self) -> usize {
+        self.adapter_store
+            .as_ref()
+            .map_or(0, crate::lora::LoraAdapterStore::loaded_count)
+    }
+
     fn supports_deterministic(&self) -> bool {
         true
     }
@@ -1070,6 +1207,7 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
         let sampler = self.resolve_sampler();
         let plain_greedy = sampler.plain_greedy();
         let want_dflash2 = self.backend.has_drafter()
+            && !self.backend.has_active_lora()
             && !self.deterministic
             && guide.is_none()
             && plain_greedy
@@ -1544,6 +1682,7 @@ mod tests {
         dflash_step_calls: usize,
         next_tok: u32,
         logits: Vec<f32>,
+        active_lora: Option<[u8; 32]>,
     }
 
     impl MockNanbeigeBackend {
@@ -1599,6 +1738,7 @@ mod tests {
                 dflash_step_calls: 0,
                 next_tok: 3,
                 logits,
+                active_lora: None,
             }
         }
     }
@@ -1621,6 +1761,47 @@ mod tests {
         }
         fn has_drafter(&self) -> bool {
             self.has_drafter
+        }
+        fn has_active_lora(&self) -> bool {
+            self.active_lora.is_some()
+        }
+        fn active_lora_digest(&self) -> Option<[u8; 32]> {
+            self.active_lora
+        }
+        fn clear_active_lora(&mut self) {
+            self.active_lora = None;
+        }
+        fn set_active_lora(&mut self, adapter: &crate::lora::LoraAdapter) -> Result<(), Refusal> {
+            for p in &adapter.pairs {
+                if p.layer >= self.cfg.n_layers {
+                    return Err(crate::inkling2::shape(
+                        "mock_lora",
+                        format!("layer {} out of bounds", p.layer),
+                    ));
+                }
+                let (exp_in, exp_out) = match p.target {
+                    crate::lora::LoraTarget::QProj => (self.cfg.hidden_size, self.cfg.q_width()),
+                    crate::lora::LoraTarget::KProj | crate::lora::LoraTarget::VProj => {
+                        (self.cfg.hidden_size, self.cfg.kv_width())
+                    }
+                    crate::lora::LoraTarget::OProj => (self.cfg.q_width(), self.cfg.hidden_size),
+                    crate::lora::LoraTarget::GateProj | crate::lora::LoraTarget::UpProj => {
+                        (self.cfg.hidden_size, self.cfg.ffn_size)
+                    }
+                    crate::lora::LoraTarget::DownProj => (self.cfg.ffn_size, self.cfg.hidden_size),
+                    other => {
+                        return Err(crate::inkling2::shape(
+                            "mock_lora",
+                            format!("unsupported target {}", other.tag()),
+                        ));
+                    }
+                };
+                if p.in_dim != exp_in || p.out_dim != exp_out {
+                    return Err(crate::inkling2::shape("mock_lora", "shape mismatch"));
+                }
+            }
+            self.active_lora = Some(adapter.digest);
+            Ok(())
         }
         fn reset(&mut self) {
             self.pos = 0;
@@ -1907,5 +2088,141 @@ mod tests {
         );
         assert_eq!(model.drafter_live_tokens, Vec::<u32>::new());
         assert!(model.drafter_live_scope.is_none());
+    }
+
+    #[test]
+    fn hot_swap_lora_isolates_prefix_cache_disables_dflash2_and_validates_errors() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Without --adapter-dir, X-Slipstone-Adapter returns 501 adapter_unsupported.
+        let mut no_lora =
+            NanbeigeServeModel::new(MockNanbeigeBackend::new(true), NanbeigeServeOpts::default());
+        assert!(!no_lora.supports_adapters());
+        let err = no_lora.resolve_adapter(Some("alpha")).unwrap_err();
+        assert_eq!(err.status, 501);
+        assert_eq!(err.code, "adapter_unsupported");
+
+        // Build a strict 0700 adapter directory with two real PEFT safetensors adapters.
+        let tmp = std::env::temp_dir().join(format!(
+            "slipstone-nanbeige-lora-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let write_peft = |name: &str,
+                          rank: usize,
+                          fill: f32,
+                          target_name: &str,
+                          in_d: usize,
+                          out_d: usize| {
+            let dir = tmp.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let cfg_json = format!(
+                "{{\"peft_type\":\"LORA\",\"r\":{rank},\"lora_alpha\":{rank},\"target_modules\":[\"{target_name}\"]}}"
+            );
+            fs::write(dir.join("adapter_config.json"), cfg_json).unwrap();
+            let a_vals = vec![fill; rank * in_d];
+            let b_vals = vec![fill * 0.5; out_d * rank];
+            let a_bytes: Vec<u8> = a_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let b_bytes: Vec<u8> = b_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let a_name =
+                format!("base_model.model.model.layers.0.self_attn.{target_name}.lora_A.weight");
+            let b_name =
+                format!("base_model.model.model.layers.0.self_attn.{target_name}.lora_B.weight");
+            let hdr = format!(
+                "{{\"{a_name}\":{{\"dtype\":\"F32\",\"shape\":[{rank},{in_d}],\"data_offsets\":[0,{}]}},\"{b_name}\":{{\"dtype\":\"F32\",\"shape\":[{out_d},{rank}],\"data_offsets\":[{},{}]}}}}",
+                a_bytes.len(),
+                a_bytes.len(),
+                a_bytes.len() + b_bytes.len()
+            );
+            let mut st = Vec::new();
+            st.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+            st.extend_from_slice(hdr.as_bytes());
+            st.extend_from_slice(&a_bytes);
+            st.extend_from_slice(&b_bytes);
+            fs::write(dir.join("adapter_model.safetensors"), st).unwrap();
+        };
+
+        // Nanbeige mock config: hidden=3072, kv_width=1024.
+        write_peft("alpha", 4, 0.01, "k_proj", 3072, 1024);
+        write_peft("beta", 4, 0.02, "k_proj", 3072, 1024);
+        write_peft("badshape", 4, 0.01, "k_proj", 3072, 512);
+
+        let opts = NanbeigeServeOpts {
+            prefix_slots: 8,
+            prefix_ram_mib: 64,
+            adapter_dir: Some(tmp.clone()),
+            max_adapters: 4,
+            ..NanbeigeServeOpts::default()
+        };
+        let mut model = NanbeigeServeModel::try_new(MockNanbeigeBackend::new(true), opts).unwrap();
+        assert!(model.supports_adapters());
+        assert_eq!(model.loaded_adapters(), 0);
+
+        let prompt = vec![3_u32; 24];
+        model.set_scope_digest([0x11; 32]);
+
+        // 1. Base request caches prefix and uses DFlash2.
+        assert_eq!(model.resolve_adapter(None).unwrap(), None);
+        let g1 = model.generate(&prompt, 4, None, &mut |_| true).unwrap();
+        assert_eq!(g1.cached_tokens, 0);
+        assert!(model.backend.dflash_step_calls > 0);
+        let base_df_calls = model.backend.dflash_step_calls;
+
+        // 2. Switching to adapter `alpha` MUST miss base prefix cache and disable DFlash2.
+        let dig_a = model.resolve_adapter(Some("alpha")).unwrap().unwrap();
+        assert_eq!(model.loaded_adapters(), 1);
+        assert_eq!(model.backend.active_lora, Some(dig_a));
+        let g2 = model.generate(&prompt, 4, None, &mut |_| true).unwrap();
+        assert_eq!(
+            g2.cached_tokens, 0,
+            "adapter alpha must never hydrate from base prefix cache"
+        );
+        assert_eq!(
+            model.backend.dflash_step_calls, base_df_calls,
+            "DFlash2 must stay disabled while LoRA adapter is active"
+        );
+
+        // 3. Second request with `alpha` hits `alpha`'s own prefix cache.
+        assert_eq!(model.resolve_adapter(Some("alpha")).unwrap(), Some(dig_a));
+        let g3 = model.generate(&prompt, 4, None, &mut |_| true).unwrap();
+        assert!(g3.cached_tokens >= 16);
+
+        // 4. Switching to `beta` misses `alpha`'s prefix cache.
+        let dig_b = model.resolve_adapter(Some("beta")).unwrap().unwrap();
+        assert_ne!(dig_a, dig_b);
+        let g4 = model.generate(&prompt, 4, None, &mut |_| true).unwrap();
+        assert_eq!(
+            g4.cached_tokens, 0,
+            "adapter beta must never hydrate from adapter alpha prefix cache"
+        );
+
+        // 5. Missing adapter -> 404; incompatible shape -> 400.
+        let e404 = model.resolve_adapter(Some("does-not-exist")).unwrap_err();
+        assert_eq!(e404.status, 404);
+        assert_eq!(e404.code, "adapter_not_found");
+        let e400 = model.resolve_adapter(Some("badshape")).unwrap_err();
+        assert_eq!(e400.status, 400);
+        assert_eq!(e400.code, "bad_adapter");
+
+        // 6. Switching back to base (None) clears LoRA, hits base prefix cache,
+        // and safely avoids stale drafter KV on the restored prefix; a fresh base
+        // prompt immediately re-enables DFlash2.
+        assert_eq!(model.resolve_adapter(None).unwrap(), None);
+        assert!(model.backend.active_lora.is_none());
+        let g5 = model.generate(&prompt, 4, None, &mut |_| true).unwrap();
+        assert!(g5.cached_tokens >= 16);
+        assert_eq!(model.backend.dflash_step_calls, base_df_calls);
+        let fresh_prompt = vec![4_u32; 24];
+        let g6 = model
+            .generate(&fresh_prompt, 4, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(g6.cached_tokens, 0);
+        assert!(model.backend.dflash_step_calls > base_df_calls);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
