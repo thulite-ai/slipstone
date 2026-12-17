@@ -20,6 +20,7 @@
 //!   prefixes, `CodecProfile::Lossless`, non-finite inputs, or whenever KVTC would
 //!   not save bytes.
 
+use crate::ffi::simd;
 use crate::gdn::ptq1::{Q4_0_BLOCK_BYTES, QK4_0, dequantize_block_q4_0, f16_to_f32, f32_to_f16};
 
 use super::lz::{compress_block, decompress_block, join_q4_0_planes, split_q4_0_planes};
@@ -403,9 +404,7 @@ fn fit_pca_basis(
             .unwrap_or(&mut []);
         for (r, &w) in om_c.iter().enumerate() {
             let ar = a.get(r * head_dim..(r + 1) * head_dim).unwrap_or(&[]);
-            for (dst, &av) in y_c.iter_mut().zip(ar) {
-                *dst += av * w;
-            }
+            simd::axpy_f64(y_c, w, ar);
         }
     }
     let m0 = orthonormalize_cols_cm(&mut y, head_dim, k_sketch);
@@ -420,11 +419,7 @@ fn fit_pca_basis(
         let zc = z.get_mut(c * s_cal..(c + 1) * s_cal).unwrap_or(&mut []);
         for (r, dst) in zc.iter_mut().enumerate() {
             let ar = a.get(r * head_dim..(r + 1) * head_dim).unwrap_or(&[]);
-            let mut acc = 0.0_f64;
-            for (&av, &yv) in ar.iter().zip(yc) {
-                acc += av * yv;
-            }
-            *dst = acc;
+            *dst = simd::dot_f64(ar, yc);
         }
     }
     let m1 = orthonormalize_cols_cm(&mut z, s_cal, m0);
@@ -439,9 +434,7 @@ fn fit_pca_basis(
             .unwrap_or(&mut []);
         for (r, &zv) in zc.iter().enumerate() {
             let ar = a.get(r * head_dim..(r + 1) * head_dim).unwrap_or(&[]);
-            for (dst, &av) in qc.iter_mut().zip(ar) {
-                *dst += av * zv;
-            }
+            simd::axpy_f64(qc, zv, ar);
         }
     }
     let m = orthonormalize_cols_cm(&mut q, head_dim, m1);
@@ -456,11 +449,7 @@ fn fit_pca_basis(
         let bc = b.get_mut(c * s_cal..(c + 1) * s_cal).unwrap_or(&mut []);
         for (r, dst) in bc.iter_mut().enumerate() {
             let ar = a.get(r * head_dim..(r + 1) * head_dim).unwrap_or(&[]);
-            let mut acc = 0.0_f64;
-            for (&av, &qv) in ar.iter().zip(qc) {
-                acc += av * qv;
-            }
-            *dst = acc;
+            *dst = simd::dot_f64(ar, qc);
         }
     }
 
@@ -469,10 +458,7 @@ fn fit_pca_basis(
         let bi = b.get(i * s_cal..(i + 1) * s_cal).unwrap_or(&[]);
         for j in i..m {
             let bj = b.get(j * s_cal..(j + 1) * s_cal).unwrap_or(&[]);
-            let mut dot = 0.0_f64;
-            for (&u, &v) in bi.iter().zip(bj) {
-                dot += u * v;
-            }
+            let dot = simd::dot_f64(bi, bj);
             if let Some(slot) = g.get_mut(i * m + j) {
                 *slot = dot;
             }
@@ -738,10 +724,7 @@ fn try_encode_kvtc_pca(
         let mut hi = f32::NEG_INFINITY;
         for (t, dst) in zk.iter_mut().enumerate() {
             let row = xc.get(t * head_dim..(t + 1) * head_dim).unwrap_or(&[]);
-            let mut acc = 0.0_f32;
-            for (&xv, &pv) in row.iter().zip(pk) {
-                acc += xv * pv;
-            }
+            let acc = simd::dot_f32(row, pk);
             *dst = acc;
             if acc < lo {
                 lo = acc;
@@ -1092,9 +1075,7 @@ fn decode_kvtc_pca(
         for k in 0..active_r {
             let z = z_cm.get(k * n_mid + t).copied().unwrap_or(0.0);
             let pk = basis.get(k * head_dim..(k + 1) * head_dim).unwrap_or(&[]);
-            for (dst, &pv) in row_buf.iter_mut().zip(pk) {
-                *dst += z * pv;
-            }
+            simd::axpy_f32(&mut row_buf, z, pk);
         }
         quantize_q4_row(&row_buf, &mut out);
     }

@@ -123,6 +123,11 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
 #[cfg(target_os = "linux")]
 fn run(driver: Option<&str>, out: Option<&str>) -> ExitCode {
     let mut checks = Vec::new();
+    checks.push(check(
+        "CPU SIMD",
+        slipstone_engine::ffi::simd::caps().summary(),
+        true,
+    ));
     cuda(driver, &mut checks);
     finish("CUDA", &checks, out)
 }
@@ -300,6 +305,11 @@ fn run(driver: Option<&str>, out: Option<&str>) -> ExitCode {
     use slipstone_engine::ffi::metal::Device;
 
     let mut checks = Vec::new();
+    checks.push(check(
+        "CPU SIMD",
+        slipstone_engine::ffi::simd::caps().summary(),
+        true,
+    ));
     if driver.is_some() {
         checks.push(check("--cuda-driver", "CUDA is Linux only; ignored", true));
     }

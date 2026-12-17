@@ -13,4 +13,5 @@ pub mod cuda;
 mod dl;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod metal;
+pub mod simd;
 pub mod sys;

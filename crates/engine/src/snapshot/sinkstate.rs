@@ -14,6 +14,7 @@
 //! - Lossless mode (or any head with non-finite entries) encodes bit-exact `f32` via
 //!   byte-plane transpose + LZ.
 
+use crate::ffi::simd;
 use crate::gdn::ptq1::{f16_to_f32, f32_to_f16};
 
 use super::lz::{compress_block, decompress_block, transpose_f32_planes, untranspose_f32_planes};
@@ -106,32 +107,26 @@ pub(crate) fn orthonormalize_cols_cm(mat: &mut [f64], rows: usize, cols: usize) 
         for _pass in 0..2 {
             for prev in 0..kept {
                 let p_start = prev * rows;
-                let mut dot = 0.0_f64;
-                for r in 0..rows {
-                    let a = mat.get(p_start + r).copied().unwrap_or(0.0);
-                    let b = mat.get(dst_start + r).copied().unwrap_or(0.0);
-                    dot += a * b;
-                }
-                for r in 0..rows {
-                    let a = mat.get(p_start + r).copied().unwrap_or(0.0);
-                    if let Some(slot) = mat.get_mut(dst_start + r) {
-                        *slot -= dot * a;
-                    }
-                }
+                let (p_slice, dst_slice) =
+                    if let Some((head, tail)) = mat.split_at_mut_checked(dst_start) {
+                        (
+                            head.get(p_start..p_start + rows).unwrap_or(&[]),
+                            tail.get_mut(..rows).unwrap_or(&mut []),
+                        )
+                    } else {
+                        continue;
+                    };
+                let dot = simd::dot_f64(p_slice, dst_slice);
+                simd::axpy_f64(dst_slice, -dot, p_slice);
             }
         }
-        let mut norm_sq = 0.0_f64;
-        for r in 0..rows {
-            let v = mat.get(dst_start + r).copied().unwrap_or(0.0);
-            norm_sq += v * v;
-        }
+        let dst_slice = mat.get_mut(dst_start..dst_start + rows).unwrap_or(&mut []);
+        let norm_sq = simd::dot_f64(dst_slice, dst_slice);
         let norm = norm_sq.sqrt();
         if norm.is_finite() && norm > 1e-12 {
             let inv = 1.0 / norm;
-            for r in 0..rows {
-                if let Some(slot) = mat.get_mut(dst_start + r) {
-                    *slot *= inv;
-                }
+            for slot in dst_slice.iter_mut() {
+                *slot *= inv;
             }
             kept += 1;
         }
@@ -227,15 +222,10 @@ pub(crate) fn symmetric_jacobi_eigen(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f
 
                 let vp_base = p * n;
                 let vq_base = q * n;
-                for r in 0..n {
-                    let vrp = v.get(vp_base + r).copied().unwrap_or(0.0);
-                    let vrq = v.get(vq_base + r).copied().unwrap_or(0.0);
-                    if let Some(slot) = v.get_mut(vp_base + r) {
-                        *slot = c * vrp - s * vrq;
-                    }
-                    if let Some(slot) = v.get_mut(vq_base + r) {
-                        *slot = s * vrp + c * vrq;
-                    }
+                if let Some((head, tail)) = v.split_at_mut_checked(vq_base) {
+                    let vp_slice = head.get_mut(vp_base..vp_base + n).unwrap_or(&mut []);
+                    let vq_slice = tail.get_mut(..n).unwrap_or(&mut []);
+                    simd::givens_rotate_f64(vp_slice, vq_slice, c, s);
                 }
             }
         }
@@ -327,11 +317,7 @@ fn matmul_rm_cm(a: &[f64], m: usize, n: usize, b_cm: &[f64], cols: usize) -> Vec
         let dst_col = out.get_mut(c * m..(c + 1) * m).unwrap_or(&mut []);
         for (r, dst) in dst_col.iter_mut().enumerate() {
             let a_row = a.get(r * n..(r + 1) * n).unwrap_or(&[]);
-            let mut acc = 0.0_f64;
-            for (&av, &bv) in a_row.iter().zip(b_col) {
-                acc += av * bv;
-            }
-            *dst = acc;
+            *dst = simd::dot_f64(a_row, b_col);
         }
     }
     out
@@ -350,9 +336,7 @@ fn matmul_rm_t_cm(a: &[f64], m: usize, n: usize, b_cm: &[f64], cols: usize) -> V
         let dst_col = out.get_mut(c * n..(c + 1) * n).unwrap_or(&mut []);
         for (r, &bv) in b_col.iter().enumerate() {
             let a_row = a.get(r * n..(r + 1) * n).unwrap_or(&[]);
-            for (dst, &av) in dst_col.iter_mut().zip(a_row) {
-                *dst += av * bv;
-            }
+            simd::axpy_f64(dst_col, bv, a_row);
         }
     }
     out
@@ -423,10 +407,7 @@ fn try_low_rank_svd(
         let bi = b_t.get(i * d..(i + 1) * d).unwrap_or(&[]);
         for j in i..m {
             let bj = b_t.get(j * d..(j + 1) * d).unwrap_or(&[]);
-            let mut dot = 0.0_f64;
-            for (&a, &b) in bi.iter().zip(bj) {
-                dot += a * b;
-            }
+            let dot = simd::dot_f64(bi, bj);
             if let Some(slot) = g.get_mut(i * m + j) {
                 *slot = dot;
             }
@@ -480,11 +461,9 @@ fn try_low_rank_svd(
         let mut uk = vec![0.0_f64; d];
         for (c, &ec) in eig.iter().enumerate() {
             let qc = q.get(c * d..(c + 1) * d).unwrap_or(&[]);
-            for (dst, &qv) in uk.iter_mut().zip(qc) {
-                *dst += ec * qv;
-            }
+            simd::axpy_f64(&mut uk, ec, qc);
         }
-        let u_norm = uk.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let u_norm = simd::dot_f64(&uk, &uk).sqrt();
         if !(u_norm.is_finite() && u_norm > 1e-12) {
             return None;
         }
@@ -499,11 +478,9 @@ fn try_low_rank_svd(
         let mut vk = vec![0.0_f64; d];
         for (c, &ec) in eig.iter().enumerate() {
             let bc = b_t.get(c * d..(c + 1) * d).unwrap_or(&[]);
-            for (dst, &bv) in vk.iter_mut().zip(bc) {
-                *dst += ec * bv;
-            }
+            simd::axpy_f64(&mut vk, ec, bc);
         }
-        let v_norm = vk.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let v_norm = simd::dot_f64(&vk, &vk).sqrt();
         if !(v_norm.is_finite() && v_norm > 1e-12) {
             return None;
         }
@@ -519,19 +496,25 @@ fn try_low_rank_svd(
     // before accepting the low-rank encoding.
     let mut err_sq = 0.0_f64;
     let total_raw_e = total_e * f64::from(max_abs) * f64::from(max_abs);
+    let mut rec_row = vec![0.0_f64; d];
+    let mut rec_f32_row = vec![0.0_f32; d];
+    let v_dec_f32: Vec<f32> = v_dec.iter().map(|&x| x as f32).collect();
     for r in 0..d {
+        rec_row.fill(0.0);
+        rec_f32_row.fill(0.0);
+        for k in 0..chosen {
+            let sig_f32 = sigmas.get(k).copied().unwrap_or(0.0);
+            let uv = u_dec.get(k * d + r).copied().unwrap_or(0.0);
+            let coeff_f64 = f64::from(sig_f32) * uv;
+            let coeff_f32 = sig_f32 * (uv as f32);
+            let vk_f64 = v_dec.get(k * d..(k + 1) * d).unwrap_or(&[]);
+            let vk_f32 = v_dec_f32.get(k * d..(k + 1) * d).unwrap_or(&[]);
+            simd::axpy_f64(&mut rec_row, coeff_f64, vk_f64);
+            simd::axpy_f32(&mut rec_f32_row, coeff_f32, vk_f32);
+        }
         let s_row = s_f32.get(r * d..(r + 1) * d).unwrap_or(&[]);
-        for (c, &orig) in s_row.iter().enumerate() {
-            let mut rec = 0.0_f64;
-            let mut rec_f32 = 0.0_f32;
-            for k in 0..chosen {
-                let sig_f32 = sigmas.get(k).copied().unwrap_or(0.0);
-                let uv = u_dec.get(k * d + r).copied().unwrap_or(0.0);
-                let vv = v_dec.get(k * d + c).copied().unwrap_or(0.0);
-                rec += f64::from(sig_f32) * uv * vv;
-                rec_f32 += sig_f32 * (uv as f32) * (vv as f32);
-            }
-            if !rec_f32.is_finite() {
+        for ((&orig, &rec), &rec32) in s_row.iter().zip(&rec_row).zip(&rec_f32_row) {
+            if !rec32.is_finite() {
                 return None;
             }
             let diff = f64::from(orig) - rec;
@@ -886,15 +869,16 @@ pub(crate) fn decode_gdn_head(
             }
 
             let mut out = Vec::with_capacity(expected_bytes);
+            let mut row_buf = vec![0.0_f32; d];
             for r in 0..d {
-                for c in 0..d {
-                    let mut acc = 0.0_f32;
-                    for k in 0..rank {
-                        let sig = sigmas.get(k).copied().unwrap_or(0.0);
-                        let uk = u.get(k * d + r).copied().unwrap_or(0.0);
-                        let vk = v.get(k * d + c).copied().unwrap_or(0.0);
-                        acc += sig * uk * vk;
-                    }
+                row_buf.fill(0.0);
+                for k in 0..rank {
+                    let coeff = sigmas.get(k).copied().unwrap_or(0.0)
+                        * u.get(k * d + r).copied().unwrap_or(0.0);
+                    let vk = v.get(k * d..(k + 1) * d).unwrap_or(&[]);
+                    simd::axpy_f32(&mut row_buf, coeff, vk);
+                }
+                for &acc in &row_buf {
                     if !acc.is_finite() {
                         return Err(corrupt("non-finite reconstructed gdn state"));
                     }

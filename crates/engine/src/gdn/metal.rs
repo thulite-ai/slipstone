@@ -6674,6 +6674,9 @@ mod tests {
             (1_usize, 512_usize, 384_usize, 4_usize),
             (1_usize, 1024, 512, 32),
             (16_usize, 768, 512, 64),
+            // Odd `in_dim` + non-multiple-of-4 `out_dim` exercises the unaligned
+            // scalar fallback path alongside the 128-bit `float4` fast path above.
+            (2_usize, 259, 131, 8),
         ] {
             let scale = 16.0_f32 / (rank as f32);
             let x: Vec<f32> = (0..batch_n * in_dim)

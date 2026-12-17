@@ -3941,6 +3941,7 @@ struct LoraParams {
 
 // Grid: (rank, batch, 1), Threadgroup: (256, 1, 1) (8 SIMD groups of 32 lanes).
 // Computes h[b, r] = scale * sum_{k=0..in_dim} A[r, k] * x[b, k] in FP32.
+// Uses coalesced 128-bit `float4` loads when `in_dim % 4 == 0` and rows are 16-byte aligned.
 kernel void lora_project_a_f32(
     device const float* x       [[buffer(0)]],
     device const float* a_w     [[buffer(1)]],
@@ -3958,8 +3959,23 @@ kernel void lora_project_a_f32(
     if (r < p.rank && b < p.batch) {
         const ulong x_base = ulong(b) * ulong(p.in_dim);
         const ulong a_base = ulong(r) * ulong(p.in_dim);
-        for (uint k = tid; k < p.in_dim; k += 256u) {
-            acc += a_w[a_base + ulong(k)] * x[x_base + ulong(k)];
+        const device float* x_row = x + x_base;
+        const device float* a_row = a_w + a_base;
+        if ((p.in_dim & 3u) == 0u
+            && ((reinterpret_cast<ulong>(x_row) | reinterpret_cast<ulong>(a_row)) & 15ul) == 0ul)
+        {
+            const device float4* x4 = reinterpret_cast<const device float4*>(x_row);
+            const device float4* a4 = reinterpret_cast<const device float4*>(a_row);
+            const uint n4 = p.in_dim >> 2;
+            float4 v_acc = float4(0.0f);
+            for (uint k = tid; k < n4; k += 256u) {
+                v_acc = fma(a4[k], x4[k], v_acc);
+            }
+            acc = (v_acc.x + v_acc.y) + (v_acc.z + v_acc.w);
+        } else {
+            for (uint k = tid; k < p.in_dim; k += 256u) {
+                acc = fma(a_row[k], x_row[k], acc);
+            }
         }
     }
     const float sg_val = simd_sum(acc);
@@ -3978,23 +3994,37 @@ kernel void lora_project_a_f32(
 
 // Grid: (ceil(out_dim / 256), batch, 1), Threadgroup: (256, 1, 1).
 // Computes y[b, o] += sum_{r=0..rank} B[o, r] * h[b, r] in FP32 (immutable base weights).
+// Stages `h[b, 0..rank]` once per threadgroup into SRAM (`sm_h[64]`) when `rank <= 64`.
 kernel void lora_project_b_add_f32(
     device const float* h_in    [[buffer(0)]],
     device const float* b_w     [[buffer(1)]],
     device float* y             [[buffer(2)]],
     constant LoraParams& p      [[buffer(3)]],
-    uint2 gid                   [[thread_position_in_grid]]
+    uint2 gid                   [[thread_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]]
 ) {
+    threadgroup float sm_h[64];
     const uint o = gid.x;
     const uint b = gid.y;
+    const ulong h_base = ulong(b) * ulong(p.rank);
+    const bool use_smem = (p.rank <= 64u);
+    if (use_smem && b < p.batch && tid < p.rank) {
+        sm_h[tid] = h_in[h_base + ulong(tid)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (o >= p.out_dim || b >= p.batch) {
         return;
     }
-    const ulong h_base = ulong(b) * ulong(p.rank);
     const ulong b_base = ulong(o) * ulong(p.rank);
     float acc = 0.0f;
-    for (uint r = 0u; r < p.rank; ++r) {
-        acc += b_w[b_base + ulong(r)] * h_in[h_base + ulong(r)];
+    if (use_smem) {
+        for (uint r = 0u; r < p.rank; ++r) {
+            acc = fma(b_w[b_base + ulong(r)], sm_h[r], acc);
+        }
+    } else {
+        for (uint r = 0u; r < p.rank; ++r) {
+            acc = fma(b_w[b_base + ulong(r)], h_in[h_base + ulong(r)], acc);
+        }
     }
     y[ulong(b) * ulong(p.out_dim) + ulong(o)] += acc;
 }
