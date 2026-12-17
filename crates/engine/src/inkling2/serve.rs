@@ -4203,6 +4203,7 @@ struct GenMetrics {
 /// telemetry counters.
 struct StreamOutcome {
     alive: bool,
+    parser_failed: bool,
     completed_session: Option<CompletedSession>,
     metrics: Option<GenMetrics>,
     timing_padded: bool,
@@ -7247,6 +7248,7 @@ fn run_job<M: Model>(
     }
     let StreamOutcome {
         alive,
+        parser_failed,
         completed_session,
         metrics,
         timing_padded,
@@ -7275,7 +7277,10 @@ fn run_job<M: Model>(
     counts.update_gpu_memory(model.gpu_memory());
     counts.update_snapshot_stats(model.snapshot_stats());
     if let Some(m) = metrics {
-        if alive && let Some((dropped, _)) = soft_reset_info {
+        if alive
+            && !parser_failed
+            && let Some((dropped, _)) = soft_reset_info
+        {
             counts.soft_resets.fetch_add(1, Ordering::Relaxed);
             counts
                 .soft_reset_dropped_tokens
@@ -7933,8 +7938,8 @@ struct Answer<'a> {
     parser: StreamParser,
     bytes: Vec<u8>,
     /// Logprob records for tokens currently buffered in `bytes` awaiting
-    /// completion of a multi-byte UTF-8 sequence.
-    pending_utf8_lps: Vec<TokenLogprob>,
+    /// completion of a multi-byte UTF-8 sequence: `(remaining_bytes, record)`.
+    pending_utf8_lps: VecDeque<(usize, TokenLogprob)>,
     /// Logprob records associated with visible text chunks currently buffered
     /// inside `stop` (`(byte_len, records)`).
     stop_held_lps: VecDeque<(usize, Vec<TokenLogprob>)>,
@@ -8138,7 +8143,7 @@ fn stream_generation<M: Model>(
         rs: events,
         parser,
         bytes: Vec::new(),
-        pending_utf8_lps: Vec::new(),
+        pending_utf8_lps: VecDeque::new(),
         stop_held_lps: VecDeque::new(),
         out: Vec::new(),
         turn,
@@ -8156,6 +8161,7 @@ fn stream_generation<M: Model>(
         model.discard_images();
         return StreamOutcome {
             alive: false,
+            parser_failed: false,
             completed_session: None,
             metrics: None,
             timing_padded: false,
@@ -8178,6 +8184,7 @@ fn stream_generation<M: Model>(
         model.discard_images();
         return StreamOutcome {
             alive: false,
+            parser_failed: false,
             completed_session: None,
             metrics: None,
             timing_padded: false,
@@ -8240,7 +8247,8 @@ fn stream_generation<M: Model>(
                 if !a.bytes.is_empty() {
                     let dangling = String::from_utf8_lossy(&a.bytes).into_owned();
                     a.bytes.clear();
-                    let dangling_lps = core::mem::take(&mut a.pending_utf8_lps);
+                    let dangling_lps: Vec<TokenLogprob> =
+                        a.pending_utf8_lps.drain(..).map(|(_, lp)| lp).collect();
                     cont = a.add_with_logprobs(&dangling, Some(false), dangling_lps, false);
                     if !a.out.is_empty() {
                         alive = alive && sse.send(&a.out).is_ok();
@@ -8256,13 +8264,34 @@ fn stream_generation<M: Model>(
             } else {
                 a.bytes.extend_from_slice(piece);
                 if let Some(lp) = logprob {
-                    a.pending_utf8_lps.push(lp);
+                    a.pending_utf8_lps.push_back((piece.len(), lp));
                 }
                 let chunk = slipstone_text::tokenizer::flush_valid_utf8_prefix(&mut a.bytes);
                 if chunk.is_empty() {
                     true
                 } else {
-                    let ready_lps = core::mem::take(&mut a.pending_utf8_lps);
+                    let mut ready_lps = Vec::new();
+                    if a.bytes.is_empty() {
+                        ready_lps.extend(a.pending_utf8_lps.drain(..).map(|(_, lp)| lp));
+                    } else {
+                        let mut rem = chunk.len();
+                        while rem > 0 {
+                            let Some(&(n, _)) = a.pending_utf8_lps.front() else {
+                                break;
+                            };
+                            if n <= rem {
+                                rem = rem.saturating_sub(n);
+                                if let Some((_, lp)) = a.pending_utf8_lps.pop_front() {
+                                    ready_lps.push(lp);
+                                }
+                            } else {
+                                if let Some((front_n, _)) = a.pending_utf8_lps.front_mut() {
+                                    *front_n = front_n.saturating_sub(rem);
+                                }
+                                rem = 0;
+                            }
+                        }
+                    }
                     a.add_with_logprobs(&chunk, is_special, ready_lps, false)
                 }
             };
@@ -8310,7 +8339,8 @@ fn stream_generation<M: Model>(
                 tail.push_str(&String::from_utf8_lossy(&a.bytes));
                 a.bytes.clear();
             }
-            let tail_lps = core::mem::take(&mut a.pending_utf8_lps);
+            let tail_lps: Vec<TokenLogprob> =
+                a.pending_utf8_lps.drain(..).map(|(_, lp)| lp).collect();
             a.add_with_logprobs(&tail, saw_token_flags.then_some(false), tail_lps, true);
         }
         a.usage.output_tokens = emitted;
@@ -8439,6 +8469,7 @@ fn stream_generation<M: Model>(
     };
     StreamOutcome {
         alive,
+        parser_failed: a.failed.is_some(),
         completed_session,
         metrics,
         timing_padded,

@@ -31,11 +31,13 @@
 //! once at start, `schema_fast::VocabIndex`): the tokens of one
 //! `AnswerGuide::pick` a pass, which `--guided steps` decodes instead, and
 //! `--guided check` decodes both ways and compares token for token. A request
-//! that samples (a temperature over zero, a cut or seed that implies one) or
-//! sets a penalty decodes one pass a token from each pass's logits instead
-//! (`Metal2::decode_sampled`): soft-capped as the greedy argmax ranks them,
-//! penalized, held to its schema's guide when it has one, and drawn at the
-//! token's position under its seed (`slipstone_engine::sampling`).
+//! that samples (a temperature over zero, a cut or seed that implies one),
+//! sets a penalty, or requests `logprobs` decodes one pass a token from each
+//! pass's logits instead (`Metal2::decode_sampled`): plain greedy with
+//! `logprobs` ranks raw finite logits before softcapping to match device
+//! `argmax_chunks` and `guided_steps`, while sampled/penalized requests
+//! soft-cap, penalize, hold to the schema's guide when present, and draw at
+//! the token's position under its seed (`slipstone_engine::sampling`).
 //!
 //! `check --bind <addr> [--alias <alias>] [--model <dir>] [--needle-tokens
 //! 32768] [--image-png <png>] [--image-jpeg <jpg>] [--out <json>]` sends
@@ -456,13 +458,46 @@ impl Metal2<'_> {
         }
     }
 
+    /// Match Metal device `argmax_chunks`/`argmax_final` (`msl.rs:3192-3266`):
+    /// consider finite logits only (`x.is_finite()`), higher value wins,
+    /// `+0.0` beats `-0.0`, then lower token ID wins; fallback `0` if none finite.
+    fn finite_raw_argmax(logits: &[f32]) -> u32 {
+        let mut best: Option<(u32, f32)> = None;
+        for (idx, &x) in logits.iter().enumerate() {
+            if !x.is_finite() {
+                continue;
+            }
+            let Ok(id) = u32::try_from(idx) else {
+                break;
+            };
+            let ahead = match best {
+                None => true,
+                Some((bi, v)) => {
+                    if x > v {
+                        true
+                    } else if x < v {
+                        false
+                    } else if x.is_sign_negative() != v.is_sign_negative() {
+                        v.is_sign_negative()
+                    } else {
+                        id < bi
+                    }
+                }
+            };
+            if ahead {
+                best = Some((id, x));
+            }
+        }
+        best.map_or(0, |(id, _)| id)
+    }
+
     /// Pick the next token for Metal host-readback decoding and leave `logits`
     /// soft-capped in place for exact `f64` log-probability computation.
     ///
     /// For plain greedy requests (`sampler.plain_greedy()`), ranks **raw**
-    /// logits before softcapping so enabling `logprobs` preserves the exact
-    /// greedy winner of Metal's device `argmax_chunks`/`argmax_final` kernel
-    /// and `guided_steps` (which both rank raw logits prior to softcapping).
+    /// finite logits before softcapping so enabling `logprobs` preserves the
+    /// exact greedy winner of Metal's device `argmax_chunks`/`argmax_final`
+    /// kernel and `guided_steps` (which both rank raw logits prior to softcapping).
     #[allow(clippy::too_many_arguments, reason = "explicit step decode state")]
     fn select_metal_token_and_cap(
         logits: &mut [f32],
@@ -479,7 +514,7 @@ impl Metal2<'_> {
                 Some(g) => g
                     .pick(logits, pieces, eos)
                     .ok_or_else(|| bad("no token the schema allows"))?,
-                None => sampler.pick(logits, pos),
+                None => Self::finite_raw_argmax(logits),
             };
             Self::softcap_in_place(logits, cap);
             return Ok(tok);
@@ -2328,5 +2363,20 @@ mod tests {
         // Logits are soft-capped in place afterward for exact logprob scoring.
         let expected_cap = cap * (hi / cap).tanh();
         assert!((logits[1] - expected_cap).abs() < 1e-6);
+
+        // Non-finite +inf must be excluded just like Metal `argmax_chunks` (`isfinite`).
+        let mut inf_logits = vec![f32::INFINITY, 1.5_f32, f32::NAN];
+        let tok_inf = Metal2::select_metal_token_and_cap(
+            &mut inf_logits,
+            cap,
+            None,
+            &[],
+            &eos,
+            &sampler,
+            &history,
+            0,
+        )
+        .unwrap();
+        assert_eq!(tok_inf, 1, "Metal device argmax skips +inf and NaN");
     }
 }

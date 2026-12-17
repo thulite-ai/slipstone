@@ -164,6 +164,24 @@ def _reject_json_constant(val: str) -> Any:
     raise ValueError(f"non-finite JSON constant: {val}")
 
 
+def _parse_finite_float(val: str) -> float:
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"non-finite JSON float: {val}")
+    return f
+
+
+def top_logprob_of(entry: dict[str, Any], key: tuple[int, ...]) -> float | None:
+    """Return the finite logprob for `key` inside `entry['top_logprobs']`, if present."""
+    tops = entry.get("top_logprobs")
+    if not isinstance(tops, list):
+        return None
+    for item in tops:
+        if isinstance(item, dict) and token_key(item) == key:
+            return finite_logprob(item.get("logprob"))
+    return None
+
+
 def top1_token_key(entry: dict[str, Any]) -> tuple[int, ...] | None:
     """Return the token key with the highest finite logprob in `top_logprobs`."""
     tops = entry.get("top_logprobs")
@@ -383,11 +401,9 @@ def validate_json_schema(value: Any, schema: dict[str, Any]) -> bool:
         if not (isinstance(value, int) and not isinstance(value, bool)):
             return False
     elif want_type == "number":
-        if not (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(float(value))
-        ):
+        if not (isinstance(value, (int, float)) and not isinstance(value, bool)):
+            return False
+        if isinstance(value, float) and not math.isfinite(value):
             return False
     elif want_type == "boolean":
         if not isinstance(value, bool):
@@ -434,7 +450,7 @@ def validate_json_schema(value: Any, schema: dict[str, Any]) -> bool:
             if not isinstance(schema["pattern"], str) or re.search(schema["pattern"], value) is None:
                 return False
     elif isinstance(value, (int, float)) and not isinstance(value, bool):
-        if not math.isfinite(float(value)):
+        if isinstance(value, float) and not math.isfinite(value):
             return False
         if "minimum" in schema and value < schema["minimum"]:
             return False
@@ -521,12 +537,25 @@ def compare_responses(
             div_cos = cos_vals[-1] if cos_vals else 0.0
             r_top1 = top1_token_key(r)
             c_top1 = top1_token_key(c)
+            r_lp_r = top_logprob_of(r, r_top1) if r_top1 is not None else None
+            r_lp_c = top_logprob_of(r, c_top1) if c_top1 is not None else None
+            c_lp_c = top_logprob_of(c, c_top1) if c_top1 is not None else None
+            c_lp_r = top_logprob_of(c, r_top1) if r_top1 is not None else None
+            strict_inversion = (
+                r_lp_r is not None
+                and r_lp_c is not None
+                and c_lp_c is not None
+                and c_lp_r is not None
+                and r_lp_r > r_lp_c
+                and c_lp_c > c_lp_r
+            )
             near_tie = (
                 r_top1 is not None
                 and c_top1 is not None
                 and r_top1 != c_top1
                 and r_key == r_top1
                 and c_key == c_top1
+                and strict_inversion
                 and (m is not None and m < 0.05)
                 and (cm is not None and cm < 0.05)
                 and math.isfinite(div_skl)
@@ -559,13 +588,17 @@ def compare_responses(
     json_valid: bool | None = None
     if expect_json or json_schema is not None:
         try:
-            parsed_json = json.loads(cand_text, parse_constant=_reject_json_constant)
+            parsed_json = json.loads(
+                cand_text,
+                parse_constant=_reject_json_constant,
+                parse_float=_parse_finite_float,
+            )
             json_valid = (
                 validate_json_schema(parsed_json, json_schema)
                 if isinstance(json_schema, dict)
                 else True
             )
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, OverflowError):
             json_valid = False
 
     warm_cache_hit = (not require_warm_cache) or (cand_cached > 0)
@@ -1248,6 +1281,107 @@ def run_self_test() -> int:
             float("nan"), {"type": "number"}
         ):
             print(f"SELF-TEST FAIL (NaN JSON accepted): {nan_res}", file=sys.stderr)
+            return 1
+
+        # Negative controls: overflow float `1e400` without numeric subschema must
+        # fail JSON validation; huge 400-digit integer must not crash `validate_json_schema`;
+        # exact-zero reordered ties must NOT be labeled a strict `near_tie_flip`.
+        inf_resp = {
+            "choices": [
+                {
+                    "message": {"content": '{"score": 1e400}'},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "{",
+                                "bytes": [123],
+                                "logprob": -0.1,
+                                "top_logprobs": [{"token": "{", "bytes": [123], "logprob": -0.1}],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        inf_res = compare_responses(
+            "inf_float_probe", inf_resp, inf_resp, expect_json=True, require_top_logprobs=True
+        )
+        if inf_res.get("json_valid") is not False:
+            print(f"SELF-TEST FAIL (1e400 accepted without schema): {inf_res}", file=sys.stderr)
+            return 1
+        huge_int_resp = {
+            "choices": [
+                {
+                    "message": {"content": '{"score": ' + ("1" + "0" * 400) + "}"},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "{",
+                                "bytes": [123],
+                                "logprob": -0.1,
+                                "top_logprobs": [{"token": "{", "bytes": [123], "logprob": -0.1}],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        huge_res = compare_responses(
+            "huge_int_probe",
+            huge_int_resp,
+            huge_int_resp,
+            expect_json=True,
+            json_schema={"type": "object", "properties": {"score": {"type": "number"}}},
+            require_top_logprobs=True,
+        )
+        if huge_res.get("json_valid") is not True:
+            print(f"SELF-TEST FAIL (huge integer crashed/rejected): {huge_res}", file=sys.stderr)
+            return 1
+        exact_tie_a = {
+            "choices": [
+                {
+                    "message": {"content": "A"},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "A",
+                                "bytes": [65],
+                                "logprob": -0.693147,
+                                "top_logprobs": [
+                                    {"token": "A", "bytes": [65], "logprob": -0.693147},
+                                    {"token": "B", "bytes": [66], "logprob": -0.693147},
+                                ],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        exact_tie_b = {
+            "choices": [
+                {
+                    "message": {"content": "B"},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "B",
+                                "bytes": [66],
+                                "logprob": -0.693147,
+                                "top_logprobs": [
+                                    {"token": "B", "bytes": [66], "logprob": -0.693147},
+                                    {"token": "A", "bytes": [65], "logprob": -0.693147},
+                                ],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        et_res = compare_responses(
+            "exact_tie_probe", exact_tie_a, exact_tie_b, require_top_logprobs=True
+        )
+        if (et_res.get("first_divergence_diagnostics") or {}).get("near_tie_flip") is not False:
+            print(f"SELF-TEST FAIL (exact zero tie labeled flip): {et_res}", file=sys.stderr)
             return 1
 
         # Verify sweep-length prompt generation (including distinct 64 vs 100) and
