@@ -12,15 +12,15 @@ Download the Linux x86_64 (`glibc 2.35+`) or Apple Silicon macOS arm64 archive a
 
 ```sh
 # Example (Linux x86_64; substitute aarch64-macos on Apple Silicon)
-curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.9.0/slipstone-v0.9.0-x86_64-linux.tar.gz
-curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.9.0/SHA256SUMS
+curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.10.0/slipstone-v0.10.0-x86_64-linux.tar.gz
+curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.10.0/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf slipstone-v0.9.0-x86_64-linux.tar.gz
-cd slipstone-v0.9.0-x86_64-linux
+tar -xzf slipstone-v0.10.0-x86_64-linux.tar.gz
+cd slipstone-v0.10.0-x86_64-linux
 ./slipstone --version
 ```
 
-On macOS, verify with `shasum -a 256 --ignore-missing -c SHA256SUMS`, `cd slipstone-v0.9.0-aarch64-macos`, and clear Gatekeeper quarantine on the extracted binary (`xattr -dr com.apple.quarantine ./slipstone`).
+On macOS, verify with `shasum -a 256 --ignore-missing -c SHA256SUMS`, `cd slipstone-v0.10.0-aarch64-macos`, and clear Gatekeeper quarantine on the extracted binary (`xattr -dr com.apple.quarantine ./slipstone`).
 
 ### Or build from source
 
@@ -50,8 +50,8 @@ Exits `0` when a supported NVIDIA (`sm_80+`) or Apple Metal 4 GPU is usable, or 
 | Model | Backends | Download | Disk | Recommended `--ctx-size` | Measured memory |
 |---|---|---:|---:|---:|---:|
 | **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.8 GiB` GGUF | `5.8 GiB` | `262144` CUDA / `65536` Metal | `13.46 GiB` CUDA (262K) / `7.36 GiB` Metal GPU buffers (64K, MTP) |
-| **Loyal 6GB** (LoyalAI, `TQ1_0` + `explicit-post` Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.74 GiB` GGUF (`6.16 GB`) | `5.74 GiB` | `640` CUDA measured (`18.0 KiB/tok` KV) / `4096` Metal measured | `5.94 GiB` CUDA (640 ctx, arena-packed) / `5.98 GiB` Metal GPU buffers (4K ctx) |
-| **Nanbeige4.3-3B** (Nanbeige, `22×2` Looped Transformer + optional `DFlash2`) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `2.7 GiB` `Q4_K_M` GGUF (+ `491 MiB` `DFlash2`) | `2.7–3.2 GiB` | `32768` serve default (`524288` max) | `3.83 GiB` CUDA / `3.81 GiB` Metal GPU buffers (4K ctx + `DFlash2`) |
+| **Loyal 6GB** (LoyalAI, `TQ1_0` + `explicit-post` Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.74 GiB` GGUF (`6.16 GB`) | `5.74 GiB` | `4096` measured (`18.0 KiB/tok` KV) | `6.26 GiB` (640 ctx) / `6.32 GiB` (4K ctx) CUDA / `6.16 GiB` Metal GPU buffers (4K ctx) |
+| **Nanbeige4.3-3B** (Nanbeige, `22×2` Looped Transformer + optional `DFlash2`) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `2.7 GiB` `Q4_K_M` GGUF (+ `491 MiB` `DFlash2`) | `2.7–3.2 GiB` | `32768` serve default (`65536` fits 16 GB CUDA via `--kv-quant q8_0`) | `3.85 GiB` FP16 / `3.53 GiB` `q8_0` CUDA (`8.48 GiB` @ 64K `q8_0`) / `3.81 GiB` FP16 / `3.49 GiB` `q8_0` Metal (4K + `DFlash2`) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | NVIDIA CUDA (`sm_80+`) | `18.8 GiB` raw | `~12 GiB` repacked | `196608` on 16 GB GPU | `15.02 GiB` peak VRAM (with `dspark`) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | Apple Silicon Metal 4 | `18.8 GiB` raw | `~12 GiB` repacked | `262144` default / `1048576` on 32 GiB | `~21 GiB` GPU buffers, no swap growth |
 | **EmbeddingGemma-2** (Google DeepMind, 768-D text encoder) | NVIDIA CUDA (`sm_80+`), Apple Metal (MSL 3.2), & CPU SIMD (`AVX-512` / `AVX2` / `NEON`) | `~1.5 GiB` HF | `~1.5 GiB` (direct) | `--embed-max-tokens 8192` (`<=32768`) | `~265 MiB` GPU weights + `256 MiB` host table + lazy scratch (`~0.7 GiB` @ `8K` tok) |
@@ -99,11 +99,13 @@ hf download LoyalAI/loyal-6gb loyal-6gb.gguf --local-dir models
 hf download Nanbeige/Nanbeige4.3-3B-GGUF Nanbeige4.3-3B-Q4_K_M.gguf --local-dir models
 hf download Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf --local-dir models
 
-# Works identically on NVIDIA CUDA and Apple Silicon Metal 4 (auto-detects architecture = "nanbeige")
+# Works identically on NVIDIA CUDA and Apple Silicon Metal 4 (auto-detects architecture = "nanbeige";
+# add --kv-quant q8_0 for ~47% smaller KV cache, --sampled-draft for f64-exact sampled DFlash2,
+# and --adapter-dir <0700-dir> for per-request hot-swap LoRA via X-Slipstone-Adapter)
 ./target/release/slipstone serve \
   --model models/Nanbeige4.3-3B-Q4_K_M.gguf \
   --draft-gguf models/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf \
-  --prefix-slots 4 --max-sessions 16
+  --kv-quant q8_0 --sampled-draft --prefix-slots 4 --max-sessions 16
 ```
 
 ### Inkling 2 Mini (Apple Metal 4 or Linux CUDA)
@@ -177,12 +179,12 @@ hf download google/embeddinggemma-2 --local-dir models/embeddinggemma-2
 
 ## Architecture
 
-<p align="center"><img src="docs/assets/architecture-schematic-1600x1080.png" alt="slipstone 0.9.0 single-binary Rust architecture: safe Rust HTTP/FIFO/embeddings/SafeKV/rollover/metering/optional x402, text/f64 sampling/.slipsnap/hot-swap LoRA/supply-chain scan/vision, direct PTX and Metal 4 MSL engines (Bonsai, Loyal 6GB, Nanbeige4.3-3B + DFlash2, Inkling, EmbeddingGemma-2, Recurloop), isolated ffi/ unsafe boundary (CUDA, Metal, POSIX, CPU SIMD) with static kernel verifier, runtime GPU drivers, and offline slipstone trace channel" width="800"></p>
+<p align="center"><img src="docs/assets/architecture-schematic-1600x1080.png" alt="slipstone 0.10.0 single-binary Rust architecture: safe Rust HTTP/FIFO/embeddings/SafeKV/rollover/metering/optional x402, text/f64 sampling/.slipsnap/hot-swap LoRA/supply-chain scan/vision, direct PTX and Metal 4 MSL engines (Bonsai, Loyal 6GB PTQ1/TQ1, Nanbeige4.3-3B + Q8 KV + LoRA + DFlash2, Inkling, EmbeddingGemma-2, Recurloop), isolated ffi/ unsafe boundary (CUDA, Metal, POSIX, CPU SIMD) with static kernel verifier, runtime GPU drivers, and offline slipstone trace channel" width="800"></p>
 
 | Property | How it is enforced |
 |---|---|
 | **No vendor SDK at build time** | Kernels are authored directly as PTX (ISA 7.8, `sm_80`) and Metal Shading Language text in `.rs` files and compiled by the vendor driver at load (`0` `build.rs`, no `nvcc`, no Xcode). Every PTX and MSL module is statically checked by `crates/engine/src/kernel_audit.rs` (`tests/kernel_verify.rs`). |
-| **Minimal link surface (`0.9.0`)** | macOS arm64 binary (`4.66 MiB` Mach-O) links only `/usr/lib/libSystem.B.dylib`; Linux x86_64 (`10.24 MiB` unstripped ELF PIE) links only `libc`, `libm`, and `libgcc_s`. `libcuda.so.1` and `Metal.framework` are opened at run time. |
+| **Minimal link surface (`0.10.0`)** | macOS arm64 binary (`4.73 MiB` Mach-O) links only `/usr/lib/libSystem.B.dylib`; Linux x86_64 (`10.45 MiB` unstripped ELF PIE) links only `libc`, `libm`, and `libgcc_s`. `libcuda.so.1` and `Metal.framework` are opened at run time. |
 | **Zero external dependencies** | Three workspace crates (`slipstone`, `slipstone-engine`, `slipstone-text`), verified by `sh scripts/check-zero-deps.sh`. |
 | **Isolated `unsafe` boundary** | Workspace lints set `unsafe_code = "forbid"`; `crates/engine/Cargo.toml` sets `unsafe_code = "deny"` so `crates/engine/src/ffi/mod.rs` holds the sole `#[allow(unsafe_code)]`, with `// SAFETY:` comments on every block, verified across all `.rs` files by `crates/engine/tests/lints.rs`. |
 | **Hardened driver load & fuzz-tested readers** | `crates/engine/src/loader.rs` refuses `LD_PRELOAD`/`LD_LIBRARY_PATH`/`LD_AUDIT`, refuses group- or world-writable paths (`mode & 0o022 != 0`), checks `/proc/self/maps`, and records the driver SHA-256 (does not pin it). All 10 untrusted binary/HTTP/JSON/image/adapter parser readers check bounds before allocating and are exercised by both a zero-dependency CI adversarial mutation suite (`crates/engine/tests/fuzz_corpus.rs`) and an isolated out-of-workspace 10-target `cargo-fuzz` harness ([fuzz/](fuzz/), [SECURITY.md](SECURITY.md)); stateful session orchestration is verified by dedicated HTTP unit/integration tests. |
@@ -217,9 +219,9 @@ All throughput numbers use the identical client wall clock via [benchmarks/run_p
 
 <p align="center"><img src="docs/assets/bench-bonsai-metal-1600x900.png" alt="slipstone Bonsai-2.5-27B on Apple M6 Metal 4: 30.3 tok/s MTP median vs 16.3 plain (1.86x) on 12-prompt suite, plus 0.4.0 158.3 tok/s 16K MPP Flash-SDPA prefill (4.40x), 3.91x-4.29x .slipsnap compression, and Twig +8.3% greedy / +5.3% sampled reasoning" width="760"></p>
 
-- **Loyal 6GB (`LoyalAI/loyal-6gb`, native `TQ1_0` + `Q2_K` + `Q3_K` + `explicit-post` Hadamard):** Runs out of the box with zero runtime patches on both **NVIDIA CUDA** (**`5.94 GiB`** arena-packed VRAM at `ctx = 640`, greedy `presence_penalty = 0` decode `36.5 tok/s` and `204.1`–`208.2 tok/s` 512-tok BF16 Tensor Core prefill measured under active `9.4 GiB` shared GPU training load) and **Apple M6 Metal 4** (**`5.98 GiB`** GPU buffers at `4K` ctx, greedy `presence_penalty = 0` decode `10.67 tok/s`, `151.4 tok/s` 512-tok Metal 4 MPP prefill), with **16/16 exact greedy token-for-token cross-backend parity** on the `is_prime` prompt (note: wide prefill rounds activations to BF16 on CUDA Tensor Cores and FP16 on Metal 4 MPP while single-token decode accumulates in FP32, so cold vs warm-cache trajectories can differ slightly outside `--deterministic`) and bit-exact `142 MiB` lossless `.slipsnap` prefix round-trips.
+- **Loyal 6GB (`LoyalAI/loyal-6gb`, native `TQ1_0 -> PTQ1_0_PACK16` + `Q2_K` + `Q3_K` + fused `explicit-post` Hadamard):** Runs out of the box with zero runtime patches on both **NVIDIA CUDA** (`6.26 GiB` VRAM at `ctx = 640`, **`6.32 GiB`** at `ctx = 4096` — still fits on `8 GB` GPUs; **`96.1 tok/s`** greedy decode, **`1,177.9 tok/s`** 34-tok prefill, and **`2,432.2 tok/s`** 512-tok `m16n8k32` Tensor Core prefill, `2.34×` decode / `10.1×` 512-tok prefill over `0.9.0`, `parity = true`) and **Apple M6 Metal 4** (**`6.16 GiB`** GPU buffers at `4K` ctx, **`15.90 tok/s`** greedy decode `1.49×` over `0.9.0`, **`92.97 tok/s`** 28-tok Metal 4 `MPP32` prefill, `pass = true`). Trunk weights repack bit-exactly (`0` weight-repack loss); CUDA quantizes trunk activations to per-128 symmetric INT8 (`Q8_PTQ`) while Metal 4 uses FP32/MPP32 activations (near-ties may differ in principle; on the live mutex prompt both backends emit `26/26` identical tokens).
 
-- **Nanbeige4.3-3B (`22×2` Looped Transformer, native GGML `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`F16`/`BF16` + official `DFlash2` drafter):** On `Nanbeige4.3-3B-Q4_K_M.gguf` + `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf` (`ctx = 4096`, `slipstone bench --max-tokens 128`): **NVIDIA RTX 5070 Ti CUDA** loads in **`3.97 s`** (`3.83 GiB` VRAM), prefill **`309.4 tok/s`**, standalone decode **`77.6 tok/s`**, and **`DFlash2` `96.0 tok/s` (`1.24×`, `46.7%` accept, batch-invariant bit-identical `128/128` parity)** (measured under ~14% shared GPU load); **Apple M6 Metal 4** loads in **`0.42 s`** (`3.81 GiB` GPU buffers), prefill **`103.1 tok/s`**, standalone decode **`28.0 tok/s`**, and **`DFlash2` `47.2 tok/s` (`1.68×`, `46.7%` accept, pure-FP32 `simdgroup_float8x8` `128/128` empirical parity)**; exact token-for-token match across NVIDIA CUDA, Apple M6 Metal 4, and `llama.cpp` CUDA.
+- **Nanbeige4.3-3B (`22×2` Looped Transformer, native GGML `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`F16`/`BF16`, hot-swap LoRA, optional `--kv-quant q8_0`, and greedy/sampled `DFlash2`):** On `Nanbeige4.3-3B-Q4_K_M.gguf` + `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf` (`ctx = 4096`, `slipstone bench --max-tokens 128 --sampled-draft`): **NVIDIA RTX 5070 Ti CUDA** (`3.85 GiB` FP16 / `3.53 GiB` `q8_0`) reaches **`437.6 tok/s`** 45-tok prefill (`832.4 tok/s` at 532 tok), **`117.1 tok/s`** standalone decode (`1.38×` over `0.9.0`), **`150.0 tok/s`** greedy `DFlash2` (`1.40×` over `0.9.0`, `48.8%` accept, `PASS` parity), and **`134.6 tok/s`** `f64`-exact sampled `DFlash2` (`50.5%` accept); `--kv-quant q8_0` fits **`65,536`-token context in `8.48 GiB` VRAM** at **`117.3 tok/s`** (`f16` OOMs on 16 GB). **Apple M6 Metal 4** (`3.81 GiB` FP16 / `3.49 GiB` `q8_0`) reaches **`104.4 tok/s`** prefill, **`28.5 tok/s`** standalone, **`47.2 tok/s`** greedy `DFlash2` (`1.66×`, `PASS`), and **`44.6 tok/s`** `f64`-exact sampled `DFlash2` (`1.57×`, `49.3%` accept; `46.0 / 43.6 tok/s` with `q8_0` KV).
 
 - **Inkling 2 Mini on Apple M6 32 GiB (Metal 4, 1M window allocated, needles tested to 67K):** **56.1 tok/s** median decode with DFlash2 (peak `68.8`) vs **34.6 tok/s** plain (`1.62x`); **12/12 identical `output_sha256`**; `53.5x` system-prompt KV prefix cache speedup (`13.58 s -> 254 ms`); no swap growth.
 - **Inkling 2 Mini on RTX 5070 Ti 16 GB (CUDA, 196K ctx, `dspark Q8_0`):** **165.4 tok/s** median decode (peak `194.6`), `3/3` needles to 67K (`1,971–2,231 tok/s` prefill), `24.1x` prefix cache speedup, `15.02 GiB` peak VRAM.
@@ -264,8 +266,8 @@ crates/
     inkling2/    Inkling 2 Mini (CUDA + metal/ Metal 4, PNG/JPEG vision, dspark/DFlash2,
                  repacker, JSON-schema grammar guide, shared HTTP/FIFO/SafeKV/stop server)
     nanbeige/    Nanbeige4.3-3B / Thulite 3B parameter-free looped Transformer (22x2 KV layers,
-                 native GGML Q4_K/Q5_K/Q6_K/Q8_0/F16/BF16, DFlash2 block-diffusion drafter,
-                 26 CUDA PTX + 33 pure-FP32 Metal 4 MSL kernels, unified HTTP serve adapter)
+                 native GGML Q4_K/Q5_K/Q6_K/Q8_0/F16/BF16, optional Q8_0 KV, hot-swap LoRA,
+                 greedy & f64-exact sampled DFlash2, 38 CUDA PTX + 37 Metal 4 MSL kernels)
     recurloop/   Synthetic-weight two-stream recurrent reference (CPU FP32, CUDA PTX, Metal 4 MSL)
   cli/           slipstone: serve, embed, run, bench, scan, check, repack, trace, doctor
 docs/            models, hardware, API, troubleshooting, deploy, benchmarks, and assets

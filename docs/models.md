@@ -28,6 +28,8 @@ curl -fL --retry 3 -o models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
 | **Ternary-Bonsai-2.5-27B** (MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` | `5.8 GiB` | `5.8 GiB` (direct) | CUDA / Metal 4 Bonsai |
 | **Ternary-Bonsai-2.5-27B** (no MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` | `5.6 GiB` | `5.6 GiB` (direct) | Optional (CUDA / Metal 4 non-MTP) |
 | **Loyal 6GB** (`TQ1_0` + `explicit-post`) | `LoyalAI/loyal-6gb` | `loyal-6gb.gguf` | `5.74 GiB` (`6.16 GB`) | `5.74 GiB` (direct) | CUDA / Metal 4 Loyal 6GB |
+| **Nanbeige4.3-3B** (`22×2` Looped) | `Nanbeige/Nanbeige4.3-3B-GGUF` | `Nanbeige4.3-3B-Q4_K_M.gguf` | `2.7 GiB` | `2.7 GiB` (direct) | CUDA / Metal 4 Nanbeige |
+| **Nanbeige `DFlash2`** drafter | `Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF` | `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf` | `491 MiB` | `491 MiB` (direct) | Optional (Nanbeige CUDA / Metal 4) |
 | **Inkling 2 Mini** (raw HF) | `thinkingmachines/Inkling-2-Mini` | Full repo (15 files) | `18.8 GiB` | `~12 GiB` (`~31 GiB` peak) | Metal 4 / CUDA Inkling |
 | **dspark** drafter (CUDA) | `unsloth/Inkling-2-Mini-GGUF` | `dspark-Inkling-2-Mini-Q8_0.gguf` | `481 MiB` | `481 MiB` | Optional (Inkling CUDA) |
 | **DFlash2** drafter (Metal 4) | `grant-ai/Inkling-2-Mini-EXL3` | `dflash2/*` (3 files) | `~284 MiB` | `~284 MiB` | Optional (Inkling Metal) |
@@ -77,6 +79,23 @@ Optional Bonsai / Loyal `serve` flags (CUDA and Metal 4):
 - `--deterministic` enables single-token `SamePath` batch-invariant prefill, disables speculation, fixes default `seed = 0`, and emits `X-Slipstone-Deterministic: tier=family` (incompatible with lossy `--prefix-codec balanced|compact`).
 - `--scan-policy <off|warn|strict>` runs `slipstone scan` pre-flight metadata auditing before loading weights (`strict` blocks High/Critical; default `off`).
 - `--tree-draft` (Metal 4 only, default off) enables `Twig` factorized token-level tree speculation over Gated DeltaNet (`0` extra GPU bytes); prefer `--tree-draft` for lower-acceptance reasoning and `T=1.0` sampled decode, and default linear `d=7` for high-acceptance boilerplate.
+
+### Nanbeige4.3-3B (`22×2` Looped Transformer + `DFlash2` + `Q8_0` KV + LoRA)
+
+```sh
+hf download Nanbeige/Nanbeige4.3-3B-GGUF Nanbeige4.3-3B-Q4_K_M.gguf --local-dir models
+hf download Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf --local-dir models
+
+slipstone serve \
+  --model models/Nanbeige4.3-3B-Q4_K_M.gguf \
+  --draft-gguf models/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf \
+  --kv-quant q8_0 --sampled-draft --prefix-slots 4 --max-sessions 16
+```
+
+Optional Nanbeige flags (`run`, `serve`, `bench` across both CUDA and Metal 4):
+- `--kv-quant <f16|q8_0>` (default `f16`): per-32 symmetric `Q8_0` KV cache (`34 B / 32 elems`, `~47%` smaller KV cache; fits `65,536`-token context in `8.48 GiB` VRAM on 16 GB CUDA GPUs).
+- `--sampled-draft`: enables full-vocabulary `f64` Leviathan/Chen sampled `DFlash2` speculative decoding (lossless with respect to the `f64` target distribution chain).
+- `--adapter-dir <dir>` and `--max-adapters <1..=64>` (`serve` only): per-request hot-swap PEFT/GGUF LoRA (`X-Slipstone-Adapter`) with strict prefix-cache isolation and automatic `DFlash2` disable while active.
 
 ---
 

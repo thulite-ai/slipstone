@@ -80,33 +80,32 @@ Built-in 64K `slipstone bench` (`slipstone bench --model Ternary-Bonsai-2.5-27B-
 
 ---
 
-## Loyal 6GB (`TQ1_0` + `explicit-post` Hadamard) on NVIDIA RTX 5070 Ti CUDA & Apple M6 Metal 4
+## Loyal 6GB (`TQ1_0 -> PTQ1_0_PACK16` + `explicit-post` Hadamard) on NVIDIA RTX 5070 Ti CUDA & Apple M6 Metal 4
 
-Measured directly on the upstream Apache-2.0 `LoyalAI/loyal-6gb` GGUF (`loyal-6gb.gguf`, `6,163,839,520` bytes / `5.74 GiB`, SHA-256 `fd6c4ab8bad7bd626b70c14fe139818b2501c54ced96130672afc01aed8ec079`: `TQ1_0` ternary decoder + `Q2_K` embeddings + `Q3_K` LM head + `F16` `ssm_alpha`/`ssm_beta` + `prism.hadamard explicit-post` + `gdn_v_grouped = true`, no MTP head) via the release-mode integration tests (`cuda_loyal_6gb_real_gguf_loads_generates_and_snapshots` and `metal4_loyal_6gb_real_gguf_loads_generates_and_snapshots`):
+Measured directly on the upstream Apache-2.0 `LoyalAI/loyal-6gb` GGUF (`loyal-6gb.gguf`, `6,163,839,520` bytes / `5.74 GiB`, SHA-256 `fd6c4ab8bad7bd626b70c14fe139818b2501c54ced96130672afc01aed8ec079`: `TQ1_0` ternary decoder bit-exact repacked to `PTQ1_0_PACK16` at load + `Q2_K` embeddings + `Q3_K` LM head + `F16` `ssm_alpha`/`ssm_beta` + fused `prism.hadamard explicit-post` + `gdn_v_grouped = true`, no MTP head) via `slipstone bench` on `0.10.0`:
 
-| Backend & Hardware | `--ctx-size` | Load memory | 512-tok prefill | Greedy decode | Lossless `.slipsnap` (64-tok replay) | Cross-backend parity |
-|---|---:|---:|---:|---:|---|---|
-| **NVIDIA CUDA PTX** (RTX 5070 Ti 16 GB, BF16 Tensor Core `tq1_0_gemm_tc_f32` + `DeviceArena`) | `640` | **`5.94 GiB`** VRAM (`9.54 s` load) | **`204.1 tok/s`**\* | **`36.5 tok/s`**\* (`greedy`, `presence_penalty=0`) | **`142.0 MiB`** (`145,370 KiB`), bit-exact `64/64` | **16/16 exact greedy token match** vs Metal 4\*\* |
-| **Apple Silicon Metal 4** (Apple M6 32 GiB, MPP `tq1_0_gemm_mpp32`) | `4,096` | **`5.98 GiB`** GPU buffers | **`151.4 tok/s`** | **`10.67 tok/s`** (`greedy`, `presence_penalty=0`) | **`142.16 MiB`**, bit-exact full-vocab FP32 logits | **16/16 exact greedy token match** vs CUDA PTX\*\* |
+| Backend & Hardware (`0.10.0`) | `--ctx-size` | Load memory | Short prefill | 512-tok prefill | Greedy decode | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **NVIDIA CUDA PTX** (RTX 5070 Ti 16 GB, `PTQ1_0_PACK16` `m16n8k32` TC + fused FWHT/SwiGLU + CUDA graphs) | `4,096` | **`6.32 GiB`** VRAM (`6,471 MiB`; `6.26 GiB` @ `ctx=640`) | **`1,177.9 tok/s`** (`34` tok) | **`2,432.2 tok/s`** (`B=32`) | **`96.1 tok/s`** (`parity = true`) | `2.34×` decode & `10.1×` 512-tok prefill vs `0.9.0`; fits on 8 GB VRAM\* |
+| **Apple Silicon Metal 4** (Apple M6 32 GiB, `PTQ1_0_PACK16` + Metal 4 `MPP32`) | `4,096` | **`6.16 GiB`** GPU buffers (`6,611.6 MB`) | **`92.97 tok/s`** (`28` tok) | — | **`15.90 tok/s`** (`mpp = true`, `pass = true`) | `1.49×` decode vs `0.9.0` (`10.67 tok/s`)\* |
 
-\* Note on CUDA RTX 5070 Ti numbers: the live RTX 5070 Ti measurement above ran while the GPU was simultaneously occupied by an unrelated `9.4 GiB` (`~88%` utilization) BF16 training workload; dedicated idle RTX 5070 Ti throughput will be higher, and `DeviceArena` slab packing saved `~440 MiB` of NVIDIA `2 MiB` `cuMemAlloc_v2` page-rounding overhead so the full 27B checkpoint fit inside the remaining `~6.4 GiB` free VRAM. Both quoted decode speeds are greedy with `presence_penalty = 0` (enabling `--presence-penalty` uses host-side logit readback/sampling).
-
-\*\* Note on cross-backend prefill vs decode numerics: wide prefill rounds activations to BF16 (CUDA Tensor Core `tq1_0_gemm_tc_f32`) or FP16 (Metal 4 MPP `tq1_0_gemm_mpp32`) while single-token decode accumulates in FP32, so cold vs warm-cache runs outside `--deterministic` can differ slightly even when greedy trajectories match.
+\* Activation-precision note: trunk weight repacking (`TQ1_0 -> PTQ1_0_PACK16`) is bit-exact (`0` weight-repack loss across all `256` possible byte values). On CUDA, trunk projections quantize activations to per-128 symmetric INT8 (`Q8_PTQ`) for `dp4a`/`m16n8k32` Tensor Core throughput, whereas Metal 4 uses FP32 decode / `MPP32` prefill activations. Rare near-tie logits can therefore differ between CUDA and Metal 4 in principle; on the live mutex prompt (`--think none --max-tokens 32`), both backends emit **`26/26` identical tokens**. Both quoted decode speeds are greedy with `presence_penalty = 0` (enabling `--presence-penalty` uses host-side logit readback/sampling).
 
 ---
 
-## Nanbeige4.3-3B (`22×2` Looped Transformer + `DFlash2`) on NVIDIA RTX 5070 Ti CUDA & Apple M6 Metal 4
+## Nanbeige4.3-3B (`22×2` Looped Transformer + `DFlash2` + `Q8_0` KV + LoRA) on NVIDIA RTX 5070 Ti CUDA & Apple M6 Metal 4
 
-Measured on the exact `0.9.0` distributable release binaries (`10.24 MiB` Linux x86_64 ELF PIE and `4.66 MiB` macOS arm64 Mach-O) directly on the official Apache-2.0 GGUFs (`Nanbeige4.3-3B-Q4_K_M.gguf`, `2.7 GiB`, SHA-256 `13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8`, and `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf`, `491 MiB`, SHA-256 `f6973fb3f00262bf5af11c53a8883038ceecdef25dcd275970edb272fdd00b85`) via `slipstone bench --ctx-size 4096 --max-tokens 128`:
+Measured on the exact `0.10.0` release binaries (`10.45 MiB` Linux x86_64 ELF PIE and `4.73 MiB` macOS arm64 Mach-O) directly on the official Apache-2.0 GGUFs (`Nanbeige4.3-3B-Q4_K_M.gguf`, `2.7 GiB`, SHA-256 `13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8`, and `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf`, `491 MiB`, SHA-256 `f6973fb3f00262bf5af11c53a8883038ceecdef25dcd275970edb272fdd00b85`) via `slipstone bench --max-tokens 128 --sampled-draft`:
 
-| Backend & Hardware (`0.9.0`) | Load time | GPU memory | 45-tok prefill | Standalone decode | `DFlash2` decode | `DFlash2` parity (128 tok) | KV snapshot parity |
+| Backend & Config (`0.10.0`) | `--ctx-size` | GPU memory | 45-tok prefill | Standalone decode | `DFlash2` greedy | `DFlash2` sampled (`f64`)\* | Parity (`DFlash2` / KV snap) |
 |---|---:|---:|---:|---:|---|---|---|
-| **NVIDIA CUDA PTX** (RTX 5070 Ti 16 GB, `DeviceArena` + CUDA graphs) | **`3.97 s`** | **`3.83 GiB`** VRAM | **`309.4 tok/s`**\* | **`77.6 tok/s`**\* | **`96.0 tok/s`**\* (**`1.24×`**, `46.7%` accept) | **PASS** (batch-invariant bit-identical) | **PASS** |
-| **Apple Silicon Metal 4** (Apple M6 32 GiB, `B=1` GEMV + pure-FP32 `simdgroup_float8x8`) | **`0.42 s`** | **`3.81 GiB`** buffers | **`103.1 tok/s`** | **`28.0 tok/s`** | **`47.2 tok/s`** (**`1.68×`**, `46.7%` accept) | **PASS** (`128/128` pure-FP32 empirical parity)\*\* | **PASS** |
+| **RTX 5070 Ti CUDA (`f16` KV)** | `4,096` | **`3.85 GiB`** | **`437.6 tok/s`** (`832.4` @ 532t) | **`117.1 tok/s`** | **`150.0 tok/s`** (`1.28×`, `48.8%` acc) | **`134.6 tok/s`** (`1.15×`, `50.5%` acc) | **PASS** / **PASS** |
+| **RTX 5070 Ti CUDA (`q8_0` KV)** | `4,096` | **`3.53 GiB`** | **`436.7 tok/s`** | **`116.8 tok/s`** | **`144.5 tok/s`** (`1.24×`, `46.7%` acc) | **`127.8 tok/s`** (`1.09×`, `49.3%` acc) | **PASS** / **PASS** |
+| **RTX 5070 Ti CUDA (`q8_0` KV, 64K)** | `65,536` | **`8.48 GiB`** (`f16` OOMs on 16 GB) | **`436.5 tok/s`** | **`117.3 tok/s`** (`64` tok) | — | — | — / **PASS** |
+| **Apple M6 Metal 4 (`f16` KV)** | `4,096` | **`3.81 GiB`** | **`104.4 tok/s`** | **`28.5 tok/s`** | **`47.2 tok/s`** (`1.66×`, `46.7%` acc) | **`44.6 tok/s`** (`1.57×`, `49.3%` acc) | **PASS** / **PASS** |
+| **Apple M6 Metal 4 (`q8_0` KV)** | `4,096` | **`3.49 GiB`** | **`103.7 tok/s`** | **`27.5 tok/s`** | **`46.0 tok/s`** (`1.67×`, `46.7%` acc) | **`43.6 tok/s`** (`1.58×`, `49.3%` acc) | **PASS** / **PASS** |
 
-\* Note on CUDA RTX 5070 Ti numbers: measured while an unrelated background process held `~3.7 GiB` VRAM and `~14%` GPU utilization; idle RTX 5070 Ti throughput will be higher.
-
-\*\* Cross-silicon & numerics note: both CUDA PTX and Metal 4 MSL produce identical `128/128` greedy tokens and identical `46.7%` `DFlash2` acceptance rates matching `llama.cpp` CUDA, as well as bit-identical `X-Slipstone-Base-Digest` (`998155d1...433da4`) and character-identical HTTP `/v1/responses` multi-turn recall and strict JSON-schema replies. CUDA uses the same GEMM and 16-split attention path for `B = 1..=16` (strictly batch-invariant); Metal uses vectorized `B = 1` FP32 GEMV for single-token decode and pure-FP32 `simdgroup_float8x8` tiled GEMM for `B = 2..=8` with uniform 16-split attention (matching `128/128` empirically on `slipstone bench`, while rare FP32 reduction-order near-ties can theoretically differ outside `--deterministic`).
+\* Sampled `DFlash2` (`--sampled-draft`) performs exact full-vocabulary Leviathan/Chen rejection sampling and residual draws over the `f64` target distribution chain (lossless with respect to the `f64` chain; unpenalized non-speculative sampling uses the `f32` chain, differing by `~1e-7..1e-6` relative). On CUDA, `B = 1` dedicated GEMV and fused `Q4_K` SwiGLU preserve bit-exact FMA order against `B = 2..=16` GEMM while `B > 16` prefill uses `64×64` BF16 Tensor Cores (`--deterministic` forces single-token `SamePath`). Metal 4 uses vectorized `B = 1` FP32 GEMV and pure-FP32 `simdgroup_float8x8` tiled GEMM for `B = 2..=8`.
 
 ---
 
