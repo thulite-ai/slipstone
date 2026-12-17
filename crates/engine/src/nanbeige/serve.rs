@@ -60,6 +60,10 @@ const TOOLS_TAIL_XML: &str = "\n</tools>\n\nFor each function call, output the f
 
 /// Serving configuration options for [`NanbeigeServeModel`].
 #[derive(Clone, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent CLI-mirrored serving flags"
+)]
 pub struct NanbeigeServeOpts {
     /// Optional thinking token cap (e.g. `Some(14336)`). When reached while
     /// inside `<think>`, injects `\n</think>\n\n` so the model emits its answer.
@@ -89,6 +93,10 @@ pub struct NanbeigeServeOpts {
     /// Enable lossless sampled DFlash2 speculative decoding (`--sampled-draft`)
     /// via exact full-vocabulary `f64` Leviathan/Chen rejection sampling.
     pub sampled_draft: bool,
+    /// Enable zero-weight pipelined early-loop self-speculative decoding
+    /// (`--early-loop-draft`, `arXiv:2612.25599`) on 2-loop models when no
+    /// external DFlash2 drafter is active.
+    pub early_loop_draft: bool,
 }
 
 impl Default for NanbeigeServeOpts {
@@ -107,6 +115,7 @@ impl Default for NanbeigeServeOpts {
             adapter_dir: None,
             max_adapters: crate::lora::DEFAULT_MAX_ADAPTERS,
             sampled_draft: false,
+            early_loop_draft: false,
         }
     }
 }
@@ -129,6 +138,24 @@ pub trait NanbeigeBackend {
     fn used_gpu_bytes(&self) -> u64;
     /// Whether an official DFlash2 drafter is attached.
     fn has_drafter(&self) -> bool;
+    /// Whether this backend supports zero-weight pipelined early-loop self-speculation.
+    fn supports_early_loop_spec(&self) -> bool {
+        false
+    }
+    /// Prime Loop 0 for `token` at `self.pos()`, returning the early-loop draft token.
+    fn early_loop_prime(&mut self, _token: u32) -> Result<u32, Refusal> {
+        Err(crate::inkling2::shape(
+            "nanbeige_early_loop",
+            "early-loop self-speculation unsupported by this backend",
+        ))
+    }
+    /// Execute one pipelined `B = 2` dual-loop step -> `(verified_token, next_draft, accepted)`.
+    fn early_loop_step(&mut self, _draft_token: u32) -> Result<(u32, u32, bool), Refusal> {
+        Err(crate::inkling2::shape(
+            "nanbeige_early_loop",
+            "early-loop self-speculation unsupported by this backend",
+        ))
+    }
     /// Optional inode-pinned base GGUF SHA-256 fingerprint.
     fn model_fingerprint(&self) -> Option<[u8; 32]> {
         None
@@ -235,6 +262,15 @@ impl NanbeigeBackend for NanbeigeCudaBackend {
     }
     fn has_drafter(&self) -> bool {
         self.drafter.is_some()
+    }
+    fn supports_early_loop_spec(&self) -> bool {
+        self.engine.supports_early_loop_spec()
+    }
+    fn early_loop_prime(&mut self, token: u32) -> Result<u32, Refusal> {
+        self.engine.early_loop_prime(token, &self.stream)
+    }
+    fn early_loop_step(&mut self, draft_token: u32) -> Result<(u32, u32, bool), Refusal> {
+        self.engine.early_loop_step(draft_token, &self.stream)
     }
     fn model_fingerprint(&self) -> Option<[u8; 32]> {
         self.engine.model_fingerprint()
@@ -368,6 +404,15 @@ impl NanbeigeBackend for NanbeigeMetalBackend {
     }
     fn has_drafter(&self) -> bool {
         self.drafter.is_some()
+    }
+    fn supports_early_loop_spec(&self) -> bool {
+        self.engine.supports_early_loop_spec()
+    }
+    fn early_loop_prime(&mut self, token: u32) -> Result<u32, Refusal> {
+        self.engine.early_loop_prime(token)
+    }
+    fn early_loop_step(&mut self, draft_token: u32) -> Result<(u32, u32, bool), Refusal> {
+        self.engine.early_loop_step(draft_token)
     }
     fn model_fingerprint(&self) -> Option<[u8; 32]> {
         self.engine.model_fingerprint()
@@ -584,15 +629,15 @@ fn render_message_segments(msgs: &[Message], start_idx: usize, segs: &mut Vec<Pr
                 }
             }
             "assistant" => {
+                let (think, content) =
+                    crate::gdn::bonsai_serve::split_inline_think(&m.thinking, &m.content);
                 segs.push(PromptSegment::Control(
                     "<|im_start|>assistant\n<think>\n".to_owned(),
                 ));
-                let think = m.thinking.trim();
                 if !think.is_empty() {
                     segs.push(PromptSegment::Text(think.to_owned()));
                 }
                 segs.push(PromptSegment::Control("\n</think>\n\n".to_owned()));
-                let content = m.content.trim();
                 if !content.is_empty() {
                     segs.push(PromptSegment::Text(content.to_owned()));
                 }
@@ -854,7 +899,7 @@ impl<B: NanbeigeBackend> NanbeigeServeModel<B> {
         !self
             .prefix_cache
             .iter()
-            .any(|s| s.scope == scope && s.tokens.as_slice() == tokens)
+            .any(|s| s.scope == scope && s.tokens.starts_with(tokens))
     }
 
     /// Prefill `tokens` in bounded chunks, polling `sink` for client disconnect
@@ -946,14 +991,19 @@ impl<B: NanbeigeBackend> NanbeigeServeModel<B> {
         if bytes > cap_bytes {
             return;
         }
-        // Replace existing identical `(scope, tokens)` if present.
-        if let Some(pos) = self
-            .prefix_cache
-            .iter()
-            .position(|s| s.scope == scope && s.tokens == tokens)
-            && let Some(old) = self.prefix_cache.remove(pos)
-        {
-            self.prefix_ram_bytes = self.prefix_ram_bytes.saturating_sub(old.bytes);
+        // Replace identical or strictly shorter prefixes in the same scope so
+        // post-generation full-turn snapshots upgrade the turn's prompt slot
+        // in place instead of consuming two slots per concurrent agent.
+        let mut idx = 0_usize;
+        while idx < self.prefix_cache.len() {
+            if self.prefix_cache[idx].scope == scope
+                && tokens.starts_with(&self.prefix_cache[idx].tokens)
+                && let Some(old) = self.prefix_cache.remove(idx)
+            {
+                self.prefix_ram_bytes = self.prefix_ram_bytes.saturating_sub(old.bytes);
+            } else {
+                idx += 1;
+            }
         }
         while self.prefix_cache.len() >= self.opts.prefix_slots
             || self.prefix_ram_bytes.saturating_add(bytes) > cap_bytes
@@ -1390,6 +1440,8 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
             self.save_prefix_slot(scope, prompt.to_vec(), snap);
         }
 
+        let mut committed_tokens = prompt.to_vec();
+
         if max == 0 {
             self.last_generated_valid = true;
             return Ok(Generated {
@@ -1506,7 +1558,16 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
             .filter(|s| !s.is_empty())
             .unwrap_or("\n</think>\n\n");
 
-        // 4. Main decode loop: DFlash2 speculative rounds or exact single-token steps.
+        // 4. Main decode loop: DFlash2 speculative rounds, zero-weight early-loop
+        //    self-speculation, or exact single-token steps.
+        let mut early_loop_active = self.opts.early_loop_draft
+            && self.backend.supports_early_loop_spec()
+            && !dflash2_active
+            && !self.deterministic
+            && guide.is_none()
+            && self.logprobs_top_k.is_none()
+            && plain_greedy;
+        let mut early_draft: Option<u32> = None;
         let mut sink_alive = true;
         while emitted_count < max && self.backend.pos() + 1 < ctx_cap {
             // Check thinking cap enforcement.
@@ -1517,6 +1578,7 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
                 let close_seq = self.backend.tokenizer().encode(think_close_text, true);
                 in_think = false;
                 dflash2_active = false;
+                early_draft = None;
                 self.clear_drafter_live();
                 // Feed `cur_tok` + closing tokens sequentially.
                 let mut feed = Vec::with_capacity(1 + close_seq.len());
@@ -1555,6 +1617,7 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
                     .backend
                     .prefill(&feed, self.deterministic)
                     .map_err(|e| format!("think-close prefill failed: {e}"))?;
+                committed_tokens.extend_from_slice(&feed);
                 let next_logits = if need_logits {
                     Some(
                         self.backend
@@ -1610,6 +1673,7 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
                         return Err(format!("dflash2 decode failed: {e}"));
                     }
                 };
+                committed_tokens.push(cur_tok);
                 if nd > 0 {
                     self.spec_rounds = self.spec_rounds.saturating_add(1);
                     self.spec_drafted = self.spec_drafted.saturating_add(nd as u64);
@@ -1618,6 +1682,7 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
                     self.drafter_live_tokens.push(cur_tok);
                     for &t in &round_toks[..na] {
                         self.drafter_live_tokens.push(t);
+                        committed_tokens.push(t);
                     }
                 } else {
                     // Drafter fell back to single-token decode (near ctx_cap).
@@ -1651,11 +1716,49 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
                 if stopped {
                     break;
                 }
+            } else if early_loop_active && !near_think_cap && self.backend.pos() + 2 <= ctx_cap {
+                let draft = match early_draft.take() {
+                    Some(d) => d,
+                    None => self
+                        .backend
+                        .early_loop_prime(cur_tok)
+                        .map_err(|e| format!("nanbeige early_loop_prime failed: {e}"))?,
+                };
+                let (verified, next_draft, accepted) = self
+                    .backend
+                    .early_loop_step(draft)
+                    .map_err(|e| format!("nanbeige early_loop_step failed: {e}"))?;
+                self.clear_drafter_live();
+                committed_tokens.push(cur_tok);
+                self.spec_rounds = self.spec_rounds.saturating_add(1);
+                self.spec_drafted = self.spec_drafted.saturating_add(1);
+                if accepted {
+                    self.spec_accepted = self.spec_accepted.saturating_add(1);
+                    early_draft = Some(next_draft);
+                }
+                cur_tok = verified;
+                let cont = push_and_emit(
+                    cur_tok,
+                    None,
+                    &mut in_think,
+                    &mut think_tokens_used,
+                    &mut emitted_count,
+                    &mut ended,
+                    &mut history,
+                    &mut self.last_generated,
+                );
+                if !cont {
+                    sink_alive = ended;
+                    break;
+                }
             } else {
+                early_loop_active = false;
+                early_draft = None;
                 let next_greedy = self
                     .backend
                     .step_decode(cur_tok)
                     .map_err(|e| format!("nanbeige step_decode failed: {e}"))?;
+                committed_tokens.push(cur_tok);
                 self.clear_drafter_live();
                 let next_logits = if need_logits {
                     Some(
@@ -1689,6 +1792,20 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
             }
         }
 
+        // Upgrade the turn's private KV prefix snapshot to cover BOTH prompt
+        // and generated reply so multi-turn follow-ups and interleaved swarms
+        // hit ~100% KV prefix reuse without evicting sibling agents.
+        if self.cache_policy == CachePolicy::Private
+            && sink_alive
+            && committed_tokens.len() > prompt.len()
+            && committed_tokens.len() == self.backend.pos()
+            && let Some(scope) = eff_scope
+            && self.should_export_prefix(scope, &committed_tokens)
+            && let Ok(snap) = self.backend.export_kv_snapshot()
+        {
+            self.save_prefix_slot(scope, committed_tokens, snap);
+        }
+
         self.last_generated_valid = sink_alive;
         Ok(Generated {
             cached_tokens,
@@ -1700,7 +1817,9 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
     }
 
     fn speculative_stats(&self) -> Option<SpeculativeStats> {
-        if self.backend.has_drafter() {
+        if self.backend.has_drafter()
+            || (self.opts.early_loop_draft && self.backend.supports_early_loop_spec())
+        {
             Some(SpeculativeStats {
                 drafted: self.spec_drafted,
                 accepted: self.spec_accepted,
@@ -1754,6 +1873,9 @@ mod tests {
         prefill_dflash_calls: usize,
         dflash_step_calls: usize,
         dflash_sampled_step_calls: usize,
+        early_prime_calls: usize,
+        early_step_calls: usize,
+        early_primed_pos: Option<usize>,
         next_tok: u32,
         logits: Vec<f32>,
         active_lora: Option<[u8; 32]>,
@@ -1812,6 +1934,9 @@ mod tests {
                 prefill_dflash_calls: 0,
                 dflash_step_calls: 0,
                 dflash_sampled_step_calls: 0,
+                early_prime_calls: 0,
+                early_step_calls: 0,
+                early_primed_pos: None,
                 next_tok: 3,
                 logits,
                 active_lora: None,
@@ -1840,6 +1965,25 @@ mod tests {
         }
         fn has_drafter(&self) -> bool {
             self.has_drafter
+        }
+        fn supports_early_loop_spec(&self) -> bool {
+            self.cfg.num_loops == 2
+        }
+        fn early_loop_prime(&mut self, _token: u32) -> Result<u32, Refusal> {
+            self.early_prime_calls += 1;
+            self.early_primed_pos = Some(self.pos);
+            Ok(self.next_tok)
+        }
+        fn early_loop_step(&mut self, draft_token: u32) -> Result<(u32, u32, bool), Refusal> {
+            if self.early_primed_pos != Some(self.pos) {
+                return Err(crate::inkling2::shape("mock_early_loop", "not primed"));
+            }
+            self.early_step_calls += 1;
+            self.pos += 1;
+            let verified = self.next_tok;
+            let ok = verified == draft_token;
+            self.early_primed_pos = ok.then_some(self.pos);
+            Ok((verified, self.next_tok, ok))
         }
         fn has_active_lora(&self) -> bool {
             self.active_lora.is_some()
@@ -2002,6 +2146,15 @@ mod tests {
         }
         fn has_drafter(&self) -> bool {
             self.inner.has_drafter()
+        }
+        fn supports_early_loop_spec(&self) -> bool {
+            self.inner.supports_early_loop_spec()
+        }
+        fn early_loop_prime(&mut self, token: u32) -> Result<u32, Refusal> {
+            self.inner.early_loop_prime(token)
+        }
+        fn early_loop_step(&mut self, draft_token: u32) -> Result<(u32, u32, bool), Refusal> {
+            self.inner.early_loop_step(draft_token)
         }
         fn reset(&mut self) {
             self.inner.reset();
@@ -2445,5 +2598,153 @@ mod tests {
         let q8_snap = m_q8.backend.export_kv_snapshot().unwrap();
         assert_eq!(q8_snap.kv_quant, NanbeigeKvQuant::Q8_0);
         assert!(m_f16.backend.import_kv_snapshot(&q8_snap).is_err());
+    }
+
+    #[test]
+    fn inline_think_replay_and_interleaved_four_agent_post_gen_kv_cache_hit() {
+        // 1. Multi-turn inline `<think>...</think>` replay is byte-exact prefix-preserving.
+        let make_msg = |role: &str, thinking: &str, content: &str| Message {
+            role: role.to_owned(),
+            content: content.to_owned(),
+            thinking: thinking.to_owned(),
+            ..Message::default()
+        };
+        let t1 = Turn {
+            messages: vec![
+                make_msg("system", "", "You are a Rust agent."),
+                make_msg("user", "", "Fix the bug."),
+            ],
+            ..Turn::default()
+        };
+        let r1 = join_segments(&render_turn_segments(&t1));
+        let t2_inline = Turn {
+            messages: vec![
+                make_msg("system", "", "You are a Rust agent."),
+                make_msg("user", "", "Fix the bug."),
+                make_msg(
+                    "assistant",
+                    "",
+                    "<think>\nInspect line 42.\n</think>\n\nFixed!",
+                ),
+                make_msg("user", "", "Run cargo test."),
+            ],
+            ..Turn::default()
+        };
+        let t2_split = Turn {
+            messages: vec![
+                make_msg("system", "", "You are a Rust agent."),
+                make_msg("user", "", "Fix the bug."),
+                make_msg("assistant", "Inspect line 42.", "Fixed!"),
+                make_msg("user", "", "Run cargo test."),
+            ],
+            ..Turn::default()
+        };
+        let r2_inline = join_segments(&render_turn_segments(&t2_inline));
+        let r2_split = join_segments(&render_turn_segments(&t2_split));
+        assert_eq!(r2_inline, r2_split);
+        assert!(r2_inline.starts_with(&r1));
+
+        // 2. Interleaved 4-agent swarm with `prefix_slots = 4` caches BOTH Turn 1
+        //    prompt AND generated reply in-place (1 slot per agent, zero thrashing).
+        let opts = NanbeigeServeOpts {
+            prefix_slots: 4,
+            prefix_ram_mib: 128,
+            ..NanbeigeServeOpts::default()
+        };
+        let mut model = NanbeigeServeModel::new(CountingBackend::new(false), opts);
+        let mut prompts = Vec::new();
+        for agent in 0_u8..4 {
+            let scope = [agent + 1; 32];
+            model.set_scope_digest(scope);
+            let mut p = vec![3_u32; 20];
+            p[19] = u32::from(agent) + 4;
+            let g1 = model
+                .generate_cancellable(&p, 5, None, None, &mut |_| true)
+                .unwrap();
+            assert_eq!(g1.cached_tokens, 0);
+            assert_eq!(g1.tokens, 5);
+            prompts.push((scope, p));
+        }
+        assert_eq!(
+            model.prefix_cache.len(),
+            4,
+            "4 agents must occupy exactly 4 upgraded post-generation slots"
+        );
+        // Round 2: every agent sends Turn 1 prompt + committed reply (4 tokens) + user delta.
+        for (scope, mut p) in prompts {
+            model.set_scope_digest(scope);
+            p.extend_from_slice(&[3, 3, 3, 3, 5, 6]);
+            let g2 = model
+                .generate_cancellable(&p, 2, None, None, &mut |_| true)
+                .unwrap();
+            assert_eq!(
+                g2.cached_tokens, 24,
+                "interleaved agent Turn 2 must hit ALL 20 prompt + 4 committed reply tokens"
+            );
+        }
+    }
+
+    #[test]
+    fn early_loop_self_spec_serve_dispatch_and_guards() {
+        let prompt = vec![3_u32; 20];
+        let mut model = NanbeigeServeModel::new(
+            CountingBackend::new(false),
+            NanbeigeServeOpts {
+                prefix_slots: 0,
+                early_loop_draft: true,
+                ..NanbeigeServeOpts::default()
+            },
+        );
+        let g = model
+            .generate_cancellable(&prompt, 6, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(g.tokens, 6);
+        // 1 prime + 5 pipelined steps (all 5 accepted since mock draft == next_tok).
+        assert_eq!(model.backend.inner.early_prime_calls, 1);
+        assert_eq!(model.backend.inner.early_step_calls, 5);
+        let stats = model.speculative_stats().unwrap();
+        assert_eq!(stats.rounds, 5);
+        assert_eq!(stats.drafted, 5);
+        assert_eq!(stats.accepted, 5);
+
+        // Deterministic mode, logprobs, and sampling all disable early-loop self-spec.
+        let prev_steps = model.backend.inner.early_step_calls;
+        model.set_deterministic(true);
+        let _ = model
+            .generate_cancellable(&prompt, 4, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(model.backend.inner.early_step_calls, prev_steps);
+        model.set_deterministic(false);
+
+        model.set_logprobs_request(Some(5));
+        let _ = model
+            .generate_cancellable(&prompt, 4, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(model.backend.inner.early_step_calls, prev_steps);
+        model.set_logprobs_request(None);
+
+        model.set_sampling(&SamplingOptions {
+            temperature: Some(0.7),
+            ..SamplingOptions::default()
+        });
+        let _ = model
+            .generate_cancellable(&prompt, 4, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(model.backend.inner.early_step_calls, prev_steps);
+
+        // When a DFlash2 drafter is attached, DFlash2 takes precedence over early-loop.
+        let mut with_df = NanbeigeServeModel::new(
+            CountingBackend::new(true),
+            NanbeigeServeOpts {
+                prefix_slots: 0,
+                early_loop_draft: true,
+                ..NanbeigeServeOpts::default()
+            },
+        );
+        let _ = with_df
+            .generate_cancellable(&prompt, 5, None, None, &mut |_| true)
+            .unwrap();
+        assert!(with_df.backend.inner.dflash_step_calls > 0);
+        assert_eq!(with_df.backend.inner.early_step_calls, 0);
     }
 }

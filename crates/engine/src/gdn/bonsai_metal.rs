@@ -6995,6 +6995,15 @@ impl Model for BonsaiMetalServeModel {
             self.last_tokens.clear();
             self.last_tokens_valid = false;
         }
+        if track_live
+            && sink_alive
+            && !used_wrap
+            && self.device_tokens.len() > prompt.len()
+            && self.device_tokens.len() == self.engine.pos()
+        {
+            let full_tokens = self.device_tokens.clone();
+            self.save_prefix_snapshot(req_scope, &full_tokens, system_prefix);
+        }
         Ok(Generated {
             tokens: emitted,
             cached_tokens,

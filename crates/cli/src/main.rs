@@ -72,6 +72,7 @@ stderr.
   --no-mtp          Bonsai (Metal): skip loading blk.64 MTP weights and KV cache
   --sample          Bonsai/Nanbeige: enable model-recommended sampling
   --sampled-draft   Bonsai (Metal) / Nanbeige: Leviathan/Chen sampled verification
+  --early-loop-draft  Nanbeige: zero-weight pipelined early-loop self-speculation (2-loop)
   --tree-draft      Bonsai (Metal): Twig-8A tree verification (8 nodes, depth <= 4)
   --scan-policy M   opt-in pre-flight metadata supply-chain scan (`off`, `warn`,
                     `strict`; default `off`; `strict` blocks High/Critical)
@@ -124,6 +125,7 @@ bounded FIFO for waiting requests:
   --presence-penalty F  Bonsai/Loyal: server-default presence_penalty (-2.0..=2.0,
                         default 0.0; e.g. 1.5 for Loyal 6GB tool calls)
   --sampled-draft       Bonsai/Nanbeige: Leviathan/Chen sampled speculative verification
+  --early-loop-draft    Nanbeige: zero-weight pipelined early-loop self-speculation (2-loop)
   --tree-draft          Bonsai (Metal): Twig-8A tree verification (8 nodes, depth <= 4)
   --prefix-slots N      Bonsai: host-pinned / unified KV prefix cache slots
   --prefix-ram-mib N    Bonsai: pinned host / unified RAM cap in MiB for prefix
@@ -205,8 +207,8 @@ the timings and checks. `--out` writes the full JSON. Exit 0 when every
 check passed, 1 when one failed, 2 when the run was refused.
 
   Nanbeige (CUDA/Metal): looped Transformer prefill/decode, KV snapshot parity
-    (`--kv-quant f16|q8_0`), and optional DFlash2 speculative speedup (`--draft-gguf`,
-    `--sampled-draft`).
+    (`--kv-quant f16|q8_0`), optional DFlash2 speculative speedup (`--draft-gguf`,
+    `--sampled-draft`), and zero-weight early-loop self-speculation (`--early-loop-draft`).
   Bonsai (CUDA/Metal): prefill and decode speed, parity checks, and
     speculative MTP acceptance (`--sampled-draft`, and `--tree-draft` on Metal).
   Inkling (CUDA): the three-prompt suite; --speculative-suite with

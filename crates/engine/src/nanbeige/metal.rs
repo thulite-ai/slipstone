@@ -256,13 +256,14 @@ impl NanbeigeMetalKernels {
         self.pipes.get(idx).ok_or(Refusal::Size)
     }
 
-    /// Quantized embedding lookup (`[batch]` u32 token IDs -> `[batch, cols]` f32).
-    pub fn embed_lookup(
+    /// Quantized embedding lookup into `out` starting at byte offset `out_off`.
+    pub fn embed_lookup_at(
         &self,
         cb: &mut CommandBatch<'_>,
         table: &MetalQuantMatrix,
         toks: &Buffer,
         out: &Buffer,
+        out_off: usize,
         batch: usize,
     ) -> Result<(), Refusal> {
         let kn = "nb_embed";
@@ -274,7 +275,10 @@ impl NanbeigeMetalKernels {
         check_bytes(
             kn,
             "out",
-            batch.checked_mul(table.cols).and_then(|v| v.checked_mul(4)),
+            batch
+                .checked_mul(table.cols)
+                .and_then(|v| v.checked_mul(4))
+                .and_then(|v| v.checked_add(out_off)),
             out.bytes(),
         )?;
         let idx = match table.kind {
@@ -296,11 +300,23 @@ impl NanbeigeMetalKernels {
             args: &[
                 Arg::Buffer(&table.buf),
                 Arg::Buffer(toks),
-                Arg::Buffer(out),
+                Arg::BufferOffset(out, out_off),
                 Arg::Bytes(&params),
             ],
             threadgroup_mem: &[],
         })
+    }
+
+    /// Quantized embedding lookup (`[batch]` u32 token IDs -> `[batch, cols]` f32).
+    pub fn embed_lookup(
+        &self,
+        cb: &mut CommandBatch<'_>,
+        table: &MetalQuantMatrix,
+        toks: &Buffer,
+        out: &Buffer,
+        batch: usize,
+    ) -> Result<(), Refusal> {
+        self.embed_lookup_at(cb, table, toks, out, 0, batch)
     }
 
     /// Unified 1..8-token batched quantized GEMM: `y[bi, r] = dot(W[r], x[bi])`.
@@ -410,6 +426,58 @@ impl NanbeigeMetalKernels {
         })
     }
 
+    /// Fused `hidden += resid; normed = rmsnorm(hidden, w, eps)` with per-buffer byte offsets.
+    pub fn add_rmsnorm_at(
+        &self,
+        cb: &mut CommandBatch<'_>,
+        hidden: &Buffer,
+        h_off: usize,
+        resid: &Buffer,
+        r_off: usize,
+        w: &Buffer,
+        normed: &Buffer,
+        n_off: usize,
+        dim: usize,
+        batch: usize,
+        eps: f32,
+    ) -> Result<(), Refusal> {
+        let kn = "nb_add_rmsnorm";
+        let need = batch.checked_mul(dim).and_then(|v| v.checked_mul(4));
+        check_bytes(
+            kn,
+            "hidden",
+            need.and_then(|v| v.checked_add(h_off)),
+            hidden.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "resid",
+            need.and_then(|v| v.checked_add(r_off)),
+            resid.bytes(),
+        )?;
+        check_bytes(kn, "w", dim.checked_mul(4), w.bytes())?;
+        check_bytes(
+            kn,
+            "normed",
+            need.and_then(|v| v.checked_add(n_off)),
+            normed.bytes(),
+        )?;
+        let params = pack_u32s(&[u32_of(dim)?, u32_of(batch)?, eps.to_bits()]);
+        cb.dispatch(&RawDispatch {
+            pipeline: self.pipe(ADD_RMSNORM)?,
+            grid: [u32_of(batch)?, 1, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::BufferOffset(hidden, h_off),
+                Arg::BufferOffset(resid, r_off),
+                Arg::Buffer(w),
+                Arg::BufferOffset(normed, n_off),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
     /// Fused `hidden += resid; normed = rmsnorm(hidden, w, eps)`.
     pub fn add_rmsnorm(
         &self,
@@ -422,26 +490,7 @@ impl NanbeigeMetalKernels {
         batch: usize,
         eps: f32,
     ) -> Result<(), Refusal> {
-        let kn = "nb_add_rmsnorm";
-        let need = batch.checked_mul(dim).and_then(|v| v.checked_mul(4));
-        check_bytes(kn, "hidden", need, hidden.bytes())?;
-        check_bytes(kn, "resid", need, resid.bytes())?;
-        check_bytes(kn, "w", dim.checked_mul(4), w.bytes())?;
-        check_bytes(kn, "normed", need, normed.bytes())?;
-        let params = pack_u32s(&[u32_of(dim)?, u32_of(batch)?, eps.to_bits()]);
-        cb.dispatch(&RawDispatch {
-            pipeline: self.pipe(ADD_RMSNORM)?,
-            grid: [u32_of(batch)?, 1, 1],
-            block: [256, 1, 1],
-            args: &[
-                Arg::Buffer(hidden),
-                Arg::Buffer(resid),
-                Arg::Buffer(w),
-                Arg::Buffer(normed),
-                Arg::Bytes(&params),
-            ],
-            threadgroup_mem: &[],
-        })
+        self.add_rmsnorm_at(cb, hidden, 0, resid, 0, w, normed, 0, dim, batch, eps)
     }
 
     /// Elementwise `dst[i] += src[i]`.
@@ -496,6 +545,90 @@ impl NanbeigeMetalKernels {
         })
     }
 
+    /// Target Nanbeige `NORM` interleaved RoPE `(2i, 2i+1)` + FP16 KV store with byte offsets.
+    pub fn rope_kv_norm_at(
+        &self,
+        cb: &mut CommandBatch<'_>,
+        q: &Buffer,
+        q_off: usize,
+        k: &Buffer,
+        k_off: usize,
+        v: &Buffer,
+        v_off: usize,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        cos_sin: &Buffer,
+        cs_off: usize,
+        batch: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        layer_idx: usize,
+        ctx_cap: usize,
+        pos0: usize,
+    ) -> Result<(), Refusal> {
+        let kn = "nb_rope_kv_norm";
+        let half_d = head_dim / 2;
+        if head_dim == 0 || !head_dim.is_multiple_of(2) || half_d > 256 {
+            return Err(shape(kn, format!("unsupported head_dim {head_dim}")));
+        }
+        let q_need = batch
+            .checked_mul(n_heads)
+            .and_then(|v| v.checked_mul(head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .and_then(|v| v.checked_add(q_off));
+        let kv_need = batch
+            .checked_mul(n_kv_heads)
+            .and_then(|v| v.checked_mul(head_dim))
+            .and_then(|v| v.checked_mul(4));
+        check_bytes(kn, "q", q_need, q.bytes())?;
+        check_bytes(
+            kn,
+            "k",
+            kv_need.and_then(|x| x.checked_add(k_off)),
+            k.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "v",
+            kv_need.and_then(|x| x.checked_add(v_off)),
+            v.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "cos_sin",
+            batch
+                .checked_mul(half_d)
+                .and_then(|x| x.checked_mul(8))
+                .and_then(|x| x.checked_add(cs_off)),
+            cos_sin.bytes(),
+        )?;
+        let params = pack_u32s(&[
+            u32_of(batch)?,
+            u32_of(n_heads)?,
+            u32_of(n_kv_heads)?,
+            u32_of(head_dim)?,
+            u32_of(layer_idx)?,
+            u32_of(ctx_cap)?,
+            u32_of(pos0)?,
+        ]);
+        cb.dispatch(&RawDispatch {
+            pipeline: self.pipe(ROPE_KV_NORM)?,
+            grid: [u32_of(n_heads + n_kv_heads)?, u32_of(batch)?, 1],
+            block: [u32_of(half_d)?, 1, 1],
+            args: &[
+                Arg::BufferOffset(q, q_off),
+                Arg::BufferOffset(k, k_off),
+                Arg::BufferOffset(v, v_off),
+                Arg::Buffer(k_cache),
+                Arg::Buffer(v_cache),
+                Arg::BufferOffset(cos_sin, cs_off),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
     /// Target Nanbeige `NORM` interleaved RoPE `(2i, 2i+1)` + FP16 KV store.
     pub fn rope_kv_norm(
         &self,
@@ -514,15 +647,71 @@ impl NanbeigeMetalKernels {
         ctx_cap: usize,
         pos0: usize,
     ) -> Result<(), Refusal> {
-        let kn = "nb_rope_kv_norm";
-        let half_d = head_dim / 2;
-        if head_dim == 0 || !head_dim.is_multiple_of(2) || half_d > 256 {
-            return Err(shape(kn, format!("unsupported head_dim {head_dim}")));
+        self.rope_kv_norm_at(
+            cb, q, 0, k, 0, v, 0, k_cache, v_cache, cos_sin, 0, batch, n_heads, n_kv_heads,
+            head_dim, layer_idx, ctx_cap, pos0,
+        )
+    }
+
+    /// Interleaved `NORM` RoPE `(2i, 2i+1)` on Q/K + symmetric `Q8_0` KV cache store with byte offsets.
+    pub fn rope_kv_norm_q8_0_at(
+        &self,
+        cb: &mut CommandBatch<'_>,
+        q: &Buffer,
+        q_off: usize,
+        k: &Buffer,
+        k_off: usize,
+        v: &Buffer,
+        v_off: usize,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        cos_sin: &Buffer,
+        cs_off: usize,
+        batch: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        layer_idx: usize,
+        ctx_cap: usize,
+        pos0: usize,
+    ) -> Result<(), Refusal> {
+        let kn = "nb_rope_kv_norm_q8_0";
+        if head_dim != 128 {
+            return Err(shape(
+                kn,
+                format!("unsupported head_dim {head_dim} for Q8_0 KV (expected 128)"),
+            ));
         }
+        let half_d = head_dim / 2;
+        let q_need = batch
+            .checked_mul(n_heads)
+            .and_then(|x| x.checked_mul(head_dim))
+            .and_then(|x| x.checked_mul(4))
+            .and_then(|x| x.checked_add(q_off));
+        let kv_need = batch
+            .checked_mul(n_kv_heads)
+            .and_then(|x| x.checked_mul(head_dim))
+            .and_then(|x| x.checked_mul(4));
+        check_bytes(kn, "q", q_need, q.bytes())?;
+        check_bytes(
+            kn,
+            "k",
+            kv_need.and_then(|x| x.checked_add(k_off)),
+            k.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "v",
+            kv_need.and_then(|x| x.checked_add(v_off)),
+            v.bytes(),
+        )?;
         check_bytes(
             kn,
             "cos_sin",
-            batch.checked_mul(half_d).and_then(|v| v.checked_mul(8)),
+            batch
+                .checked_mul(half_d)
+                .and_then(|x| x.checked_mul(8))
+                .and_then(|x| x.checked_add(cs_off)),
             cos_sin.bytes(),
         )?;
         let params = pack_u32s(&[
@@ -535,16 +724,16 @@ impl NanbeigeMetalKernels {
             u32_of(pos0)?,
         ]);
         cb.dispatch(&RawDispatch {
-            pipeline: self.pipe(ROPE_KV_NORM)?,
+            pipeline: self.pipe(ROPE_KV_NORM_Q8_0)?,
             grid: [u32_of(n_heads + n_kv_heads)?, u32_of(batch)?, 1],
             block: [u32_of(half_d)?, 1, 1],
             args: &[
-                Arg::Buffer(q),
-                Arg::Buffer(k),
-                Arg::Buffer(v),
+                Arg::BufferOffset(q, q_off),
+                Arg::BufferOffset(k, k_off),
+                Arg::BufferOffset(v, v_off),
                 Arg::Buffer(k_cache),
                 Arg::Buffer(v_cache),
-                Arg::Buffer(cos_sin),
+                Arg::BufferOffset(cos_sin, cs_off),
                 Arg::Bytes(&params),
             ],
             threadgroup_mem: &[],
@@ -569,44 +758,10 @@ impl NanbeigeMetalKernels {
         ctx_cap: usize,
         pos0: usize,
     ) -> Result<(), Refusal> {
-        let kn = "nb_rope_kv_norm_q8_0";
-        if head_dim != 128 {
-            return Err(shape(
-                kn,
-                format!("unsupported head_dim {head_dim} for Q8_0 KV (expected 128)"),
-            ));
-        }
-        let half_d = head_dim / 2;
-        check_bytes(
-            kn,
-            "cos_sin",
-            batch.checked_mul(half_d).and_then(|v| v.checked_mul(8)),
-            cos_sin.bytes(),
-        )?;
-        let params = pack_u32s(&[
-            u32_of(batch)?,
-            u32_of(n_heads)?,
-            u32_of(n_kv_heads)?,
-            u32_of(head_dim)?,
-            u32_of(layer_idx)?,
-            u32_of(ctx_cap)?,
-            u32_of(pos0)?,
-        ]);
-        cb.dispatch(&RawDispatch {
-            pipeline: self.pipe(ROPE_KV_NORM_Q8_0)?,
-            grid: [u32_of(n_heads + n_kv_heads)?, u32_of(batch)?, 1],
-            block: [u32_of(half_d)?, 1, 1],
-            args: &[
-                Arg::Buffer(q),
-                Arg::Buffer(k),
-                Arg::Buffer(v),
-                Arg::Buffer(k_cache),
-                Arg::Buffer(v_cache),
-                Arg::Buffer(cos_sin),
-                Arg::Bytes(&params),
-            ],
-            threadgroup_mem: &[],
-        })
+        self.rope_kv_norm_q8_0_at(
+            cb, q, 0, k, 0, v, 0, k_cache, v_cache, cos_sin, 0, batch, n_heads, n_kv_heads,
+            head_dim, layer_idx, ctx_cap, pos0,
+        )
     }
 
     /// DFlash2 per-head Q/K RMSNorm + `NEOX` half-split RoPE `(i, i + half)` + FP16 KV store.
@@ -672,17 +827,19 @@ impl NanbeigeMetalKernels {
         })
     }
 
-    /// Split-K GQA FlashAttention (causal for Nanbeige, bidirectional for DFlash2).
-    pub fn gqa_attn(
+    /// Split-K GQA FlashAttention with `q` and `out` byte offsets.
+    pub fn gqa_attn_at(
         &self,
         cb: &mut CommandBatch<'_>,
         q: &Buffer,
+        q_off: usize,
         k_cache: &Buffer,
         v_cache: &Buffer,
         part_o: &Buffer,
         part_m: &Buffer,
         part_l: &Buffer,
         out: &Buffer,
+        out_off: usize,
         batch: usize,
         n_heads: usize,
         n_kv_heads: usize,
@@ -697,6 +854,22 @@ impl NanbeigeMetalKernels {
         if head_dim != 128 || n_splits == 0 || !n_heads.is_multiple_of(n_kv_heads) {
             return Err(shape(kn, "invalid GQA geometry"));
         }
+        let qo_need = batch
+            .checked_mul(n_heads)
+            .and_then(|x| x.checked_mul(head_dim))
+            .and_then(|x| x.checked_mul(4));
+        check_bytes(
+            kn,
+            "q",
+            qo_need.and_then(|x| x.checked_add(q_off)),
+            q.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "out",
+            qo_need.and_then(|x| x.checked_add(out_off)),
+            out.bytes(),
+        )?;
         let total_kv_len = pos0.checked_add(batch).ok_or(Refusal::Size)?;
         let split_params = pack_u32s(&[
             u32_of(batch)?,
@@ -715,7 +888,7 @@ impl NanbeigeMetalKernels {
             grid: [u32_of(n_splits)?, u32_of(n_heads)?, u32_of(batch)?],
             block: [128, 1, 1],
             args: &[
-                Arg::Buffer(q),
+                Arg::BufferOffset(q, q_off),
                 Arg::Buffer(k_cache),
                 Arg::Buffer(v_cache),
                 Arg::Buffer(part_o),
@@ -740,7 +913,127 @@ impl NanbeigeMetalKernels {
                 Arg::Buffer(part_o),
                 Arg::Buffer(part_m),
                 Arg::Buffer(part_l),
-                Arg::Buffer(out),
+                Arg::BufferOffset(out, out_off),
+                Arg::Bytes(&comb_params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
+    /// Split-K GQA FlashAttention (causal for Nanbeige, bidirectional for DFlash2).
+    pub fn gqa_attn(
+        &self,
+        cb: &mut CommandBatch<'_>,
+        q: &Buffer,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        part_o: &Buffer,
+        part_m: &Buffer,
+        part_l: &Buffer,
+        out: &Buffer,
+        batch: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        layer_idx: usize,
+        ctx_cap: usize,
+        pos0: usize,
+        n_splits: usize,
+        causal: bool,
+    ) -> Result<(), Refusal> {
+        self.gqa_attn_at(
+            cb, q, 0, k_cache, v_cache, part_o, part_m, part_l, out, 0, batch, n_heads, n_kv_heads,
+            head_dim, layer_idx, ctx_cap, pos0, n_splits, causal,
+        )
+    }
+
+    /// Split-K GQA FlashAttention over symmetric `Q8_0` KV cache with `q` and `out` byte offsets.
+    pub fn gqa_attn_q8_0_at(
+        &self,
+        cb: &mut CommandBatch<'_>,
+        q: &Buffer,
+        q_off: usize,
+        k_cache: &Buffer,
+        v_cache: &Buffer,
+        part_o: &Buffer,
+        part_m: &Buffer,
+        part_l: &Buffer,
+        out: &Buffer,
+        out_off: usize,
+        batch: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        layer_idx: usize,
+        ctx_cap: usize,
+        pos0: usize,
+        n_splits: usize,
+        causal: bool,
+    ) -> Result<(), Refusal> {
+        let kn = "nb_gqa_attn_q8_0";
+        if head_dim != 128 || n_splits == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+            return Err(shape(kn, "invalid GQA geometry"));
+        }
+        let qo_need = batch
+            .checked_mul(n_heads)
+            .and_then(|x| x.checked_mul(head_dim))
+            .and_then(|x| x.checked_mul(4));
+        check_bytes(
+            kn,
+            "q",
+            qo_need.and_then(|x| x.checked_add(q_off)),
+            q.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "out",
+            qo_need.and_then(|x| x.checked_add(out_off)),
+            out.bytes(),
+        )?;
+        let total_kv_len = pos0.checked_add(batch).ok_or(Refusal::Size)?;
+        let split_params = pack_u32s(&[
+            u32_of(batch)?,
+            u32_of(n_heads)?,
+            u32_of(n_kv_heads)?,
+            u32_of(head_dim)?,
+            u32_of(layer_idx)?,
+            u32_of(ctx_cap)?,
+            u32_of(pos0)?,
+            u32_of(n_splits)?,
+            u32::from(causal),
+            u32_of(total_kv_len)?,
+        ]);
+        cb.dispatch(&RawDispatch {
+            pipeline: self.pipe(GQA_SPLITK_Q8_0)?,
+            grid: [u32_of(n_splits)?, u32_of(n_heads)?, u32_of(batch)?],
+            block: [128, 1, 1],
+            args: &[
+                Arg::BufferOffset(q, q_off),
+                Arg::Buffer(k_cache),
+                Arg::Buffer(v_cache),
+                Arg::Buffer(part_o),
+                Arg::Buffer(part_m),
+                Arg::Buffer(part_l),
+                Arg::Bytes(&split_params),
+            ],
+            threadgroup_mem: &[],
+        })?;
+
+        let comb_params = pack_u32s(&[
+            u32_of(batch)?,
+            u32_of(n_heads)?,
+            u32_of(head_dim)?,
+            u32_of(n_splits)?,
+        ]);
+        cb.dispatch(&RawDispatch {
+            pipeline: self.pipe(GQA_COMBINE)?,
+            grid: [u32_of(n_heads)?, u32_of(batch)?, 1],
+            block: [128, 1, 1],
+            args: &[
+                Arg::Buffer(part_o),
+                Arg::Buffer(part_m),
+                Arg::Buffer(part_l),
+                Arg::BufferOffset(out, out_off),
                 Arg::Bytes(&comb_params),
             ],
             threadgroup_mem: &[],
@@ -768,58 +1061,10 @@ impl NanbeigeMetalKernels {
         n_splits: usize,
         causal: bool,
     ) -> Result<(), Refusal> {
-        let kn = "nb_gqa_attn_q8_0";
-        if head_dim != 128 || n_splits == 0 || !n_heads.is_multiple_of(n_kv_heads) {
-            return Err(shape(kn, "invalid GQA geometry"));
-        }
-        let total_kv_len = pos0.checked_add(batch).ok_or(Refusal::Size)?;
-        let split_params = pack_u32s(&[
-            u32_of(batch)?,
-            u32_of(n_heads)?,
-            u32_of(n_kv_heads)?,
-            u32_of(head_dim)?,
-            u32_of(layer_idx)?,
-            u32_of(ctx_cap)?,
-            u32_of(pos0)?,
-            u32_of(n_splits)?,
-            u32::from(causal),
-            u32_of(total_kv_len)?,
-        ]);
-        cb.dispatch(&RawDispatch {
-            pipeline: self.pipe(GQA_SPLITK_Q8_0)?,
-            grid: [u32_of(n_splits)?, u32_of(n_heads)?, u32_of(batch)?],
-            block: [128, 1, 1],
-            args: &[
-                Arg::Buffer(q),
-                Arg::Buffer(k_cache),
-                Arg::Buffer(v_cache),
-                Arg::Buffer(part_o),
-                Arg::Buffer(part_m),
-                Arg::Buffer(part_l),
-                Arg::Bytes(&split_params),
-            ],
-            threadgroup_mem: &[],
-        })?;
-
-        let comb_params = pack_u32s(&[
-            u32_of(batch)?,
-            u32_of(n_heads)?,
-            u32_of(head_dim)?,
-            u32_of(n_splits)?,
-        ]);
-        cb.dispatch(&RawDispatch {
-            pipeline: self.pipe(GQA_COMBINE)?,
-            grid: [u32_of(n_heads)?, u32_of(batch)?, 1],
-            block: [128, 1, 1],
-            args: &[
-                Arg::Buffer(part_o),
-                Arg::Buffer(part_m),
-                Arg::Buffer(part_l),
-                Arg::Buffer(out),
-                Arg::Bytes(&comb_params),
-            ],
-            threadgroup_mem: &[],
-        })
+        self.gqa_attn_q8_0_at(
+            cb, q, 0, k_cache, v_cache, part_o, part_m, part_l, out, 0, batch, n_heads, n_kv_heads,
+            head_dim, layer_idx, ctx_cap, pos0, n_splits, causal,
+        )
     }
 
     /// Copy `[batch, hidden]` into interleaved tap buffer `[batch, n_taps, hidden]`.
@@ -848,6 +1093,50 @@ impl NanbeigeMetalKernels {
         })
     }
 
+    /// Copy `num_rows` contiguous rows starting at `src_row0` from `src` to `dst` at `dst_off`.
+    pub fn copy_rows_at(
+        &self,
+        cb: &mut CommandBatch<'_>,
+        src: &Buffer,
+        dst: &Buffer,
+        dst_off: usize,
+        cols: usize,
+        src_row0: usize,
+        num_rows: usize,
+    ) -> Result<(), Refusal> {
+        let kn = "nb_copy_rows";
+        check_bytes(
+            kn,
+            "src",
+            src_row0
+                .checked_add(num_rows)
+                .and_then(|r| r.checked_mul(cols))
+                .and_then(|n| n.checked_mul(4)),
+            src.bytes(),
+        )?;
+        check_bytes(
+            kn,
+            "dst",
+            num_rows
+                .checked_mul(cols)
+                .and_then(|n| n.checked_mul(4))
+                .and_then(|b| b.checked_add(dst_off)),
+            dst.bytes(),
+        )?;
+        let params = pack_u32s(&[u32_of(cols)?, u32_of(src_row0)?, u32_of(num_rows)?]);
+        cb.dispatch(&RawDispatch {
+            pipeline: self.pipe(COPY_ROWS)?,
+            grid: [u32_of(cols.div_ceil(256))?, u32_of(num_rows)?, 1],
+            block: [256, 1, 1],
+            args: &[
+                Arg::Buffer(src),
+                Arg::BufferOffset(dst, dst_off),
+                Arg::Bytes(&params),
+            ],
+            threadgroup_mem: &[],
+        })
+    }
+
     /// Copy `num_rows` contiguous rows starting at `src_row0` from `src` to `dst[0..]`.
     pub fn copy_rows(
         &self,
@@ -858,14 +1147,7 @@ impl NanbeigeMetalKernels {
         src_row0: usize,
         num_rows: usize,
     ) -> Result<(), Refusal> {
-        let params = pack_u32s(&[u32_of(cols)?, u32_of(src_row0)?, u32_of(num_rows)?]);
-        cb.dispatch(&RawDispatch {
-            pipeline: self.pipe(COPY_ROWS)?,
-            grid: [u32_of(cols.div_ceil(256))?, u32_of(num_rows)?, 1],
-            block: [256, 1, 1],
-            args: &[Arg::Buffer(src), Arg::Buffer(dst), Arg::Bytes(&params)],
-            threadgroup_mem: &[],
-        })
+        self.copy_rows_at(cb, src, dst, 0, cols, src_row0, num_rows)
     }
 
     /// DFlash2 dynamic grouped depthwise conv (`kernel_size = 2`).
@@ -1104,6 +1386,7 @@ struct NanbeigeMetalScratch {
     argmax_val: Buffer,
     argmax_idx: Buffer,
     out_tok: Buffer,
+    early_hidden: Buffer,
     taps: Option<Buffer>,
     taps_layers_cap: usize,
 }
@@ -1182,6 +1465,7 @@ pub struct NanbeigeMetalEngine {
     k_cache: Buffer,
     v_cache: Buffer,
     scratch: NanbeigeMetalScratch,
+    early_loop_primed_pos: Option<usize>,
     active_lora: Option<NanbeigeMetalLora>,
 }
 
@@ -1369,6 +1653,7 @@ impl NanbeigeMetalEngine {
             argmax_val: alloc_buf(&device, max_b * ARGMAX_BLOCKS * 4, &mut vram_bytes)?,
             argmax_idx: alloc_buf(&device, max_b * ARGMAX_BLOCKS * 4, &mut vram_bytes)?,
             out_tok: alloc_buf(&device, max_b * 4, &mut vram_bytes)?,
+            early_hidden: alloc_buf(&device, h * 4, &mut vram_bytes)?,
             taps: None,
             taps_layers_cap: 0,
         };
@@ -1394,6 +1679,7 @@ impl NanbeigeMetalEngine {
             k_cache,
             v_cache,
             scratch,
+            early_loop_primed_pos: None,
             active_lora: None,
         })
     }
@@ -1467,6 +1753,7 @@ impl NanbeigeMetalEngine {
     /// Reset KV sequence position to 0.
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.early_loop_primed_pos = None;
     }
 
     /// Truncate KV cache position back to `new_pos <= self.pos`.
@@ -1474,6 +1761,14 @@ impl NanbeigeMetalEngine {
         if new_pos < self.pos {
             self.pos = new_pos;
         }
+        self.early_loop_primed_pos = None;
+    }
+
+    /// Whether this model supports zero-weight pipelined early-loop
+    /// self-speculation (`num_loops == 2`).
+    #[must_use]
+    pub const fn supports_early_loop_spec(&self) -> bool {
+        self.cfg.num_loops == 2
     }
 
     /// Whether a hot-swap LoRA adapter is currently active on Metal.
@@ -1491,6 +1786,7 @@ impl NanbeigeMetalEngine {
     /// Detach, zeroize, and free any currently active hot-swap LoRA adapter.
     pub fn clear_active_lora(&mut self) {
         self.active_lora = None;
+        self.early_loop_primed_pos = None;
     }
 
     /// Validate and upload a hot-swap [`crate::lora::LoraAdapter`] onto Metal
@@ -1576,6 +1872,7 @@ impl NanbeigeMetalEngine {
             pairs: gpu_pairs,
             scratch_h,
         });
+        self.early_loop_primed_pos = None;
         Ok(())
     }
 
@@ -1882,6 +2179,7 @@ impl NanbeigeMetalEngine {
         if tokens.is_empty() {
             return Err(shape("nanbeige_metal prefill", "empty token slice"));
         }
+        self.early_loop_primed_pos = None;
         if self.pos + tokens.len() > self.ctx_cap {
             return Err(shape(
                 "nanbeige_metal prefill",
@@ -1944,6 +2242,7 @@ impl NanbeigeMetalEngine {
                 format!("pos {} reached ctx_cap {}", self.pos, self.ctx_cap),
             ));
         }
+        self.early_loop_primed_pos = None;
         let pos0 = self.pos;
         self.scratch.toks.upload_at(0, &token.to_le_bytes())?;
         let cs =
@@ -1958,6 +2257,606 @@ impl NanbeigeMetalEngine {
         let mut out_bytes = [0_u8; 4];
         self.scratch.out_tok.download_at(0, &mut out_bytes)?;
         Ok(u32::from_le_bytes(out_bytes))
+    }
+
+    /// Prime zero-weight pipelined early-loop self-speculation (`arXiv:2612.25599`):
+    /// executes Loop 0 for `token` at `self.pos` without advancing `self.pos`,
+    /// caches the inter-loop hidden state, and returns the Loop-0 greedy draft token.
+    pub fn early_loop_prime(&mut self, token: u32) -> Result<u32, Refusal> {
+        if !self.supports_early_loop_spec() {
+            return Err(shape(
+                "nanbeige_metal early_loop_prime",
+                "model does not support 2-loop early-loop self-speculation",
+            ));
+        }
+        if self.pos >= self.ctx_cap {
+            return Err(shape(
+                "nanbeige_metal early_loop_prime",
+                format!("pos {} reached ctx_cap {}", self.pos, self.ctx_cap),
+            ));
+        }
+        let pos0 = self.pos;
+        self.scratch.toks.upload_at(0, &token.to_le_bytes())?;
+        let cs =
+            rope_cos_sin_batch_bytes(self.cfg.head_dim, pos0, 1, f64::from(self.cfg.rope_theta));
+        self.scratch.cos_sin.upload_at(0, &cs)?;
+
+        let k = &self.kernels;
+        let s = &self.scratch;
+        let h = self.cfg.hidden_size;
+        let ffn = self.cfg.ffn_size;
+        let eps = self.cfg.rms_norm_eps;
+        let n_layers = self.cfg.n_layers;
+
+        let mut cb = self.device.batch()?;
+        k.embed_lookup(&mut cb, &self.token_embd, &s.toks, &s.hidden, 1)?;
+        for il in 0..n_layers {
+            let lw = &self.layers[il];
+            k.rmsnorm(&mut cb, &s.hidden, &lw.attn_norm, &s.normed, h, 1, eps)?;
+            k.gemm(&mut cb, &lw.attn_q, &s.normed, &s.q, 1)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                il,
+                crate::lora::LoraTarget::QProj,
+                &s.normed,
+                &s.q,
+                1,
+            )?;
+            k.gemm(&mut cb, &lw.attn_k, &s.normed, &s.k, 1)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                il,
+                crate::lora::LoraTarget::KProj,
+                &s.normed,
+                &s.k,
+                1,
+            )?;
+            k.gemm(&mut cb, &lw.attn_v, &s.normed, &s.v, 1)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                il,
+                crate::lora::LoraTarget::VProj,
+                &s.normed,
+                &s.v,
+                1,
+            )?;
+            match self.kv_quant {
+                NanbeigeKvQuant::F16 => {
+                    k.rope_kv_norm(
+                        &mut cb,
+                        &s.q,
+                        &s.k,
+                        &s.v,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.cos_sin,
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                        pos0,
+                    )?;
+                    k.gqa_attn(
+                        &mut cb,
+                        &s.q,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.part_o,
+                        &s.part_m,
+                        &s.part_l,
+                        &s.attn_out,
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                        pos0,
+                        ATTN_SPLITS_DECODE,
+                        true,
+                    )?;
+                }
+                NanbeigeKvQuant::Q8_0 => {
+                    k.rope_kv_norm_q8_0(
+                        &mut cb,
+                        &s.q,
+                        &s.k,
+                        &s.v,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.cos_sin,
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                        pos0,
+                    )?;
+                    k.gqa_attn_q8_0(
+                        &mut cb,
+                        &s.q,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.part_o,
+                        &s.part_m,
+                        &s.part_l,
+                        &s.attn_out,
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                        pos0,
+                        ATTN_SPLITS_DECODE,
+                        true,
+                    )?;
+                }
+            }
+            k.gemm(&mut cb, &lw.attn_output, &s.attn_out, &s.proj_out, 1)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                il,
+                crate::lora::LoraTarget::OProj,
+                &s.attn_out,
+                &s.proj_out,
+                1,
+            )?;
+            k.add_rmsnorm(
+                &mut cb,
+                &s.hidden,
+                &s.proj_out,
+                &lw.ffn_norm,
+                &s.normed,
+                h,
+                1,
+                eps,
+            )?;
+            k.gemm(&mut cb, &lw.ffn_gate, &s.normed, &s.gate, 1)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                il,
+                crate::lora::LoraTarget::GateProj,
+                &s.normed,
+                &s.gate,
+                1,
+            )?;
+            k.gemm(&mut cb, &lw.ffn_up, &s.normed, &s.up, 1)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                il,
+                crate::lora::LoraTarget::UpProj,
+                &s.normed,
+                &s.up,
+                1,
+            )?;
+            k.swiglu(&mut cb, &s.gate, &s.up, &s.gate, ffn, 1)?;
+            k.gemm(&mut cb, &lw.ffn_down, &s.gate, &s.proj_out, 1)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                il,
+                crate::lora::LoraTarget::DownProj,
+                &s.gate,
+                &s.proj_out,
+                1,
+            )?;
+            if self.cfg.has_inter_loop_norm(il) {
+                k.add_rmsnorm(
+                    &mut cb,
+                    &s.hidden,
+                    &s.proj_out,
+                    &self.output_norm,
+                    &s.hidden,
+                    h,
+                    1,
+                    eps,
+                )?;
+            } else {
+                k.add(&mut cb, &s.hidden, &s.proj_out, h)?;
+            }
+        }
+        k.copy_rows(&mut cb, &s.hidden, &s.early_hidden, h, 0, 1)?;
+        if self.cfg.has_inter_loop_norm(n_layers - 1) {
+            k.gemm(&mut cb, self.lm_head(), &s.early_hidden, &s.logits, 1)?;
+        } else {
+            k.rmsnorm(
+                &mut cb,
+                &s.early_hidden,
+                &self.output_norm,
+                &s.normed,
+                h,
+                1,
+                eps,
+            )?;
+            k.gemm(&mut cb, self.lm_head(), &s.normed, &s.logits, 1)?;
+        }
+        k.argmax(
+            &mut cb,
+            &s.logits,
+            &s.argmax_val,
+            &s.argmax_idx,
+            &s.out_tok,
+            self.cfg.vocab_size,
+            1,
+        )?;
+        cb.finish()?;
+
+        let mut out_bytes = [0_u8; 4];
+        self.scratch.out_tok.download_at(0, &mut out_bytes)?;
+        self.early_loop_primed_pos = Some(pos0);
+        Ok(u32::from_le_bytes(out_bytes))
+    }
+
+    /// Execute one zero-weight pipelined dual-loop (`B = 2`) step on Metal 4,
+    /// verifying the primed token in Loop 1 at `self.pos` while simultaneously
+    /// running Loop 0 for `draft_token` at `self.pos + 1` in a single weight pass.
+    pub fn early_loop_step(&mut self, draft_token: u32) -> Result<(u32, u32, bool), Refusal> {
+        if !self.supports_early_loop_spec() {
+            return Err(shape(
+                "nanbeige_metal early_loop_step",
+                "model does not support 2-loop early-loop self-speculation",
+            ));
+        }
+        if self.early_loop_primed_pos != Some(self.pos) {
+            return Err(shape(
+                "nanbeige_metal early_loop_step",
+                "early-loop self-speculation is not primed for current pos",
+            ));
+        }
+        if self.pos + 2 > self.ctx_cap {
+            return Err(shape(
+                "nanbeige_metal early_loop_step",
+                format!("pos {} + 2 exceeds ctx_cap {}", self.pos, self.ctx_cap),
+            ));
+        }
+        let pos0 = self.pos;
+        self.scratch.toks.upload_at(0, &draft_token.to_le_bytes())?;
+        let cs =
+            rope_cos_sin_batch_bytes(self.cfg.head_dim, pos0, 2, f64::from(self.cfg.rope_theta));
+        self.scratch.cos_sin.upload_at(0, &cs)?;
+
+        let k = &self.kernels;
+        let s = &self.scratch;
+        let h = self.cfg.hidden_size;
+        let qw = self.cfg.q_width();
+        let kvw = self.cfg.kv_width();
+        let ffn = self.cfg.ffn_size;
+        let eps = self.cfg.rms_norm_eps;
+        let n_layers = self.cfg.n_layers;
+        let h_bytes = h * 4;
+        let qw_bytes = qw * 4;
+        let kvw_bytes = kvw * 4;
+        let cs_row_bytes = (self.cfg.head_dim / 2) * 8;
+
+        let mut cb = self.device.batch()?;
+        k.copy_rows_at(&mut cb, &s.early_hidden, &s.hidden, 0, h, 0, 1)?;
+        k.embed_lookup_at(&mut cb, &self.token_embd, &s.toks, &s.hidden, h_bytes, 1)?;
+
+        for phys in 0..n_layers {
+            let lw = &self.layers[phys];
+            k.rmsnorm(&mut cb, &s.hidden, &lw.attn_norm, &s.normed, h, 2, eps)?;
+            k.gemm(&mut cb, &lw.attn_q, &s.normed, &s.q, 2)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                phys,
+                crate::lora::LoraTarget::QProj,
+                &s.normed,
+                &s.q,
+                2,
+            )?;
+            k.gemm(&mut cb, &lw.attn_k, &s.normed, &s.k, 2)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                phys,
+                crate::lora::LoraTarget::KProj,
+                &s.normed,
+                &s.k,
+                2,
+            )?;
+            k.gemm(&mut cb, &lw.attn_v, &s.normed, &s.v, 2)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                phys,
+                crate::lora::LoraTarget::VProj,
+                &s.normed,
+                &s.v,
+                2,
+            )?;
+
+            match self.kv_quant {
+                NanbeigeKvQuant::F16 => {
+                    k.rope_kv_norm_at(
+                        &mut cb,
+                        &s.q,
+                        0,
+                        &s.k,
+                        0,
+                        &s.v,
+                        0,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.cos_sin,
+                        0,
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        n_layers + phys,
+                        self.ctx_cap,
+                        pos0,
+                    )?;
+                    k.gqa_attn_at(
+                        &mut cb,
+                        &s.q,
+                        0,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.part_o,
+                        &s.part_m,
+                        &s.part_l,
+                        &s.attn_out,
+                        0,
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        n_layers + phys,
+                        self.ctx_cap,
+                        pos0,
+                        ATTN_SPLITS_DECODE,
+                        true,
+                    )?;
+                    k.rope_kv_norm_at(
+                        &mut cb,
+                        &s.q,
+                        qw_bytes,
+                        &s.k,
+                        kvw_bytes,
+                        &s.v,
+                        kvw_bytes,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.cos_sin,
+                        cs_row_bytes,
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        phys,
+                        self.ctx_cap,
+                        pos0 + 1,
+                    )?;
+                    k.gqa_attn_at(
+                        &mut cb,
+                        &s.q,
+                        qw_bytes,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.part_o,
+                        &s.part_m,
+                        &s.part_l,
+                        &s.attn_out,
+                        qw_bytes,
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        phys,
+                        self.ctx_cap,
+                        pos0 + 1,
+                        ATTN_SPLITS_DECODE,
+                        true,
+                    )?;
+                }
+                NanbeigeKvQuant::Q8_0 => {
+                    k.rope_kv_norm_q8_0_at(
+                        &mut cb,
+                        &s.q,
+                        0,
+                        &s.k,
+                        0,
+                        &s.v,
+                        0,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.cos_sin,
+                        0,
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        n_layers + phys,
+                        self.ctx_cap,
+                        pos0,
+                    )?;
+                    k.gqa_attn_q8_0_at(
+                        &mut cb,
+                        &s.q,
+                        0,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.part_o,
+                        &s.part_m,
+                        &s.part_l,
+                        &s.attn_out,
+                        0,
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        n_layers + phys,
+                        self.ctx_cap,
+                        pos0,
+                        ATTN_SPLITS_DECODE,
+                        true,
+                    )?;
+                    k.rope_kv_norm_q8_0_at(
+                        &mut cb,
+                        &s.q,
+                        qw_bytes,
+                        &s.k,
+                        kvw_bytes,
+                        &s.v,
+                        kvw_bytes,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.cos_sin,
+                        cs_row_bytes,
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        phys,
+                        self.ctx_cap,
+                        pos0 + 1,
+                    )?;
+                    k.gqa_attn_q8_0_at(
+                        &mut cb,
+                        &s.q,
+                        qw_bytes,
+                        &self.k_cache,
+                        &self.v_cache,
+                        &s.part_o,
+                        &s.part_m,
+                        &s.part_l,
+                        &s.attn_out,
+                        qw_bytes,
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        phys,
+                        self.ctx_cap,
+                        pos0 + 1,
+                        ATTN_SPLITS_DECODE,
+                        true,
+                    )?;
+                }
+            }
+
+            k.gemm(&mut cb, &lw.attn_output, &s.attn_out, &s.proj_out, 2)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                phys,
+                crate::lora::LoraTarget::OProj,
+                &s.attn_out,
+                &s.proj_out,
+                2,
+            )?;
+            k.add_rmsnorm(
+                &mut cb,
+                &s.hidden,
+                &s.proj_out,
+                &lw.ffn_norm,
+                &s.normed,
+                h,
+                2,
+                eps,
+            )?;
+
+            k.gemm(&mut cb, &lw.ffn_gate, &s.normed, &s.gate, 2)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                phys,
+                crate::lora::LoraTarget::GateProj,
+                &s.normed,
+                &s.gate,
+                2,
+            )?;
+            k.gemm(&mut cb, &lw.ffn_up, &s.normed, &s.up, 2)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                phys,
+                crate::lora::LoraTarget::UpProj,
+                &s.normed,
+                &s.up,
+                2,
+            )?;
+            k.swiglu(&mut cb, &s.gate, &s.up, &s.gate, ffn, 2)?;
+            k.gemm(&mut cb, &lw.ffn_down, &s.gate, &s.proj_out, 2)?;
+            self.maybe_apply_lora(
+                &mut cb,
+                phys,
+                crate::lora::LoraTarget::DownProj,
+                &s.gate,
+                &s.proj_out,
+                2,
+            )?;
+
+            if phys + 1 == n_layers {
+                k.add_rmsnorm_at(
+                    &mut cb,
+                    &s.hidden,
+                    0,
+                    &s.proj_out,
+                    0,
+                    &self.output_norm,
+                    &s.normed,
+                    0,
+                    h,
+                    1,
+                    eps,
+                )?;
+                if self.cfg.has_inter_loop_norm(phys) {
+                    k.add_rmsnorm_at(
+                        &mut cb,
+                        &s.hidden,
+                        h_bytes,
+                        &s.proj_out,
+                        h_bytes,
+                        &self.output_norm,
+                        &s.hidden,
+                        h_bytes,
+                        h,
+                        1,
+                        eps,
+                    )?;
+                    k.copy_rows_at(&mut cb, &s.hidden, &s.normed, h_bytes, h, 1, 1)?;
+                } else {
+                    k.add_rmsnorm_at(
+                        &mut cb,
+                        &s.hidden,
+                        h_bytes,
+                        &s.proj_out,
+                        h_bytes,
+                        &self.output_norm,
+                        &s.normed,
+                        h_bytes,
+                        h,
+                        1,
+                        eps,
+                    )?;
+                }
+                k.copy_rows(&mut cb, &s.hidden, &s.early_hidden, h, 1, 1)?;
+            } else {
+                k.add(&mut cb, &s.hidden, &s.proj_out, 2 * h)?;
+            }
+        }
+
+        k.gemm(&mut cb, self.lm_head(), &s.normed, &s.logits, 2)?;
+        k.argmax(
+            &mut cb,
+            &s.logits,
+            &s.argmax_val,
+            &s.argmax_idx,
+            &s.out_tok,
+            self.cfg.vocab_size,
+            2,
+        )?;
+        cb.finish()?;
+
+        let mut out_bytes = [0_u8; 8];
+        self.scratch.out_tok.download_at(0, &mut out_bytes)?;
+        let verified = u32::from_le_bytes([out_bytes[0], out_bytes[1], out_bytes[2], out_bytes[3]]);
+        let next_draft =
+            u32::from_le_bytes([out_bytes[4], out_bytes[5], out_bytes[6], out_bytes[7]]);
+        self.pos = pos0 + 1;
+        let accepted = verified == draft_token;
+        self.early_loop_primed_pos = accepted.then_some(self.pos);
+        Ok((verified, next_draft, accepted))
     }
 
     /// Read the last single-token logits row (`[vocab]`) from unified GPU memory.
@@ -2002,6 +2901,7 @@ impl NanbeigeMetalEngine {
                 format!("pos {} + {b} exceeds ctx_cap {}", self.pos, self.ctx_cap),
             ));
         }
+        self.early_loop_primed_pos = None;
         self.ensure_taps_buf(tap_layers.len())?;
 
         let pos0 = self.pos;
@@ -2243,6 +3143,7 @@ impl NanbeigeMetalEngine {
             }
         }
         self.pos = copy_len;
+        self.early_loop_primed_pos = None;
         Ok(())
     }
 }
@@ -3657,5 +4558,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn metal_early_loop_self_spec_matches_standalone_losslessly() {
+        let Some(model_path) = std::env::var_os("SLIPSTONE_TEST_NANBEIGE_GGUF") else {
+            return;
+        };
+        let Ok(dev) = Device::open() else { return };
+        let mut engine = NanbeigeMetalEngine::load(dev, Path::new(&model_path), 4096).unwrap();
+        assert!(engine.supports_early_loop_spec());
+        let prompt = engine.tokenizer().encode_single_turn(
+            None,
+            "Write a short Rust function to compute fibonacci.",
+            false,
+        );
+        let n = 64_usize;
+
+        let first = engine.prefill(&prompt).unwrap();
+        let mut baseline = vec![first];
+        let mut cur = first;
+        let t_base = std::time::Instant::now();
+        for _ in 1..n {
+            cur = engine.step_decode(cur).unwrap();
+            baseline.push(cur);
+            if engine.tokenizer().is_stop(cur) {
+                break;
+            }
+        }
+        let base_s = t_base.elapsed().as_secs_f64();
+
+        engine.reset();
+        let first_e = engine.prefill(&prompt).unwrap();
+        assert_eq!(first_e, first);
+        let mut spec = vec![first_e];
+        let mut draft = engine.early_loop_prime(first_e).unwrap();
+        let mut accepted = 0_usize;
+        let mut rounds = 0_usize;
+        let t_spec = std::time::Instant::now();
+        while spec.len() < baseline.len() {
+            let (verified, next_draft, ok) = engine.early_loop_step(draft).unwrap();
+            rounds += 1;
+            if ok {
+                accepted += 1;
+            }
+            spec.push(verified);
+            if engine.tokenizer().is_stop(verified) || spec.len() >= baseline.len() {
+                break;
+            }
+            draft = if ok {
+                next_draft
+            } else {
+                engine.early_loop_prime(verified).unwrap()
+            };
+        }
+        let spec_s = t_spec.elapsed().as_secs_f64();
+        eprintln!(
+            "Early-loop Metal 4: baseline {:.1} tok/s vs early-loop {:.1} tok/s ({:.2}x), accept={accepted}/{rounds} ({:.1}%)",
+            (baseline.len() - 1) as f64 / base_s,
+            (spec.len() - 1) as f64 / spec_s,
+            base_s / spec_s,
+            100.0 * accepted as f64 / rounds.max(1) as f64
+        );
+        assert_eq!(
+            spec, baseline,
+            "Metal early-loop self-speculation must match standalone greedy tokens exactly"
+        );
+        engine.reset();
+        assert!(engine.early_loop_step(0).is_err());
     }
 }

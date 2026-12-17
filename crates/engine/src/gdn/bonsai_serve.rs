@@ -405,6 +405,25 @@ pub(crate) fn render_system_segments(
     (segs, slot, no_think)
 }
 
+/// Extract inline `<think>...</think>` reasoning from an assistant message's
+/// `content` when `reasoning_content` (`thinking`) is empty, matching
+/// SmolSwarm-9B's prefix-preserving template so multi-turn clients that replay
+/// raw assistant text never double-wrap `<think>\n\n</think>\n\n<think>...`
+/// and break KV prefix reuse.
+pub(crate) fn split_inline_think<'a>(thinking: &'a str, content: &'a str) -> (&'a str, &'a str) {
+    let t = thinking.trim();
+    let c = content.trim();
+    if !t.is_empty() {
+        return (t, c);
+    }
+    if let Some(rest) = c.strip_prefix("<think>")
+        && let Some((inner, after)) = rest.split_once("</think>")
+    {
+        return (inner.trim(), after.trim());
+    }
+    ("", c)
+}
+
 /// The prompt Bonsai 2.5's own chat template makes of `turn` as control/text
 /// segments (so untrusted message text, tool results, tool declarations, and
 /// tool arguments are tokenized with [`BonsaiTokenizer::encode_text`] and can
@@ -440,8 +459,8 @@ pub(crate) fn render_turn_segments(
                 }
             }
             "assistant" => {
+                let (thinking, answer) = split_inline_think(&m.thinking, &m.content);
                 push_control(&mut segs, "<|im_start|>assistant\n<think>\n");
-                let thinking = m.thinking.trim();
                 if thinking.is_empty() {
                     push_control(&mut segs, "\n");
                 } else {
@@ -449,11 +468,11 @@ pub(crate) fn render_turn_segments(
                     push_text(&mut segs, "\n");
                 }
                 push_control(&mut segs, "</think>\n\n");
-                push_text(&mut segs, content);
+                push_text(&mut segs, answer);
                 for (n, call) in m.tool_calls.iter().enumerate() {
                     if n > 0 {
                         push_control(&mut segs, "\n");
-                    } else if !content.is_empty() {
+                    } else if !answer.is_empty() {
                         push_text(&mut segs, "\n\n");
                     }
                     push_control(&mut segs, "<tool_call>\n");
@@ -1928,7 +1947,8 @@ impl BonsaiServeModel<'_> {
             .engine
             .prefill(self.stream, suffix)
             .map_err(|e| format!("prefill: {e}"))?;
-        if policy == CachePolicy::Private {
+        let track_live = policy == CachePolicy::Private;
+        if track_live {
             if stable == prompt.len() {
                 self.save_prefix_snapshot(req_scope, prompt);
             }
@@ -2042,6 +2062,9 @@ impl BonsaiServeModel<'_> {
                         .engine
                         .step_plain(self.stream, chosen)
                         .map_err(|e| format!("step_plain: {e}"))?;
+                    if track_live {
+                        self.device_tokens.push(chosen);
+                    }
                     row = 0;
                     cur = match &host {
                         Some(h) if calls_allowed && !answer_begun => {
@@ -2161,9 +2184,14 @@ impl BonsaiServeModel<'_> {
                     // must be one the guide takes: at the first it refuses (or that may
                     // not be written at all), the round is taken back to there and the
                     // token goes through the choice above.
+                    let before_round = self.device_tokens.len();
                     let Some((&last, taken)) = round.split_last() else {
                         break;
                     };
+                    if track_live {
+                        self.device_tokens.push(chosen);
+                        self.device_tokens.extend_from_slice(taken);
+                    }
                     cur = last;
                     row = taken.len();
                     for (j, &tok) in taken.iter().enumerate() {
@@ -2181,6 +2209,9 @@ impl BonsaiServeModel<'_> {
                             self.engine
                                 .rewind_round(self.stream, j)
                                 .map_err(|e| format!("rewind_round: {e}"))?;
+                            if track_live {
+                                self.device_tokens.truncate(before_round + 1 + j);
+                            }
                             self.trace_take_backs.push((j, taken.len()));
                             cur = tok;
                             row = j;
@@ -2292,6 +2323,9 @@ impl BonsaiServeModel<'_> {
                     .engine
                     .step_plain(self.stream, tok_id)
                     .map_err(|e| format!("post-think step_plain: {e}"))?;
+                if track_live {
+                    self.device_tokens.push(tok_id);
+                }
                 if let Some(h) = &host {
                     first_ans = self.draw(0, &h.sampler, Some(&h.history), None)?;
                 }
@@ -2355,6 +2389,9 @@ impl BonsaiServeModel<'_> {
                         .engine
                         .step_plain(self.stream, last_injected)
                         .map_err(|e| format!("cap step: {e}"))?;
+                    if track_live {
+                        self.device_tokens.push(last_injected);
+                    }
                     last_injected = cid;
                 }
                 if self.engine.pos() + 1 < self.engine.max_seq() {
@@ -2362,6 +2399,9 @@ impl BonsaiServeModel<'_> {
                         .engine
                         .step_plain(self.stream, last_injected)
                         .map_err(|e| format!("cap resume: {e}"))?;
+                    if track_live {
+                        self.device_tokens.push(last_injected);
+                    }
                     if let Some(h) = &host {
                         next_tok = self.draw(0, &h.sampler, Some(&h.history), None)?;
                     }
@@ -2395,6 +2435,12 @@ impl BonsaiServeModel<'_> {
                         .step_mtp_until(self.stream, tok_id, self.opts.draft_len, stop_tok)
                 }
                 .map_err(|e| format!("step_mtp: {e}"))?;
+                if track_live {
+                    self.device_tokens.push(tok_id);
+                    if let Some(accepted) = chunk.get(..chunk.len().saturating_sub(1)) {
+                        self.device_tokens.extend_from_slice(accepted);
+                    }
+                }
                 for t in chunk {
                     pending.push_back(t);
                 }
@@ -2403,6 +2449,9 @@ impl BonsaiServeModel<'_> {
                     .engine
                     .step_plain(self.stream, tok_id)
                     .map_err(|e| format!("step_plain: {e}"))?;
+                if track_live {
+                    self.device_tokens.push(tok_id);
+                }
                 // Drawn on the host: the step's logits, not the device's argmax.
                 if let Some(h) = &host {
                     t = self.draw(0, &h.sampler, Some(&h.history), None)?;
@@ -2432,6 +2481,22 @@ impl BonsaiServeModel<'_> {
         if used_wrap {
             self.last_tokens.clear();
             self.last_tokens_valid = false;
+        }
+        // Save post-generation full-turn KV+GDN snapshot so multi-turn follow-ups
+        // and interleaved multi-agent swarms reuse both the prompt AND Turn 1's reply.
+        let clean_turn_tail = pending.is_empty()
+            || (ended
+                && pending.len() == 1
+                && self.device_tokens.last().copied().is_some_and(is_eos));
+        if track_live
+            && sink_alive
+            && !used_wrap
+            && clean_turn_tail
+            && self.device_tokens.len() > prompt.len()
+            && self.device_tokens.len() == self.engine.pos()
+        {
+            let full_tokens = self.device_tokens.clone();
+            self.save_prefix_snapshot(req_scope, &full_tokens);
         }
         Ok(Generated {
             tokens: emitted,
@@ -2767,6 +2832,63 @@ Thanks.<|im_end|>
 <|im_start|>assistant
 <think>
 "##
+        );
+    }
+
+    #[test]
+    fn inline_think_replay_is_prefix_preserving() {
+        let turn1 = render(&turn(
+            "medium",
+            vec![msg("system", "Be brief."), msg("user", "What is 2+2?")],
+            &[],
+        ));
+        // Client replays Turn 1 using raw inline `<think>...</think>` inside `content`
+        // (with empty `reasoning_content`) as well as an explicit `reasoning_content` turn.
+        let turn2_inline = render(&turn(
+            "medium",
+            vec![
+                msg("system", "Be brief."),
+                msg("user", "What is 2+2?"),
+                msg("assistant", "<think>\n2+2 is 4.\n</think>\n\n4"),
+                msg("user", "And +1?"),
+            ],
+            &[],
+        ));
+        let turn2_split = render(&turn(
+            "medium",
+            vec![
+                msg("system", "Be brief."),
+                msg("user", "What is 2+2?"),
+                said("2+2 is 4.", "4", &[]),
+                msg("user", "And +1?"),
+            ],
+            &[],
+        ));
+        assert_eq!(
+            turn2_inline, turn2_split,
+            "inline <think>...</think> replay must render identically to reasoning_content"
+        );
+        assert!(
+            turn2_inline.starts_with(&turn1),
+            "Turn 2 must preserve Turn 1's exact byte prefix for 100% KV cache reuse"
+        );
+
+        // Turn 3 with prose mentioning `</think>` (no leading `<think>`) must NOT be split.
+        let turn3 = render(&turn(
+            "medium",
+            vec![
+                msg("system", "Be brief."),
+                msg("user", "What is 2+2?"),
+                msg("assistant", "<think>\n2+2 is 4.\n</think>\n\n4"),
+                msg("user", "And +1?"),
+                msg("assistant", "Close tags with </think> in Qwen."),
+                msg("user", "Ok"),
+            ],
+            &[],
+        ));
+        assert!(turn3.starts_with(&turn2_inline));
+        assert!(
+            turn3.contains("<think>\n\n</think>\n\nClose tags with </think> in Qwen.<|im_end|>")
         );
     }
 

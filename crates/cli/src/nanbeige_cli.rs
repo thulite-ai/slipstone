@@ -230,6 +230,7 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
     let mut kv_quant = NanbeigeKvQuant::F16;
     let mut use_sample = false;
     let mut sampled_draft = false;
+    let mut early_loop_draft = false;
     let mut seed: Option<u64> = None;
     let mut deterministic = false;
     let mut cuda_driver: Option<PathBuf> = None;
@@ -262,6 +263,10 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
             }
             "--sampled-draft" => {
                 sampled_draft = true;
+                Ok(())
+            }
+            "--early-loop-draft" => {
+                early_loop_draft = true;
                 Ok(())
             }
             "--seed" => need()
@@ -328,6 +333,8 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
             } else {
                 ", DFlash2 enabled"
             }
+        } else if early_loop_draft && backend.supports_early_loop_spec() {
+            ", early-loop self-spec enabled"
         } else {
             ""
         }
@@ -352,6 +359,11 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
     };
     let plain_greedy = sampler.plain_greedy();
     let use_dflash2 = backend.has_drafter() && !deterministic && (plain_greedy || sampled_draft);
+    let use_early_loop = early_loop_draft
+        && !use_dflash2
+        && !deterministic
+        && plain_greedy
+        && backend.supports_early_loop_spec();
     let t_prefill = Instant::now();
     let first_greedy = match if use_dflash2 {
         backend.prefill_with_dflash2(&prompt_ids)
@@ -383,6 +395,7 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
     let mut generated = Vec::with_capacity(max_tokens);
     let mut drafted_total = 0_usize;
     let mut accepted_total = 0_usize;
+    let mut early_draft: Option<u32> = None;
     let t_decode = Instant::now();
 
     if max_tokens > 0 && !backend.tokenizer().is_stop(first) {
@@ -420,6 +433,36 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
                     }
                     Err(e) => {
                         eprintln!("slipstone run: DFlash2 decode failed: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            } else if use_early_loop && backend.pos() + 2 <= backend.ctx_cap() {
+                let draft = match early_draft.take() {
+                    Some(d) => d,
+                    None => match backend.early_loop_prime(cur) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            eprintln!("slipstone run: early-loop prime failed: {e}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                };
+                match backend.early_loop_step(draft) {
+                    Ok((verified, next_draft, accepted)) => {
+                        drafted_total += 1;
+                        if accepted {
+                            accepted_total += 1;
+                            early_draft = Some(next_draft);
+                        }
+                        if backend.tokenizer().is_stop(verified) {
+                            break;
+                        }
+                        generated.push(verified);
+                        history.push(verified);
+                        cur = verified;
+                    }
+                    Err(e) => {
+                        eprintln!("slipstone run: early-loop step failed: {e}");
                         return ExitCode::from(2);
                     }
                 }
@@ -476,8 +519,9 @@ fn run_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
         0.0
     };
     if drafted_total > 0 {
+        let spec_label = if use_dflash2 { "DFlash2" } else { "early-loop" };
         eprintln!(
-            "timings: prompt={} tok ({prefill_tps:.1} tok/s), generated={} tok ({decode_tps:.1} tok/s), DFlash2 accepted={accepted_total}/{drafted_total} ({:.1}%)",
+            "timings: prompt={} tok ({prefill_tps:.1} tok/s), generated={} tok ({decode_tps:.1} tok/s), {spec_label} accepted={accepted_total}/{drafted_total} ({:.1}%)",
             prompt_ids.len(),
             generated.len(),
             100.0 * accepted_total as f64 / drafted_total as f64
@@ -506,6 +550,7 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
     let mut thinking_cap: Option<usize> = Some(14_336);
     let mut use_recommended_sample = false;
     let mut sampled_draft = false;
+    let mut early_loop_draft = false;
     let mut presence_penalty: f32 = 0.0;
     let mut seed: Option<u64> = None;
     let mut prefix_slots: usize = 4;
@@ -576,6 +621,10 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
             }
             "--sampled-draft" => {
                 sampled_draft = true;
+                Ok(())
+            }
+            "--early-loop-draft" => {
+                early_loop_draft = true;
                 Ok(())
             }
             "--presence-penalty" => need()
@@ -795,13 +844,16 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
         adapter_dir,
         max_adapters,
         sampled_draft,
+        early_loop_draft,
     };
 
     let mut cfg = ServeConfig {
         alias: alias.clone(),
         ctx_size,
         max_output_tokens,
-        speculative: backend.has_drafter() && !deterministic,
+        speculative: (backend.has_drafter()
+            || (early_loop_draft && backend.supports_early_loop_spec()))
+            && !deterministic,
         api_key: resolved_key,
         max_queue,
         queue_timeout,
@@ -844,6 +896,8 @@ fn serve_cmd(args: &[String], scan_policy: ScanPolicy) -> ExitCode {
             } else {
                 ", DFlash2=on"
             }
+        } else if early_loop_draft && backend.supports_early_loop_spec() {
+            ", early-loop=on"
         } else {
             ""
         }
@@ -903,6 +957,7 @@ fn bench_cmd(args: &[String], out_json: Option<&str>, scan_policy: ScanPolicy) -
     let mut ctx_size: usize = 4096;
     let mut kv_quant = NanbeigeKvQuant::F16;
     let mut sampled_draft = false;
+    let mut early_loop_draft = false;
     let mut max_tokens: usize = 128;
     let mut cuda_driver: Option<PathBuf> = None;
     let mut out_path = out_json.map(PathBuf::from);
@@ -925,6 +980,10 @@ fn bench_cmd(args: &[String], out_json: Option<&str>, scan_policy: ScanPolicy) -
                 .map(|q| kv_quant = q),
             "--sampled-draft" => {
                 sampled_draft = true;
+                Ok(())
+            }
+            "--early-loop-draft" => {
+                early_loop_draft = true;
                 Ok(())
             }
             "--max-tokens" => need()
@@ -1159,7 +1218,87 @@ fn bench_cmd(args: &[String], out_json: Option<&str>, scan_policy: ScanPolicy) -
         };
     }
 
-    let all_ok = snap_ok && dflash2_exact;
+    // 5. Optional zero-weight pipelined early-loop self-speculation parity & throughput check
+    let mut early_loop_tps = 0.0_f64;
+    let mut early_loop_accept_pct = 0.0_f64;
+    let mut early_loop_exact = true;
+    let run_early_loop = early_loop_draft && backend.supports_early_loop_spec();
+    if run_early_loop {
+        // Warm up CUDA graphs once before timing steady-state throughput.
+        backend.reset();
+        let w_first = match backend.prefill(&prompt_ids, false) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("slipstone bench: early-loop warmup prefill failed: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        if backend.pos() + 2 <= backend.ctx_cap()
+            && let Ok(w_draft) = backend.early_loop_prime(w_first)
+        {
+            let _ = backend.early_loop_step(w_draft);
+        }
+
+        backend.reset();
+        let e_first = match backend.prefill(&prompt_ids, false) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("slipstone bench: early-loop prefill failed: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        if e_first != first {
+            early_loop_exact = false;
+        }
+        let mut e_toks = vec![e_first];
+        let mut drafted = 0_usize;
+        let mut accepted = 0_usize;
+        let te0 = Instant::now();
+        let mut cur_tok = e_first;
+        let mut draft_opt: Option<u32> = None;
+        while e_toks.len() < standalone.len() && backend.pos() + 2 <= backend.ctx_cap() {
+            let draft = match draft_opt.take() {
+                Some(d) => d,
+                None => match backend.early_loop_prime(cur_tok) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("slipstone bench: early-loop prime failed: {e}");
+                        return ExitCode::from(2);
+                    }
+                },
+            };
+            match backend.early_loop_step(draft) {
+                Ok((verified, next_draft, ok)) => {
+                    drafted += 1;
+                    if ok {
+                        accepted += 1;
+                        draft_opt = Some(next_draft);
+                    }
+                    e_toks.push(verified);
+                    cur_tok = verified;
+                    if backend.tokenizer().is_stop(verified) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("slipstone bench: early-loop step failed: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        let early_s = te0.elapsed().as_secs_f64();
+        early_loop_tps = (e_toks.len().saturating_sub(1)) as f64 / early_s.max(1e-9);
+        early_loop_accept_pct = if drafted > 0 {
+            100.0 * accepted as f64 / drafted as f64
+        } else {
+            0.0
+        };
+        if e_toks != standalone {
+            early_loop_exact = false;
+        }
+    }
+
+    let all_ok = snap_ok && dflash2_exact && early_loop_exact;
     println!("| Metric | Value |");
     println!("| --- | --- |");
     println!("| Backend | {backend_label} |");
@@ -1203,12 +1342,22 @@ fn bench_cmd(args: &[String], out_json: Option<&str>, scan_policy: ScanPolicy) -
             );
         }
     }
+    if run_early_loop {
+        println!(
+            "| Early-loop self-spec | {early_loop_tps:.1} tok/s ({:.2}x, accept {early_loop_accept_pct:.1}%) |",
+            early_loop_tps / standalone_tps.max(1e-9)
+        );
+        println!(
+            "| Early-loop lossless parity | {} |",
+            if early_loop_exact { "PASS" } else { "FAIL" }
+        );
+    }
 
     if let Some(ref p) = out_path {
         let escaped_backend = escape_json_str(&backend_label);
         let kv_str = backend.kv_quant().as_str();
         let json = format!(
-            "{{\n  \"backend\": \"{escaped_backend}\",\n  \"kv_quant\": \"{kv_str}\",\n  \"load_s\": {load_s:.4},\n  \"gpu_bytes\": {},\n  \"prefill_tok_s\": {prefill_tps:.2},\n  \"standalone_decode_tok_s\": {standalone_tps:.2},\n  \"kv_snapshot_parity\": {snap_ok},\n  \"dflash2_enabled\": {},\n  \"dflash2_decode_tok_s\": {dflash2_tps:.2},\n  \"dflash2_accept_pct\": {dflash2_accept_pct:.2},\n  \"dflash2_lossless_parity\": {dflash2_exact},\n  \"dflash2_sampled_enabled\": {},\n  \"dflash2_sampled_decode_tok_s\": {dflash2_sampled_tps:.2},\n  \"dflash2_sampled_accept_pct\": {dflash2_sampled_accept_pct:.2},\n  \"pass\": {all_ok}\n}}\n",
+            "{{\n  \"backend\": \"{escaped_backend}\",\n  \"kv_quant\": \"{kv_str}\",\n  \"load_s\": {load_s:.4},\n  \"gpu_bytes\": {},\n  \"prefill_tok_s\": {prefill_tps:.2},\n  \"standalone_decode_tok_s\": {standalone_tps:.2},\n  \"kv_snapshot_parity\": {snap_ok},\n  \"dflash2_enabled\": {},\n  \"dflash2_decode_tok_s\": {dflash2_tps:.2},\n  \"dflash2_accept_pct\": {dflash2_accept_pct:.2},\n  \"dflash2_lossless_parity\": {dflash2_exact},\n  \"dflash2_sampled_enabled\": {},\n  \"dflash2_sampled_decode_tok_s\": {dflash2_sampled_tps:.2},\n  \"dflash2_sampled_accept_pct\": {dflash2_sampled_accept_pct:.2},\n  \"early_loop_enabled\": {run_early_loop},\n  \"early_loop_decode_tok_s\": {early_loop_tps:.2},\n  \"early_loop_accept_pct\": {early_loop_accept_pct:.2},\n  \"early_loop_lossless_parity\": {early_loop_exact},\n  \"pass\": {all_ok}\n}}\n",
             backend.used_gpu_bytes(),
             backend.has_drafter(),
             backend.has_drafter() && sampled_draft

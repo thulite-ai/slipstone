@@ -1319,7 +1319,9 @@ struct NanbeigeCudaScratch {
     am_idx: DeviceSlice<u32>,
     d_toks: DeviceSlice<u32>,
     d_pos: DeviceSlice<u32>,
+    d_pos_next: DeviceSlice<u32>,
     d_out_toks: DeviceSlice<u32>,
+    early_hidden: DeviceSlice<f32>,
     taps: Option<DeviceSlice<f32>>,
 }
 
@@ -1401,6 +1403,9 @@ pub struct NanbeigeCudaEngine {
     scratch: NanbeigeCudaScratch,
     decode_graph: Option<GraphExec>,
     verify_graph: Option<(usize, Vec<usize>, GraphExec)>,
+    early_prime_graph: Option<GraphExec>,
+    early_step_graph: Option<GraphExec>,
+    early_loop_primed_pos: Option<usize>,
     active_lora: Option<NanbeigeCudaLora>,
 }
 
@@ -1660,7 +1665,9 @@ impl NanbeigeCudaEngine {
         splan.reserve_elems::<u32>(MAX_VERIFY_BATCH * n_chunks)?;
         splan.reserve_elems::<u32>(MAX_PREFILL_BATCH)?;
         splan.reserve_elems::<u32>(1)?;
+        splan.reserve_elems::<u32>(1)?;
         splan.reserve_elems::<u32>(MAX_VERIFY_BATCH)?;
+        splan.reserve_elems::<f32>(h)?;
         let mut sarena = splan.allocate(ctx)?;
 
         let scratch = NanbeigeCudaScratch {
@@ -1681,7 +1688,9 @@ impl NanbeigeCudaEngine {
             am_idx: sarena.scratch(MAX_VERIFY_BATCH * n_chunks)?,
             d_toks: sarena.scratch(MAX_PREFILL_BATCH)?,
             d_pos: sarena.scratch(1)?,
+            d_pos_next: sarena.scratch(1)?,
             d_out_toks: sarena.scratch(MAX_VERIFY_BATCH)?,
+            early_hidden: sarena.scratch(h)?,
             taps: None,
         };
 
@@ -1690,6 +1699,7 @@ impl NanbeigeCudaEngine {
             verify_and_fingerprint_pinned_gguf(&mut file, data_start, &stamp, compute_fingerprint)?;
 
         let scratch_bytes = MAX_PREFILL_BATCH * (3 * h + 2 * qw + 2 * kvw + 2 * ffn) * 4
+            + h * 4
             + (part_o_len + 2 * part_meta + MAX_VERIFY_BATCH * (vocab + 2 * n_chunks)) * 4;
         let vram_bytes = total_planned_bytes + 2 * kv_one_bytes + scratch_bytes;
 
@@ -1713,6 +1723,9 @@ impl NanbeigeCudaEngine {
             scratch,
             decode_graph: None,
             verify_graph: None,
+            early_prime_graph: None,
+            early_step_graph: None,
+            early_loop_primed_pos: None,
             active_lora: None,
         })
     }
@@ -1786,11 +1799,23 @@ impl NanbeigeCudaEngine {
     /// Reset KV sequence position to 0.
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.early_loop_primed_pos = None;
     }
 
     /// Truncate KV sequence position to `new_pos`.
     pub fn truncate(&mut self, new_pos: usize) {
         self.pos = self.pos.min(new_pos);
+        self.early_loop_primed_pos = None;
+    }
+
+    /// Whether this model supports zero-weight pipelined early-loop
+    /// self-speculation (`num_loops == 2` and 256-byte-aligned row slices).
+    #[must_use]
+    pub const fn supports_early_loop_spec(&self) -> bool {
+        self.cfg.num_loops == 2
+            && (self.cfg.hidden_size * 4).is_multiple_of(256)
+            && (self.cfg.q_width() * 4).is_multiple_of(256)
+            && (self.cfg.kv_width() * 4).is_multiple_of(256)
     }
 
     /// Whether a hot-swap LoRA adapter is currently bound to this engine.
@@ -1811,6 +1836,9 @@ impl NanbeigeCudaEngine {
         if self.active_lora.is_some() {
             self.decode_graph = None;
             self.verify_graph = None;
+            self.early_prime_graph = None;
+            self.early_step_graph = None;
+            self.early_loop_primed_pos = None;
             self.active_lora = None;
         }
     }
@@ -1897,6 +1925,9 @@ impl NanbeigeCudaEngine {
             DeviceSlice::scratch(&self.ctx, MAX_PREFILL_BATCH * crate::lora::MAX_LORA_RANK)?;
         self.decode_graph = None;
         self.verify_graph = None;
+        self.early_prime_graph = None;
+        self.early_step_graph = None;
+        self.early_loop_primed_pos = None;
         self.active_lora = Some(NanbeigeCudaLora {
             digest: adapter.digest,
             pairs: gpu_pairs,
@@ -2306,6 +2337,7 @@ impl NanbeigeCudaEngine {
         if tokens.is_empty() {
             return Err(shape("nanbeige prefill", "empty token slice"));
         }
+        self.early_loop_primed_pos = None;
         if self.pos + tokens.len() > self.ctx_cap {
             return Err(shape(
                 "nanbeige prefill",
@@ -2369,6 +2401,7 @@ impl NanbeigeCudaEngine {
                 format!("pos {} reached ctx_cap {}", self.pos, self.ctx_cap),
             ));
         }
+        self.early_loop_primed_pos = None;
 
         if self.decode_graph.is_none() {
             let exec = stream.capture(|s| self.encode_forward(s, 1, true, false, &[]))?;
@@ -2393,6 +2426,730 @@ impl NanbeigeCudaEngine {
             .download_on(stream, &mut out_bytes)?;
         self.pos += 1;
         Ok(u32::from_le_bytes(out_bytes))
+    }
+
+    fn encode_early_loop_prime(&self, stream: &Stream) -> Result<(), Refusal> {
+        let k = &self.kernels;
+        let s = &self.scratch;
+        let h = self.cfg.hidden_size;
+        let ffn = self.cfg.ffn_size;
+        let eps = self.cfg.rms_norm_eps;
+        let n_layers = self.cfg.n_layers;
+
+        k.embed_lookup(
+            stream,
+            &self.token_embd,
+            s.d_toks.buffer(),
+            s.hidden.buffer(),
+            1,
+        )?;
+
+        for il in 0..n_layers {
+            let lw = &self.layers[il];
+            k.rmsnorm(
+                stream,
+                s.hidden.buffer(),
+                lw.attn_norm.buffer(),
+                s.normed.buffer(),
+                h,
+                1,
+                eps,
+            )?;
+            k.gemm(stream, &lw.attn_q, s.normed.buffer(), s.q.buffer(), 1)?;
+            self.maybe_apply_lora(
+                stream,
+                il,
+                crate::lora::LoraTarget::QProj,
+                s.normed.buffer(),
+                s.q.buffer(),
+                1,
+            )?;
+            k.gemm(stream, &lw.attn_k, s.normed.buffer(), s.k.buffer(), 1)?;
+            self.maybe_apply_lora(
+                stream,
+                il,
+                crate::lora::LoraTarget::KProj,
+                s.normed.buffer(),
+                s.k.buffer(),
+                1,
+            )?;
+            k.gemm(stream, &lw.attn_v, s.normed.buffer(), s.v.buffer(), 1)?;
+            self.maybe_apply_lora(
+                stream,
+                il,
+                crate::lora::LoraTarget::VProj,
+                s.normed.buffer(),
+                s.v.buffer(),
+                1,
+            )?;
+
+            match self.kv_quant {
+                NanbeigeKvQuant::F16 => {
+                    k.rope_kv_norm(
+                        stream,
+                        s.q.buffer(),
+                        s.k.buffer(),
+                        s.v.buffer(),
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        self.inv_freq.buffer(),
+                        s.d_pos.buffer(),
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                    )?;
+                    k.gqa_attn(
+                        stream,
+                        s.q.buffer(),
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        s.part_o.buffer(),
+                        s.part_m.buffer(),
+                        s.part_l.buffer(),
+                        s.attn_out.buffer(),
+                        s.d_pos.buffer(),
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                        ATTN_SPLITS_DECODE,
+                        true,
+                    )?;
+                }
+                NanbeigeKvQuant::Q8_0 => {
+                    k.rope_kv_norm_q8_0(
+                        stream,
+                        s.q.buffer(),
+                        s.k.buffer(),
+                        s.v.buffer(),
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        self.inv_freq.buffer(),
+                        s.d_pos.buffer(),
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                    )?;
+                    k.gqa_attn_q8_0(
+                        stream,
+                        s.q.buffer(),
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        s.part_o.buffer(),
+                        s.part_m.buffer(),
+                        s.part_l.buffer(),
+                        s.attn_out.buffer(),
+                        s.d_pos.buffer(),
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        il,
+                        self.ctx_cap,
+                        ATTN_SPLITS_DECODE,
+                        true,
+                    )?;
+                }
+            }
+
+            k.gemm(
+                stream,
+                &lw.attn_output,
+                s.attn_out.buffer(),
+                s.proj_out.buffer(),
+                1,
+            )?;
+            self.maybe_apply_lora(
+                stream,
+                il,
+                crate::lora::LoraTarget::OProj,
+                s.attn_out.buffer(),
+                s.proj_out.buffer(),
+                1,
+            )?;
+            k.add_rmsnorm(
+                stream,
+                s.hidden.buffer(),
+                s.proj_out.buffer(),
+                lw.ffn_norm.buffer(),
+                s.normed.buffer(),
+                h,
+                1,
+                eps,
+            )?;
+
+            let lora_gate_or_up = self.lora_has(il, crate::lora::LoraTarget::GateProj)
+                || self.lora_has(il, crate::lora::LoraTarget::UpProj);
+            if lw.ffn_gate.kind == GgmlQuantKind::Q4K
+                && lw.ffn_up.kind == GgmlQuantKind::Q4K
+                && !lora_gate_or_up
+            {
+                k.gemv_q4k_swiglu(
+                    stream,
+                    &lw.ffn_gate,
+                    &lw.ffn_up,
+                    s.normed.buffer(),
+                    s.gate.buffer(),
+                )?;
+            } else {
+                k.gemm(stream, &lw.ffn_gate, s.normed.buffer(), s.gate.buffer(), 1)?;
+                self.maybe_apply_lora(
+                    stream,
+                    il,
+                    crate::lora::LoraTarget::GateProj,
+                    s.normed.buffer(),
+                    s.gate.buffer(),
+                    1,
+                )?;
+                k.gemm(stream, &lw.ffn_up, s.normed.buffer(), s.up.buffer(), 1)?;
+                self.maybe_apply_lora(
+                    stream,
+                    il,
+                    crate::lora::LoraTarget::UpProj,
+                    s.normed.buffer(),
+                    s.up.buffer(),
+                    1,
+                )?;
+                k.swiglu(stream, s.gate.buffer(), s.up.buffer(), s.gate.buffer(), ffn)?;
+            }
+            k.gemm(
+                stream,
+                &lw.ffn_down,
+                s.gate.buffer(),
+                s.proj_out.buffer(),
+                1,
+            )?;
+            self.maybe_apply_lora(
+                stream,
+                il,
+                crate::lora::LoraTarget::DownProj,
+                s.gate.buffer(),
+                s.proj_out.buffer(),
+                1,
+            )?;
+            if self.cfg.has_inter_loop_norm(il) {
+                k.add_rmsnorm(
+                    stream,
+                    s.hidden.buffer(),
+                    s.proj_out.buffer(),
+                    self.output_norm.buffer(),
+                    s.hidden.buffer(),
+                    h,
+                    1,
+                    eps,
+                )?;
+            } else {
+                k.add(stream, s.hidden.buffer(), s.proj_out.buffer(), h)?;
+            }
+        }
+
+        // Persist Loop-0 hidden state for pipelined Loop-1 verification and
+        // project early-loop logits for draft proposal.
+        k.copy_tap(
+            stream,
+            s.hidden.buffer(),
+            s.early_hidden.buffer(),
+            h,
+            1,
+            1,
+            0,
+        )?;
+        if self.cfg.has_inter_loop_norm(n_layers - 1) {
+            k.gemm(
+                stream,
+                self.lm_head(),
+                s.early_hidden.buffer(),
+                s.logits.buffer(),
+                1,
+            )?;
+        } else {
+            k.rmsnorm(
+                stream,
+                s.early_hidden.buffer(),
+                self.output_norm.buffer(),
+                s.normed.buffer(),
+                h,
+                1,
+                eps,
+            )?;
+            k.gemm(
+                stream,
+                self.lm_head(),
+                s.normed.buffer(),
+                s.logits.buffer(),
+                1,
+            )?;
+        }
+        k.argmax(
+            stream,
+            s.logits.buffer(),
+            s.am_val.buffer(),
+            s.am_idx.buffer(),
+            s.d_out_toks.buffer(),
+            self.cfg.vocab_size,
+            1,
+        )
+    }
+
+    fn encode_early_loop_step(&self, stream: &Stream) -> Result<(), Refusal> {
+        let k = &self.kernels;
+        let s = &self.scratch;
+        let h = self.cfg.hidden_size;
+        let qw = self.cfg.q_width();
+        let kvw = self.cfg.kv_width();
+        let ffn = self.cfg.ffn_size;
+        let eps = self.cfg.rms_norm_eps;
+        let n_layers = self.cfg.n_layers;
+
+        let h_row0 = s.hidden.buffer().subslice(0, h * 4)?;
+        let h_row1 = s.hidden.buffer().subslice(h * 4, h * 4)?;
+        let n_row0 = s.normed.buffer().subslice(0, h * 4)?;
+        let n_row1 = s.normed.buffer().subslice(h * 4, h * 4)?;
+        let p_row0 = s.proj_out.buffer().subslice(0, h * 4)?;
+        let p_row1 = s.proj_out.buffer().subslice(h * 4, h * 4)?;
+        let q_row0 = s.q.buffer().subslice(0, qw * 4)?;
+        let q_row1 = s.q.buffer().subslice(qw * 4, qw * 4)?;
+        let k_row0 = s.k.buffer().subslice(0, kvw * 4)?;
+        let k_row1 = s.k.buffer().subslice(kvw * 4, kvw * 4)?;
+        let v_row0 = s.v.buffer().subslice(0, kvw * 4)?;
+        let v_row1 = s.v.buffer().subslice(kvw * 4, kvw * 4)?;
+        let ao_row0 = s.attn_out.buffer().subslice(0, qw * 4)?;
+        let ao_row1 = s.attn_out.buffer().subslice(qw * 4, qw * 4)?;
+
+        // Row 0 = primed Loop-0 output of `token t` (will execute Loop 1 at `pos0`).
+        // Row 1 = embedding of `draft_tok` (will execute Loop 0 at `pos0 + 1`).
+        k.copy_tap(stream, s.early_hidden.buffer(), &h_row0, h, 1, 1, 0)?;
+        k.embed_lookup(stream, &self.token_embd, s.d_toks.buffer(), &h_row1, 1)?;
+
+        for phys in 0..n_layers {
+            let lw = &self.layers[phys];
+            k.rmsnorm(
+                stream,
+                s.hidden.buffer(),
+                lw.attn_norm.buffer(),
+                s.normed.buffer(),
+                h,
+                2,
+                eps,
+            )?;
+            k.gemm(stream, &lw.attn_q, s.normed.buffer(), s.q.buffer(), 2)?;
+            self.maybe_apply_lora(
+                stream,
+                phys,
+                crate::lora::LoraTarget::QProj,
+                s.normed.buffer(),
+                s.q.buffer(),
+                2,
+            )?;
+            k.gemm(stream, &lw.attn_k, s.normed.buffer(), s.k.buffer(), 2)?;
+            self.maybe_apply_lora(
+                stream,
+                phys,
+                crate::lora::LoraTarget::KProj,
+                s.normed.buffer(),
+                s.k.buffer(),
+                2,
+            )?;
+            k.gemm(stream, &lw.attn_v, s.normed.buffer(), s.v.buffer(), 2)?;
+            self.maybe_apply_lora(
+                stream,
+                phys,
+                crate::lora::LoraTarget::VProj,
+                s.normed.buffer(),
+                s.v.buffer(),
+                2,
+            )?;
+
+            // Disjoint KV layer slots: Row 0 writes/reads Loop 1 (`n_layers + phys`)
+            // at `pos0`; Row 1 writes/reads Loop 0 (`phys`) at `pos0 + 1`.
+            match self.kv_quant {
+                NanbeigeKvQuant::F16 => {
+                    k.rope_kv_norm(
+                        stream,
+                        &q_row0,
+                        &k_row0,
+                        &v_row0,
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        self.inv_freq.buffer(),
+                        s.d_pos.buffer(),
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        n_layers + phys,
+                        self.ctx_cap,
+                    )?;
+                    k.gqa_attn(
+                        stream,
+                        &q_row0,
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        s.part_o.buffer(),
+                        s.part_m.buffer(),
+                        s.part_l.buffer(),
+                        &ao_row0,
+                        s.d_pos.buffer(),
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        n_layers + phys,
+                        self.ctx_cap,
+                        ATTN_SPLITS_DECODE,
+                        true,
+                    )?;
+                    k.rope_kv_norm(
+                        stream,
+                        &q_row1,
+                        &k_row1,
+                        &v_row1,
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        self.inv_freq.buffer(),
+                        s.d_pos_next.buffer(),
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        phys,
+                        self.ctx_cap,
+                    )?;
+                    k.gqa_attn(
+                        stream,
+                        &q_row1,
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        s.part_o.buffer(),
+                        s.part_m.buffer(),
+                        s.part_l.buffer(),
+                        &ao_row1,
+                        s.d_pos_next.buffer(),
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        phys,
+                        self.ctx_cap,
+                        ATTN_SPLITS_DECODE,
+                        true,
+                    )?;
+                }
+                NanbeigeKvQuant::Q8_0 => {
+                    k.rope_kv_norm_q8_0(
+                        stream,
+                        &q_row0,
+                        &k_row0,
+                        &v_row0,
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        self.inv_freq.buffer(),
+                        s.d_pos.buffer(),
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        n_layers + phys,
+                        self.ctx_cap,
+                    )?;
+                    k.gqa_attn_q8_0(
+                        stream,
+                        &q_row0,
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        s.part_o.buffer(),
+                        s.part_m.buffer(),
+                        s.part_l.buffer(),
+                        &ao_row0,
+                        s.d_pos.buffer(),
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        n_layers + phys,
+                        self.ctx_cap,
+                        ATTN_SPLITS_DECODE,
+                        true,
+                    )?;
+                    k.rope_kv_norm_q8_0(
+                        stream,
+                        &q_row1,
+                        &k_row1,
+                        &v_row1,
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        self.inv_freq.buffer(),
+                        s.d_pos_next.buffer(),
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        phys,
+                        self.ctx_cap,
+                    )?;
+                    k.gqa_attn_q8_0(
+                        stream,
+                        &q_row1,
+                        self.k_cache.buffer(),
+                        self.v_cache.buffer(),
+                        s.part_o.buffer(),
+                        s.part_m.buffer(),
+                        s.part_l.buffer(),
+                        &ao_row1,
+                        s.d_pos_next.buffer(),
+                        1,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        self.cfg.head_dim,
+                        phys,
+                        self.ctx_cap,
+                        ATTN_SPLITS_DECODE,
+                        true,
+                    )?;
+                }
+            }
+
+            k.gemm(
+                stream,
+                &lw.attn_output,
+                s.attn_out.buffer(),
+                s.proj_out.buffer(),
+                2,
+            )?;
+            self.maybe_apply_lora(
+                stream,
+                phys,
+                crate::lora::LoraTarget::OProj,
+                s.attn_out.buffer(),
+                s.proj_out.buffer(),
+                2,
+            )?;
+            k.add_rmsnorm(
+                stream,
+                s.hidden.buffer(),
+                s.proj_out.buffer(),
+                lw.ffn_norm.buffer(),
+                s.normed.buffer(),
+                h,
+                2,
+                eps,
+            )?;
+
+            k.gemm(stream, &lw.ffn_gate, s.normed.buffer(), s.gate.buffer(), 2)?;
+            self.maybe_apply_lora(
+                stream,
+                phys,
+                crate::lora::LoraTarget::GateProj,
+                s.normed.buffer(),
+                s.gate.buffer(),
+                2,
+            )?;
+            k.gemm(stream, &lw.ffn_up, s.normed.buffer(), s.up.buffer(), 2)?;
+            self.maybe_apply_lora(
+                stream,
+                phys,
+                crate::lora::LoraTarget::UpProj,
+                s.normed.buffer(),
+                s.up.buffer(),
+                2,
+            )?;
+            k.swiglu(
+                stream,
+                s.gate.buffer(),
+                s.up.buffer(),
+                s.gate.buffer(),
+                2 * ffn,
+            )?;
+            k.gemm(
+                stream,
+                &lw.ffn_down,
+                s.gate.buffer(),
+                s.proj_out.buffer(),
+                2,
+            )?;
+            self.maybe_apply_lora(
+                stream,
+                phys,
+                crate::lora::LoraTarget::DownProj,
+                s.gate.buffer(),
+                s.proj_out.buffer(),
+                2,
+            )?;
+
+            if phys + 1 == n_layers {
+                // Row 0 finishes Loop 1 (final loop): residual add + final `output_norm`.
+                k.add_rmsnorm(
+                    stream,
+                    &h_row0,
+                    &p_row0,
+                    self.output_norm.buffer(),
+                    &n_row0,
+                    h,
+                    1,
+                    eps,
+                )?;
+                // Row 1 finishes Loop 0: apply inter-loop norm if configured,
+                // keep Loop-1 input in `early_hidden`, and stage `lm_head` input in `n_row1`.
+                if self.cfg.has_inter_loop_norm(phys) {
+                    k.add_rmsnorm(
+                        stream,
+                        &h_row1,
+                        &p_row1,
+                        self.output_norm.buffer(),
+                        &h_row1,
+                        h,
+                        1,
+                        eps,
+                    )?;
+                    k.copy_tap(stream, &h_row1, &n_row1, h, 1, 1, 0)?;
+                } else {
+                    k.add_rmsnorm(
+                        stream,
+                        &h_row1,
+                        &p_row1,
+                        self.output_norm.buffer(),
+                        &n_row1,
+                        h,
+                        1,
+                        eps,
+                    )?;
+                }
+                k.copy_tap(stream, &h_row1, s.early_hidden.buffer(), h, 1, 1, 0)?;
+            } else {
+                k.add(stream, s.hidden.buffer(), s.proj_out.buffer(), 2 * h)?;
+            }
+        }
+
+        // Single batched `B = 2` `lm_head` + `argmax` produces `[verified_tok, next_draft]`.
+        k.gemm(
+            stream,
+            self.lm_head(),
+            s.normed.buffer(),
+            s.logits.buffer(),
+            2,
+        )?;
+        k.argmax(
+            stream,
+            s.logits.buffer(),
+            s.am_val.buffer(),
+            s.am_idx.buffer(),
+            s.d_out_toks.buffer(),
+            self.cfg.vocab_size,
+            2,
+        )
+    }
+
+    /// Prime zero-weight pipelined early-loop self-speculation (`arXiv:2612.25599`):
+    /// runs Loop 0 for `token` at `self.pos` (without advancing `self.pos`),
+    /// caches the inter-loop hidden state, and returns the Loop-0 greedy draft token.
+    pub fn early_loop_prime(&mut self, token: u32, stream: &Stream) -> Result<u32, Refusal> {
+        if !self.supports_early_loop_spec() {
+            return Err(shape(
+                "nanbeige early_loop_prime",
+                "model does not support 2-loop early-loop self-speculation",
+            ));
+        }
+        if self.pos >= self.ctx_cap {
+            return Err(shape(
+                "nanbeige early_loop_prime",
+                format!("pos {} reached ctx_cap {}", self.pos, self.ctx_cap),
+            ));
+        }
+        if self.early_prime_graph.is_none() {
+            let exec = stream.capture(|s| self.encode_early_loop_prime(s))?;
+            self.early_prime_graph = Some(exec);
+        }
+        stream.synchronize()?;
+        self.scratch.d_toks.buffer().upload_words(0, &[token])?;
+        self.scratch
+            .d_pos
+            .buffer()
+            .upload_words(0, &[u32_of(self.pos)?])?;
+        if let Some(ref exec) = self.early_prime_graph {
+            exec.launch(stream)?;
+        }
+        let mut out_bytes = [0_u8; 4];
+        self.scratch
+            .d_out_toks
+            .buffer()
+            .subslice(0, 4)?
+            .download_on(stream, &mut out_bytes)?;
+        self.early_loop_primed_pos = Some(self.pos);
+        Ok(u32::from_le_bytes(out_bytes))
+    }
+
+    /// Execute one zero-weight pipelined dual-loop (`B = 2`) step verifying
+    /// the primed token in Loop 1 at `self.pos` while simultaneously running
+    /// Loop 0 for `draft_token` at `self.pos + 1` in a single weight pass.
+    ///
+    /// Advances `self.pos += 1` and returns `(verified_token, next_draft_token, accepted)`.
+    /// On acceptance (`accepted == true`), the engine stays primed for `self.pos`
+    /// so the next call requires zero re-priming; on mismatch, callers must call
+    /// [`Self::early_loop_prime`] before the next step.
+    pub fn early_loop_step(
+        &mut self,
+        draft_token: u32,
+        stream: &Stream,
+    ) -> Result<(u32, u32, bool), Refusal> {
+        if !self.supports_early_loop_spec() {
+            return Err(shape(
+                "nanbeige early_loop_step",
+                "model does not support 2-loop early-loop self-speculation",
+            ));
+        }
+        if self.early_loop_primed_pos != Some(self.pos) {
+            return Err(shape(
+                "nanbeige early_loop_step",
+                "early-loop self-speculation is not primed for current pos",
+            ));
+        }
+        if self.pos + 2 > self.ctx_cap {
+            return Err(shape(
+                "nanbeige early_loop_step",
+                format!("pos {} + 2 exceeds ctx_cap {}", self.pos, self.ctx_cap),
+            ));
+        }
+        if self.early_step_graph.is_none() {
+            let exec = stream.capture(|s| self.encode_early_loop_step(s))?;
+            self.early_step_graph = Some(exec);
+        }
+        stream.synchronize()?;
+        self.scratch
+            .d_toks
+            .buffer()
+            .upload_words(0, &[draft_token])?;
+        self.scratch
+            .d_pos
+            .buffer()
+            .upload_words(0, &[u32_of(self.pos)?])?;
+        self.scratch
+            .d_pos_next
+            .buffer()
+            .upload_words(0, &[u32_of(self.pos + 1)?])?;
+        if let Some(ref exec) = self.early_step_graph {
+            exec.launch(stream)?;
+        }
+        let mut out_bytes = [0_u8; 8];
+        self.scratch
+            .d_out_toks
+            .buffer()
+            .subslice(0, 8)?
+            .download_on(stream, &mut out_bytes)?;
+        let verified = u32::from_le_bytes([out_bytes[0], out_bytes[1], out_bytes[2], out_bytes[3]]);
+        let next_draft =
+            u32::from_le_bytes([out_bytes[4], out_bytes[5], out_bytes[6], out_bytes[7]]);
+        self.pos += 1;
+        let accepted = verified == draft_token;
+        self.early_loop_primed_pos = accepted.then_some(self.pos);
+        Ok((verified, next_draft, accepted))
     }
 
     /// Download the last computed FP32 logit row `[vocab_size]`.
@@ -2436,6 +3193,7 @@ impl NanbeigeCudaEngine {
                 format!("pos {} + {b} exceeds ctx_cap {}", self.pos, self.ctx_cap),
             ));
         }
+        self.early_loop_primed_pos = None;
         self.ensure_taps_buf(tap_layers.len())?;
 
         let graph_matches = self
@@ -2690,6 +3448,7 @@ impl NanbeigeCudaEngine {
             }
         }
         self.pos = copy_len;
+        self.early_loop_primed_pos = None;
         Ok(())
     }
 }
@@ -4510,6 +5269,81 @@ mod tests {
                 "DFlash2 speculative tokens diverged from standalone greedy!"
             );
         }
+    }
+
+    #[test]
+    fn cuda_early_loop_self_spec_matches_standalone_losslessly() {
+        let Some(model_path) = std::env::var_os("SLIPSTONE_TEST_NANBEIGE_GGUF") else {
+            return;
+        };
+        let Ok(cuda) = Cuda::load() else { return };
+        let Ok(ctx) = cuda.device(0).and_then(|d| d.context()) else {
+            return;
+        };
+        let stream = ctx.stream().unwrap();
+        let mut engine = NanbeigeCudaEngine::load(&ctx, Path::new(&model_path), 4096).unwrap();
+        assert!(engine.supports_early_loop_spec());
+        let prompt = engine.tokenizer().encode_single_turn(
+            None,
+            "Write a short Rust function to compute fibonacci.",
+            false,
+        );
+        let n = 64_usize;
+
+        // 1. Standalone baseline decode.
+        let first = engine.prefill(&prompt, &stream).unwrap();
+        let mut baseline = vec![first];
+        let mut cur = first;
+        let t_base = std::time::Instant::now();
+        for _ in 1..n {
+            cur = engine.step_decode(cur, &stream).unwrap();
+            baseline.push(cur);
+            if engine.tokenizer().is_stop(cur) {
+                break;
+            }
+        }
+        let base_s = t_base.elapsed().as_secs_f64();
+
+        // 2. Pipelined zero-weight early-loop self-speculation.
+        engine.reset();
+        let first_e = engine.prefill(&prompt, &stream).unwrap();
+        assert_eq!(first_e, first);
+        let mut spec = vec![first_e];
+        let mut draft = engine.early_loop_prime(first_e, &stream).unwrap();
+        let mut accepted = 0_usize;
+        let mut rounds = 0_usize;
+        let t_spec = std::time::Instant::now();
+        while spec.len() < baseline.len() {
+            let (verified, next_draft, ok) = engine.early_loop_step(draft, &stream).unwrap();
+            rounds += 1;
+            if ok {
+                accepted += 1;
+            }
+            spec.push(verified);
+            if engine.tokenizer().is_stop(verified) || spec.len() >= baseline.len() {
+                break;
+            }
+            draft = if ok {
+                next_draft
+            } else {
+                engine.early_loop_prime(verified, &stream).unwrap()
+            };
+        }
+        let spec_s = t_spec.elapsed().as_secs_f64();
+        eprintln!(
+            "Early-loop CUDA: baseline {:.1} tok/s vs early-loop {:.1} tok/s ({:.2}x), accept={accepted}/{rounds} ({:.1}%)",
+            (baseline.len() - 1) as f64 / base_s,
+            (spec.len() - 1) as f64 / spec_s,
+            base_s / spec_s,
+            100.0 * accepted as f64 / rounds.max(1) as f64
+        );
+        assert_eq!(
+            spec, baseline,
+            "early-loop self-speculation must match standalone greedy tokens exactly"
+        );
+        // Un-primed step after reset must fail closed.
+        engine.reset();
+        assert!(engine.early_loop_step(0, &stream).is_err());
     }
 
     #[test]
