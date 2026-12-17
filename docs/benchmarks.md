@@ -130,8 +130,10 @@ Verified against `transformers 5.22.2` (`PyTorch float32` oracle) on real `googl
 
 | Backend & Hardware | Workload | Load | Embed latency | Notes |
 |---|---|---:|---:|---|
-| **CUDA PTX** (RTX 5070 Ti 16 GB) | `slipstone embed`, 2 inputs (`40` tok, `256d`) | `2,151.8 ms` | **`18.3 ms`** | **`4.4x`** faster than AVX-512; `cos(cpu, cuda) = 1.000000` |
+| **CUDA PTX Tensor Core** (RTX 5070 Ti 16 GB) | `slipstone embed`, 2 inputs (`40` tok, `256d`) | `2,151.8 ms` | **`14.1 ms`** | Down from `18.3 ms` (`0.6.0`); **`5.7x`** faster than AVX-512; `cos(cpu, cuda) > 0.99999` |
+| **CUDA PTX Packed Varlen** (RTX 5070 Ti 16 GB) | `slipstone embed`, 16-input batch (`524` tok) | — | **`19.9 ms`** | **`1.24 ms`/doc** (`~26.3K tok/s`, `~7.3x` vs serial); zero cross-sequence bleed |
 | **CPU AVX-512F + VNNI** (Ryzen 7 9850X3D) | `slipstone embed`, 2 inputs (`40` tok, `256d`) | `2,095.1 ms` | `80.7 ms` | Zero GPU required (`--device cpu`) |
-| **Metal 4 MSL** (Apple M6 32 GiB) | `slipstone embed`, 2 inputs (`40` tok, `768d`) | `1,537.1 ms` | **`62.7 ms`** | Cold single-shot CLI (includes first GPU dispatch) |
+| **Metal 4 MPP `bfloat`** (Apple M6 32 GiB) | `slipstone embed`, 2 inputs (`40` tok, `768d`) | `1,537.1 ms` | **`18.4 ms`** | **`3.41x`** faster than `0.6.0` (`62.7 ms`); `cos(cpu, metal) > 0.99999` |
+| **Metal 4 Packed Varlen** (Apple M6 32 GiB) | `slipstone embed`, 16-input batch (`508` tok) | — | **`48.5 ms`** | **`3.03 ms`/doc** (`10.5K tok/s`, `> 10x` vs serial); zero cross-sequence bleed |
 | **CPU NEON + DotProd + I8MM** (Apple M6) | `slipstone embed`, 2 inputs (`40` tok, `768d`) | `1,393.1 ms` | `84.8 ms` | Zero GPU required (`--device cpu`) |
 | **Co-hosted CUDA HTTP** (Bonsai `32K` + EmbeddingGemma-2, RTX 5070 Ti) | `POST /v1/embeddings`, 3 inputs (`63` tok, `256d`) | — | **`28.3 ms`** | Alongside live `POST /v1/chat/completions` (`85.5 ms`), `10.64 GiB` VRAM used (`5.1 GiB` free), `0` leaked allocations |

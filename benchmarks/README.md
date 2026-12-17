@@ -150,11 +150,16 @@ python3 benchmarks/diff_parity.py compare \
 # 4. Single-GPU two-pass cross-engine parity (record reference, swap servers, compare)
 python3 benchmarks/diff_parity.py record \
   --ref-url http://127.0.0.1:8000 --ref-model bonsai-2.5-27b \
-  --max-tokens 64 --top-logprobs 10 --out /tmp/ref-run.json
+  --max-tokens 64 --top-logprobs 10 --sweep-lengths 512,2048 --out /tmp/ref-run.json
 python3 benchmarks/diff_parity.py compare \
   --ref-file /tmp/ref-run.json \
   --cand-url http://127.0.0.1:8080 --cand-model bonsai-2.5-27b \
-  --max-tokens 64 --top-logprobs 10 --out /tmp/diff-compare.json
+  --max-tokens 64 --top-logprobs 10 --sweep-lengths 512,2048 --out /tmp/diff-compare.json
+
+# 5. Same-seed repeatability & seed+1 sanity check (`--deterministic` mode)
+python3 benchmarks/diff_parity.py repeatability \
+  --cand-url http://127.0.0.1:8080 --cand-model bonsai-2.5-27b \
+  --trials 3 --max-tokens 64 --top-logprobs 10
 ```
 
-Exits `0` when every prompt passes exact token-match, symmetric KL, chosen-logprob drift, probability cosine, strict JSON Schema, and (in `prefix` mode) warm cache-hit thresholds, and `1` on any divergence or missing logprob/schema violation. A sanitized single-GPU two-pass comparison between `slipstone --deterministic` and Prism ML `llama-server` (`prism-b12232`) is checked into [results/diff-parity-bonsai-cuda-vs-llama.json](results/diff-parity-bonsai-cuda-vs-llama.json).
+Exits `0` when every prompt passes exact token-match, symmetric KL, chosen-logprob drift, probability cosine, strict JSON Schema, and (in `prefix` mode) warm cache-hit thresholds, and `1` on any divergence or missing logprob/schema violation. Reports `first_divergence_diagnostics` (`ref_top1_margin`, `cand_top1_margin`, `near_tie_flip`, `sym_kl_nats`, `prob_cosine`) whenever two engines diverge on a near-tie. A sanitized single-GPU two-pass comparison between `slipstone --deterministic` and Prism ML `llama-server` (`prism-b12232`) is checked into [results/diff-parity-bonsai-cuda-vs-llama.json](results/diff-parity-bonsai-cuda-vs-llama.json).

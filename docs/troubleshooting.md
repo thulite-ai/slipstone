@@ -114,7 +114,7 @@ Pre-flight scanning detected at least one High or Critical finding (or failed to
 
 ### `403 public_system_cache_disabled` or `501 *_unsupported`
 - `403 public_system_cache_disabled`: start Bonsai `serve` with `--public-system-cache` to opt into `X-Slipstone-Cache-Policy: public-system-only`.
-- `501 logprobs_unsupported` / `cache_policy_unsupported` / `adapter_unsupported` / `scope_unsupported`: these features are implemented on Ternary-Bonsai-2.5-27B (CUDA and Metal 4) and fail closed on Inkling 2 Mini servers.
+- `501 cache_policy_unsupported` / `adapter_unsupported` / `scope_unsupported`: these features are implemented on Ternary-Bonsai-2.5-27B (CUDA and Metal 4) and fail closed on Inkling 2 Mini servers (`logprobs: true` is supported on both Bonsai and Inkling 2 Mini on CUDA & Metal 4).
 
 ### `--deterministic` refused at startup
 `--deterministic` (`SamePath`) is supported on Ternary-Bonsai-2.5-27B (CUDA and Metal 4) and refused at startup on Inkling 2 Mini or when combined with lossy `--prefix-codec balanced` or `compact` (use `none` or `lossless`).

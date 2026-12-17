@@ -33,6 +33,8 @@ sh scripts/leak-scan.sh
 python3 benchmarks/diff_parity.py --self-test
 sh scripts/build-release.sh
 sh scripts/smoke.sh ./target/release/slipstone
+# Fuzzing (zero-dep CI corpus runs inside `cargo test --workspace --locked`)
+cargo test --release --locked -p slipstone-engine --test fuzz_corpus -- --ignored --nocapture
 ```
 
 `scripts/build-release.sh` builds the release binary with local paths

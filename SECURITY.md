@@ -140,7 +140,7 @@ Only the latest release gets fixes.
   `X-Slipstone-Adapter-Digest`), and performs best-effort zero-fill of evicted
   or unbound host and GPU adapter weight buffers.
 - **Static PTX & MSL kernel invariant linting.** Every embedded CUDA PTX (16
-  modules) and Metal MSL (10 libraries) source in `crates/engine` is statically
+  modules) and Metal MSL (11 libraries) source in `crates/engine` is statically
   checked by `crates/engine/tests/kernel_verify.rs` (with a file-manifest test
   ensuring 100% coverage of `*msl*.rs` and `*ptx*.rs`) for balanced delimiters,
   entry-table parity, absence of fast-math intrinsics (noting intentional
@@ -148,6 +148,15 @@ Only the latest release gets fixes.
   thread-divergent MSL barriers or predicated PTX `bar.sync`), 64-bit
   addressing/split-K/LoRA index widening, explicit `ret;`, and shared-memory
   synchronization. This is a source-level structural lint, not a formal proof.
+- **Parser fuzzing and adversarial corpus regression (`fuzz/`, `tests/fuzz_corpus.rs`).**
+  All 10 untrusted input surfaces (HTTP head/chunking, JSON/Inkling framing,
+  GGUF, safetensors/EmbeddingGemma-2 config, `slipstone scan`, `.slipsnap`,
+  `.sliptrace`, `x402` headers, PNG/JPEG/zlib, and PEFT/GGUF LoRA loaders) have
+  both standalone out-of-workspace `libfuzzer-sys` targets in `fuzz/` (excluded
+  from the root workspace so root `Cargo.lock` stays at `0` external crates)
+  and a zero-dependency deterministic structure-aware mutation test in
+  `crates/engine/tests/fuzz_corpus.rs` (`10,000` CI smoke mutations +
+  `500,000`-mutation release campaign with `overflow-checks = true`).
 - **Images are untrusted input.** Only inline `data:` PNG and JPEG URLs are
   taken, never a URL that would be fetched. The PNG reader checks every
   CRC and Adler-32 and stops inflating at the size the header implies.
