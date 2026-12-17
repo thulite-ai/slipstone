@@ -521,7 +521,8 @@ pub fn parse_chat(body: &[u8], cfg: &ServeConfig) -> Result<(Turn, ChatOptions),
     }
     match get(top, "chat_template_kwargs") {
         None | Some(Json::Null) => {}
-        Some(Json::Object(m)) => {
+        Some(v) => {
+            let m = members(v, "chat_template_kwargs")?;
             only(m, &["enable_thinking"], "chat_template_kwargs")?;
             match get(m, "enable_thinking") {
                 None | Some(Json::Null) => {}
@@ -545,7 +546,6 @@ pub fn parse_chat(body: &[u8], cfg: &ServeConfig) -> Result<(Turn, ChatOptions),
                 Some(_) => return Err(bad("chat_template_kwargs.enable_thinking: not a boolean")),
             }
         }
-        Some(_) => return Err(bad("chat_template_kwargs: not an object")),
     }
     response_format(top, &mut turn)?;
     declare_chat_tools(top, &mut turn)?;

@@ -10554,13 +10554,14 @@ fn chat_template_kwargs_enable_thinking_maps_and_fails_closed() {
     .unwrap();
     assert_eq!(t_agree_on.effort.as_deref(), Some("high"));
 
-    // 5. Contradictory pairs and malformed payloads fail closed with 400.
+    // 5. Contradictory pairs, duplicate keys, and malformed payloads fail closed with 400.
     for extra in [
         r#","reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":false}"#,
         r#","reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":true}"#,
         r#","chat_template_kwargs":"no""#,
         r#","chat_template_kwargs":{"enable_thinking":"false"}"#,
         r#","chat_template_kwargs":{"unknown_kwarg":true}"#,
+        r#","chat_template_kwargs":{"enable_thinking":true,"enable_thinking":false}"#,
     ] {
         let body = req(extra);
         let err = chat::parse_chat(body.as_bytes(), &cfg).unwrap_err();

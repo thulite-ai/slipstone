@@ -85,7 +85,7 @@ fn all_msl_modules_pass_static_invariants_and_entry_parity() {
     }
     assert!(
         total_kernels >= 120,
-        "expected >= 120 audited MSL kernels across all 9 libraries, found {total_kernels}"
+        "expected >= 120 audited MSL kernels across all 11 libraries, found {total_kernels}"
     );
 }
 
@@ -182,7 +182,7 @@ fn all_ptx_modules_pass_static_invariants_and_entry_parity() {
     }
     assert!(
         total_kernels >= 220,
-        "expected >= 220 audited PTX kernels across all 15 modules, found {total_kernels}"
+        "expected >= 220 audited PTX kernels across all 17 modules, found {total_kernels}"
     );
 }
 
