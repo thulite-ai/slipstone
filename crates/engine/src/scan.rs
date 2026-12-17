@@ -342,6 +342,82 @@ pub fn parse_hex_sha256(s: &str) -> Result<String, ScanError> {
     Ok(s.to_ascii_lowercase())
 }
 
+/// Artifact container/metadata kind accepted by [`scan_bytes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanBufferKind {
+    /// GGUF binary header and KV metadata.
+    Gguf,
+    /// Safetensors JSON header `__metadata__`.
+    Safetensors,
+    /// Ollama `Modelfile` source text.
+    Modelfile,
+    /// Raw Jinja / chat template source text.
+    Template,
+    /// Hugging Face JSON metadata (`tokenizer_config.json`, `config.json`, etc.).
+    JsonMetadata,
+}
+
+/// Scan an in-memory artifact buffer of the given [`ScanBufferKind`] without
+/// touching the filesystem. Uses the exact same bounded parsers and rules as
+/// [`scan_path`].
+///
+/// # Errors
+///
+/// Returns [`ScanError`] if the buffer has malformed container framing, invalid
+/// UTF-8 (for text formats), or exceeds bounded metadata ceilings.
+pub fn scan_bytes(kind: ScanBufferKind, bytes: &[u8]) -> Result<ScanReport, ScanError> {
+    let mut ctx = ScanState::new("<memory>".to_owned());
+    let file_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    match kind {
+        ScanBufferKind::Gguf => {
+            "gguf".clone_into(&mut ctx.format);
+            scan_gguf_reader(
+                std::io::Cursor::new(bytes),
+                file_len,
+                "<memory.gguf>",
+                &mut ctx,
+            )?;
+        }
+        ScanBufferKind::Safetensors => {
+            "safetensors".clone_into(&mut ctx.format);
+            let mut cursor = std::io::Cursor::new(bytes);
+            scan_safetensors_reader(&mut cursor, file_len, "<memory.safetensors>", &mut ctx)?;
+        }
+        ScanBufferKind::Modelfile => {
+            "modelfile".clone_into(&mut ctx.format);
+            if file_len > MAX_TEXT_FILE_BYTES {
+                return Err(ScanError::new("Modelfile exceeds bounded text ceiling"));
+            }
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| ScanError::new("Modelfile is not valid UTF-8"))?;
+            ctx.files_scanned = 1;
+            scan_modelfile_text("<Modelfile>", text, &mut ctx);
+        }
+        ScanBufferKind::Template => {
+            "template".clone_into(&mut ctx.format);
+            if file_len > MAX_TEXT_FILE_BYTES {
+                return Err(ScanError::new("template exceeds bounded text ceiling"));
+            }
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| ScanError::new("template is not valid UTF-8"))?;
+            ctx.files_scanned = 1;
+            ctx.record_template_hash("<chat_template.jinja>", text, true);
+            scan_template_body("<chat_template.jinja>", text, &mut ctx);
+        }
+        ScanBufferKind::JsonMetadata => {
+            "json".clone_into(&mut ctx.format);
+            if file_len > MAX_TEXT_FILE_BYTES {
+                return Err(ScanError::new("JSON metadata exceeds bounded text ceiling"));
+            }
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| ScanError::new("JSON metadata is not valid UTF-8"))?;
+            ctx.files_scanned = 1;
+            scan_json_metadata("tokenizer_config.json", text, &mut ctx)?;
+        }
+    }
+    Ok(ctx.finish())
+}
+
 /// Scan a GGUF file, `Modelfile`, `.jinja` template, JSON metadata file,
 /// `.safetensors` header, or model directory.
 ///
@@ -1008,10 +1084,6 @@ fn scan_gguf_tokens_array<R: Read + Seek>(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "single-pass bounded GGUF metadata scanner"
-)]
 fn scan_gguf_file(
     path: &Path,
     follow_symlinks: bool,
@@ -1019,8 +1091,19 @@ fn scan_gguf_file(
     ctx: &mut ScanState,
 ) -> Result<(), ScanError> {
     let (file, file_len) = open_verified_regular(path, follow_symlinks)?;
-    let mut r = BufReader::new(file);
+    scan_gguf_reader(BufReader::new(file), file_len, label, ctx)
+}
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass bounded GGUF metadata scanner"
+)]
+fn scan_gguf_reader<R: Read + Seek>(
+    mut r: R,
+    file_len: u64,
+    label: &str,
+    ctx: &mut ScanState,
+) -> Result<(), ScanError> {
     let mut magic = [0_u8; 4];
     r.read_exact(&mut magic)
         .map_err(|e| ScanError::new(format!("{label}: truncated GGUF header: {e}")))?;
@@ -1165,6 +1248,15 @@ fn scan_safetensors_file(
     ctx: &mut ScanState,
 ) -> Result<(), ScanError> {
     let (mut file, file_len) = open_verified_regular(path, follow_symlinks)?;
+    scan_safetensors_reader(&mut file, file_len, label, ctx)
+}
+
+fn scan_safetensors_reader<R: Read>(
+    file: &mut R,
+    file_len: u64,
+    label: &str,
+    ctx: &mut ScanState,
+) -> Result<(), ScanError> {
     if file_len < 8 {
         return Err(ScanError::new(format!(
             "{label}: truncated safetensors header"

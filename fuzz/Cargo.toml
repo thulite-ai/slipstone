@@ -1,0 +1,87 @@
+[package]
+name = "slipstone-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace so `fuzz/` stays completely excluded from the root
+# Slipstone workspace and never touches the root zero-dependency Cargo.lock.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+slipstone-engine = { path = "../crates/engine" }
+slipstone-text = { path = "../crates/text" }
+
+[[bin]]
+name = "http_head"
+path = "fuzz_targets/http_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_parser"
+path = "fuzz_targets/json_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gguf_reader"
+path = "fuzz_targets/gguf_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "safetensors_embed"
+path = "fuzz_targets/safetensors_embed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scan_all"
+path = "fuzz_targets/scan_all.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "slipsnap_decode"
+path = "fuzz_targets/slipsnap_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sliptrace_read"
+path = "fuzz_targets/sliptrace_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x402_headers"
+path = "fuzz_targets/x402_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_decode"
+path = "fuzz_targets/image_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lora_loader"
+path = "fuzz_targets/lora_loader.rs"
+test = false
+doc = false
+bench = false

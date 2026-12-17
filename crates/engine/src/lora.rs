@@ -852,17 +852,34 @@ fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> 
 ///
 /// Returns a reason if either file is missing, is a symlink, fails JSON or
 /// safetensors parsing, or contains unsupported/non-finite weights.
-#[allow(
-    clippy::too_many_lines,
-    reason = "self-contained fail-closed PEFT safetensors loader"
-)]
 pub fn load_peft_dir(dir: &Path, name: &str) -> Result<LoraAdapter, String> {
     let dir_meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Err(format!("{}: not a real directory", dir.display()));
     }
     let cfg_bytes = read_bounded_bytes(&dir.join("adapter_config.json"), MAX_CONFIG_BYTES)?;
-    let cfg_text = std::str::from_utf8(&cfg_bytes)
+    let cfg = parse_peft_config(&cfg_bytes)?;
+    let st_path = dir.join("adapter_model.safetensors");
+    let (f, file_len) = open_regular_file(&st_path, MAX_LORA_FILE_BYTES)?;
+    load_peft_weights_from_reader(cfg, f, file_len, name)
+}
+
+#[derive(Clone, Copy)]
+struct ParsedPeftConfig {
+    rank: usize,
+    alpha: f32,
+    use_rslora: bool,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "fail-closed PEFT adapter_config.json field validation"
+)]
+fn parse_peft_config(cfg_bytes: &[u8]) -> Result<ParsedPeftConfig, String> {
+    if cfg_bytes.len() > MAX_CONFIG_BYTES {
+        return Err("adapter_config.json: exceeds size cap".to_owned());
+    }
+    let cfg_text = std::str::from_utf8(cfg_bytes)
         .map_err(|_| "adapter_config.json: invalid UTF-8".to_owned())?;
     let cfg_doc = go_json::parse(cfg_text).map_err(|e| format!("adapter_config.json: {e}"))?;
     let Json::Object(members) = &cfg_doc else {
@@ -967,9 +984,49 @@ pub fn load_peft_dir(dir: &Path, name: &str) -> Result<LoraAdapter, String> {
         }
         Some(_) => return Err("adapter_config.json: lora_alpha must be a number".to_owned()),
     };
+    Ok(ParsedPeftConfig {
+        rank,
+        alpha,
+        use_rslora,
+    })
+}
 
-    let st_path = dir.join("adapter_model.safetensors");
-    let (mut f, file_len) = open_regular_file(&st_path, MAX_LORA_FILE_BYTES)?;
+/// Load a Hugging Face PEFT `LoRA` adapter directly from in-memory
+/// `adapter_config.json` bytes and a `Read + Seek` `adapter_model.safetensors`
+/// reader of length `file_len`.
+///
+/// # Errors
+///
+/// Returns an error if the config or safetensors data is malformed, exceeds
+/// bounds, or uses unsupported `LoRA` features (DoRA, rsLoRA mismatch, aLoRA).
+pub fn load_peft_from_reader<R: Read + Seek>(
+    cfg_bytes: &[u8],
+    f: R,
+    file_len: u64,
+    name: &str,
+) -> Result<LoraAdapter, String> {
+    let cfg = parse_peft_config(cfg_bytes)?;
+    load_peft_weights_from_reader(cfg, f, file_len, name)
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "self-contained fail-closed PEFT safetensors loader"
+)]
+fn load_peft_weights_from_reader<R: Read + Seek>(
+    cfg: ParsedPeftConfig,
+    mut f: R,
+    file_len: u64,
+    name: &str,
+) -> Result<LoraAdapter, String> {
+    let ParsedPeftConfig {
+        rank,
+        alpha,
+        use_rslora,
+    } = cfg;
+    if file_len > MAX_LORA_FILE_BYTES {
+        return Err("adapter_model.safetensors: exceeds size cap".to_owned());
+    }
     let mut hdr_len_buf = [0_u8; 8];
     f.read_exact(&mut hdr_len_buf)
         .map_err(|e| format!("safetensors header len: {e}"))?;
@@ -1323,7 +1380,29 @@ struct GgufTensorInfo {
     reason = "self-contained bounded GGUF v2/v3 adapter reader"
 )]
 pub fn load_gguf_adapter(path: &Path, name: &str) -> Result<LoraAdapter, String> {
-    let (mut f, file_len) = open_regular_file(path, MAX_LORA_FILE_BYTES)?;
+    let (f, file_len) = open_regular_file(path, MAX_LORA_FILE_BYTES)?;
+    load_gguf_adapter_from_reader(f, file_len, name)
+}
+
+/// Load a `llama.cpp` GGUF `LoRA` adapter directly from a `Read + Seek` reader
+/// of length `file_len`.
+///
+/// # Errors
+///
+/// Returns an error if the GGUF header, metadata, or tensor blocks are
+/// malformed, exceed bounds, or declare unsupported features (e.g. aLoRA).
+#[allow(
+    clippy::too_many_lines,
+    reason = "self-contained fail-closed GGUF LoRA loader"
+)]
+pub fn load_gguf_adapter_from_reader<R: Read + Seek>(
+    mut f: R,
+    file_len: u64,
+    name: &str,
+) -> Result<LoraAdapter, String> {
+    if file_len > MAX_LORA_FILE_BYTES {
+        return Err("gguf adapter exceeds size cap".to_owned());
+    }
     let mut magic = [0_u8; 4];
     f.read_exact(&mut magic)
         .map_err(|e| format!("gguf magic: {e}"))?;
@@ -1369,7 +1448,7 @@ pub fn load_gguf_adapter(path: &Path, name: &str) -> Result<LoraAdapter, String>
                     alignment = a;
                 }
             }
-            _ => skip_gguf_value(&mut f, vtype, 0)?,
+            _ => skip_gguf_value(&mut f, vtype, file_len, 0)?,
         }
     }
 
@@ -1623,22 +1702,22 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(sign | (e << 23) | (frac << 13))
 }
 
-fn read_exact_arr<const N: usize>(f: &mut File) -> Result<[u8; N], String> {
+fn read_exact_arr<R: Read, const N: usize>(f: &mut R) -> Result<[u8; N], String> {
     let mut b = [0_u8; N];
     f.read_exact(&mut b)
         .map_err(|e| format!("gguf read: {e}"))?;
     Ok(b)
 }
 
-fn read_u32_le(f: &mut File) -> Result<u32, String> {
+fn read_u32_le<R: Read>(f: &mut R) -> Result<u32, String> {
     Ok(u32::from_le_bytes(read_exact_arr(f)?))
 }
 
-fn read_u64_le(f: &mut File) -> Result<u64, String> {
+fn read_u64_le<R: Read>(f: &mut R) -> Result<u64, String> {
     Ok(u64::from_le_bytes(read_exact_arr(f)?))
 }
 
-fn read_gguf_str(f: &mut File, file_len: u64) -> Result<String, String> {
+fn read_gguf_str<R: Read + Seek>(f: &mut R, file_len: u64) -> Result<String, String> {
     let raw_len = read_u64_le(f)?;
     let pos = f.stream_position().map_err(|e| format!("gguf pos: {e}"))?;
     let rem = file_len.saturating_sub(pos);
@@ -1652,21 +1731,39 @@ fn read_gguf_str(f: &mut File, file_len: u64) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| "gguf string: non-UTF-8".to_owned())
 }
 
-fn skip_gguf_value(f: &mut File, vtype: u32, depth: usize) -> Result<(), String> {
+fn gguf_scalar_size(vtype: u32) -> Option<u64> {
+    match vtype {
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
+        _ => None,
+    }
+}
+
+fn skip_gguf_value<R: Read + Seek>(
+    f: &mut R,
+    vtype: u32,
+    file_len: u64,
+    depth: usize,
+) -> Result<(), String> {
     if depth > 4 {
         return Err("gguf nested array too deep".to_owned());
     }
-    let skip_n = |f: &mut File, n: u64| -> Result<(), String> {
-        let n_i64 = i64::try_from(n).map_err(|_| "gguf skip overflow".to_owned())?;
-        f.seek(SeekFrom::Current(n_i64))
+    let skip_n = |f: &mut R, n: u64| -> Result<(), String> {
+        let pos = f.stream_position().map_err(|e| format!("gguf pos: {e}"))?;
+        let next_pos = pos
+            .checked_add(n)
+            .filter(|&p| p <= file_len)
+            .ok_or_else(|| "gguf skip past EOF".to_owned())?;
+        f.seek(SeekFrom::Start(next_pos))
             .map(|_| ())
             .map_err(|e| format!("gguf skip: {e}"))
     };
+    if let Some(sz) = gguf_scalar_size(vtype) {
+        return skip_n(f, sz);
+    }
     match vtype {
-        0 | 1 | 7 => skip_n(f, 1),
-        2 | 3 => skip_n(f, 2),
-        4..=6 => skip_n(f, 4),
-        10..=12 => skip_n(f, 8),
         8 => {
             let n = read_u64_le(f)?;
             if n > 16 * 1024 * 1024 {
@@ -1680,8 +1777,14 @@ fn skip_gguf_value(f: &mut File, vtype: u32, depth: usize) -> Result<(), String>
             if count > 1_000_000 {
                 return Err("gguf array value too large".to_owned());
             }
+            if let Some(sz) = gguf_scalar_size(elem_t) {
+                let total = count
+                    .checked_mul(sz)
+                    .ok_or_else(|| "gguf array byte length overflow".to_owned())?;
+                return skip_n(f, total);
+            }
             for _ in 0..count {
-                skip_gguf_value(f, elem_t, depth.saturating_add(1))?;
+                skip_gguf_value(f, elem_t, file_len, depth.saturating_add(1))?;
             }
             Ok(())
         }
