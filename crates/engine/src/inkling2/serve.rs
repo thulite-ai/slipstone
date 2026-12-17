@@ -3667,6 +3667,13 @@ pub trait Model {
         None
     }
 
+    /// Number of leading BOS tokens prepended to every prompt when no explicit
+    /// system/tools prefix exists (default `0`). Used by watermark soft context
+    /// rollover so leading BOS framing is preserved when `system_prefix_len` is `None`.
+    fn bos_prefix_len(&self, _prompt: &[u32]) -> usize {
+        0
+    }
+
     /// Render and tokenize ONLY the delta follow-up messages of `turn` (with
     /// NO BOS token and with trusted control framing isolated from untrusted
     /// text) to append onto a stored session's token-ID prefix. Returns
@@ -3685,6 +3692,29 @@ pub trait Model {
             "unsupported",
             "token-ID session resumption is not supported by this model",
         ))
+    }
+
+    /// Tokenize a follow-up `/v1/responses` turn (`previous_response_id`) and
+    /// return `(delta_text, delta_tokens, turn_start_offset)`:
+    /// - When `after_system_only` is `false`, `need_end_sampling` closes the
+    ///   preceding assistant turn if needed and `turn_start_offset` is the
+    ///   number of leading assistant-closing tokens in `delta_tokens`.
+    /// - When `after_system_only` is `true` (soft context rollover dropped all
+    ///   prior non-system turns and starts directly after the closed system
+    ///   prefix or BOS), omit leading assistant-closing tokens and return
+    ///   `turn_start_offset == 0`.
+    ///
+    /// # Errors
+    ///
+    /// `400` if token-ID delta resumption is unsupported or rendering fails.
+    fn tokenize_delta_for_session(
+        &self,
+        need_end_sampling: bool,
+        after_system_only: bool,
+        turn: &Turn,
+    ) -> Result<(String, Vec<u32>, usize), HttpError> {
+        let (text, tokens) = self.tokenize_delta(need_end_sampling && !after_system_only, turn)?;
+        Ok((text, tokens, 0))
     }
 
     /// Optional cumulative speculative decoding counters for `GET /v1/stats`.
@@ -3746,6 +3776,89 @@ pub fn parse_max_sessions(value: &str) -> Result<usize, String> {
         .ok()
         .filter(|&n| n <= MAX_SESSIONS_LIMIT)
         .ok_or_else(|| format!("--max-sessions: expected 0..={MAX_SESSIONS_LIMIT}"))
+}
+
+/// Maximum soft-reset watermark / keep-tail token count accepted on the CLI.
+pub const MAX_SOFT_RESET_TOKENS: usize = 4_194_304;
+
+/// Parse `--soft-reset-watermark <tokens>` (`0` disables soft context rollover).
+///
+/// # Errors
+///
+/// The value is outside `0..=MAX_SOFT_RESET_TOKENS`.
+pub fn parse_soft_reset_watermark(value: &str) -> Result<usize, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|&n| n <= MAX_SOFT_RESET_TOKENS)
+        .ok_or_else(|| format!("--soft-reset-watermark: expected 0..={MAX_SOFT_RESET_TOKENS}"))
+}
+
+/// Parse `--soft-reset-keep-tail <tokens>` (`0` uses half the watermark when
+/// rollover is enabled).
+///
+/// # Errors
+///
+/// The value is outside `0..=MAX_SOFT_RESET_TOKENS`.
+pub fn parse_soft_reset_keep_tail(value: &str) -> Result<usize, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|&n| n <= MAX_SOFT_RESET_TOKENS)
+        .ok_or_else(|| format!("--soft-reset-keep-tail: expected 0..={MAX_SOFT_RESET_TOKENS}"))
+}
+
+/// Effective tail token budget retained after the preserved system/BOS prefix
+/// when watermark soft context rollover triggers (`0` when disabled).
+#[must_use]
+pub const fn effective_soft_reset_keep_tail(watermark: usize, keep_tail: usize) -> usize {
+    if watermark == 0 {
+        0
+    } else if keep_tail > 0 {
+        keep_tail
+    } else if watermark >= 2 {
+        watermark >> 1
+    } else {
+        1
+    }
+}
+
+/// Validate `--soft-reset-watermark` / `--soft-reset-keep-tail` against context
+/// and session limits, failing closed on any contradictory configuration.
+///
+/// # Errors
+///
+/// Returns a descriptive error if the soft-reset parameters are inconsistent.
+pub fn validate_soft_reset(
+    watermark: usize,
+    keep_tail: usize,
+    ctx_size: usize,
+    max_sessions: usize,
+    embed_only: bool,
+) -> Result<(), String> {
+    if watermark == 0 {
+        if keep_tail > 0 {
+            return Err("--soft-reset-keep-tail requires --soft-reset-watermark > 0".to_owned());
+        }
+        return Ok(());
+    }
+    if embed_only {
+        return Err("--soft-reset-watermark is not supported in embedding-only mode".to_owned());
+    }
+    if max_sessions == 0 {
+        return Err("--soft-reset-watermark requires --max-sessions > 0".to_owned());
+    }
+    if watermark >= ctx_size {
+        return Err(format!(
+            "--soft-reset-watermark ({watermark}) must be less than --ctx-size ({ctx_size})"
+        ));
+    }
+    if keep_tail >= watermark {
+        return Err(format!(
+            "--soft-reset-keep-tail ({keep_tail}) must be less than --soft-reset-watermark ({watermark})"
+        ));
+    }
+    Ok(())
 }
 
 /// Parse the CLI's TTFT timing-channel floor in whole milliseconds.
@@ -3854,6 +3967,16 @@ pub struct ServeConfig {
     /// `previous_response_id` resumption (LRU-evicted). Zero (the default)
     /// keeps the server strictly stateless and refuses `store: true`.
     pub max_sessions: usize,
+    /// Opt-in prompt-token watermark for `/v1/responses` soft context rollover
+    /// (`--soft-reset-watermark`, `0` = off). When a resumed session exceeds
+    /// this token count (or would overflow `ctx_size`), older complete turns
+    /// past the preserved system/BOS prefix are dropped cleanly along recorded
+    /// turn boundaries while keeping active tool-call turns intact.
+    pub soft_reset_watermark: usize,
+    /// Target recent-turn tail token budget retained after the preserved
+    /// system/BOS prefix during a soft context rollover (`--soft-reset-keep-tail`,
+    /// `0` defaults to `soft_reset_watermark / 2` when rollover is enabled).
+    pub soft_reset_keep_tail: usize,
     /// Optional `x402` v2 payment seller middleware (strictly off by default).
     pub x402: Option<crate::x402::X402Config>,
     /// Opt-in public system-prompt-only prefix cache tier for callers passing
@@ -3891,6 +4014,8 @@ impl Default for ServeConfig {
             max_queue: DEFAULT_MAX_QUEUE,
             queue_timeout: DEFAULT_QUEUE_TIMEOUT,
             max_sessions: 0,
+            soft_reset_watermark: 0,
+            soft_reset_keep_tail: 0,
             x402: None,
             public_system_cache: false,
             prefix_timing_floor_ms: 0,
@@ -3939,7 +4064,17 @@ struct SessionEntry {
     tool_docs: Vec<String>,
     effort: Option<String>,
     system_prefix_len: Option<usize>,
-    call_names: Vec<(String, String)>,
+    /// Leading prefix tokens always preserved across soft context rollovers
+    /// (`system_prefix_len` if present, otherwise leading BOS length).
+    preserved_prefix_len: usize,
+    /// Strictly ascending token offsets (`preserved_prefix_len < b < tokens.len()`)
+    /// marking clean user-turn starts safe for soft context rollover without
+    /// tearing framing or severing tool calls from tool outputs.
+    turn_boundaries: Vec<usize>,
+    /// `(call_id, tool_name, token_offset)` recorded for each emitted/replayed
+    /// tool call so soft rollover never severs an active call from its output
+    /// and prunes unanswered calls from evicted turns.
+    call_names: Vec<(String, String, usize)>,
     answered_call_ids: Vec<String>,
     last_used: u64,
 }
@@ -4628,6 +4763,15 @@ fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String 
             counts.embed_tokens.load(Ordering::Relaxed),
         )
     });
+    let soft_reset_enabled = cfg.soft_reset_watermark > 0;
+    let soft_reset_keep_tail =
+        effective_soft_reset_keep_tail(cfg.soft_reset_watermark, cfg.soft_reset_keep_tail);
+    let soft_resets_field = format!(
+        ",\"soft_resets\":{{\"enabled\":{soft_reset_enabled},\"watermark\":{},\"keep_tail\":{soft_reset_keep_tail},\"count\":{},\"dropped_tokens\":{}}}",
+        cfg.soft_reset_watermark,
+        counts.soft_resets.load(Ordering::Relaxed),
+        counts.soft_reset_dropped_tokens.load(Ordering::Relaxed),
+    );
     let primary_model = if cfg.embed_only {
         cfg.embed_alias.as_deref().unwrap_or(&cfg.alias)
     } else {
@@ -4635,7 +4779,7 @@ fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String 
     };
 
     format!(
-        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"deterministic\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{cache_policy_field}{adapters_field}{embeddings_field}{x402_field},\"memory\":{{{}}}}}",
+        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"deterministic\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{soft_resets_field}{cache_policy_field}{adapters_field}{embeddings_field}{x402_field},\"memory\":{{{}}}}}",
         q(env!("CARGO_PKG_VERSION")),
         q(primary_model),
         cfg.ctx_size,
@@ -5700,6 +5844,8 @@ struct Counts {
     embed_requests: AtomicU64,
     embed_inputs: AtomicU64,
     embed_tokens: AtomicU64,
+    soft_resets: AtomicU64,
+    soft_reset_dropped_tokens: AtomicU64,
     x402: crate::x402::X402Stats,
     x402_ledger: Arc<crate::x402::PaymentLedger>,
 }
@@ -5737,6 +5883,8 @@ impl Counts {
             embed_requests: AtomicU64::new(0),
             embed_inputs: AtomicU64::new(0),
             embed_tokens: AtomicU64::new(0),
+            soft_resets: AtomicU64::new(0),
+            soft_reset_dropped_tokens: AtomicU64::new(0),
             x402: crate::x402::X402Stats::default(),
             x402_ledger: Arc::new(crate::x402::PaymentLedger::new()),
         }
@@ -5932,6 +6080,14 @@ pub fn serve_shared_with_embedder<'a, 'e, M: Model>(
             "--deterministic is not supported by this backend",
         ));
     }
+    validate_soft_reset(
+        cfg.soft_reset_watermark,
+        cfg.soft_reset_keep_tail,
+        cfg.ctx_size,
+        cfg.max_sessions,
+        cfg.embed_only,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     listener.set_nonblocking(true)?;
     let counts = Counts::new();
     thread::scope(|scope| {
@@ -6439,8 +6595,11 @@ fn run_job<M: Model>(
     }
     let t0 = Instant::now();
     let max_prompt_bytes = cfg.ctx_size.saturating_mul(256).max(4096);
-    let mut prior_call_names: Vec<(String, String)> = Vec::new();
+    let mut prior_call_names: Vec<(String, String, usize)> = Vec::new();
     let mut answered_call_ids: Vec<String> = Vec::new();
+    let mut session_turn_boundaries: Vec<usize> = Vec::new();
+    let mut resumed_preserved_prefix: Option<usize> = None;
+    let mut soft_reset_info: Option<(usize, usize)> = None;
     let mut prefix_hint = PrefixHint::Compute;
     let mut resumed_id: Option<String> = None;
     let logprobs_k = match &wire {
@@ -6542,8 +6701,12 @@ fn run_job<M: Model>(
                 ));
             }
             answered_call_ids.clone_from(&prev.answered_call_ids);
+            let p = prev.preserved_prefix_len.min(prev.tokens.len());
+            let mut has_tool_output = false;
+            let mut must_keep_from: Option<usize> = None;
             for msg in &mut turn.messages {
                 if msg.role == "tool" {
+                    has_tool_output = true;
                     if answered_call_ids.iter().any(|cid| cid == &msg.tool_call_id) {
                         return Err(http_err(
                             400,
@@ -6554,11 +6717,11 @@ fn run_job<M: Model>(
                             ),
                         ));
                     }
-                    let Some((_, name)) = prev
+                    let Some((_, name, call_pos)) = prev
                         .call_names
                         .iter()
                         .rev()
-                        .find(|(cid, _)| cid == &msg.tool_call_id)
+                        .find(|(cid, _, _)| cid == &msg.tool_call_id)
                     else {
                         return Err(http_err(
                             400,
@@ -6569,11 +6732,22 @@ fn run_job<M: Model>(
                             ),
                         ));
                     };
+                    let call_turn_start = prev
+                        .turn_boundaries
+                        .iter()
+                        .copied()
+                        .rev()
+                        .find(|&b| b <= *call_pos)
+                        .unwrap_or(p);
+                    must_keep_from = Some(
+                        must_keep_from.map_or(call_turn_start, |cur| cur.min(call_turn_start)),
+                    );
                     msg.tool_name = name.clone();
                     answered_call_ids.push(msg.tool_call_id.clone());
                 }
             }
-            let (delta_text, delta_tokens) = model.tokenize_delta(!prev.ended_eos, &turn)?;
+            let (mut delta_text, delta_tokens, turn_start_offset) =
+                model.tokenize_delta_for_session(!prev.ended_eos, false, &turn)?;
             if delta_text.len() > max_prompt_bytes {
                 return Err(http_err(
                     400,
@@ -6585,11 +6759,172 @@ fn run_job<M: Model>(
                     ),
                 ));
             }
-            let mut tokens =
-                Vec::with_capacity(prev.tokens.len().saturating_add(delta_tokens.len()));
-            tokens.extend_from_slice(&prev.tokens);
-            tokens.extend_from_slice(&delta_tokens);
-            prior_call_names = prev.call_names;
+            let candidate_len = prev.tokens.len().saturating_add(delta_tokens.len());
+            let effective_min_out = if turn.fit_output_to_context {
+                1
+            } else {
+                turn.max_output_tokens
+            };
+            let needs_soft_reset = cfg.soft_reset_watermark > 0
+                && (candidate_len > cfg.soft_reset_watermark
+                    || candidate_len.saturating_add(effective_min_out) > cfg.ctx_size);
+
+            let tokens = if needs_soft_reset {
+                let keep_tail = effective_soft_reset_keep_tail(
+                    cfg.soft_reset_watermark,
+                    cfg.soft_reset_keep_tail,
+                );
+                let max_fit = cfg.ctx_size.saturating_sub(effective_min_out);
+                let target_prompt = p.saturating_add(keep_tail).min(max_fit);
+                let eligible_cut = |&b: &usize| -> bool {
+                    b > p && b < prev.tokens.len() && must_keep_from.is_none_or(|mk| b <= mk)
+                };
+                if let Some(cut) = prev.turn_boundaries.iter().copied().find(|b| {
+                    eligible_cut(b)
+                        && p.saturating_add(prev.tokens.len().saturating_sub(*b))
+                            .saturating_add(delta_tokens.len())
+                            <= target_prompt
+                }) {
+                    let dropped = cut.saturating_sub(p);
+                    let prefix = prev.tokens.get(..p).unwrap_or_default();
+                    let tail = prev.tokens.get(cut..).unwrap_or_default();
+                    let mut compacted = Vec::with_capacity(
+                        prefix
+                            .len()
+                            .saturating_add(tail.len())
+                            .saturating_add(delta_tokens.len()),
+                    );
+                    compacted.extend_from_slice(prefix);
+                    compacted.extend_from_slice(tail);
+                    let new_turn_b = compacted
+                        .len()
+                        .saturating_add(turn_start_offset.min(delta_tokens.len()));
+                    compacted.extend_from_slice(&delta_tokens);
+                    session_turn_boundaries = prev
+                        .turn_boundaries
+                        .iter()
+                        .copied()
+                        .filter(|&b| b > cut && b < prev.tokens.len())
+                        .map(|b| p.saturating_add(b.saturating_sub(cut)))
+                        .collect();
+                    if !has_tool_output && new_turn_b > p && new_turn_b < compacted.len() {
+                        session_turn_boundaries.push(new_turn_b);
+                    }
+                    prior_call_names = prev
+                        .call_names
+                        .into_iter()
+                        .filter(|(_, _, pos)| *pos >= cut)
+                        .map(|(cid, name, pos)| {
+                            (cid, name, p.saturating_add(pos.saturating_sub(cut)))
+                        })
+                        .collect();
+                    if dropped > 0 {
+                        soft_reset_info = Some((dropped, compacted.len()));
+                    }
+                    compacted
+                } else if must_keep_from.is_none() && prev.tokens.len() > p {
+                    // Drop all prior non-system turns cleanly and start directly
+                    // after the closed system/BOS prefix with zero duplicate closing tags.
+                    let (fresh_text, fresh_tokens, _) =
+                        model.tokenize_delta_for_session(false, true, &turn)?;
+                    if fresh_text.len() > max_prompt_bytes {
+                        return Err(http_err(
+                            400,
+                            "context_length_exceeded",
+                            format!(
+                                "rendered delta ({} bytes) exceeds the context of {} tokens",
+                                fresh_text.len(),
+                                cfg.ctx_size
+                            ),
+                        ));
+                    }
+                    delta_text = fresh_text;
+                    let dropped = prev.tokens.len().saturating_sub(p);
+                    let prefix = prev.tokens.get(..p).unwrap_or_default();
+                    let mut compacted =
+                        Vec::with_capacity(prefix.len().saturating_add(fresh_tokens.len()));
+                    compacted.extend_from_slice(prefix);
+                    compacted.extend_from_slice(&fresh_tokens);
+                    session_turn_boundaries.clear();
+                    prior_call_names.clear();
+                    if dropped > 0 {
+                        soft_reset_info = Some((dropped, compacted.len()));
+                    }
+                    compacted
+                } else if let Some(cut) = prev
+                    .turn_boundaries
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(eligible_cut)
+                {
+                    // Preserve active tool-call turn(s) while dropping all earlier turns.
+                    let dropped = cut.saturating_sub(p);
+                    let prefix = prev.tokens.get(..p).unwrap_or_default();
+                    let tail = prev.tokens.get(cut..).unwrap_or_default();
+                    let mut compacted = Vec::with_capacity(
+                        prefix
+                            .len()
+                            .saturating_add(tail.len())
+                            .saturating_add(delta_tokens.len()),
+                    );
+                    compacted.extend_from_slice(prefix);
+                    compacted.extend_from_slice(tail);
+                    let new_turn_b = compacted
+                        .len()
+                        .saturating_add(turn_start_offset.min(delta_tokens.len()));
+                    compacted.extend_from_slice(&delta_tokens);
+                    session_turn_boundaries = prev
+                        .turn_boundaries
+                        .iter()
+                        .copied()
+                        .filter(|&b| b > cut && b < prev.tokens.len())
+                        .map(|b| p.saturating_add(b.saturating_sub(cut)))
+                        .collect();
+                    if !has_tool_output && new_turn_b > p && new_turn_b < compacted.len() {
+                        session_turn_boundaries.push(new_turn_b);
+                    }
+                    prior_call_names = prev
+                        .call_names
+                        .into_iter()
+                        .filter(|(_, _, pos)| *pos >= cut)
+                        .map(|(cid, name, pos)| {
+                            (cid, name, p.saturating_add(pos.saturating_sub(cut)))
+                        })
+                        .collect();
+                    if dropped > 0 {
+                        soft_reset_info = Some((dropped, compacted.len()));
+                    }
+                    compacted
+                } else {
+                    let mut full = Vec::with_capacity(candidate_len);
+                    full.extend_from_slice(&prev.tokens);
+                    let new_turn_b = full
+                        .len()
+                        .saturating_add(turn_start_offset.min(delta_tokens.len()));
+                    full.extend_from_slice(&delta_tokens);
+                    session_turn_boundaries = prev.turn_boundaries;
+                    if !has_tool_output && new_turn_b > p && new_turn_b < full.len() {
+                        session_turn_boundaries.push(new_turn_b);
+                    }
+                    prior_call_names = prev.call_names;
+                    full
+                }
+            } else {
+                let mut full = Vec::with_capacity(candidate_len);
+                full.extend_from_slice(&prev.tokens);
+                let new_turn_b = full
+                    .len()
+                    .saturating_add(turn_start_offset.min(delta_tokens.len()));
+                full.extend_from_slice(&delta_tokens);
+                session_turn_boundaries = prev.turn_boundaries;
+                if !has_tool_output && new_turn_b > p && new_turn_b < full.len() {
+                    session_turn_boundaries.push(new_turn_b);
+                }
+                prior_call_names = prev.call_names;
+                full
+            };
+            resumed_preserved_prefix = Some(p);
             prefix_hint = PrefixHint::Inherit(prev.system_prefix_len);
             resumed_id = Some(prev_id);
             return Ok((delta_text, tokens));
@@ -6618,7 +6953,7 @@ fn run_job<M: Model>(
         for msg in &turn.messages {
             for call in &msg.tool_calls {
                 if !call.id.is_empty() {
-                    prior_call_names.push((call.id.clone(), call.function.name.clone()));
+                    prior_call_names.push((call.id.clone(), call.function.name.clone(), 0));
                 }
             }
             if msg.role == "tool" && !msg.tool_call_id.is_empty() {
@@ -6786,6 +7121,12 @@ fn run_job<M: Model>(
     if cfg.deterministic && model.supports_deterministic() {
         extra.push_str("X-Slipstone-Deterministic: tier=family\r\n");
     }
+    if let Some((dropped, kept)) = soft_reset_info {
+        let _ = write!(
+            extra,
+            "X-Slipstone-Soft-Reset: dropped_tokens={dropped}, kept_tokens={kept}\r\n"
+        );
+    }
     counts
         .adapters_loaded
         .store(model.loaded_adapters(), Ordering::Relaxed);
@@ -6803,6 +7144,12 @@ fn run_job<M: Model>(
     } else {
         Out::Whole(&stream, extra)
     };
+    if let Some((dropped, _)) = soft_reset_info {
+        counts.soft_resets.fetch_add(1, Ordering::Relaxed);
+        counts
+            .soft_reset_dropped_tokens
+            .fetch_add(dropped as u64, Ordering::Relaxed);
+    }
     model.set_fast_mode(turn.fast_mode);
     model.set_sampling(&turn.sampling);
     model.set_scope_digest(effective_scope);
@@ -6869,8 +7216,8 @@ fn run_job<M: Model>(
             let mut full = Vec::with_capacity(total);
             full.extend_from_slice(&tokens);
             full.extend_from_slice(&done.gen_tokens);
-            if let Some(pair) = done.last_call {
-                prior_call_names.push(pair);
+            if let Some((cid, name)) = done.last_call {
+                prior_call_names.push((cid, name, tokens.len()));
             }
             if prior_call_names.len() > TOOL_INPUT_MAX {
                 let drop_n = prior_call_names.len().saturating_sub(TOOL_INPUT_MAX);
@@ -6880,6 +7227,12 @@ fn run_job<M: Model>(
                 let drop_n = answered_call_ids.len().saturating_sub(TOOL_INPUT_MAX);
                 answered_call_ids.drain(..drop_n);
             }
+            let preserved_prefix_len = resumed_preserved_prefix
+                .unwrap_or_else(|| {
+                    done.system_prefix_len
+                        .unwrap_or_else(|| model.bos_prefix_len(&tokens))
+                })
+                .min(full.len());
             sessions.insert(SessionEntry {
                 id: done.id,
                 scope_digest: effective_scope,
@@ -6892,6 +7245,8 @@ fn run_job<M: Model>(
                 tool_docs: turn.tool_docs,
                 effort: turn.effort,
                 system_prefix_len: done.system_prefix_len,
+                preserved_prefix_len,
+                turn_boundaries: session_turn_boundaries,
                 call_names: prior_call_names,
                 answered_call_ids,
                 last_used: 0,

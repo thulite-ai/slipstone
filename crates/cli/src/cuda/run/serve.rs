@@ -100,6 +100,8 @@ pub(crate) struct ServeOpts {
     pub(crate) max_queue: usize,
     pub(crate) queue_timeout: std::time::Duration,
     pub(crate) max_sessions: usize,
+    pub(crate) soft_reset_watermark: usize,
+    pub(crate) soft_reset_keep_tail: usize,
     pub(crate) prefix_timing_floor_ms: u64,
     /// The host-memory prefix pool's caps ([`RamLimits`]).
     pub(crate) ram: RamLimits,
@@ -1229,12 +1231,31 @@ impl Model for Cuda2<'_> {
         self.spec.is_some().then_some(self.spec_stats)
     }
 
+    fn bos_prefix_len(&self, prompt: &[u32]) -> usize {
+        let t = &self.text.tokenizer;
+        usize::from(
+            t.add_bos()
+                && u32::try_from(t.vocabulary().bos).is_ok_and(|bos| prompt.first() == Some(&bos)),
+        )
+    }
+
     fn tokenize_delta(
         &self,
         need_end_sampling: bool,
         turn: &wire::Turn,
     ) -> Result<(String, Vec<u32>), wire::HttpError> {
-        let (text, segments) = turn.render_delta_segments(need_end_sampling)?;
+        let (text, tokens, _) = self.tokenize_delta_for_session(need_end_sampling, false, turn)?;
+        Ok((text, tokens))
+    }
+
+    fn tokenize_delta_for_session(
+        &self,
+        need_end_sampling: bool,
+        after_system_only: bool,
+        turn: &wire::Turn,
+    ) -> Result<(String, Vec<u32>, usize), wire::HttpError> {
+        let close = need_end_sampling && !after_system_only;
+        let (text, segments) = turn.render_delta_segments(close)?;
         let t = &self.text.tokenizer;
         let tokens = t
             .encode_segments(&segments, false)
@@ -1247,7 +1268,22 @@ impl Model for Cuda2<'_> {
                 })
             })
             .collect::<Result<Vec<u32>, wire::HttpError>>()?;
-        Ok((text, tokens))
+        let turn_start_offset = if close {
+            let close_ids: Vec<u32> = t
+                .encode_segments(
+                    &[slipstone_text::renderers::PromptSegment::Control(
+                        "<|content_model_end_sampling|>".to_owned(),
+                    )],
+                    false,
+                )
+                .into_iter()
+                .filter_map(|i| u32::try_from(i).ok())
+                .collect();
+            wire::verified_prefix_len(&close_ids, &tokens).unwrap_or(0)
+        } else {
+            0
+        };
+        Ok((text, tokens, turn_start_offset))
     }
 
     fn expand_images(
@@ -1539,6 +1575,8 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
             max_queue: o.max_queue,
             queue_timeout: o.queue_timeout,
             max_sessions: o.max_sessions,
+            soft_reset_watermark: o.soft_reset_watermark,
+            soft_reset_keep_tail: o.soft_reset_keep_tail,
             x402: o.x402.clone(),
             public_system_cache: false,
             prefix_timing_floor_ms: o.prefix_timing_floor_ms,

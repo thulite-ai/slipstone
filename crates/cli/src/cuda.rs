@@ -2389,6 +2389,8 @@ fn parse_serve(
     let mut max_queue = wire::DEFAULT_MAX_QUEUE;
     let mut queue_timeout = wire::DEFAULT_QUEUE_TIMEOUT;
     let mut max_sessions = 0_usize;
+    let mut soft_reset_watermark = 0_usize;
+    let mut soft_reset_keep_tail = 0_usize;
     let mut prefix_timing_floor_ms = 0_u64;
     let mut ram = slipstone_engine::inkling2::ram_cache::RamLimits::default();
     let mut mmproj = None;
@@ -2416,6 +2418,16 @@ fn parse_serve(
             "--max-sessions" => {
                 max_sessions =
                     wire::parse_max_sessions(it.next().ok_or("--max-sessions needs a value")?)?;
+            }
+            "--soft-reset-watermark" => {
+                soft_reset_watermark = wire::parse_soft_reset_watermark(
+                    it.next().ok_or("--soft-reset-watermark needs a value")?,
+                )?;
+            }
+            "--soft-reset-keep-tail" => {
+                soft_reset_keep_tail = wire::parse_soft_reset_keep_tail(
+                    it.next().ok_or("--soft-reset-keep-tail needs a value")?,
+                )?;
             }
             "--public-system-cache" => {
                 return Err(
@@ -2520,6 +2532,13 @@ fn parse_serve(
         think_max_fraction.as_deref(),
         think_reserve_tokens.as_deref(),
     )?;
+    wire::validate_soft_reset(
+        soft_reset_watermark,
+        soft_reset_keep_tail,
+        a.ctx_size,
+        max_sessions,
+        false,
+    )?;
     let x402 = x402.build_from_env()?;
     let embed = embed.build()?;
     Ok((
@@ -2532,6 +2551,8 @@ fn parse_serve(
             max_queue,
             queue_timeout,
             max_sessions,
+            soft_reset_watermark,
+            soft_reset_keep_tail,
             prefix_timing_floor_ms,
             ram,
             mmproj,
@@ -2608,8 +2629,8 @@ fn usage(command: &str, e: &str, usage: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-const USAGE_SERVE: &str = "slipstone serve --model <dir> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias inkling-2-mini] [--ctx-size 262144] [--max-output-tokens 16384] [--draft-gguf <gguf>] [--draft-len N] [--tree [--tree-ratio R] [--tree-depth D]] [--linear-draft] [--prefill 256] [--ram-cache-slots 16] [--ram-cache-mib 2048] [--mmproj <gguf>] [--structured fast|reference|ab] [--think-max-fraction F] [--think-reserve-tokens N] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--x402-facilitator <url> --x402-network <id> --x402-asset <addr> --x402-pay-to <addr> [--x402-asset-name <name>] [--x402-asset-version <ver>] [--x402-amount N] [--x402-amount-per-1k-tokens N] [--x402-scheme exact] [--x402-timeout-s 5] [--x402-settle-timeout-s 30] [--x402-max-timeout-s 120]] [--stdin-shutdown]";
-const USAGE_BONSAI_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 262144] [--max-output-tokens 24576] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--prefill-batch 256] [--thinking-cap 14336] [--sample] [--sampled-draft] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--prefix-ram-mib 2048] [--prefix-codec none|lossless|balanced|compact] [--snapshot-dir <dir>] [--snapshot-dir-mib 4096] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--x402-facilitator <url> --x402-network <id> --x402-asset <addr> --x402-pay-to <addr> [--x402-asset-name <name>] [--x402-asset-version <ver>] [--x402-amount N] [--x402-amount-per-1k-tokens N] [--x402-scheme exact] [--x402-timeout-s 5] [--x402-settle-timeout-s 30] [--x402-max-timeout-s 120]] [--stdin-shutdown]";
+const USAGE_SERVE: &str = "slipstone serve --model <dir> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias inkling-2-mini] [--ctx-size 262144] [--max-output-tokens 16384] [--draft-gguf <gguf>] [--draft-len N] [--tree [--tree-ratio R] [--tree-depth D]] [--linear-draft] [--prefill 256] [--ram-cache-slots 16] [--ram-cache-mib 2048] [--mmproj <gguf>] [--structured fast|reference|ab] [--think-max-fraction F] [--think-reserve-tokens N] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--soft-reset-watermark 0] [--soft-reset-keep-tail 0] [--x402-facilitator <url> --x402-network <id> --x402-asset <addr> --x402-pay-to <addr> [--x402-asset-name <name>] [--x402-asset-version <ver>] [--x402-amount N] [--x402-amount-per-1k-tokens N] [--x402-scheme exact] [--x402-timeout-s 5] [--x402-settle-timeout-s 30] [--x402-max-timeout-s 120]] [--stdin-shutdown]";
+const USAGE_BONSAI_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 262144] [--max-output-tokens 24576] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--prefill-batch 256] [--thinking-cap 14336] [--sample] [--sampled-draft] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--prefix-ram-mib 2048] [--prefix-codec none|lossless|balanced|compact] [--snapshot-dir <dir>] [--snapshot-dir-mib 4096] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--soft-reset-watermark 0] [--soft-reset-keep-tail 0] [--x402-facilitator <url> --x402-network <id> --x402-asset <addr> --x402-pay-to <addr> [--x402-asset-name <name>] [--x402-asset-version <ver>] [--x402-amount N] [--x402-amount-per-1k-tokens N] [--x402-scheme exact] [--x402-timeout-s 5] [--x402-settle-timeout-s 30] [--x402-max-timeout-s 120]] [--stdin-shutdown]";
 const USAGE_BONSAI_BENCH: &str = "slipstone bench --model <gguf> [--ctx-size 262144] [--max-tokens 64] [--draft-len 4] [--sample] [--seed 1] [--prefix-check] [--out <json>]";
 const USAGE_BONSAI_RUN: &str = "slipstone run --model <gguf> --prompt \"...\" [--system \"...\"] [--think none|low|medium|high|xhigh] [--max-tokens 8192] [--ctx-size 32768] [--thinking-cap 14336] [--sample] [--seed N]";
 const USAGE_RUN: &str = "slipstone run --model <dir> [--prompt \"...\"] [--max-tokens N] [--think LEVEL] [--ctx-size N] [--out <json>]  |  slipstone bench --model <dir> [--draft-gguf <gguf> [--draft-len 1..7] [--tree [--tree-ratio R] [--tree-depth 1..2]] [--linear-draft] [--acceptance] [--speculative-suite]] [--out <json>]";
@@ -2772,10 +2793,47 @@ mod tests {
             ("--queue-timeout-s", "1.5"),
             ("--max-sessions", "-1"),
             ("--max-sessions", "257"),
+            ("--soft-reset-watermark", "-1"),
+            ("--soft-reset-keep-tail", "-1"),
         ] {
             for result in both(&["--alias", "m", flag, value], None) {
                 assert!(result.unwrap_err().contains(flag));
             }
+        }
+        // Soft reset flags fail closed when max-sessions is 0 or keep-tail >= watermark.
+        for result in both(&["--alias", "m", "--soft-reset-watermark", "4096"], None) {
+            assert!(result.unwrap_err().contains("--max-sessions"));
+        }
+        for result in both(
+            &[
+                "--alias",
+                "m",
+                "--max-sessions",
+                "4",
+                "--soft-reset-watermark",
+                "4096",
+                "--soft-reset-keep-tail",
+                "4096",
+            ],
+            None,
+        ) {
+            assert!(result.unwrap_err().contains("--soft-reset-keep-tail"));
+        }
+        // Valid soft-reset combination succeeds on both CUDA serve parsers.
+        for result in both(
+            &[
+                "--alias",
+                "m",
+                "--max-sessions",
+                "4",
+                "--soft-reset-watermark",
+                "8192",
+                "--soft-reset-keep-tail",
+                "4096",
+            ],
+            None,
+        ) {
+            assert!(result.is_ok());
         }
     }
 

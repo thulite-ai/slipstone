@@ -81,6 +81,8 @@ pub(crate) struct BonsaiServerOpts {
     pub(crate) max_queue: usize,
     pub(crate) queue_timeout: std::time::Duration,
     pub(crate) max_sessions: usize,
+    pub(crate) soft_reset_watermark: usize,
+    pub(crate) soft_reset_keep_tail: usize,
     pub(crate) public_system_cache: bool,
     pub(crate) prefix_timing_floor_ms: u64,
     pub(crate) serve: BonsaiServeOpts,
@@ -259,6 +261,8 @@ pub(crate) fn parse_serve(
     let mut max_queue = wire::DEFAULT_MAX_QUEUE;
     let mut queue_timeout = wire::DEFAULT_QUEUE_TIMEOUT;
     let mut max_sessions = 0_usize;
+    let mut soft_reset_watermark = 0_usize;
+    let mut soft_reset_keep_tail = 0_usize;
     let mut public_system_cache = false;
     let mut prefix_timing_floor_ms = 0_u64;
     let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
@@ -446,6 +450,14 @@ pub(crate) fn parse_serve(
                 max_sessions = wire::parse_max_sessions(next()?)?;
                 i += 2;
             }
+            "--soft-reset-watermark" => {
+                soft_reset_watermark = wire::parse_soft_reset_watermark(next()?)?;
+                i += 2;
+            }
+            "--soft-reset-keep-tail" => {
+                soft_reset_keep_tail = wire::parse_soft_reset_keep_tail(next()?)?;
+                i += 2;
+            }
             "--public-system-cache" => {
                 public_system_cache = true;
                 i += 1;
@@ -508,6 +520,13 @@ pub(crate) fn parse_serve(
                 .to_owned(),
         );
     }
+    wire::validate_soft_reset(
+        soft_reset_watermark,
+        soft_reset_keep_tail,
+        ctx_size,
+        max_sessions,
+        false,
+    )?;
     let listen = wire::listen_address(&listen, allow_remote)?;
     let api_key = wire::resolve_api_key(api_key, env_key)?;
     wire::remote_needs_key(listen, api_key.as_deref())?;
@@ -523,6 +542,8 @@ pub(crate) fn parse_serve(
         max_queue,
         queue_timeout,
         max_sessions,
+        soft_reset_watermark,
+        soft_reset_keep_tail,
         public_system_cache,
         prefix_timing_floor_ms,
         serve,
@@ -1327,6 +1348,8 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         max_queue: o.max_queue,
         queue_timeout: o.queue_timeout,
         max_sessions: o.max_sessions,
+        soft_reset_watermark: o.soft_reset_watermark,
+        soft_reset_keep_tail: o.soft_reset_keep_tail,
         x402: o.x402.clone(),
         public_system_cache: o.public_system_cache,
         prefix_timing_floor_ms: o.prefix_timing_floor_ms,

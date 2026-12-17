@@ -1011,12 +1011,31 @@ impl Model for Metal2<'_> {
         (self.decode != Decode::Plain).then_some(self.spec_stats)
     }
 
+    fn bos_prefix_len(&self, prompt: &[u32]) -> usize {
+        let t = &self.text.tokenizer;
+        usize::from(
+            t.add_bos()
+                && u32::try_from(t.vocabulary().bos).is_ok_and(|bos| prompt.first() == Some(&bos)),
+        )
+    }
+
     fn tokenize_delta(
         &self,
         need_end_sampling: bool,
         turn: &wire::Turn,
     ) -> Result<(String, Vec<u32>), wire::HttpError> {
-        let (text, segments) = turn.render_delta_segments(need_end_sampling)?;
+        let (text, tokens, _) = self.tokenize_delta_for_session(need_end_sampling, false, turn)?;
+        Ok((text, tokens))
+    }
+
+    fn tokenize_delta_for_session(
+        &self,
+        need_end_sampling: bool,
+        after_system_only: bool,
+        turn: &wire::Turn,
+    ) -> Result<(String, Vec<u32>, usize), wire::HttpError> {
+        let close = need_end_sampling && !after_system_only;
+        let (text, segments) = turn.render_delta_segments(close)?;
         let t = &self.text.tokenizer;
         let tokens = t
             .encode_segments(&segments, false)
@@ -1029,7 +1048,22 @@ impl Model for Metal2<'_> {
                 })
             })
             .collect::<Result<Vec<u32>, wire::HttpError>>()?;
-        Ok((text, tokens))
+        let turn_start_offset = if close {
+            let close_ids: Vec<u32> = t
+                .encode_segments(
+                    &[PromptSegment::Control(
+                        "<|content_model_end_sampling|>".to_owned(),
+                    )],
+                    false,
+                )
+                .into_iter()
+                .filter_map(|id| u32::try_from(id).ok())
+                .collect();
+            wire::verified_prefix_len(&close_ids, &tokens).unwrap_or(0)
+        } else {
+            0
+        };
+        Ok((text, tokens, turn_start_offset))
     }
 }
 
@@ -1047,6 +1081,8 @@ struct ServeOpts {
     max_queue: usize,
     queue_timeout: std::time::Duration,
     max_sessions: usize,
+    soft_reset_watermark: usize,
+    soft_reset_keep_tail: usize,
     prefix_timing_floor_ms: u64,
     decode: Decode,
     /// The vision tower's `mmproj` GGUF.
@@ -1206,6 +1242,8 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
         max_queue: o.max_queue,
         queue_timeout: o.queue_timeout,
         max_sessions: o.max_sessions,
+        soft_reset_watermark: o.soft_reset_watermark,
+        soft_reset_keep_tail: o.soft_reset_keep_tail,
         x402: o.x402.clone(),
         public_system_cache: false,
         prefix_timing_floor_ms: o.prefix_timing_floor_ms,
@@ -1918,7 +1956,7 @@ fn addr(v: &str) -> Result<SocketAddr, String> {
     }
 }
 
-const USAGE_SERVE: &str = "slipstone serve --model <dir> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias inkling-2-mini] [--ctx-size 262144] [--max-output-tokens 16384] [--max-rows 128] [--dflash2-dir <dir> [--dflash2-softcap 30.0]] [--draft-gguf <gguf>] [--draft dflash2|dspark|lookup|none] [--draft-len 1..7|auto] [--mmproj <gguf>] [--cache-slots N] [--think-max-fraction F] [--think-reserve-tokens N] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--x402-facilitator <url> --x402-network <id> --x402-asset <addr> --x402-pay-to <addr> [--x402-asset-name <name>] [--x402-asset-version <ver>] [--x402-amount N] [--x402-amount-per-1k-tokens N] [--x402-scheme exact] [--x402-timeout-s 5] [--x402-settle-timeout-s 30] [--x402-max-timeout-s 120]] [--stdin-shutdown]";
+const USAGE_SERVE: &str = "slipstone serve --model <dir> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias inkling-2-mini] [--ctx-size 262144] [--max-output-tokens 16384] [--max-rows 128] [--dflash2-dir <dir> [--dflash2-softcap 30.0]] [--draft-gguf <gguf>] [--draft dflash2|dspark|lookup|none] [--draft-len 1..7|auto] [--mmproj <gguf>] [--cache-slots N] [--think-max-fraction F] [--think-reserve-tokens N] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--soft-reset-watermark 0] [--soft-reset-keep-tail 0] [--x402-facilitator <url> --x402-network <id> --x402-asset <addr> --x402-pay-to <addr> [--x402-asset-name <name>] [--x402-asset-version <ver>] [--x402-amount N] [--x402-amount-per-1k-tokens N] [--x402-scheme exact] [--x402-timeout-s 5] [--x402-settle-timeout-s 30] [--x402-max-timeout-s 120]] [--stdin-shutdown]";
 
 /// `serve`: the runner's own flags (`--checkpoint`, `--ctx-size`,
 /// `--max-rows`, `--exact-prefill`, `--out`) and the server's.
@@ -1934,6 +1972,8 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
         max_queue: wire::DEFAULT_MAX_QUEUE,
         queue_timeout: wire::DEFAULT_QUEUE_TIMEOUT,
         max_sessions: 0,
+        soft_reset_watermark: 0,
+        soft_reset_keep_tail: 0,
         prefix_timing_floor_ms: 0,
         decode: Decode::Plain,
         mmproj: None,
@@ -2006,6 +2046,12 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
             "--max-sessions" => value()
                 .and_then(|v| wire::parse_max_sessions(&v))
                 .map(|n| o.max_sessions = n),
+            "--soft-reset-watermark" => value()
+                .and_then(|v| wire::parse_soft_reset_watermark(&v))
+                .map(|n| o.soft_reset_watermark = n),
+            "--soft-reset-keep-tail" => value()
+                .and_then(|v| wire::parse_soft_reset_keep_tail(&v))
+                .map(|n| o.soft_reset_keep_tail = n),
             "--public-system-cache" => {
                 Err("serve: --public-system-cache is only supported on Bonsai models".to_owned())
             }
@@ -2088,7 +2134,15 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
                 )
                 .and_then(|tb| {
                     o.think_budget = tb;
-                    super::parse(&own)
+                    let a = super::parse(&own)?;
+                    wire::validate_soft_reset(
+                        o.soft_reset_watermark,
+                        o.soft_reset_keep_tail,
+                        a.ctx,
+                        o.max_sessions,
+                        false,
+                    )?;
+                    Ok(a)
                 })
             }
         }

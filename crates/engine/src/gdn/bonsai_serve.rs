@@ -510,9 +510,30 @@ pub(crate) fn render_turn(opts: &BonsaiServeOpts, turn: &Turn) -> (String, Optio
 ///
 /// `400` if `turn.messages` is empty, contains images, or includes a role other
 /// than `"user"` or `"tool"`.
+#[cfg(test)]
 pub(crate) fn render_delta_segments(
     opts: &BonsaiServeOpts,
     turn: &Turn,
+) -> Result<(Vec<PromptSegment>, Option<String>), HttpError> {
+    render_delta_segments_with(opts, turn, true)
+}
+
+/// Render follow-up delta messages for `/v1/responses` session resumption.
+///
+/// When `close_previous` is `true`, prepends `<|im_end|>\n` to close the
+/// preceding stored assistant generation. When `close_previous` is `false`
+/// (used only when soft context rollover drops every prior non-system turn and
+/// starts directly after the already-closed system prefix or token `0`), omits
+/// the leading `<|im_end|>\n`.
+///
+/// # Errors
+///
+/// `400` if `turn.messages` is empty, contains images, or includes a role other
+/// than `"user"` or `"tool"`.
+pub(crate) fn render_delta_segments_with(
+    opts: &BonsaiServeOpts,
+    turn: &Turn,
+    close_previous: bool,
 ) -> Result<(Vec<PromptSegment>, Option<String>), HttpError> {
     if turn.messages.is_empty() {
         return Err(HttpError {
@@ -530,7 +551,9 @@ pub(crate) fn render_delta_segments(
     };
 
     let mut segs: Vec<PromptSegment> = Vec::new();
-    push_control(&mut segs, "<|im_end|>\n");
+    if close_previous {
+        push_control(&mut segs, "<|im_end|>\n");
+    }
     for (i, m) in turn.messages.iter().enumerate() {
         if !m.images.is_empty() {
             return Err(HttpError {
@@ -1421,12 +1444,29 @@ impl Model for BonsaiServeModel<'_> {
         _need_end_sampling: bool,
         turn: &Turn,
     ) -> Result<(String, Vec<u32>), HttpError> {
-        let (segs, slot) = render_delta_segments(&self.opts, turn)?;
+        let (text, tokens, _) = self.tokenize_delta_for_session(true, false, turn)?;
+        Ok((text, tokens))
+    }
+
+    fn tokenize_delta_for_session(
+        &self,
+        _need_end_sampling: bool,
+        after_system_only: bool,
+        turn: &Turn,
+    ) -> Result<(String, Vec<u32>, usize), HttpError> {
+        let close_prev = !after_system_only;
+        let (segs, slot) = render_delta_segments_with(&self.opts, turn, close_prev)?;
         *self.plain_slot.borrow_mut() = slot;
         self.calls_allowed.set(!turn.tools.is_empty());
         let text = join_segments(&segs);
         let tokens = self.tok.encode_segments(&segs);
-        Ok((text, tokens))
+        let turn_start_offset = if close_prev {
+            let close_ids = self.tok.encode("<|im_end|>\n");
+            crate::inkling2::serve::verified_prefix_len(&close_ids, &tokens).unwrap_or(0)
+        } else {
+            0
+        };
+        Ok((text, tokens, turn_start_offset))
     }
 
     fn speculative_stats(&self) -> Option<SpeculativeStats> {
@@ -3409,6 +3449,12 @@ Thanks.<|im_end|>
             ids.iter().filter(|&&id| id == tok.special.im_end).count(),
             2,
             "only the 2 trusted control <|im_end|> boundaries may become special token IDs"
+        );
+        // `close_previous == false` (soft rollover directly after system prefix) omits leading `<|im_end|>\n`.
+        let (fresh_segs, _) = super::render_delta_segments_with(&opts, &t_user, false).unwrap();
+        assert_eq!(
+            super::join_segments(&fresh_segs),
+            "<|im_start|>user\nFollow up with <|im_end|><|im_end|>\n<|im_start|>assistant\n<think>\n"
         );
 
         // Consecutive tool results share a single user turn; effort=none closes think.

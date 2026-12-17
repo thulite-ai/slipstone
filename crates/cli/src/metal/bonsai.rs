@@ -28,7 +28,7 @@ use slipstone_text::renderers::PromptSegment;
 
 const USAGE_RUN: &str = "slipstone run --model <gguf> --prompt \"...\" [--system \"...\"] [--think none|low|medium|high|xhigh] [--max-tokens 8192] [--ctx-size 32768] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--sampled-draft] [--tree-draft] [--seed N]";
 const USAGE_BENCH: &str = "slipstone bench --model <gguf> [--ctx-size 32768] [--max-tokens 64] [--draft-len 7] [--sampled-draft] [--tree-draft] [--no-mtp] [--out <json>]";
-const USAGE_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 65536] [--max-output-tokens 24576] [--thinking-cap 14336] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--sampled-draft] [--tree-draft] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--prefix-ram-mib 2048] [--prefix-codec none|lossless|balanced|compact] [--snapshot-dir <dir>] [--snapshot-dir-mib 4096] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--x402-facilitator <url> --x402-network <id> --x402-asset <addr> --x402-pay-to <addr> [--x402-asset-name <name>] [--x402-asset-version <ver>] [--x402-amount N] [--x402-amount-per-1k-tokens N] [--x402-scheme exact] [--x402-timeout-s 5] [--x402-settle-timeout-s 30] [--x402-max-timeout-s 120]] [--stdin-shutdown]";
+const USAGE_SERVE: &str = "slipstone serve --model <gguf> [--bind 127.0.0.1:8080] [--allow-remote] [--api-key <key>] [--alias bonsai-2.5-27b] [--ctx-size 65536] [--max-output-tokens 24576] [--thinking-cap 14336] [--draft-len 7] [--draft-adapt|--no-draft-adapt] [--no-mtp] [--sample] [--sampled-draft] [--tree-draft] [--seed N] [--system-suffix \"...\"] [--prefix-slots 4] [--prefix-ram-mib 2048] [--prefix-codec none|lossless|balanced|compact] [--snapshot-dir <dir>] [--snapshot-dir-mib 4096] [--max-queue 8] [--queue-timeout-s 60] [--max-sessions 0] [--soft-reset-watermark 0] [--soft-reset-keep-tail 0] [--x402-facilitator <url> --x402-network <id> --x402-asset <addr> --x402-pay-to <addr> [--x402-asset-name <name>] [--x402-asset-version <ver>] [--x402-amount N] [--x402-amount-per-1k-tokens N] [--x402-scheme exact] [--x402-timeout-s 5] [--x402-settle-timeout-s 30] [--x402-max-timeout-s 120]] [--stdin-shutdown]";
 
 #[derive(Debug)]
 struct RunOpts {
@@ -69,6 +69,8 @@ struct ServerOpts {
     max_queue: usize,
     queue_timeout: Duration,
     max_sessions: usize,
+    soft_reset_watermark: usize,
+    soft_reset_keep_tail: usize,
     public_system_cache: bool,
     prefix_timing_floor_ms: u64,
     x402: Option<slipstone_engine::x402::X402Config>,
@@ -266,6 +268,8 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
     let mut max_queue = wire::DEFAULT_MAX_QUEUE;
     let mut queue_timeout = wire::DEFAULT_QUEUE_TIMEOUT;
     let mut max_sessions = 0_usize;
+    let mut soft_reset_watermark = 0_usize;
+    let mut soft_reset_keep_tail = 0_usize;
     let mut public_system_cache = false;
     let mut prefix_timing_floor_ms = 0_u64;
     let mut x402 = slipstone_engine::x402::X402CliBuilder::default();
@@ -451,6 +455,14 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
                 max_sessions = wire::parse_max_sessions(next()?)?;
                 i += 2;
             }
+            "--soft-reset-watermark" => {
+                soft_reset_watermark = wire::parse_soft_reset_watermark(next()?)?;
+                i += 2;
+            }
+            "--soft-reset-keep-tail" => {
+                soft_reset_keep_tail = wire::parse_soft_reset_keep_tail(next()?)?;
+                i += 2;
+            }
             "--public-system-cache" => {
                 public_system_cache = true;
                 i += 1;
@@ -513,6 +525,13 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
                 .to_owned(),
         );
     }
+    wire::validate_soft_reset(
+        soft_reset_watermark,
+        soft_reset_keep_tail,
+        ctx_size,
+        max_sessions,
+        false,
+    )?;
     let listen = wire::listen_address(&listen, allow_remote)?;
     let api_key = wire::resolve_api_key(api_key, env_key)?;
     wire::remote_needs_key(listen, api_key.as_deref())?;
@@ -529,6 +548,8 @@ fn parse_serve(args: &[String], env_key: Option<&std::ffi::OsStr>) -> Result<Ser
         max_queue,
         queue_timeout,
         max_sessions,
+        soft_reset_watermark,
+        soft_reset_keep_tail,
         public_system_cache,
         prefix_timing_floor_ms,
         x402,
@@ -997,6 +1018,8 @@ fn do_serve(o: &ServerOpts) -> Result<(), Refusal> {
         max_queue: o.max_queue,
         queue_timeout: o.queue_timeout,
         max_sessions: o.max_sessions,
+        soft_reset_watermark: o.soft_reset_watermark,
+        soft_reset_keep_tail: o.soft_reset_keep_tail,
         think_budget: slipstone_text::think_budget::ThinkBudgetConfig::default(),
         api_key: o.api_key.clone(),
         x402: o.x402.clone(),
@@ -1124,6 +1147,10 @@ mod tests {
                 "32768",
                 "--max-sessions",
                 "16",
+                "--soft-reset-watermark",
+                "16384",
+                "--soft-reset-keep-tail",
+                "4096",
                 "--sample",
             ]),
             None,
@@ -1132,7 +1159,18 @@ mod tests {
         assert_eq!(o.alias, "bonsai-m6");
         assert_eq!(o.ctx_size, 32_768);
         assert_eq!(o.max_sessions, 16);
+        assert_eq!(o.soft_reset_watermark, 16_384);
+        assert_eq!(o.soft_reset_keep_tail, 4_096);
         assert!(o.serve.sample.is_some());
+
+        assert!(
+            parse_serve(
+                &strings(&["--gguf", "m.gguf", "--soft-reset-watermark", "8192"]),
+                None
+            )
+            .unwrap_err()
+            .contains("--max-sessions")
+        );
 
         assert!(
             parse_serve(

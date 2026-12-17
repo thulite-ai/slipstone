@@ -30,8 +30,8 @@ use slipstone_text::think_budget::ThinkBudgetConfig;
 use super::bonsai_engine::{DraftRows, MtpStats};
 use super::bonsai_sample::{MAX_TOP_K, SampleParams, pick, uniform, verify_speculative_step};
 use super::bonsai_serve::{
-    BonsaiServeOpts, SlotWrap, blank, is_white, join_segments, opens_call, render_delta_segments,
-    render_system_segments, render_turn, render_turn_segments,
+    BonsaiServeOpts, SlotWrap, blank, is_white, join_segments, opens_call,
+    render_delta_segments_with, render_system_segments, render_turn, render_turn_segments,
 };
 use super::bonsai_tok::BonsaiTokenizer;
 use super::metal::{
@@ -5914,12 +5914,29 @@ impl Model for BonsaiMetalServeModel {
         _need_end_sampling: bool,
         turn: &Turn,
     ) -> Result<(String, Vec<u32>), HttpError> {
-        let (segs, slot) = render_delta_segments(&self.opts, turn)?;
+        let (text, tokens, _) = self.tokenize_delta_for_session(true, false, turn)?;
+        Ok((text, tokens))
+    }
+
+    fn tokenize_delta_for_session(
+        &self,
+        _need_end_sampling: bool,
+        after_system_only: bool,
+        turn: &Turn,
+    ) -> Result<(String, Vec<u32>, usize), HttpError> {
+        let close_prev = !after_system_only;
+        let (segs, slot) = render_delta_segments_with(&self.opts, turn, close_prev)?;
         *self.plain_slot.borrow_mut() = slot;
         self.calls_allowed.set(!turn.tools.is_empty());
         let text = join_segments(&segs);
         let tokens = self.tok.encode_segments(&segs);
-        Ok((text, tokens))
+        let turn_start_offset = if close_prev {
+            let close_ids = self.tok.encode("<|im_end|>\n");
+            crate::inkling2::serve::verified_prefix_len(&close_ids, &tokens).unwrap_or(0)
+        } else {
+            0
+        };
+        Ok((text, tokens, turn_start_offset))
     }
 
     fn generate(

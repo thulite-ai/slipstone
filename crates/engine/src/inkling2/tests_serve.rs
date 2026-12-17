@@ -9199,3 +9199,592 @@ fn embeddings_x402_drains_settled_request_on_shutdown_and_blocks_poisoned_prepar
     fac_stop.store(true, Ordering::Release);
     let _ = fac_thread.join();
 }
+
+#[test]
+fn soft_reset_config_validation_fails_closed() {
+    // Default (0, 0) disabled is valid.
+    assert!(validate_soft_reset(0, 0, 1024, 0, false).is_ok());
+    assert_eq!(effective_soft_reset_keep_tail(0, 0), 0);
+
+    // keep_tail without watermark -> fail closed.
+    assert!(
+        validate_soft_reset(0, 64, 1024, 4, false)
+            .unwrap_err()
+            .contains("--soft-reset-keep-tail")
+    );
+    // watermark without max_sessions -> fail closed.
+    assert!(
+        validate_soft_reset(256, 128, 1024, 0, false)
+            .unwrap_err()
+            .contains("--max-sessions")
+    );
+    // watermark in embed_only -> fail closed.
+    assert!(
+        validate_soft_reset(256, 128, 1024, 4, true)
+            .unwrap_err()
+            .contains("embedding-only")
+    );
+    // watermark >= ctx_size -> fail closed.
+    assert!(
+        validate_soft_reset(1024, 128, 1024, 4, false)
+            .unwrap_err()
+            .contains("--ctx-size")
+    );
+    // keep_tail >= watermark -> fail closed.
+    assert!(
+        validate_soft_reset(256, 256, 1024, 4, false)
+            .unwrap_err()
+            .contains("--soft-reset-keep-tail")
+    );
+    // Valid explicit & default keep_tail.
+    assert!(validate_soft_reset(256, 0, 1024, 4, false).is_ok());
+    assert_eq!(effective_soft_reset_keep_tail(256, 0), 128);
+    assert!(validate_soft_reset(256, 96, 1024, 4, false).is_ok());
+    assert_eq!(effective_soft_reset_keep_tail(256, 96), 96);
+
+    // Live serve() refuses misconfigured soft_reset at startup before accepting traffic.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut cfg = config();
+    cfg.ctx_size = 512;
+    cfg.max_sessions = 0;
+    cfg.soft_reset_watermark = 256;
+    let mut m = EmbedOnlyModel;
+    let err = serve(listener, &cfg, &mut m, (tx, rx)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("--max-sessions"), "{err}");
+}
+
+fn header_value_ci(headers: &str, name: &str) -> Option<String> {
+    for line in headers.split("\r\n") {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case(name)
+        {
+            return Some(v.trim().to_owned());
+        }
+    }
+    None
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "end-to-end multi-turn watermark rollover, tool-call preservation, and stats test"
+)]
+fn soft_reset_watermark_rollover_preserves_prefix_turn_boundaries_tool_pairs_and_stats() {
+    /// Byte-per-token Qwen 3.5 / Bonsai-like session model that records every
+    /// exact prompt sent into `generate_cancellable`.
+    struct SoftResetModel {
+        prompts: Arc<Mutex<Vec<String>>>,
+        last_gen: Vec<u32>,
+    }
+
+    const CLOSE_PREV: &str = "<|im_end|>\n";
+
+    impl SoftResetModel {
+        fn render_sys(turn: &Turn) -> String {
+            let mut s = String::new();
+            for m in &turn.messages {
+                if m.role == "system" {
+                    s.push_str("<|im_start|>system\n");
+                    s.push_str(&m.content);
+                    s.push_str("<|im_end|>\n");
+                }
+            }
+            s
+        }
+    }
+
+    impl Model for SoftResetModel {
+        fn dialect(&self) -> PromptDialect {
+            PromptDialect::Qwen35
+        }
+        fn supports_token_sessions(&self) -> bool {
+            true
+        }
+        fn last_generated_tokens(&self) -> Option<&[u32]> {
+            Some(&self.last_gen)
+        }
+        fn render_turn(&self, turn: &Turn) -> Result<String, HttpError> {
+            let mut out = Self::render_sys(turn);
+            for m in &turn.messages {
+                if m.role == "user" {
+                    out.push_str("<|im_start|>user\n");
+                    out.push_str(&m.content);
+                    out.push_str("<|im_end|>\n");
+                }
+            }
+            out.push_str("<|im_start|>assistant\n");
+            Ok(out)
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(text.bytes().map(u32::from).collect())
+        }
+        fn system_prefix_len(&self, turn: &Turn, prompt: &[u32]) -> Option<usize> {
+            let sys = Self::render_sys(turn);
+            if sys.is_empty() {
+                return None;
+            }
+            let ids: Vec<u32> = sys.bytes().map(u32::from).collect();
+            verified_prefix_len(&ids, prompt)
+        }
+        fn tokenize_delta(
+            &self,
+            _need_end_sampling: bool,
+            turn: &Turn,
+        ) -> Result<(String, Vec<u32>), HttpError> {
+            let (t, ids, _) = self.tokenize_delta_for_session(true, false, turn)?;
+            Ok((t, ids))
+        }
+        fn tokenize_delta_for_session(
+            &self,
+            _need_end_sampling: bool,
+            after_system_only: bool,
+            turn: &Turn,
+        ) -> Result<(String, Vec<u32>, usize), HttpError> {
+            let mut out = String::new();
+            let offset = if after_system_only {
+                0
+            } else {
+                out.push_str(CLOSE_PREV);
+                CLOSE_PREV.len()
+            };
+            for m in &turn.messages {
+                if m.role == "tool" {
+                    out.push_str("<|im_start|>user\n<tool_response>");
+                    out.push_str(&m.content);
+                    out.push_str("</tool_response><|im_end|>\n");
+                } else {
+                    out.push_str("<|im_start|>user\n");
+                    out.push_str(&m.content);
+                    out.push_str("<|im_end|>\n");
+                }
+            }
+            out.push_str("<|im_start|>assistant\n");
+            let toks: Vec<u32> = out.bytes().map(u32::from).collect();
+            Ok((out, toks, offset))
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!()
+        }
+        fn generate_cancellable(
+            &mut self,
+            prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            let mut text = String::new();
+            for &id in prompt {
+                match id {
+                    500 => text.push_str("<tool_call>"),
+                    501 => text.push_str("</tool_call>"),
+                    b => text.push(char::from(b as u8)),
+                }
+            }
+            self.prompts.lock().unwrap().push(text.clone());
+            self.last_gen.clear();
+            let pieces: Vec<(&[u8], bool)> =
+                if text.ends_with("CALL_TOOL<|im_end|>\n<|im_start|>assistant\n") {
+                    let mut p: Vec<(&[u8], bool)> = vec![(b"<tool_call>", true)];
+                    for b in br#"{"name":"get_temp","arguments":{"city":"Oslo"}}"#.chunks(1) {
+                        p.push((b, false));
+                    }
+                    p.push((b"</tool_call>", true));
+                    p
+                } else {
+                    b"ACK".chunks(1).map(|b| (b, false)).collect()
+                };
+            for &(piece, is_special) in &pieces {
+                if piece == b"<tool_call>" {
+                    self.last_gen.push(500);
+                } else if piece == b"</tool_call>" {
+                    self.last_gen.push(501);
+                } else {
+                    self.last_gen.push(u32::from(piece[0]));
+                }
+                if !sink(StreamSinkEvent::Token(piece, Some(is_special))) {
+                    break;
+                }
+            }
+            Ok(Generated {
+                tokens: self.last_gen.len(),
+                cached_tokens: 0,
+                first_token_ms: 1.0,
+                decode_ms: 1.0,
+                ended: true,
+            })
+        }
+    }
+
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let prompts_srv = Arc::clone(&prompts);
+    let h = thread::spawn(move || {
+        let mut cfg = config();
+        cfg.ctx_size = 520;
+        cfg.max_output_tokens = 80;
+        cfg.max_sessions = 16;
+        cfg.soft_reset_watermark = 220;
+        cfg.soft_reset_keep_tail = 185;
+        let mut m = SoftResetModel {
+            prompts: prompts_srv,
+            last_gen: Vec::new(),
+        };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    let raw_post = |body: &str| -> (u16, String, Vec<u8>) {
+        let req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (st, head, raw_body) = raw_exchange(addr, req.as_bytes());
+        let decoded = if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            dechunk(&raw_body).unwrap()
+        } else {
+            raw_body
+        };
+        (st, head, decoded)
+    };
+    let stats = || -> Json {
+        let r = fetch(addr, "GET", "/v1/stats", None).unwrap();
+        assert_eq!(r.status, 200);
+        go_json::parse(&String::from_utf8(r.body).unwrap()).unwrap()
+    };
+
+    let tools_json = r#"[{"type":"function","name":"get_temp","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]"#;
+
+    // Turn 1: system prefix + user 1 (below watermark).
+    let b1 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"tools":{tools_json},"input":[{{"role":"system","content":"SYS_ANCHOR"}},{{"role":"user","content":"TURN1_ALPHA"}}]}}"#
+    );
+    let (s1, h1, body1) = raw_post(&b1);
+    assert_eq!(s1, 200);
+    assert!(header_value_ci(&h1, "X-Slipstone-Soft-Reset").is_none());
+    let r1_doc = response_completed_json(&body1);
+    let id1 = at_str(&r1_doc, &["id"]).unwrap().to_owned();
+
+    // Turn 2: resumes id1, still below watermark (220).
+    let b2 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id1}","input":[{{"role":"user","content":"TURN2_BRAVO_DATA"}}]}}"#
+    );
+    let (s2, h2, body2) = raw_post(&b2);
+    assert_eq!(s2, 200);
+    assert!(header_value_ci(&h2, "X-Slipstone-Soft-Reset").is_none());
+    let r2_doc = response_completed_json(&body2);
+    let id2 = at_str(&r2_doc, &["id"]).unwrap().to_owned();
+
+    // Turn 3: crosses watermark (220) -> MUST drop Turn 1 cleanly while keeping
+    // exact system prefix + Turn 2 + Turn 3!
+    let b3 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id2}","input":[{{"role":"user","content":"TURN3_CHARLIE_0123456789_0123456789"}}]}}"#
+    );
+    let (s3, h3, body3) = raw_post(&b3);
+    assert_eq!(s3, 200);
+    let sr3 =
+        header_value_ci(&h3, "X-Slipstone-Soft-Reset").expect("expected X-Slipstone-Soft-Reset");
+    assert!(sr3.contains("dropped_tokens="), "{sr3}");
+    assert!(sr3.contains("kept_tokens="), "{sr3}");
+    let r3_doc = response_completed_json(&body3);
+    let id3 = at_str(&r3_doc, &["id"]).unwrap().to_owned();
+
+    {
+        let seen = prompts.lock().unwrap();
+        let p3 = seen.last().unwrap();
+        assert!(
+            p3.starts_with(
+                "<|im_start|>system\nSYS_ANCHOR<|im_end|>\n<|im_start|>user\nTURN2_BRAVO_DATA"
+            ),
+            "system prefix must flow directly into Turn 2 start without torn tags: {p3:?}"
+        );
+        assert!(
+            !p3.contains("TURN1_ALPHA"),
+            "Turn 1 must be dropped: {p3:?}"
+        );
+        assert!(p3.contains("TURN3_CHARLIE"), "{p3:?}");
+        assert!(
+            !p3.contains("<|im_end|>\n<|im_end|>\n"),
+            "must never duplicate closing tag: {p3:?}"
+        );
+    }
+
+    let st3 = stats();
+    assert!(matches!(
+        at(&st3, &["soft_resets", "enabled"]),
+        Some(Json::Bool(true))
+    ));
+    assert!(matches!(
+        at(&st3, &["soft_resets", "count"]),
+        Some(Json::Number(n)) if n == "1"
+    ));
+
+    // Turn 4: oversized single user turn > keep_tail (185) -> drops ALL prior
+    // non-system turns cleanly (Subcase 2a) with ZERO leading `<|im_end|>\n`!
+    let big_u4 = "U4_".to_owned() + &"x".repeat(170);
+    let b4 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id3}","input":[{{"role":"user","content":"{big_u4}"}}]}}"#
+    );
+    let (s4, h4, body4) = raw_post(&b4);
+    assert_eq!(s4, 200);
+    assert!(header_value_ci(&h4, "X-Slipstone-Soft-Reset").is_some());
+    let r4_doc = response_completed_json(&body4);
+    let id4 = at_str(&r4_doc, &["id"]).unwrap().to_owned();
+    {
+        let seen = prompts.lock().unwrap();
+        let p4 = seen.last().unwrap();
+        assert!(
+            p4.starts_with("<|im_start|>system\nSYS_ANCHOR<|im_end|>\n<|im_start|>user\nU4_"),
+            "full-tail rollover must omit leading <|im_end|>\\n after system prefix: {p4:?}"
+        );
+        assert!(!p4.contains("TURN2_BRAVO"), "{p4:?}");
+        assert!(!p4.contains("TURN3_CHARLIE"), "{p4:?}");
+    }
+
+    // Turn 5a: short turn resets down to `[sys] + PRE_TOOL` (below watermark).
+    let b5a = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id4}","input":[{{"role":"user","content":"PRE_TOOL_FILLER"}}]}}"#
+    );
+    let (s5a, _, body5a) = raw_post(&b5a);
+    assert_eq!(s5a, 200);
+    let id5a = at_str(&response_completed_json(&body5a), &["id"])
+        .unwrap()
+        .to_owned();
+
+    // Turn 5b: stays below watermark (`[sys] + PRE_TOOL + CALL_TOOL`) and emits
+    // a tool call (`get_temp`), recording a safe boundary before `CALL_TOOL`.
+    let b5 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":80,"previous_response_id":"{id5a}","input":[{{"role":"user","content":"CALL_TOOL"}}]}}"#
+    );
+    let (s5, h5, body5) = raw_post(&b5);
+    assert_eq!(s5, 200);
+    assert!(header_value_ci(&h5, "X-Slipstone-Soft-Reset").is_none());
+    let r5_doc = response_completed_json(&body5);
+    let id5 = at_str(&r5_doc, &["id"]).unwrap().to_owned();
+    let call_id = at_str(&r5_doc, &["output", "0", "call_id"])
+        .expect("expected function_call output")
+        .to_owned();
+
+    // Turn 6: answers the tool call while exceeding watermark -> MUST drop Turn 5a
+    // (`PRE_TOOL_FILLER`) while preserving Turn 5b's `CALL_TOOL` + `<tool_call>` intact!
+    let b6 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id5}","input":[{{"type":"function_call_output","call_id":"{call_id}","output":"7C_OSLO_WEATHER_REPORT"}}],"tools":{tools_json}}}"#
+    );
+    let (s6, h6, body6) = raw_post(&b6);
+    assert_eq!(s6, 200, "{}", String::from_utf8_lossy(&body6));
+    assert!(
+        header_value_ci(&h6, "X-Slipstone-Soft-Reset").is_some(),
+        "expected rollover dropping Turn 5a while preserving Turn 5b tool call"
+    );
+    let r6_doc = response_completed_json(&body6);
+    let id6 = at_str(&r6_doc, &["id"]).unwrap().to_owned();
+    {
+        let seen = prompts.lock().unwrap();
+        let p6 = seen.last().unwrap();
+        assert!(
+            !p6.contains("PRE_TOOL_FILLER"),
+            "Turn 5a before the tool call should be dropped: {p6:?}"
+        );
+        assert!(
+            p6.contains("CALL_TOOL")
+                && p6.contains("<tool_call>")
+                && p6.contains("7C_OSLO_WEATHER_REPORT"),
+            "active tool-call turn must remain glued to its tool output across rollover: {p6:?}"
+        );
+    }
+
+    // Turn 7: duplicate `call_id` after rollover MUST still fail closed with 400!
+    let b7_dup = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id6}","input":[{{"type":"function_call_output","call_id":"{call_id}","output":"again"}}]}}"#
+    );
+    let (s7, _, _) = raw_post(&b7_dup);
+    assert_eq!(s7, 400);
+
+    // Turn 8: single incoming turn that overflows `ctx_size` even after dropping
+    // all prior turns MUST fail closed with 400 and NOT increment soft_resets.count!
+    let st_before = stats();
+    let count_before = match at(&st_before, &["soft_resets", "count"]) {
+        Some(Json::Number(n)) => n.clone(),
+        other => panic!("unexpected count: {other:?}"),
+    };
+    let too_big = "Z".repeat(510);
+    let b8 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id6}","input":[{{"role":"user","content":"{too_big}"}}]}}"#
+    );
+    let (s8, h8, b8_resp) = raw_post(&b8);
+    assert_eq!(s8, 400, "{}", String::from_utf8_lossy(&b8_resp));
+    assert!(header_value_ci(&h8, "X-Slipstone-Soft-Reset").is_none());
+    let count_after = match at(&stats(), &["soft_resets", "count"]) {
+        Some(Json::Number(n)) => n.clone(),
+        other => panic!("unexpected count: {other:?}"),
+    };
+    assert_eq!(
+        count_before, count_after,
+        "refused 400 request must never increment soft_resets.count"
+    );
+
+    stop.send(Control::Shutdown).unwrap();
+    h.join().unwrap();
+}
+
+#[test]
+fn soft_reset_preserves_leading_bos_when_no_system_prefix_exists() {
+    const BOS: u32 = 2;
+
+    struct BosOnlyModel {
+        prompts: Arc<Mutex<Vec<Vec<u32>>>>,
+        last_gen: Vec<u32>,
+    }
+
+    impl Model for BosOnlyModel {
+        fn supports_token_sessions(&self) -> bool {
+            true
+        }
+        fn bos_prefix_len(&self, prompt: &[u32]) -> usize {
+            usize::from(prompt.first() == Some(&BOS))
+        }
+        fn last_generated_tokens(&self) -> Option<&[u32]> {
+            Some(&self.last_gen)
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            let mut out = vec![BOS];
+            out.extend(text.bytes().map(|b| u32::from(b) + 100));
+            Ok(out)
+        }
+        fn tokenize_delta(
+            &self,
+            need_end_sampling: bool,
+            turn: &Turn,
+        ) -> Result<(String, Vec<u32>), HttpError> {
+            let (text, _) = turn.render_delta_segments(need_end_sampling)?;
+            let toks: Vec<u32> = text.bytes().map(|b| u32::from(b) + 100).collect();
+            Ok((text, toks))
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!()
+        }
+        fn generate_cancellable(
+            &mut self,
+            prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            self.prompts.lock().unwrap().push(prompt.to_vec());
+            let pieces: &[(&[u8], bool, u32)] = &[
+                (b"<|message_model|>", true, 900),
+                (b"<|content_text|>", true, 901),
+                (b"o", false, u32::from(b'o') + 100),
+                (b"k", false, u32::from(b'k') + 100),
+                (b"<|end_message|>", true, 902),
+                (b"", false, 999),
+            ];
+            self.last_gen.clear();
+            for &(piece, is_special, tid) in pieces {
+                self.last_gen.push(tid);
+                if !sink(StreamSinkEvent::Token(piece, Some(is_special))) {
+                    break;
+                }
+            }
+            Ok(Generated {
+                tokens: self.last_gen.len(),
+                cached_tokens: 0,
+                first_token_ms: 1.0,
+                decode_ms: 1.0,
+                ended: true,
+            })
+        }
+    }
+
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let prompts_srv = Arc::clone(&prompts);
+    let h = thread::spawn(move || {
+        let mut cfg = config();
+        cfg.ctx_size = 512;
+        cfg.max_output_tokens = 64;
+        cfg.max_sessions = 4;
+        cfg.soft_reset_watermark = 220;
+        cfg.soft_reset_keep_tail = 120;
+        let mut m = BosOnlyModel {
+            prompts: prompts_srv,
+            last_gen: Vec::new(),
+        };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    let post = |body: &str| {
+        let req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (st, head, raw_body) = raw_exchange(addr, req.as_bytes());
+        let decoded = if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            dechunk(&raw_body).unwrap()
+        } else {
+            raw_body
+        };
+        (st, head, decoded)
+    };
+
+    // Turn 1 without system message -> BOS only.
+    let (s1, _, b1) = post(&format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"input":[{{"role":"user","content":"FIRST_USER_PAYLOAD_0123456789"}}]}}"#
+    ));
+    assert_eq!(s1, 200);
+    let id1 = at_str(&response_completed_json(&b1), &["id"])
+        .unwrap()
+        .to_owned();
+
+    // Turn 2 crosses watermark -> drops Turn 1, MUST keep leading BOS token!
+    let (s2, h2, _) = post(&format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":32,"previous_response_id":"{id1}","input":[{{"role":"user","content":"SECOND_USER_PAYLOAD_0123456789_0123456789_0123456789"}}]}}"#
+    ));
+    assert_eq!(s2, 200);
+    assert!(header_value_ci(&h2, "X-Slipstone-Soft-Reset").is_some());
+    let seen = prompts.lock().unwrap();
+    let p2 = seen.last().unwrap();
+    assert_eq!(
+        p2.first().copied(),
+        Some(BOS),
+        "BOS token must be preserved across rollover when system_prefix_len is None"
+    );
+    let decoded: String = p2[1..]
+        .iter()
+        .map(|&t| char::from((t - 100) as u8))
+        .collect();
+    assert!(
+        decoded.starts_with("<|message_user|>"),
+        "prompt after BOS must begin cleanly with <|message_user|>: {decoded:?}"
+    );
+    assert!(!decoded.contains("FIRST_USER_PAYLOAD"), "{decoded:?}");
+
+    stop.send(Control::Shutdown).unwrap();
+    h.join().unwrap();
+}

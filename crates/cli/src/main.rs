@@ -137,6 +137,10 @@ bounded FIFO for waiting requests:
   --max-queue N         waiting requests allowed (0 to 32, default 8)
   --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)
   --max-sessions N      stored /v1/responses token-ID sessions (0 to 256, default 0)
+  --soft-reset-watermark N  opt-in /v1/responses context rollover watermark in tokens
+                        (0 = off; requires --max-sessions > 0; < --ctx-size)
+  --soft-reset-keep-tail N  target recent-turn tail tokens kept past preserved
+                        system/BOS prefix on rollover (default watermark / 2)
   --x402-facilitator U  optional x402 v2 loopback facilitator URL
                         (http://127.0.0.1:<port>[/base] or [::1]; off by default;
                         SLIPSTONE_X402_FACILITATOR_TOKEN adds a Bearer token)
@@ -671,6 +675,8 @@ mod tests {
         assert!(super::HELP_SERVE.contains("16 to 512 bytes"));
         assert!(super::HELP_SERVE.contains("--dflash2-softcap"));
         assert!(super::HELP_SERVE.contains("--max-sessions"));
+        assert!(super::HELP_SERVE.contains("--soft-reset-watermark"));
+        assert!(super::HELP_SERVE.contains("--soft-reset-keep-tail"));
         assert!(super::HELP_SERVE.contains("--prefix-codec"));
         assert!(super::HELP_SERVE.contains("--snapshot-dir"));
         assert!(super::HELP_SERVE.contains("--x402-facilitator"));
