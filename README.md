@@ -50,6 +50,7 @@ Exits `0` when a supported NVIDIA (`sm_80+`) or Apple Metal 4 GPU is usable, or 
 | Model | Backends | Download | Disk | Recommended `--ctx-size` | Measured memory |
 |---|---|---:|---:|---:|---:|
 | **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.8 GiB` GGUF | `5.8 GiB` | `262144` CUDA / `65536` Metal | `13.46 GiB` CUDA (262K) / `7.36 GiB` Metal GPU buffers (64K, MTP) |
+| **Loyal 6GB** (LoyalAI, `TQ1_0` + `explicit-post` Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.74 GiB` GGUF (`6.16 GB`) | `5.74 GiB` | `65536`–`262144` CUDA / `65536` Metal | `5.94 GiB` CUDA (640 ctx, arena-packed) / `5.98 GiB` Metal GPU buffers (4K ctx) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | NVIDIA CUDA (`sm_80+`) | `18.8 GiB` raw | `~12 GiB` repacked | `196608` on 16 GB GPU | `15.02 GiB` peak VRAM (with `dspark`) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | Apple Silicon Metal 4 | `18.8 GiB` raw | `~12 GiB` repacked | `262144` default / `1048576` on 32 GiB | `~21 GiB` GPU buffers, no swap growth |
 | **EmbeddingGemma-2** (Google DeepMind, 768-D text encoder) | NVIDIA CUDA (`sm_80+`), Apple Metal (MSL 3.2), & CPU SIMD (`AVX-512` / `AVX2` / `NEON`) | `~1.5 GiB` HF | `~1.5 GiB` (direct) | `--embed-max-tokens 8192` (`<=32768`) | `~265 MiB` GPU weights + `256 MiB` host table + lazy scratch (`~0.7 GiB` @ `8K` tok) |
@@ -75,6 +76,18 @@ hf download prism-ml/Ternary-Bonsai-2.5-27B-GGUF \
 ./target/release/slipstone serve \
   --model models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
   --sample --sampled-draft --prefix-slots 4
+```
+
+### Loyal 6GB (`LoyalAI/loyal-6gb`, zero-patch `TQ1_0` + `explicit-post`, CUDA or Metal 4)
+
+```sh
+hf download LoyalAI/loyal-6gb loyal-6gb.gguf --local-dir models
+
+# Works identically on NVIDIA CUDA and Apple Silicon Metal 4 (no runtime patches needed)
+./target/release/slipstone serve \
+  --model models/loyal-6gb.gguf \
+  --alias loyal-6gb \
+  --sample --presence-penalty 1.5 --prefix-slots 4
 ```
 
 ### Inkling 2 Mini (Apple Metal 4 or Linux CUDA)
@@ -188,6 +201,8 @@ All throughput numbers use the identical client wall clock via [benchmarks/run_p
 
 <p align="center"><img src="docs/assets/bench-bonsai-metal-1600x900.png" alt="slipstone Bonsai-2.5-27B on Apple M6 Metal 4: 30.3 tok/s MTP median vs 16.3 plain (1.86x) on 12-prompt suite, plus 0.4.0 158.3 tok/s 16K MPP Flash-SDPA prefill (4.40x), 3.91x-4.29x .slipsnap compression, and Twig +8.3% greedy / +5.3% sampled reasoning" width="760"></p>
 
+- **Loyal 6GB (`LoyalAI/loyal-6gb`, native `TQ1_0` + `Q2_K` + `Q3_K` + `explicit-post` Hadamard):** Runs out of the box with zero runtime patches on both **NVIDIA CUDA** (**`5.94 GiB`** arena-packed VRAM at `ctx = 640`, `36.5 tok/s` decode and `204.1 tok/s` 512-tok BF16 Tensor Core prefill measured under active `9.4 GiB` shared GPU training load) and **Apple M6 Metal 4** (**`5.98 GiB`** GPU buffers at `4K` ctx, `10.66 tok/s` decode, `151.2 tok/s` 512-tok Metal 4 MPP prefill), with **16/16 exact greedy token-for-token cross-backend parity** and bit-exact `142 MiB` lossless `.slipsnap` prefix round-trips.
+
 - **Inkling 2 Mini on Apple M6 32 GiB (Metal 4, 1M window allocated, needles tested to 67K):** **56.1 tok/s** median decode with DFlash2 (peak `68.8`) vs **34.6 tok/s** plain (`1.62x`); **12/12 identical `output_sha256`**; `53.5x` system-prompt KV prefix cache speedup (`13.58 s -> 254 ms`); no swap growth.
 - **Inkling 2 Mini on RTX 5070 Ti 16 GB (CUDA, 196K ctx, `dspark Q8_0`):** **165.4 tok/s** median decode (peak `194.6`), `3/3` needles to 67K (`1,971–2,231 tok/s` prefill), `24.1x` prefix cache speedup, `15.02 GiB` peak VRAM.
 
@@ -201,7 +216,7 @@ All throughput numbers use the identical client wall clock via [benchmarks/run_p
 
 ## Limitations
 
-- **Three open models only:** Ternary-Bonsai-2.5-27B (CUDA and Metal 4), Inkling 2 Mini (Metal 4 and CUDA), and EmbeddingGemma-2 (CUDA, Metal 4, and CPU SIMD). Adding a new architecture means writing its PTX/MSL kernels and forward pass in Rust; there is no generic graph interpreter.
+- **Four open models only:** Ternary-Bonsai-2.5-27B (CUDA and Metal 4), Loyal 6GB (`LoyalAI/loyal-6gb`, CUDA and Metal 4), Inkling 2 Mini (Metal 4 and CUDA), and EmbeddingGemma-2 (CUDA, Metal 4, and CPU SIMD). Adding a new architecture means writing its PTX/MSL kernels and forward pass in Rust; there is no generic graph interpreter.
 - **Platforms:** Linux x86_64 with NVIDIA `sm_80+` and macOS arm64 with Apple Silicon Metal 4. No native Windows, AMD ROCm, Intel, Vulkan, or multi-GPU tensor parallelism.
 - **Concurrency:** one generation runs on the GPU at a time (no continuous batching); concurrent requests wait in the bounded FIFO queue.
 - **Parsers & network:** HTTP, JSON, GGUF, safetensors, `Modelfile`, LoRA, PNG, JPEG, `.sliptrace`, and `.slipsnap` readers are safe Rust, fail closed with unit tests, and run a 10,000-mutation CI adversarial harness (`tests/fuzz_corpus.rs`) plus standalone `cargo-fuzz` targets (`fuzz/`), though continuous 24/7 cloud fuzzing (OSS-Fuzz) is not yet enabled. Plain HTTP only; put TLS in front off loopback ([docs/deploy.md](docs/deploy.md)).
@@ -224,8 +239,10 @@ crates/
     snapshot/    .slipsnap (SLIPSNP1) SinkState + KVTC prefix codec and 0600 disk store
     x402.rs      optional x402 v2 ERC-3009 payment middleware and X-Slipstone-Usage metering
     embed/       EmbeddingGemma-2 text encoder (CPU SIMD, CUDA PTX, Metal 4 MSL, Matryoshka)
-    gdn/         Ternary-Bonsai-2.5-27B (GGUF/PTQ1_0, Gated DeltaNet, CUDA graphs + MTP + LoRA,
-                 parallel BPE, native Metal 4 engine, Twig tree speculation, 53 base + 6 optional MPP MSL kernels)
+    gdn/         Ternary-Bonsai-2.5-27B & Loyal 6GB (GGUF PTQ1_0/TQ1_0/Q2_K/Q3_K/F16,
+                 prism.hadamard explicit & explicit-post, Gated DeltaNet, CUDA graphs +
+                 VRAM arena + MTP + LoRA, parallel BPE, native Metal 4 engine, Twig tree
+                 speculation, 57 base + 7 optional MPP MSL kernels)
     inkling2/    Inkling 2 Mini (CUDA + metal/ Metal 4, PNG/JPEG vision, dspark/DFlash2,
                  repacker, JSON-schema grammar guide, shared HTTP/FIFO/SafeKV/stop server)
     recurloop/   Synthetic-weight two-stream recurrent reference (CPU FP32, CUDA PTX, Metal 4 MSL)
@@ -243,7 +260,7 @@ Note on source layout: `crates/engine/src/inkling2/` retains numbered kernel sta
 
 Built with AI coding agents under human architecture, review, and hardware verification.
 
-Built to run **Ternary-Bonsai-2.5-27B** by Prism ML, **Inkling 2 Mini** by Thinking Machines, and **EmbeddingGemma-2** by Google DeepMind. The dspark GGUF conversion is by Unsloth; DFlash2 is by INCO AI (NVFP4 build by grant-ai). `slipstone-text` ports parts of Ollama's Go tokenizer, template, and JSON packages. Full attributions and paper citations are in [NOTICE](NOTICE).
+Built to run **Ternary-Bonsai-2.5-27B** by Prism ML, **Loyal 6GB** by LoyalAI, **Inkling 2 Mini** by Thinking Machines, and **EmbeddingGemma-2** by Google DeepMind. The dspark GGUF conversion is by Unsloth; DFlash2 is by INCO AI (NVFP4 build by grant-ai). `slipstone-text` ports parts of Ollama's Go tokenizer, template, and JSON packages. Full attributions and paper citations are in [NOTICE](NOTICE).
 
 ## License
 

@@ -25,7 +25,7 @@ Three strict rules catch OpenAI SDK users on their first request:
 
 When `--api-key` or `SLIPSTONE_API_KEY` is configured (`16` to `512` bytes of printable ASCII, no spaces), send `Authorization: Bearer <key>`. Auth is checked on the request head before reading the body.
 
-Optional isolation, cache-policy, adapter, and determinism headers (Ternary-Bonsai-2.5-27B CUDA and Metal):
+Optional isolation, cache-policy, adapter, and determinism headers (Ternary-Bonsai-2.5-27B & Loyal 6GB CUDA and Metal):
 - `X-Slipstone-Scope: <64-hex-chars>` (an opaque 32-byte digest; defaults to all-zero when omitted) strictly isolates live GPU prefix reuse, in-RAM prefix snapshots, `.slipsnap` disk hibernation (`--snapshot-dir`, which enforces `0700` owner-only directory permissions, `0600` atomic files, full-file GGUF SHA-256 binding, and codec-profile isolation so lossless mode never restores lossy snapshots), and `/v1/responses` `previous_response_id` sessions across caller scopes. Inject `X-Slipstone-Scope` from a trusted gateway or use an unguessable 256-bit scope digest (callers sending the same scope share its cache/sessions). Malformed or repeated `X-Slipstone-Scope` headers return `400 bad_head`, non-zero scopes on scope-unaware backends (such as Inkling 2 Mini) fail closed with `501 scope_unsupported`, and cross-scope `previous_response_id` lookups return `404 previous_response_id_not_found`.
 - `X-Slipstone-Cache-Policy: private | public-system-only | bypass` (`SafeKV` / `PromptPeek` control): `private` (default) uses normal scope-isolated caching; `public-system-only` (requires server flag `--public-system-cache` on Bonsai, else `403 public_system_cache_disabled`; cannot be combined with `X-Slipstone-Adapter`, else `400 bad_request`) caches and reuses strictly up to the system-prompt boundary under a domain-separated key and clears live host prefix-token tracking after the request; `bypass` skips all prefix cache reads/writes and clears live host prefix-token tracking. Combine with `--prefix-timing-floor-ms <0..=60000>` to pad fast cache-hit TTFT (including immediate-EOS replies) to a uniform floor and redact client-visible `cached_tokens` to `0` in response JSON and `X-Slipstone-Usage` (note: padding holds the single generation slot until the floor elapses or the client disconnects). Malformed/duplicate headers return `400 bad_head`; unsupported backends fail closed with `501 cache_policy_unsupported`.
 - `X-Slipstone-Adapter: <name|64-hex-digest>` (hot-swap LoRA): lazily resolves and caches a LoRA adapter from `--adapter-dir <dir>` (which enforces `0700` owner-only permissions and supports both HF PEFT safetensors and GGUF adapters, rejecting unsupported config/tensor extensions fail-closed). Folded strictly into the effective cache/session scope (`SHA-256(scope || adapter_digest)`) so different adapters never share KV caches or `/v1/responses` sessions; active adapters disable MTP speculation (and wide prefill on CUDA). On Bonsai servers, `200 OK` responses emit unsigned content-digest receipt headers: `X-Slipstone-Base-Digest` (base model SHA-256) and, when an adapter is active, `X-Slipstone-Adapter-Digest`. Unknown names/digests return `404 adapter_not_found`; malformed/incompatible adapters return `400 bad_adapter`; unsupported backends return `501 adapter_unsupported`.
@@ -45,6 +45,7 @@ Optional isolation, cache-policy, adapter, and determinism headers (Ternary-Bons
 | `stream_options` | Optional `{"include_usage": true}` to include token usage and cached-token counts before `[DONE]`. |
 | `max_completion_tokens` / `max_tokens` | Optional integer `1..=ceiling` (defaults to server ceiling fitted to remaining context). |
 | `reasoning_effort` | Optional: `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`. |
+| `chat_template_kwargs` | Optional object with only `"enable_thinking"` (`bool` or `null`). `false` disables thinking (equivalent to `reasoning_effort: "none"`); `true` keeps thinking enabled. Duplicate keys, unknown keys, non-booleans, and contradictory pairs with `reasoning_effort` return `400 bad_request`. |
 | `tools`, `tool_choice` | Function tools (up to `128`), `tool_choice: "auto"`. |
 | `response_format` | `{"type": "text"}` or `{"type": "json_schema", "json_schema": {"name": "...", "strict": true, "schema": {...}}}` (decoded under a compiled grammar mask). |
 | `temperature` | `0..=2` (`0` = greedy), validated in `f64`. |
@@ -52,7 +53,7 @@ Optional isolation, cache-policy, adapter, and determinism headers (Ternary-Bons
 | `top_k` | `0..=1_000_000`. |
 | `min_p` | `0..=1`. |
 | `repeat_penalty` | `0.01..=10.0` (last 64 tokens). |
-| `frequency_penalty`, `presence_penalty` | `-2..=2` (over generated tokens). |
+| `frequency_penalty`, `presence_penalty` | `-2..=2` (over generated tokens). On Bonsai/Loyal `serve`, `--presence-penalty <f32>` sets the server default when a request omits `presence_penalty` (explicit `0.0` overrides it). |
 | `seed` | Unsigned 64-bit integer (`u64`). |
 | `logprobs` | Optional bool (default `false`). When `true`, returns exact `f64`-computed token log-probabilities across both Ternary-Bonsai-2.5-27B and Inkling 2 Mini (CUDA & Metal 4; disables speculation for that request to capture per-token logits, excludes hidden reasoning/control tokens from `logprobs.content`, and returns `501 logprobs_unsupported` on backends without logprobs support). |
 | `top_logprobs` | Optional integer `0..=20` (requires `logprobs: true`). Emits up to `k` highest-probability candidate tokens per generated token in both JSON and streaming SSE responses. |
@@ -61,7 +62,7 @@ Optional isolation, cache-policy, adapter, and determinism headers (Ternary-Bons
 
 ### Refused vs ignored fields
 
-- **Refused (`400 bad_request`):** `top_logprobs` without `logprobs: true` or outside `0..=20`, `logit_bias` (unless `null`/`{}`), `response_format.type = "json_object"` (use `"json_schema"` instead), and `tool_choice` values other than `"auto"`. Sampling parameters are never silently ignored.
+- **Refused (`400 bad_request`):** `top_logprobs` without `logprobs: true` or outside `0..=20`, malformed/unknown/duplicate `chat_template_kwargs` keys or contradictory `chat_template_kwargs.enable_thinking` + `reasoning_effort` pairs, `logit_bias` (unless `null`/`{}`), `response_format.type = "json_object"` (use `"json_schema"` instead), and `tool_choice` values other than `"auto"`. Sampling parameters are never silently ignored.
 - **Accepted and reported in `X-Slipstone-Ignored`:** `user`, `store`, `metadata`, `service_tier`, `prediction`, `modalities`, `audio`, `web_search_options`, `parallel_tool_calls`, `functions`, `function_call`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `verbosity`, and `other` (for any unrecognized top-level field).
 
 ---

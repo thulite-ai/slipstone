@@ -145,7 +145,7 @@ Only the latest release gets fixes.
   receipt headers (`X-Slipstone-Base-Digest` and, when active,
   `X-Slipstone-Adapter-Digest`), and performs best-effort zero-fill of evicted
   or unbound host and GPU adapter weight buffers.
-- **Static PTX & MSL kernel invariant linting.** Every embedded CUDA PTX (16
+- **Static PTX & MSL kernel invariant linting.** Every embedded CUDA PTX (17
   modules) and Metal MSL (11 libraries) source in `crates/engine` is statically
   checked by `crates/engine/tests/kernel_verify.rs` (with a file-manifest test
   ensuring 100% coverage of `*msl*.rs` and `*ptx*.rs`) for balanced delimiters,

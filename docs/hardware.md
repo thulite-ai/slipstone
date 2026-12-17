@@ -26,11 +26,13 @@ Always size `--ctx-size` to your available memory. CUDA `serve` and Inkling Meta
 | **Ternary-Bonsai-2.5-27B** | CUDA (`q4_0` KV) | `262,144` | Plain (`--draft-len 0`), `--prefix-slots 4` | **`13.53 GiB`** peak VRAM (`13,855 MiB`) | RTX 5070 Ti 16 GB |
 | **Ternary-Bonsai-2.5-27B** | Metal 4 (`q4_0` KV) | `65,536` | Native `PTQ1_0` + Metal 4 MPP + `blk.64` MTP (`d=7`), `--prefix-ram-mib 512` | **`7.36 GiB`** GPU buffers (`7.82–7.96 GiB` `phys_footprint`; `19,584 B/tok` KV) | Apple M6 Mac mini 32 GiB (pre-M5 `Apple 7–9` Macs fall back to MSL 3.2 `simdgroup_half8x8`, unbenchmarked) |
 | **Ternary-Bonsai-2.5-27B** | Metal 4 (`q4_0` KV) | `65,536` | Plain (`--no-mtp`, skips `blk.64` weights & KV) | **`7.04 GiB`** GPU buffers (`7.40 GiB` initial `phys_footprint`) | Apple M6 Mac mini 32 GiB |
+| **Loyal 6GB** (`TQ1_0` / `Q2_K` / `Q3_K`) | CUDA (`q4_0` KV) | `640` | Arena-packed slabs (`~440 MiB` saved vs per-tensor `cuMemAlloc_v2`), non-MTP | **`5.94 GiB`** VRAM (`6,081 MiB` total device footprint) | RTX 5070 Ti 16 GB (while sharing GPU with `9.4 GiB` training job) |
+| **Loyal 6GB** (`TQ1_0` / `Q2_K` / `Q3_K`) | Metal 4 (`q4_0` KV) | `4,096` | Native `TQ1_0` + Metal 4 MPP + `explicit-post` FWHT, single-bank non-MTP | **`5.98 GiB`** GPU buffers | Apple M6 Mac mini 32 GiB |
 | **Inkling 2 Mini** (`q3`/`q8`) | CUDA | `196,608` | `dspark Q8_0` drafter | **`15.02 GiB`** peak VRAM (`15,376 MiB`) | RTX 5070 Ti 16 GB |
 | **Inkling 2 Mini** (`q3`/`q8`) | Metal 4 | `1,048,576` | `DFlash2` drafter (`--max-rows 128`) | `~21 GiB` GPU buffers, **no swap growth** | Apple M6 Mac mini 32 GiB |
 | **EmbeddingGemma-2** (768-D) | CUDA / Metal (MSL 3.2) / CPU SIMD | `8,192` (`<=32,768`) | Standalone or co-hosted (`--embed-model`) | **`~265 MiB`** GPU weights + `256 MiB` host table + lazy scratch (`~0.7 GiB` @ `8K` tok, `~3.1 GiB` @ `32K` tok; `10.64 GiB` co-hosted with Bonsai `32K` on short inputs) | RTX 5070 Ti 16 GB / Apple M6 32 GiB / Ryzen 7 9850X3D |
 
-In `0.4.0` on Apple M6, Metal 4 MPP Flash-SDPA and opt-in `--tree-draft` (`Twig`) add `0` extra GPU bytes (`6,705,328,192` bytes at 4K ctx; `7.36 GiB` at 64K ctx), while `.slipsnap` (`--prefix-codec balanced` or `compact`) compresses RAM and disk prefix snapshots `3.91x`–`4.29x`.
+In `0.4.0` on Apple M6, Metal 4 MPP Flash-SDPA and opt-in `--tree-draft` (`Twig`) add `0` extra GPU bytes (`6,705,328,192` bytes at 4K ctx; `7.36 GiB` at 64K ctx), while `.slipsnap` (`--prefix-codec balanced` or `compact`) compresses RAM and disk prefix snapshots `3.91x`–`4.29x`. On CUDA, `DeviceArena` packs `qwen35` Bonsai/Loyal model tensors into 256-byte-aligned `<= 1 GiB` slabs, eliminating `~440 MiB` of NVIDIA `2 MiB` `cuMemAlloc_v2` page-rounding overhead so `Loyal 6GB` fits in `5.94 GiB` VRAM (leaving room on `8 GB`–`16 GB` NVIDIA GPUs).
 
 ### Recommended starting `--ctx-size` by memory tier
 

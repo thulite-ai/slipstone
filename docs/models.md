@@ -26,7 +26,8 @@ curl -fL --retry 3 -o models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
 | Artifact | Upstream repo | Filename / folder | Download | Disk after repack | Required? |
 |---|---|---|---:|---:|---|
 | **Ternary-Bonsai-2.5-27B** (MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` | `5.8 GiB` | `5.8 GiB` (direct) | CUDA / Metal 4 Bonsai |
-| **Ternary-Bonsai-2.5-27B** (no MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` | `5.6 GiB` | `5.6 GiB` (direct) | Optional (Metal 4 `--no-mtp`) |
+| **Ternary-Bonsai-2.5-27B** (no MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` | `5.6 GiB` | `5.6 GiB` (direct) | Optional (CUDA / Metal 4 non-MTP) |
+| **Loyal 6GB** (`TQ1_0` + `explicit-post`) | `LoyalAI/loyal-6gb` | `loyal-6gb.gguf` | `5.74 GiB` (`6.16 GB`) | `5.74 GiB` (direct) | CUDA / Metal 4 Loyal 6GB |
 | **Inkling 2 Mini** (raw HF) | `thinkingmachines/Inkling-2-Mini` | Full repo (15 files) | `18.8 GiB` | `~12 GiB` (`~31 GiB` peak) | Metal 4 / CUDA Inkling |
 | **dspark** drafter (CUDA) | `unsloth/Inkling-2-Mini-GGUF` | `dspark-Inkling-2-Mini-Q8_0.gguf` | `481 MiB` | `481 MiB` | Optional (Inkling CUDA) |
 | **DFlash2** drafter (Metal 4) | `grant-ai/Inkling-2-Mini-EXL3` | `dflash2/*` (3 files) | `~284 MiB` | `~284 MiB` | Optional (Inkling Metal) |
@@ -35,17 +36,20 @@ curl -fL --retry 3 -o models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
 
 ---
 
-## 1. Ternary-Bonsai-2.5-27B (NVIDIA CUDA and Apple Metal 4)
+## 1. Ternary-Bonsai-2.5-27B & Loyal 6GB (NVIDIA CUDA and Apple Metal 4)
 
-Loads directly from GGUF (`PTQ1_0`, no repack step). Download the `-mtp` build (required on CUDA even with `--draft-len 0`, and recommended on Metal 4 for speculative MTP decoding; Metal 4 also accepts the non-MTP file or `--no-mtp`):
+Both `Ternary-Bonsai-2.5-27B` (`PTQ1_0`, `prism.hadamard explicit`) and `Loyal 6GB` (`TQ1_0` ternary decoder + `Q2_K` embeddings + `Q3_K` LM head + `F16` `ssm_alpha`/`ssm_beta` + `prism.hadamard explicit-post`) load directly from GGUF on both NVIDIA CUDA and Apple Silicon Metal 4 with zero repack step and zero runtime patches. For Bonsai, download the `-mtp` build for speculative MTP decoding (non-MTP `qwen35` GGUFs such as `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` and `loyal-6gb.gguf` also load directly on both CUDA and Metal 4 with `--draft-len` clamped automatically to `0`):
 
 ```sh
 hf download prism-ml/Ternary-Bonsai-2.5-27B-GGUF \
   Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
   --local-dir models
+
+# Or Loyal 6GB (Apache-2.0, 5.74 GiB / 6.16 GB, SHA-256 fd6c4ab8bad7bd626b70c14fe139818b2501c54ced96130672afc01aed8ec079)
+hf download LoyalAI/loyal-6gb loyal-6gb.gguf --local-dir models
 ```
 
-Then serve it on CUDA (with native MTP speculation):
+Then serve Bonsai on CUDA or Apple Silicon Metal 4 (with native MTP speculation):
 
 ```sh
 slipstone serve \
@@ -55,15 +59,17 @@ slipstone serve \
 
 (`--draft-len 7` and `--draft-adapt` are already on by default for Bonsai on both CUDA and Metal 4.)
 
-Or on Apple Silicon (Metal 4, with native `blk.64` MTP speculation):
+Or serve **Loyal 6GB** on CUDA or Apple Silicon Metal 4 (matching its model-card `presence_penalty = 1.5` default):
 
 ```sh
 slipstone serve \
-  --model models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
-  --sample --sampled-draft --prefix-slots 4
+  --model models/loyal-6gb.gguf \
+  --alias loyal-6gb \
+  --sample --presence-penalty 1.5 --prefix-slots 4
 ```
 
-Optional Bonsai `serve` flags (CUDA and Metal 4):
+Optional Bonsai / Loyal `serve` flags (CUDA and Metal 4):
+- `--presence-penalty <f32>` (`-2.0..=2.0`, default `0.0`) sets a server-default `presence_penalty` for requests that omit `presence_penalty` (explicit per-request `presence_penalty: 0.0` still overrides it).
 - `--prefix-codec <none|lossless|balanced|compact>` compresses RAM and disk prefix snapshots with `.slipsnap` (`SinkState` + `KVTC`, `3.91x`–`4.29x` on long prefixes; `none` keeps raw uncompressed RAM snapshots).
 - `--snapshot-dir <dir>` (and `--snapshot-dir-mib <N>`) persists `.slipsnap` prefix snapshots across restarts in an owner-only `0700` directory (`0600` atomic files, full-file GGUF SHA-256 bound, scope-isolated via `X-Slipstone-Scope`).
 - `--public-system-cache` and `--prefix-timing-floor-ms <0..=60000>` enable `SafeKV` (`X-Slipstone-Cache-Policy: public-system-only`) and uniform TTFT floor padding (redacting client-visible `cached_tokens` to `0` while active).
@@ -192,4 +198,4 @@ slipstone serve \
 
 ## Model licenses
 
-Model weights carry their own upstream licenses (Apache-2.0 for Bonsai-2.5-27B, Inkling 2 Mini with Thinking Machines' Model Acceptable Use Policy, Apache-2.0 for dspark and DFlash2, and Apache-2.0 for EmbeddingGemma-2). See [NOTICE](../NOTICE) for full attributions.
+Model weights carry their own upstream licenses (Apache-2.0 for Bonsai-2.5-27B, Apache-2.0 for Loyal 6GB, Inkling 2 Mini with Thinking Machines' Model Acceptable Use Policy, Apache-2.0 for dspark and DFlash2, and Apache-2.0 for EmbeddingGemma-2). See [NOTICE](../NOTICE) for full attributions.

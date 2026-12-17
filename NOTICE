@@ -24,6 +24,12 @@ Ternary-Bonsai-2.5-27B
   the PTQ1_0 weight format (GGML type 143) and the prism.hadamard.* keys as
   Prism ML's fork of llama.cpp (MIT) defines them.
 
+Loyal 6GB
+  LoyalAI's Loyal 6GB (`LoyalAI/loyal-6gb`) is Apache-2.0 and built on
+  Qwen3.8-27B (Apache-2.0, Copyright 2026 Alibaba Cloud). slipstone reads its
+  TQ1_0, Q2_K, Q3_K, and F16 tensors and prism.hadamard explicit-post metadata
+  directly from GGUF without bundling or modifying model weights.
+
 Inkling 2 Mini
   Thinking Machines' Inkling 2 Mini is Apache-2.0, with a Model Acceptable
   Use Policy linked from its model card. `slipstone repack` reads the
@@ -68,9 +74,9 @@ Copyright © 1991-2024 Unicode, Inc.)
   copy of the source and of a binary.
 
 GGML, GGUF and llama.cpp (MIT, ggml-org)
-  slipstone reads the GGUF container and the Q4_0, Q8_0, Q4_K and Q6_K block
-  layouts for interoperability, and several tests compare its output with
-  llama.cpp's.
+  slipstone reads the GGUF container and the Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q6_K
+  and TQ1_0 block layouts for interoperability, and several tests compare its
+  output with llama.cpp's.
 
 MLX (MIT, Apple)
   The q8_0 matrices use MLX's affine 8-bit layout (groups of 64 with bf16

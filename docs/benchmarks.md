@@ -80,6 +80,19 @@ Built-in 64K `slipstone bench` (`slipstone bench --model Ternary-Bonsai-2.5-27B-
 
 ---
 
+## Loyal 6GB (`TQ1_0` + `explicit-post` Hadamard) on NVIDIA RTX 5070 Ti CUDA & Apple M6 Metal 4
+
+Measured directly on the upstream Apache-2.0 `LoyalAI/loyal-6gb` GGUF (`loyal-6gb.gguf`, `6,163,839,520` bytes / `5.74 GiB`, SHA-256 `fd6c4ab8bad7bd626b70c14fe139818b2501c54ced96130672afc01aed8ec079`: `TQ1_0` ternary decoder + `Q2_K` embeddings + `Q3_K` LM head + `F16` `ssm_alpha`/`ssm_beta` + `prism.hadamard explicit-post` + `gdn_v_grouped = true`, no MTP head) via the release-mode integration tests (`cuda_loyal_6gb_real_gguf_loads_generates_and_snapshots` and `metal4_loyal_6gb_real_gguf_loads_generates_and_snapshots`):
+
+| Backend & Hardware | `--ctx-size` | Load memory | 512-tok prefill | Greedy decode | Lossless `.slipsnap` (64-tok replay) | Cross-backend parity |
+|---|---:|---:|---:|---:|---|---|
+| **NVIDIA CUDA PTX** (RTX 5070 Ti 16 GB, BF16 Tensor Core `tq1_0_gemm_tc_f32` + `DeviceArena`) | `640` | **`5.94 GiB`** VRAM (`9.54 s` load) | **`204.1 tok/s`**\* | **`36.5 tok/s`**\* | **`142.0 MiB`** (`145,370 KiB`), bit-exact `64/64` | **16/16 exact greedy token match** vs Metal 4 |
+| **Apple Silicon Metal 4** (Apple M6 32 GiB, MPP `tq1_0_gemm_mpp32`) | `4,096` | **`5.98 GiB`** GPU buffers | **`151.2 tok/s`** | **`10.66 tok/s`** | **`142.16 MiB`**, bit-exact | **16/16 exact greedy token match** vs CUDA PTX |
+
+\* Note on CUDA RTX 5070 Ti numbers: the live RTX 5070 Ti measurement above ran while the GPU was simultaneously occupied by an unrelated `9.4 GiB` (`~88%` utilization) BF16 training workload; dedicated idle RTX 5070 Ti throughput will be higher, and `DeviceArena` slab packing saved `~440 MiB` of NVIDIA `2 MiB` `cuMemAlloc_v2` page-rounding overhead so the full 27B checkpoint fit inside the remaining `~6.4 GiB` free VRAM.
+
+---
+
 ## Inkling 2 Mini on NVIDIA RTX 5070 Ti 16 GB, CUDA, 196K ctx (`dspark Q8_0`)
 
 Measured on the exact `0.2.1` Linux binary (`--ctx-size 196608 --draft-gguf dspark-Inkling-2-Mini-Q8_0.gguf`, greedy, `--reasoning-effort low`). Full report: [slipstone-inkling-cuda.json](../benchmarks/results/slipstone-inkling-cuda.json).
