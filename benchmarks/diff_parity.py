@@ -899,6 +899,54 @@ def run_self_test() -> int:
             print("SELF-TEST FAIL (two-pass ref-file comparison failed)", file=sys.stderr)
             return 1
 
+        # Negative control: validate_ref_file rejects mismatched settings and malformed entries.
+        bad_doc = {
+            "ref_model": "mock-a",
+            "max_tokens": 32,
+            "top_logprobs": 5,
+            "temperature": 0.0,
+            "seed": 42,
+            "reasoning_effort": "none",
+            "responses": rec_map,
+        }
+        try:
+            validate_ref_doc(
+                bad_doc,
+                prompts=prompts,
+                max_tokens=64,
+                top_logprobs=5,
+                temperature=0.0,
+                seed=42,
+                reasoning_effort="none",
+            )
+            print("SELF-TEST FAIL (mismatched ref-file settings accepted)", file=sys.stderr)
+            return 1
+        except ValueError:
+            pass
+        bad_entry_doc = {
+            "ref_model": "mock-a",
+            "max_tokens": 64,
+            "top_logprobs": 5,
+            "temperature": 0.0,
+            "seed": 42,
+            "reasoning_effort": "none",
+            "responses": {p["id"]: "not-a-dict" for p in prompts},
+        }
+        try:
+            validate_ref_doc(
+                bad_entry_doc,
+                prompts=prompts,
+                max_tokens=64,
+                top_logprobs=5,
+                temperature=0.0,
+                seed=42,
+                reasoning_effort="none",
+            )
+            print("SELF-TEST FAIL (malformed ref-file entry accepted)", file=sys.stderr)
+            return 1
+        except ValueError:
+            pass
+
         print(
             json.dumps(
                 {
@@ -917,6 +965,50 @@ def run_self_test() -> int:
         for srv in servers:
             srv.shutdown()
             srv.server_close()
+
+
+def validate_ref_doc(
+    ref_doc: Any,
+    *,
+    prompts: list[dict[str, Any]],
+    max_tokens: int,
+    top_logprobs: int,
+    temperature: float,
+    seed: int,
+    reasoning_effort: str,
+) -> dict[str, dict[str, Any]]:
+    """Fail-closed validation of a recorded `--ref-file` against compare settings."""
+    if not isinstance(ref_doc, dict):
+        raise ValueError("--ref-file must contain a JSON object")
+    responses = ref_doc.get("responses")
+    if not isinstance(responses, dict):
+        raise ValueError("--ref-file missing 'responses' object")
+    expected_settings = {
+        "max_tokens": max_tokens,
+        "top_logprobs": top_logprobs,
+        "temperature": temperature,
+        "seed": seed,
+        "reasoning_effort": reasoning_effort,
+    }
+    for key, want in expected_settings.items():
+        if key not in ref_doc:
+            raise ValueError(f"--ref-file missing required recorded setting {key!r}")
+        got = ref_doc[key]
+        if isinstance(want, float):
+            if not isinstance(got, (int, float)) or isinstance(got, bool) or abs(float(got) - want) > 1e-9:
+                raise ValueError(f"--ref-file {key}={got!r} != compare {want!r}")
+        elif got != want:
+            raise ValueError(f"--ref-file {key}={got!r} != compare {want!r}")
+    out: dict[str, dict[str, Any]] = {}
+    for idx, item in enumerate(prompts):
+        pid = str(item.get("id", f"prompt_{idx}"))
+        if pid not in responses:
+            raise ValueError(f"prompt {pid!r} missing from --ref-file")
+        entry = responses[pid]
+        if not isinstance(entry, dict) or not isinstance(entry.get("choices"), list):
+            raise ValueError(f"--ref-file response for {pid!r} is malformed (expected OpenAI chat object)")
+        out[pid] = entry
+    return out
 
 
 def main() -> int:
@@ -1009,16 +1101,34 @@ def main() -> int:
         return 0
 
     if args.mode == "compare":
-        ref_map: dict[str, Any] | None = None
+        ref_map: dict[str, dict[str, Any]] | None = None
+        if args.ref_file and (args.ref_url or args.ref_model):
+            print(
+                "ERROR: pass either --ref-file OR --ref-url/--ref-model, not both",
+                file=sys.stderr,
+            )
+            return 2
         if args.ref_file:
-            with open(args.ref_file, encoding="utf-8") as fh:
-                ref_doc = json.load(fh)
-            if not isinstance(ref_doc, dict) or not isinstance(ref_doc.get("responses"), dict):
-                print("ERROR: --ref-file must contain a JSON object with a 'responses' map", file=sys.stderr)
+            try:
+                with open(args.ref_file, encoding="utf-8") as fh:
+                    ref_doc = json.load(fh)
+                ref_map = validate_ref_doc(
+                    ref_doc,
+                    prompts=prompts,
+                    max_tokens=args.max_tokens,
+                    top_logprobs=args.top_logprobs,
+                    temperature=args.temperature,
+                    seed=args.seed,
+                    reasoning_effort=args.reasoning_effort,
+                )
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                print(f"ERROR: invalid --ref-file: {exc}", file=sys.stderr)
                 return 2
-            ref_map = ref_doc["responses"]
         elif not args.ref_url or not args.ref_model:
-            print("ERROR: compare requires either --ref-file or both --ref-url and --ref-model", file=sys.stderr)
+            print(
+                "ERROR: compare requires either --ref-file or both --ref-url and --ref-model",
+                file=sys.stderr,
+            )
             return 2
 
         for item in prompts:

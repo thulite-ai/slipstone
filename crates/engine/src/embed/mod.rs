@@ -9,7 +9,7 @@
 #[cfg(target_os = "linux")]
 pub mod cuda;
 pub mod gemma2;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod metal;
 pub mod msl;
 pub mod ptx;
@@ -93,6 +93,64 @@ pub struct EmbedModelInfo {
     pub backend: String,
 }
 
+/// Structured error returned by [`EmbedModel`] preparation and execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmbedError {
+    /// Client request violated batch, byte, dimension, or input constraints (`400 invalid_request_error`).
+    InvalidInput(String),
+    /// Tokenized input or batch exceeded sequence/batch token ceilings (`400 context_length_exceeded`).
+    ContextLengthExceeded(String),
+    /// Caller disconnected or server is shutting down before the batch finished.
+    Cancelled,
+    /// Backend execution, hardware, or numerical failure (`500 embed_error`).
+    Internal(String),
+}
+
+impl fmt::Display for EmbedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) | Self::ContextLengthExceeded(msg) | Self::Internal(msg) => {
+                f.write_str(msg)
+            }
+            Self::Cancelled => f.write_str("embedding request cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for EmbedError {}
+
+/// Pre-tokenized, validated embedding batch ready for GPU/CPU execution.
+///
+/// Separating preparation from forward execution lets HTTP servers reject
+/// invalid or over-context batches before `x402` settlement without wasting
+/// compute or charging buyers for invalid inputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedEmbedBatch {
+    pub(crate) sequences: Vec<Vec<u32>>,
+    pub(crate) prompt_tokens: usize,
+    pub(crate) dimensions: Option<usize>,
+}
+
+impl PreparedEmbedBatch {
+    /// Number of sequences in this batch.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.sequences.len()
+    }
+
+    /// Whether the batch is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sequences.is_empty()
+    }
+
+    /// Total tokenized prompt tokens across all sequences in the batch.
+    #[must_use]
+    pub const fn prompt_tokens(&self) -> usize {
+        self.prompt_tokens
+    }
+}
+
 /// Output of one batched embedding call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EmbedOutput {
@@ -113,18 +171,47 @@ pub trait EmbedModel: fmt::Debug {
     /// Static metadata for this loaded embedding model.
     fn info(&self) -> &EmbedModelInfo;
 
-    /// Compute L2-normalized embeddings for `inputs`, optionally truncating to
-    /// `dimensions` (`1..=info().embedding_dim`) and re-normalizing (Matryoshka).
+    /// Validate `inputs` and `dimensions` and tokenize every input before GPU/CPU
+    /// inference runs.
     ///
     /// # Errors
     ///
-    /// Returns a descriptive error if inputs violate batch/length bounds,
-    /// `dimensions` is outside `1..=embedding_dim`, or backend execution fails.
+    /// Returns [`EmbedError::InvalidInput`] or [`EmbedError::ContextLengthExceeded`]
+    /// if the batch violates size, dimension, byte, or token limits.
+    fn prepare_batch(
+        &self,
+        inputs: &[String],
+        dimensions: Option<usize>,
+    ) -> Result<PreparedEmbedBatch, EmbedError>;
+
+    /// Run embedding inference for a previously validated [`PreparedEmbedBatch`],
+    /// polling `cancelled` between sequences so long batches abort promptly on
+    /// client disconnect or server shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EmbedError::Cancelled`] if `cancelled()` returns `true` before
+    /// completion, or [`EmbedError::Internal`] on backend failure.
+    fn embed_prepared(
+        &mut self,
+        batch: &PreparedEmbedBatch,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<EmbedOutput, EmbedError>;
+
+    /// Convenience wrapper: prepare and compute L2-normalized embeddings for
+    /// `inputs` with optional Matryoshka `dimensions` (`1..=info().embedding_dim`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EmbedError`] if preparation or backend execution fails.
     fn embed(
         &mut self,
         inputs: &[String],
         dimensions: Option<usize>,
-    ) -> Result<EmbedOutput, String>;
+    ) -> Result<EmbedOutput, EmbedError> {
+        let prepared = self.prepare_batch(inputs, dimensions)?;
+        self.embed_prepared(&prepared, &|| false)
+    }
 }
 
 /// Load an `EmbeddingGemma-2` text embedding model from a local Hugging Face
@@ -154,17 +241,73 @@ pub fn load_embedding_model(
         EmbedDevice::Auto => {
             #[cfg(target_os = "linux")]
             {
-                if let Ok(gpu) = cuda::EmbeddingGemma2Cuda::try_from_cpu(&cpu_engine) {
-                    return Ok(Box::new(gpu));
+                match cuda::EmbeddingGemma2Cuda::try_from_cpu(&cpu_engine) {
+                    Ok(gpu) => return Ok(Box::new(gpu)),
+                    Err(e) => {
+                        eprintln!(
+                            "embed: CUDA unavailable ({e}); falling back to {}",
+                            cpu_engine.info().backend
+                        );
+                    }
                 }
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             {
-                if let Ok(gpu) = metal::EmbeddingGemma2Metal::try_from_cpu(&cpu_engine) {
-                    return Ok(Box::new(gpu));
+                match metal::EmbeddingGemma2Metal::try_from_cpu(&cpu_engine) {
+                    Ok(gpu) => return Ok(Box::new(gpu)),
+                    Err(e) => {
+                        eprintln!(
+                            "embed: Metal unavailable ({e}); falling back to {}",
+                            cpu_engine.info().backend
+                        );
+                    }
                 }
             }
             Ok(Box::new(cpu_engine))
+        }
+    }
+}
+
+/// Load an `EmbeddingGemma-2` model sharing an existing hardened CUDA
+/// [`crate::ffi::cuda::Context`] (and its [`crate::latch::FaultLatch`] and live
+/// allocation counter) when co-hosted with a CUDA generation engine.
+///
+/// # Errors
+///
+/// Fails closed on invalid `max_seq_len`, model loading errors, or GPU backend
+/// errors when `device == EmbedDevice::Cuda`.
+#[cfg(target_os = "linux")]
+pub fn load_embedding_model_with_cuda_context(
+    dir: &Path,
+    alias: Option<&str>,
+    max_seq_len: usize,
+    device: EmbedDevice,
+    ctx: crate::ffi::cuda::Context,
+) -> Result<Box<dyn EmbedModel>, String> {
+    if !(4..=HARD_EMBED_MAX_SEQ_LEN).contains(&max_seq_len) {
+        return Err(format!(
+            "embed max_seq_len {max_seq_len} outside 4..={HARD_EMBED_MAX_SEQ_LEN}"
+        ));
+    }
+    let cpu_engine = gemma2::EmbeddingGemma2Cpu::load(dir, alias, max_seq_len)?;
+    match device {
+        EmbedDevice::Cpu => Ok(Box::new(cpu_engine)),
+        EmbedDevice::Cuda => {
+            let gpu = cuda::EmbeddingGemma2Cuda::try_from_cpu_with_context(&cpu_engine, ctx)?;
+            Ok(Box::new(gpu))
+        }
+        EmbedDevice::Metal => Err("Metal embedding backend is only supported on macOS".to_owned()),
+        EmbedDevice::Auto => {
+            match cuda::EmbeddingGemma2Cuda::try_from_cpu_with_context(&cpu_engine, ctx) {
+                Ok(gpu) => Ok(Box::new(gpu)),
+                Err(e) => {
+                    eprintln!(
+                        "embed: CUDA unavailable ({e}); falling back to {}",
+                        cpu_engine.info().backend
+                    );
+                    Ok(Box::new(cpu_engine))
+                }
+            }
         }
     }
 }
@@ -180,24 +323,25 @@ fn load_cuda_backend(_cpu: &gemma2::EmbeddingGemma2Cpu) -> Result<Box<dyn EmbedM
     Err("CUDA embedding backend is only supported on Linux".to_owned())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn load_metal_backend(cpu: &gemma2::EmbeddingGemma2Cpu) -> Result<Box<dyn EmbedModel>, String> {
     let gpu = metal::EmbeddingGemma2Metal::try_from_cpu(cpu)?;
     Ok(Box::new(gpu))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn load_metal_backend(_cpu: &gemma2::EmbeddingGemma2Cpu) -> Result<Box<dyn EmbedModel>, String> {
-    Err("Metal embedding backend is only supported on macOS".to_owned())
+    Err("Metal embedding backend is only supported on Apple Silicon macOS".to_owned())
 }
 
 /// Apply optional Matryoshka truncation (`1..=raw.len()`) and L2 normalization in
-/// `f64`, rejecting non-finite outputs.
+/// `f64`, rejecting any non-finite coordinate (including discarded suffixes) and
+/// rejecting zero-norm vectors that cannot be unit-normalized.
 ///
 /// # Errors
 ///
 /// Returns an error if `raw` is empty, `dimensions` is outside `1..=raw.len()`,
-/// or any element is NaN/Inf.
+/// any element of `raw` is NaN/Inf, or the selected slice has zero L2 norm.
 #[allow(
     clippy::cast_possible_truncation,
     reason = "intentional f64 -> f32 narrowing after high-precision L2 normalization"
@@ -205,6 +349,11 @@ fn load_metal_backend(_cpu: &gemma2::EmbeddingGemma2Cpu) -> Result<Box<dyn Embed
 pub fn finalize_embedding(raw: &[f32], dimensions: Option<usize>) -> Result<Vec<f32>, String> {
     if raw.is_empty() {
         return Err("embedding output vector is empty".to_owned());
+    }
+    for &v in raw {
+        if !v.is_finite() {
+            return Err("embedding forward pass produced non-finite activation".to_owned());
+        }
     }
     let dim = match dimensions {
         Some(d) if d == 0 || d > raw.len() => {
@@ -216,22 +365,34 @@ pub fn finalize_embedding(raw: &[f32], dimensions: Option<usize>) -> Result<Vec<
     let slice = raw
         .get(..dim)
         .ok_or_else(|| format!("dimensions {dim} exceeds vector length {}", raw.len()))?;
+    // Scale by max-abs in f64 before squaring so tiny nonzero prefixes (e.g. 1e-20)
+    // and huge finite prefixes never underflow/overflow `sum_sq` in f64.
+    let mut max_abs = 0.0_f64;
+    for &v in slice {
+        let a = f64::from(v).abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        return Err("embedding output vector has zero L2 norm and cannot be normalized".to_owned());
+    }
     let mut sum_sq = 0.0_f64;
     for &v in slice {
-        if !v.is_finite() {
-            return Err("embedding forward pass produced non-finite activation".to_owned());
-        }
-        let vf = f64::from(v);
-        sum_sq += vf * vf;
+        let scaled = f64::from(v) / max_abs;
+        sum_sq += scaled * scaled;
     }
-    let inv_norm = 1.0_f64 / sum_sq.sqrt().max(1e-12_f64);
+    let norm = max_abs * sum_sq.sqrt();
+    if norm == 0.0 || !norm.is_finite() {
+        return Err("embedding normalization produced invalid norm".to_owned());
+    }
     let mut out = Vec::with_capacity(dim);
     for &v in slice {
-        let scaled = (f64::from(v) * inv_norm) as f32;
-        if !scaled.is_finite() {
+        let unit = (f64::from(v) / norm) as f32;
+        if !unit.is_finite() {
             return Err("embedding normalization produced non-finite value".to_owned());
         }
-        out.push(scaled);
+        out.push(unit);
     }
     Ok(out)
 }
@@ -288,17 +449,32 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
     }
+    let mut max_a = 0.0_f64;
+    let mut max_b = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            return 0.0;
+        }
+        max_a = max_a.max(f64::from(x).abs());
+        max_b = max_b.max(f64::from(y).abs());
+    }
+    if max_a == 0.0 || max_b == 0.0 {
+        return 0.0;
+    }
     let mut dot = 0.0_f64;
     let mut na = 0.0_f64;
     let mut nb = 0.0_f64;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        let xf = f64::from(x);
-        let yf = f64::from(y);
+        let xf = f64::from(x) / max_a;
+        let yf = f64::from(y) / max_b;
         dot += xf * yf;
         na += xf * xf;
         nb += yf * yf;
     }
-    let denom = (na.sqrt() * nb.sqrt()).max(1e-12);
+    let denom = na.sqrt() * nb.sqrt();
+    if denom == 0.0 || !denom.is_finite() {
+        return 0.0;
+    }
     dot / denom
 }
 
@@ -326,6 +502,16 @@ mod tests {
         assert!(finalize_embedding(&raw, Some(0)).is_err());
         assert!(finalize_embedding(&raw, Some(5)).is_err());
         assert!(finalize_embedding(&[f32::NAN, 1.0], None).is_err());
+        // Discarded suffix NaN/Inf must still fail closed.
+        assert!(finalize_embedding(&[1.0, f32::NAN], Some(1)).is_err());
+        assert!(finalize_embedding(&[1.0, f32::INFINITY], Some(1)).is_err());
+        // Zero-norm prefix cannot be unit-normalized and must fail closed.
+        assert!(finalize_embedding(&[0.0, 1.0], Some(1)).is_err());
+        assert!(finalize_embedding(&[0.0, 0.0], None).is_err());
+        // Tiny nonzero prefix normalizes accurately to unit norm in f64.
+        let tiny = finalize_embedding(&[3e-20_f32, 4e-20_f32], None).unwrap();
+        assert!((tiny[0] - 0.6).abs() < 1e-6);
+        assert!((tiny[1] - 0.8).abs() < 1e-6);
     }
 
     #[test]

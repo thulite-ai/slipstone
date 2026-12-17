@@ -4421,6 +4421,8 @@ pub enum Control {
 pub struct ServeStats {
     /// Generations that sent their terminal response.
     pub generations: usize,
+    /// Embedding requests that sent their `200 OK` response.
+    pub embeddings: usize,
     /// Requests refused before a stream.
     pub refused: usize,
     /// Requests refused for lack of queue capacity.
@@ -5977,6 +5979,7 @@ pub fn serve_shared_with_embedder<'a, 'e, M: Model>(
         counts.update_gpu_memory(model.gpu_memory());
         counts.update_snapshot_stats(model.snapshot_stats());
         let mut generations = 0;
+        let mut embeddings = 0;
         for work in ready {
             if queue.is_shutting_down() {
                 refuse_work(work, counts);
@@ -5986,6 +5989,7 @@ pub fn serve_shared_with_embedder<'a, 'e, M: Model>(
                 QueuedWork::Generate(job) => {
                     match run_job(*job, cfg, model, &ids, &mut sessions, queue, counts) {
                         JobOutcome::Generated => generations += 1,
+                        JobOutcome::Embedded => embeddings += 1,
                         JobOutcome::Refused => {
                             counts.refused.fetch_add(1, Ordering::Relaxed);
                         }
@@ -6005,6 +6009,7 @@ pub fn serve_shared_with_embedder<'a, 'e, M: Model>(
                         };
                     match run_embed_job(*ejob, cfg, emb_ref, queue, counts) {
                         JobOutcome::Generated => generations += 1,
+                        JobOutcome::Embedded => embeddings += 1,
                         JobOutcome::Refused => {
                             counts.refused.fetch_add(1, Ordering::Relaxed);
                         }
@@ -6020,6 +6025,7 @@ pub fn serve_shared_with_embedder<'a, 'e, M: Model>(
             .map_err(|_| io::Error::other("the control thread panicked"))??;
         Ok(ServeStats {
             generations,
+            embeddings,
             refused: counts.refused.load(Ordering::Relaxed),
             busy: counts.busy.load(Ordering::Relaxed),
             queued: counts.queued.load(Ordering::Relaxed),
@@ -6143,19 +6149,32 @@ fn run_embed_job(
         );
         return JobOutcome::Refused;
     };
-    let out = match embedder.embed(&request.inputs, request.dimensions) {
-        Ok(o) => o,
-        Err(msg) => {
+    // 1. Tokenize and validate sequence/batch bounds BEFORE x402 settlement so
+    //    invalid or over-context batches never incur a charge and compute never
+    //    races the settlement expiry budget (matching `run_job`'s boundary).
+    let prepared = match embedder.prepare_batch(&request.inputs, request.dimensions) {
+        Ok(p) => p,
+        Err(crate::embed::EmbedError::InvalidInput(msg)) => {
             drop(payment);
             drop(lease);
-            let (status, code) = if msg.contains("exceeds max_seq_len") {
-                (400, "context_length_exceeded")
-            } else if msg.contains("exceeds maximum") || msg.contains("outside 1..=") {
-                (400, "invalid_request_error")
-            } else {
-                (500, "embed_error")
-            };
-            answer_error(&mut stream, &http_err(status, code, msg));
+            answer_error(&mut stream, &http_err(400, "invalid_request_error", msg));
+            return JobOutcome::Refused;
+        }
+        Err(crate::embed::EmbedError::ContextLengthExceeded(msg)) => {
+            drop(payment);
+            drop(lease);
+            answer_error(&mut stream, &http_err(400, "context_length_exceeded", msg));
+            return JobOutcome::Refused;
+        }
+        Err(crate::embed::EmbedError::Cancelled) => {
+            drop(payment);
+            drop(lease);
+            return JobOutcome::Cancelled;
+        }
+        Err(crate::embed::EmbedError::Internal(msg)) => {
+            drop(payment);
+            drop(lease);
+            answer_error(&mut stream, &http_err(500, "embed_error", msg));
             return JobOutcome::Refused;
         }
     };
@@ -6164,6 +6183,9 @@ fn run_embed_job(
         drop(lease);
         return JobOutcome::Cancelled;
     }
+
+    // 2. Settle x402 BEFORE forward compute (identical commitment boundary to
+    //    `/v1/chat/completions` and `/v1/responses`).
     let payment_header = if let (Some(xcfg), Some(vp)) = (cfg.x402.as_ref(), payment.take()) {
         if let Err(reason) = vp.parsed.check_validity_window(
             crate::x402::current_unix_seconds(),
@@ -6256,9 +6278,33 @@ fn run_embed_job(
         String::new()
     };
 
+    // 3. Execute forward pass with between-sequence disconnect/shutdown polling.
+    //    If inference fails after settlement, attach `payment_header` to the 500
+    //    response so the buyer retains the on-chain receipt for reconciliation.
+    let out = match embedder.embed_prepared(&prepared, &|| {
+        peer_probe.disconnected(&stream) || queue.is_shutting_down()
+    }) {
+        Ok(o) => o,
+        Err(crate::embed::EmbedError::Cancelled) => {
+            drop(lease);
+            return JobOutcome::Cancelled;
+        }
+        Err(e) => {
+            let err = http_err(500, "embed_error", e.to_string());
+            drop(lease);
+            let _ = write_json_with(&mut stream, err.status, &error_json(&err), &payment_header);
+            linger_close(&mut stream);
+            return JobOutcome::Refused;
+        }
+    };
+    if peer_probe.disconnected(&stream) {
+        drop(lease);
+        return JobOutcome::Cancelled;
+    }
+
     let body = format_embed_response_json(&request.model, &out, request.encoding_format);
     let usage_hdr = format!(
-        "X-Slipstone-Usage: {{\"prompt_tokens\":{},\"total_tokens\":{},\"inputs\":{},\"dimensions\":{}}}\r\n{payment_header}",
+        "X-Slipstone-Usage: prompt_tokens={}, total_tokens={}, inputs={}, dimensions={}\r\n{payment_header}",
         out.prompt_tokens,
         out.prompt_tokens,
         out.embeddings.len(),
@@ -6274,7 +6320,7 @@ fn run_embed_job(
         .embed_tokens
         .fetch_add(out.prompt_tokens as u64, Ordering::Relaxed);
     drop(lease);
-    JobOutcome::Generated
+    JobOutcome::Embedded
 }
 
 fn refuse_job(job: Job, counts: &Counts) {
@@ -6296,6 +6342,7 @@ fn refuse_job(job: Job, counts: &Counts) {
 
 enum JobOutcome {
     Generated,
+    Embedded,
     Refused,
     Cancelled,
 }

@@ -96,12 +96,12 @@ Strict 5-field top-level allowlist (duplicate JSON keys and unrecognized fields 
 | Field | Notes |
 |---|---|
 | `model` | Required. Exact match to `--embed-alias` (defaults to the `--embed-model` directory name, e.g. `embeddinggemma-2`; returns `404 model_not_found` otherwise). |
-| `input` | Required. Either a single UTF-8 string or a non-empty array of up to `64` strings (max `256 KiB` per string; per-input token cap `--embed-max-tokens` defaults to `8,192`, hard ceiling `32,768`; max `32,768` total tokens per batch). |
+| `input` | Required. Either a single UTF-8 string or a non-empty array of up to `64` strings (pre-tokenized integer-ID arrays are not accepted and return `400 invalid_request_error`; max `256 KiB` per string; per-input token cap `--embed-max-tokens` defaults to `8,192`, hard ceiling `32,768`; max `32,768` total tokens per batch). |
 | `dimensions` | Optional integer `1..=768` (Matryoshka truncation followed by L2 re-normalization; defaults to native `768`). |
 | `encoding_format` | Optional `"float"` (default, JSON array of finite IEEE 754 floats) or `"base64"` (RFC 4648 base64 of packed little-endian `f32` bytes). |
 | `user` | Optional opaque string accepted for OpenAI SDK compatibility (ignored by inference). |
 
-Every `200 OK` embedding response returns L2-normalized vectors in input order (`object: "list"`, `data[i].embedding`, `model`, `usage: {prompt_tokens, total_tokens}`) and emits `X-Slipstone-Usage: {"prompt_tokens":<u64>,"total_tokens":<u64>,"inputs":<usize>,"dimensions":<usize>}`. Calling `/v1/embeddings` without `--embed-model` fails closed with `501 embeddings_unsupported`; calling `/v1/chat/completions` or `/v1/responses` on a standalone `--embed-model` server fails closed with `501 generation_unsupported`.
+Every `200 OK` embedding response returns L2-normalized vectors in input order (`object: "list"`, `data[i].embedding`, `model`, `usage: {prompt_tokens, total_tokens}`) and emits `X-Slipstone-Usage: prompt_tokens=<u64>, total_tokens=<u64>, inputs=<usize>, dimensions=<usize>`. Calling `/v1/embeddings` without `--embed-model` fails closed with `501 embeddings_unsupported`; calling `/v1/chat/completions` or `/v1/responses` on a standalone `--embed-model` server fails closed with `501 generation_unsupported`.
 
 ---
 
@@ -154,7 +154,7 @@ Returns a JSON operational snapshot without acquiring the generation lock (prote
 Every `200 OK` generation or embedding response includes an `X-Slipstone-Usage` HTTP header (integers only; zero prompt text or scope data):
 - Non-streaming (`POST /v1/chat/completions` with `"stream": false`): `X-Slipstone-Usage: prompt_tokens=<u64>, completion_tokens=<u64>, cached_tokens=<u64>, total_tokens=<u64>`
 - Streaming SSE (`POST /v1/responses` and streaming `/v1/chat/completions`): `X-Slipstone-Usage: prompt_tokens=<u64>, max_completion_tokens=<u64>`. Terminal token counts appear in `response.completed` on `/v1/responses`, and in the final SSE chunk on `/v1/chat/completions` when `"stream_options": {"include_usage": true}` is set.
-- Embeddings (`POST /v1/embeddings`): `X-Slipstone-Usage: {"prompt_tokens":<u64>,"total_tokens":<u64>,"inputs":<usize>,"dimensions":<usize>}`
+- Embeddings (`POST /v1/embeddings`): `X-Slipstone-Usage: prompt_tokens=<u64>, total_tokens=<u64>, inputs=<usize>, dimensions=<usize>`
 
 To gate `POST /v1/responses`, `POST /v1/chat/completions`, and `POST /v1/embeddings` behind **x402 v2** ERC-3009 (`exact`) HTTP micropayments (strictly **off by default**; `GET /health`, `/v1/models`, and `/v1/stats` remain free), pass:
 
@@ -177,12 +177,13 @@ Unpaid or invalid requests receive `402 Payment Required` with a canonical RFC 4
 
 | HTTP status | Error code | Meaning |
 |---|---|---|
-| `400` | `bad_request` / `bad_head` / `bad_adapter` / `invalid_json_schema` | Malformed JSON or headers (`X-Slipstone-Scope`, `X-Slipstone-Cache-Policy`, `X-Slipstone-Adapter`), unknown field on `/v1/responses`, invalid sampling range, invalid `top_logprobs` (`> 20` or without `logprobs: true`), malformed/incompatible LoRA adapter, combining `public-system-only` with `X-Slipstone-Adapter`, or unsupported JSON Schema construct. |
+| `400` | `bad_request` / `bad_head` / `bad_adapter` / `invalid_json_schema` / `invalid_request_error` / `context_length_exceeded` | Malformed JSON or headers (`X-Slipstone-Scope`, `X-Slipstone-Cache-Policy`, `X-Slipstone-Adapter`), unknown/duplicate field on `/v1/responses` or `/v1/embeddings`, invalid sampling range, invalid `top_logprobs` (`> 20` or without `logprobs: true`), invalid embedding `input`/`dimensions`/`encoding_format`, embedding sequence/batch exceeding `--embed-max-tokens` or `32,768` batch tokens, malformed/incompatible LoRA adapter, combining `public-system-only` with `X-Slipstone-Adapter`, or unsupported JSON Schema construct. |
 | `401` | `unauthorized` | Missing or wrong `Authorization: Bearer <key>`. |
 | `402` | `payment_required` | Missing, malformed, replayed, or facilitator-rejected `PAYMENT-SIGNATURE` when `--x402-*` is enabled (includes base64 `PAYMENT-REQUIRED` header). |
 | `403` | `public_system_cache_disabled` | `X-Slipstone-Cache-Policy: public-system-only` requested without starting the server with `--public-system-cache`. |
 | `404` | `model_not_found` / `adapter_not_found` / `previous_response_id_not_found` | `model` does not match `--alias` (or `--fast-alias`), `X-Slipstone-Adapter` is not found in `--adapter-dir`, or `previous_response_id` does not exist in the caller's effective scope. |
 | `429` | `queue_full` / rate limit | All `--max-queue` waiting slots are occupied (`Retry-After: 1`), or 8 failed auth attempts from one peer IP within 60 seconds. |
+| `500` | `embed_error` / `x402_config_error` | Embedding backend execution/normalization failure (carries `PAYMENT-RESPONSE` if `x402` settlement already succeeded) or invalid `x402` pricing configuration. |
 | `501` | `scope_unsupported` / `logprobs_unsupported` / `cache_policy_unsupported` / `adapter_unsupported` / `embeddings_unsupported` / `generation_unsupported` | Feature header, `logprobs: true`, `/v1/embeddings` (without `--embed-model`), or generation route (on standalone `--embed-model`) requested on a backend or configuration that does not support it (fails closed). |
 | `502` | `x402_facilitator_error` | Local `x402` facilitator unreachable, timed out, or returned an unexpected / malformed / mismatched response. If emitted after `/settle` transmission began, the settlement outcome may be ambiguous and the authorization stays locked in the in-memory ledger. |
 | `503` | `busy` / `queue_timeout` / `x402_verify_busy` / `shutting_down` | `--max-queue 0` busy, waited longer than `--queue-timeout-s`, 16 concurrent `x402` `/verify` calls or 128 in-flight payment reservations saturated (`Retry-After: 1`), connection cap reached (64), or server draining on `SIGINT`/`SIGTERM`. |

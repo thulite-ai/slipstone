@@ -27,8 +27,8 @@ use slipstone_text::go_json::{self, Json};
 use slipstone_text::tokenizer::{self, Tokenizer, TokenizerConfig};
 
 use super::{
-    EmbedModel, EmbedModelInfo, EmbedOutput, MAX_EMBED_BATCH, MAX_EMBED_BATCH_TOKENS,
-    MAX_EMBED_INPUT_BYTES, finalize_embedding,
+    EmbedError, EmbedModel, EmbedModelInfo, EmbedOutput, HARD_EMBED_MAX_SEQ_LEN, MAX_EMBED_BATCH,
+    MAX_EMBED_BATCH_TOKENS, MAX_EMBED_INPUT_BYTES, PreparedEmbedBatch, finalize_embedding,
 };
 use crate::ffi::{simd, sys};
 use crate::sha256::Sha256;
@@ -380,6 +380,7 @@ pub fn parse_config(bytes: &[u8]) -> Result<EmbeddingGemma2Config, String> {
         || default_kv_heads == 0
         || default_head_dim == 0
         || !default_head_dim.is_multiple_of(2)
+        || max_position_embeddings < 4
         || !(rms_norm_eps.is_finite() && rms_norm_eps > 0.0)
     {
         return Err("config.json: invalid or zero EmbeddingGemma-2 dimensions".to_owned());
@@ -423,6 +424,11 @@ pub fn parse_config(bytes: &[u8]) -> Result<EmbeddingGemma2Config, String> {
             let idx = k
                 .parse::<usize>()
                 .map_err(|_| format!("config.json: invalid per_layer_config key {k:?}"))?;
+            if idx >= num_hidden_layers {
+                return Err(format!(
+                    "config.json: per_layer_config index {idx} out of range 0..{num_hidden_layers}"
+                ));
+            }
             let Json::Object(ov) = v else {
                 return Err(format!(
                     "config.json: per_layer_config[{k:?}] must be object"
@@ -457,12 +463,16 @@ pub fn parse_config(bytes: &[u8]) -> Result<EmbeddingGemma2Config, String> {
         ));
     }
     let mut layers = Vec::with_capacity(num_hidden_layers);
+    let mut has_sliding = false;
     for (idx, item) in layer_types.iter().enumerate() {
         let Json::String(lt) = item else {
             return Err(format!("config.json: layer_types[{idx}] must be a string"));
         };
         let (kind, rope_theta) = match lt.as_str() {
-            "sliding_attention" => (LayerAttentionKind::Sliding, sliding_theta),
+            "sliding_attention" => {
+                has_sliding = true;
+                (LayerAttentionKind::Sliding, sliding_theta)
+            }
             "full_attention" => (LayerAttentionKind::Full, full_theta),
             other => {
                 return Err(format!(
@@ -489,6 +499,11 @@ pub fn parse_config(bytes: &[u8]) -> Result<EmbeddingGemma2Config, String> {
             head_dim,
             rope_theta,
         });
+    }
+    if has_sliding && !(1..=HARD_EMBED_MAX_SEQ_LEN).contains(&sliding_window) {
+        return Err(format!(
+            "config.json: sliding_window {sliding_window} out of range 1..={HARD_EMBED_MAX_SEQ_LEN}"
+        ));
     }
 
     if bos_token_id < 0
@@ -536,7 +551,11 @@ struct SafetensorsReader {
 }
 
 impl SafetensorsReader {
-    fn open(path: &Path, config_bytes: &[u8]) -> Result<Self, String> {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "fail-closed safetensors header validation, overlap check, and digest seeding"
+    )]
+    fn open(path: &Path, config_bytes: &[u8], tok_bytes: &[u8]) -> Result<Self, String> {
         let (mut file, id_before) = open_regular_file(path, MAX_WEIGHTS_FILE_BYTES)?;
         let mut hdr_len_buf = [0_u8; 8];
         file.read_exact(&mut hdr_len_buf)
@@ -624,10 +643,28 @@ impl SafetensorsReader {
             );
         }
 
+        // Spec compliance: reject overlapping byte spans in safetensors data_offsets.
+        let mut spans: Vec<(u64, u64, &str)> = tensors
+            .iter()
+            .map(|(n, e)| (e.off0, e.off1, n.as_str()))
+            .collect();
+        spans.sort_unstable_by_key(|&(a, b, _)| (a, b));
+        for pair in spans.windows(2) {
+            if let [(_, prev_end, prev_name), (next_start, _, next_name)] = *pair
+                && prev_end > next_start
+            {
+                return Err(format!(
+                    "safetensors tensors {prev_name:?} and {next_name:?} have overlapping data_offsets"
+                ));
+            }
+        }
+
         let mut hasher = Sha256::new();
         hasher.update(b"SLIPSTONE-EMBED-GEMMA2-V1\0");
         hasher.update(&(config_bytes.len() as u64).to_le_bytes());
         hasher.update(config_bytes);
+        hasher.update(&(tok_bytes.len() as u64).to_le_bytes());
+        hasher.update(tok_bytes);
 
         Ok(Self {
             file,
@@ -743,7 +780,13 @@ impl SafetensorsReader {
                     if !v.is_finite() {
                         return Err(format!("tensor {name:?}: contains NaN or Inf"));
                     }
-                    data.push(f32_to_bf16_rne(v));
+                    let bits = f32_to_bf16_rne(v);
+                    if !bf16_to_f32(bits).is_finite() {
+                        return Err(format!(
+                            "tensor {name:?}: F32 value overflows to non-finite BF16"
+                        ));
+                    }
+                    data.push(bits);
                 }
             }
             other => return Err(format!("tensor {name:?}: unexpected dtype {other:?}")),
@@ -911,7 +954,9 @@ fn linear_bf16_seq(w: &Bf16Matrix, x: &[f32], seq_len: usize, out: &mut [f32]) {
             }));
         }
         for h in handles {
-            let _ = h.join();
+            if let Err(payload) = h.join() {
+                std::panic::resume_unwind(payload);
+            }
         }
     });
 }
@@ -1073,7 +1118,9 @@ fn bidirectional_gqa_cpu(
             handles.push(scope.spawn(move || run_q_range(q0, q1, out_chunk)));
         }
         for h in handles {
-            let _ = h.join();
+            if let Err(payload) = h.join() {
+                std::panic::resume_unwind(payload);
+            }
         }
     });
 }
@@ -1111,7 +1158,8 @@ impl EmbeddingGemma2Cpu {
         )
         .map_err(|e| format!("tokenizer.json: {e}"))?;
 
-        let mut reader = SafetensorsReader::open(&dir.join("model.safetensors"), &config_bytes)?;
+        let mut reader =
+            SafetensorsReader::open(&dir.join("model.safetensors"), &config_bytes, &tok_bytes)?;
         let h = config.hidden_size;
         let ple_h = config.hidden_size_per_layer_input;
         let inter = config.intermediate_size;
@@ -1377,7 +1425,7 @@ impl EmbeddingGemma2Cpu {
     }
 
     /// Clone the underlying tokenizer for GPU backend wrappers.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub(crate) fn clone_tokenizer(&self) -> Tokenizer {
         self.tokenizer.clone()
     }
@@ -1387,7 +1435,8 @@ impl EmbeddingGemma2Cpu {
     ///
     /// # Errors
     ///
-    /// Returns an error if `token_ids` is empty or contains invalid token IDs.
+    /// Returns an error if `token_ids` is empty, exceeds `max_seq_len`, or
+    /// contains invalid token IDs.
     #[allow(
         clippy::too_many_lines,
         clippy::cast_precision_loss,
@@ -1397,6 +1446,12 @@ impl EmbeddingGemma2Cpu {
         let seq_len = token_ids.len();
         if seq_len == 0 {
             return Err("cannot embed empty token sequence".to_owned());
+        }
+        if seq_len > self.info.max_seq_len {
+            return Err(format!(
+                "token sequence length {seq_len} exceeds max_seq_len {}",
+                self.info.max_seq_len
+            ));
         }
         let h = self.config.hidden_size;
         let ple_h = self.config.hidden_size_per_layer_input;
@@ -1635,35 +1690,141 @@ impl EmbeddingGemma2Cpu {
     }
 }
 
+/// Shared fail-closed batch validation and tokenization across CPU, CUDA, and
+/// Metal `EmbeddingGemma-2` engines.
+pub(crate) fn prepare_gemma2_batch(
+    tokenizer: &Tokenizer,
+    config: &EmbeddingGemma2Config,
+    info: &EmbedModelInfo,
+    inputs: &[String],
+    dimensions: Option<usize>,
+) -> Result<PreparedEmbedBatch, EmbedError> {
+    if let Some(d) = dimensions
+        && (d == 0 || d > config.embedding_dim)
+    {
+        return Err(EmbedError::InvalidInput(format!(
+            "dimensions {d} outside 1..={}",
+            config.embedding_dim
+        )));
+    }
+    if inputs.is_empty() {
+        return Err(EmbedError::InvalidInput(
+            "embeddings input must contain at least 1 string".to_owned(),
+        ));
+    }
+    if inputs.len() > MAX_EMBED_BATCH {
+        return Err(EmbedError::InvalidInput(format!(
+            "embeddings batch size {} exceeds maximum {MAX_EMBED_BATCH}",
+            inputs.len()
+        )));
+    }
+    let bos = u32::try_from(config.bos_token_id)
+        .map_err(|_| EmbedError::Internal("invalid bos_token_id".to_owned()))?;
+    let eos = u32::try_from(config.eos_token_id)
+        .map_err(|_| EmbedError::Internal("invalid eos_token_id".to_owned()))?;
+    if (bos as usize) >= config.vocab_size || (eos as usize) >= config.vocab_size {
+        return Err(EmbedError::Internal(
+            "bos/eos token id exceeds vocab_size".to_owned(),
+        ));
+    }
+
+    let mut sequences = Vec::with_capacity(inputs.len());
+    let mut total_tokens: usize = 0;
+    for (idx, text) in inputs.iter().enumerate() {
+        if text.len() > MAX_EMBED_INPUT_BYTES {
+            return Err(EmbedError::InvalidInput(format!(
+                "input[{idx}] byte length {} exceeds maximum {MAX_EMBED_INPUT_BYTES}",
+                text.len()
+            )));
+        }
+        let body = tokenizer.encode_as_text(text, false);
+        let seq_len = body
+            .len()
+            .checked_add(2)
+            .ok_or_else(|| EmbedError::Internal("token sequence length overflow".to_owned()))?;
+        if seq_len > info.max_seq_len {
+            return Err(EmbedError::ContextLengthExceeded(format!(
+                "input[{idx}] token length {seq_len} exceeds max_seq_len {}",
+                info.max_seq_len
+            )));
+        }
+        total_tokens = total_tokens
+            .checked_add(seq_len)
+            .ok_or_else(|| EmbedError::Internal("batch token count overflow".to_owned()))?;
+        if total_tokens > MAX_EMBED_BATCH_TOKENS {
+            return Err(EmbedError::ContextLengthExceeded(format!(
+                "batch total tokens {total_tokens} exceeds maximum {MAX_EMBED_BATCH_TOKENS}"
+            )));
+        }
+        let mut ids = Vec::with_capacity(seq_len);
+        ids.push(bos);
+        for tok in body {
+            let id = u32::try_from(tok)
+                .ok()
+                .filter(|&u| (u as usize) < config.vocab_size)
+                .ok_or_else(|| {
+                    EmbedError::Internal(format!("tokenizer emitted out-of-range id {tok}"))
+                })?;
+            ids.push(id);
+        }
+        ids.push(eos);
+        sequences.push(ids);
+    }
+    Ok(PreparedEmbedBatch {
+        sequences,
+        prompt_tokens: total_tokens,
+        dimensions,
+    })
+}
+
 impl EmbedModel for EmbeddingGemma2Cpu {
     fn info(&self) -> &EmbedModelInfo {
         &self.info
     }
 
-    fn embed(
-        &mut self,
+    fn prepare_batch(
+        &self,
         inputs: &[String],
         dimensions: Option<usize>,
-    ) -> Result<EmbedOutput, String> {
-        let dim = match dimensions {
+    ) -> Result<PreparedEmbedBatch, EmbedError> {
+        prepare_gemma2_batch(
+            &self.tokenizer,
+            &self.config,
+            &self.info,
+            inputs,
+            dimensions,
+        )
+    }
+
+    fn embed_prepared(
+        &mut self,
+        batch: &PreparedEmbedBatch,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<EmbedOutput, EmbedError> {
+        let dim = match batch.dimensions {
             Some(d) if d == 0 || d > self.config.embedding_dim => {
-                return Err(format!(
+                return Err(EmbedError::InvalidInput(format!(
                     "dimensions {d} outside 1..={}",
                     self.config.embedding_dim
-                ));
+                )));
             }
             Some(d) => d,
             None => self.config.embedding_dim,
         };
-        let (sequences, prompt_tokens) = self.tokenize_batch(inputs)?;
-        let mut embeddings = Vec::with_capacity(sequences.len());
-        for seq in &sequences {
-            let raw = self.forward_sequence_raw(seq)?;
-            embeddings.push(finalize_embedding(&raw, Some(dim))?);
+        let mut embeddings = Vec::with_capacity(batch.sequences.len());
+        for seq in &batch.sequences {
+            if cancelled() {
+                return Err(EmbedError::Cancelled);
+            }
+            let raw = self
+                .forward_sequence_raw(seq)
+                .map_err(EmbedError::Internal)?;
+            let normed = finalize_embedding(&raw, Some(dim)).map_err(EmbedError::Internal)?;
+            embeddings.push(normed);
         }
         Ok(EmbedOutput {
             embeddings,
-            prompt_tokens,
+            prompt_tokens: batch.prompt_tokens,
             embedding_dim: dim,
         })
     }
@@ -2000,6 +2161,61 @@ mod tests {
 
         let wrong = br#"{"text_config":{"model_type":"bert"}}"#;
         assert!(parse_config(wrong).is_err());
+
+        let base_cfg = |sw: usize, max_pos: usize, extra_plc: &str| {
+            format!(
+                r#"{{
+                    "text_config": {{
+                        "model_type": "embedding_gemma2_text",
+                        "hidden_activation": "gelu_pytorch_tanh",
+                        "vocab_size": 16,
+                        "hidden_size": 8,
+                        "hidden_size_per_layer_input": 4,
+                        "intermediate_size": 16,
+                        "embedding_dim": 8,
+                        "num_hidden_layers": 2,
+                        "num_attention_heads": 2,
+                        "num_key_value_heads": 1,
+                        "head_dim": 4,
+                        "sliding_window": {sw},
+                        "rms_norm_eps": 1e-6,
+                        "bos_token_id": 2,
+                        "eos_token_id": 1,
+                        "max_position_embeddings": {max_pos},
+                        "rope_parameters": {{
+                            "sliding_attention": {{"rope_theta": 10000.0}},
+                            "full_attention": {{"rope_theta": 1000000.0}}
+                        }},
+                        "layer_types": ["sliding_attention", "full_attention"]
+                        {extra_plc}
+                    }}
+                }}"#
+            )
+        };
+        assert!(parse_config(base_cfg(4, 128, "").as_bytes()).is_ok());
+        // sliding_window=0 or huge sliding_window must fail closed.
+        assert!(parse_config(base_cfg(0, 128, "").as_bytes()).is_err());
+        assert!(parse_config(base_cfg(100_000, 128, "").as_bytes()).is_err());
+        // max_position_embeddings < 4 must fail closed.
+        assert!(parse_config(base_cfg(4, 3, "").as_bytes()).is_err());
+        // Out-of-range per_layer_config index must fail closed.
+        assert!(
+            parse_config(
+                base_cfg(4, 128, r#","per_layer_config":{"5":{"head_dim":4}}"#).as_bytes()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn raw_forward_enforces_max_seq_len_and_bf16_narrowing_overflow_detection() {
+        let model = synthetic_model();
+        let too_long = vec![1_u32; model.info().max_seq_len + 1];
+        assert!(model.forward_sequence_raw(&too_long).is_err());
+
+        // f32::MAX rounds to BF16 +Inf and must be flagged non-finite after narrowing.
+        assert!(!bf16_to_f32(f32_to_bf16_rne(f32::MAX)).is_finite());
+        assert!(bf16_to_f32(f32_to_bf16_rne(1.5_f32)).is_finite());
     }
 
     #[test]

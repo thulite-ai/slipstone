@@ -39,11 +39,30 @@ pub(crate) struct EmbedCoHostOpts {
 }
 
 impl EmbedCoHostOpts {
-    /// Load the embedding model and populate `ServeConfig`'s embedding fields.
-    pub(crate) fn load_into_config(
-        &self,
+    fn validate_and_apply(
         cfg: &mut ServeConfig,
+        model: Box<dyn EmbedModel>,
     ) -> Result<Box<dyn EmbedModel>, String> {
+        let info = model.info();
+        if !cfg.embed_only
+            && (info.alias == cfg.alias || cfg.fast_alias.as_deref() == Some(info.alias.as_str()))
+        {
+            return Err(format!(
+                "--embed-alias {:?} collides with generation model alias; choose a distinct --embed-alias",
+                info.alias
+            ));
+        }
+        eprintln!(
+            "serve: loaded embedding model {:?} ({}d, max {} tok) via {}",
+            info.alias, info.embedding_dim, info.max_seq_len, info.backend
+        );
+        cfg.embed_alias = Some(info.alias.clone());
+        cfg.embed_dim = Some(info.embedding_dim);
+        cfg.embed_backend = Some(info.backend.clone());
+        Ok(model)
+    }
+
+    fn check_x402_compat(cfg: &ServeConfig) -> Result<(), String> {
         if let Some(ref xcfg) = cfg.x402
             && xcfg.amount == 0
         {
@@ -52,17 +71,42 @@ impl EmbedCoHostOpts {
                     .to_owned(),
             );
         }
+        Ok(())
+    }
+
+    /// Load the embedding model and populate `ServeConfig`'s embedding fields.
+    pub(crate) fn load_into_config(
+        &self,
+        cfg: &mut ServeConfig,
+    ) -> Result<Box<dyn EmbedModel>, String> {
+        Self::check_x402_compat(cfg)?;
         let model = load_embedding_model(
             &self.dir,
             self.alias.as_deref(),
             self.max_seq_len,
             self.device,
         )?;
-        let info = model.info();
-        cfg.embed_alias = Some(info.alias.clone());
-        cfg.embed_dim = Some(info.embedding_dim);
-        cfg.embed_backend = Some(info.backend.clone());
-        Ok(model)
+        Self::validate_and_apply(cfg, model)
+    }
+
+    /// Load the embedding model sharing an existing hardened CUDA [`Context`]
+    /// so co-hosted CUDA servers share a single `FaultLatch` and allocation
+    /// counter.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn load_into_config_with_cuda_context(
+        &self,
+        cfg: &mut ServeConfig,
+        ctx: slipstone_engine::ffi::cuda::Context,
+    ) -> Result<Box<dyn EmbedModel>, String> {
+        Self::check_x402_compat(cfg)?;
+        let model = slipstone_engine::embed::load_embedding_model_with_cuda_context(
+            &self.dir,
+            self.alias.as_deref(),
+            self.max_seq_len,
+            self.device,
+            ctx,
+        )?;
+        Self::validate_and_apply(cfg, model)
     }
 }
 
@@ -89,6 +133,9 @@ impl EmbedCoHostBuilder {
                 let v = next()?;
                 if v.is_empty() {
                     return Err("--embed-model path cannot be empty".to_owned());
+                }
+                if self.dir.is_some() {
+                    return Err("give --embed-model once".to_owned());
                 }
                 self.dir = Some(PathBuf::from(v));
                 Ok(true)
@@ -520,8 +567,8 @@ pub(crate) fn serve_standalone(args: &[String]) -> ExitCode {
     ) {
         Ok(stats) => {
             eprintln!(
-                "slipstone serve stopped: {} request(s), {} refused, {} cancelled",
-                stats.generations, stats.refused, stats.cancelled
+                "slipstone serve stopped: {} embedding request(s), {} refused, {} cancelled",
+                stats.embeddings, stats.refused, stats.cancelled
             );
             ExitCode::SUCCESS
         }
@@ -532,15 +579,27 @@ pub(crate) fn serve_standalone(args: &[String]) -> ExitCode {
     }
 }
 
-/// Extract `--embed-model <path>` from raw CLI args for pre-flight scanning.
-pub(crate) fn extract_embed_model_path(args: &[String]) -> Option<PathBuf> {
+/// Extract `--embed-model <path>` from raw CLI args for pre-flight scanning,
+/// failing closed if `--embed-model` is repeated (preventing scan-first /
+/// load-last bypasses) or missing its path argument.
+pub(crate) fn extract_embed_model_path(args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut found: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--embed-model" {
-            return it.next().map(PathBuf::from);
+            let Some(v) = it.next() else {
+                return Err("--embed-model needs a directory path".to_owned());
+            };
+            if v.is_empty() {
+                return Err("--embed-model path cannot be empty".to_owned());
+            }
+            if found.is_some() {
+                return Err("give --embed-model once".to_owned());
+            }
+            found = Some(PathBuf::from(v));
         }
     }
-    None
+    Ok(found)
 }
 
 /// Validate a standalone path for tests.
@@ -596,6 +655,19 @@ mod tests {
             assert!(b2.take_flag(a, &mut next_val).unwrap());
         }
         assert!(b2.build().is_err());
+
+        // Duplicate --embed-model must be refused both in the builder and preflight extractor.
+        let dup = strings(&["--embed-model", "/tmp/clean", "--embed-model", "/tmp/evil"]);
+        assert!(extract_embed_model_path(&dup).is_err());
+        let mut b3 = EmbedCoHostBuilder::default();
+        let mut it3 = dup.iter();
+        let first = it3.next().unwrap();
+        let mut next3 = || it3.next().cloned().ok_or_else(|| "missing".to_owned());
+        assert!(b3.take_flag(first, &mut next3).unwrap());
+        drop(next3);
+        let second = it3.next().unwrap();
+        let mut next3b = || it3.next().cloned().ok_or_else(|| "missing".to_owned());
+        assert!(b3.take_flag(second, &mut next3b).is_err());
     }
 
     #[test]

@@ -154,9 +154,9 @@ Pass `--mmproj models/mmproj-BF16.gguf` alongside `slipstone serve --model model
 
 ---
 
-## 4. EmbeddingGemma-2 (NVIDIA CUDA, Apple Metal 4, and CPU SIMD)
+## 4. EmbeddingGemma-2 (NVIDIA CUDA, Apple Metal, and CPU SIMD)
 
-`EmbeddingGemma-2` loads directly from the upstream Hugging Face `safetensors` directory (no repack step, `O_NOFOLLOW` fail-closed reader). The `256 MiB` token embedding table stays in host RAM while only `~265 MiB` of active BF16 transformer/PLE/projection weights upload to GPU, so it can run standalone or co-hosted on a single 16 GB GPU alongside Ternary-Bonsai-2.5-27B.
+`EmbeddingGemma-2` loads directly from the upstream Hugging Face `safetensors` directory (no repack step, `O_NOFOLLOW` fail-closed reader — always use `hf download --local-dir` so weights are regular files rather than HF cache symlinks). The `256 MiB` token embedding table stays in host RAM while `~265 MiB` of active BF16 transformer/PLE/projection weights upload to GPU, plus lazy GPU activation scratch sized to the longest sequence seen (`~0.7 GiB` at `8K` tokens, up to `~3.1 GiB` at `32K` tokens). For tight 16 GB co-hosting alongside Bonsai at `262K` ctx, either cap `--embed-max-tokens` (e.g. `2048`–`4096`) or pass `--embed-device cpu` (`0 MiB` GPU VRAM, noting that very long CPU batches share the single FIFO worker).
 
 ```sh
 hf download google/embeddinggemma-2 --local-dir models/embeddinggemma-2

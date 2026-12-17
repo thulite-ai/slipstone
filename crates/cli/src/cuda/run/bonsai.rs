@@ -1334,7 +1334,10 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         ..ServeConfig::default()
     };
     let mut embedder = match &o.embed {
-        Some(eo) => Some(eo.load_into_config(&mut cfg).map_err(bad)?),
+        Some(eo) => Some(
+            eo.load_into_config_with_cuda_context(&mut cfg, ctx.clone())
+                .map_err(bad)?,
+        ),
         None => None,
     };
 
@@ -1382,6 +1385,7 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
     let json = object(&[
         ("pass", if pass { "true" } else { "false" }.to_owned()),
         ("generations", stats.generations.to_string()),
+        ("embeddings", stats.embeddings.to_string()),
         ("refused", stats.refused.to_string()),
         ("busy", stats.busy.to_string()),
         ("queued", stats.queued.to_string()),

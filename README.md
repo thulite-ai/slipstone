@@ -52,7 +52,7 @@ Exits `0` when a supported NVIDIA (`sm_80+`) or Apple Metal 4 GPU is usable, or 
 | **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.8 GiB` GGUF | `5.8 GiB` | `262144` CUDA / `65536` Metal | `13.46 GiB` CUDA (262K) / `7.36 GiB` Metal GPU buffers (64K, MTP) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | NVIDIA CUDA (`sm_80+`) | `18.8 GiB` raw | `~12 GiB` repacked | `196608` on 16 GB GPU | `15.02 GiB` peak VRAM (with `dspark`) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | Apple Silicon Metal 4 | `18.8 GiB` raw | `~12 GiB` repacked | `262144` default / `1048576` on 32 GiB | `~21 GiB` GPU buffers, no swap growth |
-| **EmbeddingGemma-2** (Google DeepMind, 768-D text encoder) | NVIDIA CUDA (`sm_80+`), Apple Metal 4, & CPU SIMD (`AVX-512` / `AVX2` / `NEON`) | `~1.5 GiB` HF | `~1.5 GiB` (direct) | `--embed-max-tokens 8192` (`<=32768`) | `~265 MiB` GPU weights + `256 MiB` host table (co-hosts on 16 GB GPU) |
+| **EmbeddingGemma-2** (Google DeepMind, 768-D text encoder) | NVIDIA CUDA (`sm_80+`), Apple Metal (MSL 3.2), & CPU SIMD (`AVX-512` / `AVX2` / `NEON`) | `~1.5 GiB` HF | `~1.5 GiB` (direct) | `--embed-max-tokens 8192` (`<=32768`) | `~265 MiB` GPU weights + `256 MiB` host table + lazy scratch (`~0.7 GiB` @ `8K` tok) |
 
 See [docs/models.md](docs/models.md) for `hf` installation, `curl` alternatives, and exact download commands for optional drafters (`dspark`, `DFlash2`) and vision (`--mmproj`), and [docs/hardware.md](docs/hardware.md) for full memory and platform details.
 

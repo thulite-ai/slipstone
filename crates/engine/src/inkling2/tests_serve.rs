@@ -8159,6 +8159,10 @@ fn logprobs_preserved_across_split_utf8_and_stop_buffering() {
 #[derive(Debug)]
 struct MockEmbedder {
     info: crate::embed::EmbedModelInfo,
+    /// Optional counter incremented when `embed_prepared` actually runs forward compute.
+    compute_calls: Option<Arc<AtomicUsize>>,
+    /// Optional synchronization gate triggered when `input[0] == "disconnect me"`.
+    disconnect_gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 impl MockEmbedder {
@@ -8168,10 +8172,12 @@ impl MockEmbedder {
                 alias: alias.to_owned(),
                 arch: "embedding_gemma2_text".to_owned(),
                 embedding_dim: dim,
-                max_seq_len: 128,
+                max_seq_len: 16,
                 model_digest: [0x42; 32],
                 backend: "cpu-simd (mock)".to_owned(),
             },
+            compute_calls: None,
+            disconnect_gate: None,
         }
     }
 }
@@ -8181,31 +8187,69 @@ impl crate::embed::EmbedModel for MockEmbedder {
         &self.info
     }
 
-    fn embed(
-        &mut self,
+    fn prepare_batch(
+        &self,
         inputs: &[String],
         dimensions: Option<usize>,
-    ) -> Result<crate::embed::EmbedOutput, String> {
-        let dim = dimensions.unwrap_or(self.info.embedding_dim);
-        let mut embeddings = Vec::with_capacity(inputs.len());
+    ) -> Result<crate::embed::PreparedEmbedBatch, crate::embed::EmbedError> {
+        if inputs.first().map(String::as_str) == Some("disconnect me")
+            && let Some((ref entered_tx, ref release_rx)) = self.disconnect_gate
+        {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        }
+        if let Some(d) = dimensions
+            && (d == 0 || d > self.info.embedding_dim)
+        {
+            return Err(crate::embed::EmbedError::InvalidInput(format!(
+                "dimensions {d} outside 1..={}",
+                self.info.embedding_dim
+            )));
+        }
+        let mut sequences = Vec::with_capacity(inputs.len());
         let mut prompt_tokens = 0_usize;
         for (i, text) in inputs.iter().enumerate() {
             let toks = text.split_whitespace().count() + 2;
             if toks > self.info.max_seq_len {
-                return Err(format!(
+                return Err(crate::embed::EmbedError::ContextLengthExceeded(format!(
                     "input[{i}] token length {toks} exceeds max_seq_len {}",
                     self.info.max_seq_len
-                ));
+                )));
             }
             prompt_tokens += toks;
+            sequences.push(vec![u32::try_from(i + 1).unwrap_or(1); toks]);
+        }
+        Ok(crate::embed::PreparedEmbedBatch {
+            sequences,
+            prompt_tokens,
+            dimensions,
+        })
+    }
+
+    fn embed_prepared(
+        &mut self,
+        batch: &crate::embed::PreparedEmbedBatch,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::embed::EmbedOutput, crate::embed::EmbedError> {
+        if let Some(ref c) = self.compute_calls {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        let dim = batch.dimensions.unwrap_or(self.info.embedding_dim);
+        let mut embeddings = Vec::with_capacity(batch.sequences.len());
+        for (i, _seq) in batch.sequences.iter().enumerate() {
+            if cancelled() {
+                return Err(crate::embed::EmbedError::Cancelled);
+            }
             let raw: Vec<f32> = (0..self.info.embedding_dim)
                 .map(|j| f32::from(u16::try_from((i + 1) * (j + 1)).unwrap_or(1)))
                 .collect();
-            embeddings.push(crate::embed::finalize_embedding(&raw, Some(dim))?);
+            let v = crate::embed::finalize_embedding(&raw, Some(dim))
+                .map_err(crate::embed::EmbedError::Internal)?;
+            embeddings.push(v);
         }
         Ok(crate::embed::EmbedOutput {
             embeddings,
-            prompt_tokens,
+            prompt_tokens: batch.prompt_tokens,
             embedding_dim: dim,
         })
     }
@@ -8412,7 +8456,9 @@ fn embeddings_http_endpoint_handles_standalone_cohosted_matryoshka_base64_and_re
     ));
 
     stop_solo.send(Control::Shutdown).unwrap();
-    h_solo.join().unwrap();
+    let solo_stats = h_solo.join().unwrap();
+    assert_eq!(solo_stats.generations, 0);
+    assert_eq!(solo_stats.embeddings, 2);
 
     // 3. Co-hosted LLM + Embedder on the same server.
     let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -8466,5 +8512,282 @@ fn embeddings_http_endpoint_handles_standalone_cohosted_matryoshka_base64_and_re
     assert_eq!(r_emb.status, 200);
 
     stop_co.send(Control::Shutdown).unwrap();
-    h_co.join().unwrap();
+    let co_stats = h_co.join().unwrap();
+    assert_eq!(co_stats.generations, 1);
+    assert_eq!(co_stats.embeddings, 1);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "end-to-end x402 v2 payment suite for POST /v1/embeddings"
+)]
+fn embeddings_x402_end_to_end_challenge_settle_before_compute_replay_and_disconnect() {
+    use crate::x402::{X402Config, decode_base64_strict, encode_base64};
+
+    const ASSET: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+    const PAY_TO: &str = "0x1111111111111111111111111111111111111111";
+    const PAYER: &str = "0x2222222222222222222222222222222222222222";
+    let hex32 = |tag: u8| -> String { format!("0x{tag:02x}{}", "bb".repeat(31)) };
+    let n_ok = hex32(0x01);
+    let n_settle_deny = hex32(0x02);
+    let n_over_ctx = hex32(0x03);
+    let n_disconnect = hex32(0x04);
+
+    let fac_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fac_addr = fac_listener.local_addr().unwrap();
+    let fac_stop = Arc::new(AtomicBool::new(false));
+    let fac_stop_srv = Arc::clone(&fac_stop);
+    let verify_calls = Arc::new(AtomicUsize::new(0));
+    let settle_calls = Arc::new(AtomicUsize::new(0));
+    let compute_calls = Arc::new(AtomicUsize::new(0));
+    let vc = Arc::clone(&verify_calls);
+    let sc = Arc::clone(&settle_calls);
+    let cc_fac = Arc::clone(&compute_calls);
+    let settle_seen_before_compute = Arc::new(AtomicBool::new(false));
+    let ssbc = Arc::clone(&settle_seen_before_compute);
+    let n_deny_srv = n_settle_deny.clone();
+
+    fac_listener.set_nonblocking(true).unwrap();
+    let fac_thread = thread::spawn(move || {
+        while !fac_stop_srv.load(Ordering::Acquire) {
+            let (mut s, _) = match fac_listener.accept() {
+                Ok(p) => p,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 4096];
+            let head_end = loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break None;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos);
+                }
+            };
+            let Some(head_end) = head_end else {
+                continue;
+            };
+            let head_str = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+            let cl: usize = head_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let mut body_bytes = raw[head_end + 4..].to_vec();
+            while body_bytes.len() < cl {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body_bytes.extend_from_slice(&buf[..n]);
+            }
+            let req_line = head_str.lines().next().unwrap_or("");
+            let body_json = go_json::parse(&String::from_utf8_lossy(&body_bytes)).unwrap();
+            let nonce = at_str(
+                &body_json,
+                &["paymentPayload", "payload", "authorization", "nonce"],
+            )
+            .unwrap_or("");
+            let resp_body = if req_line.contains("/verify") {
+                vc.fetch_add(1, Ordering::Relaxed);
+                format!(r#"{{"isValid":true,"payer":"{PAYER}"}}"#)
+            } else if req_line.contains("/settle") {
+                sc.fetch_add(1, Ordering::Relaxed);
+                if nonce == n_deny_srv {
+                    r#"{"success":false,"errorReason":"insufficient_funds"}"#.to_owned()
+                } else {
+                    // Assert settlement fires BEFORE forward compute runs on the first paid request.
+                    if cc_fac.load(Ordering::Relaxed) == 0 {
+                        ssbc.store(true, Ordering::Release);
+                    }
+                    let tx_hash = format!("0x{}", "55".repeat(32));
+                    format!(
+                        r#"{{"success":true,"transaction":"{tx_hash}","network":"eip155:8453","payer":"{PAYER}"}}"#
+                    )
+                }
+            } else {
+                r#"{"error":"not_found"}"#.to_owned()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let xcfg = X402Config::new(
+        fac_addr,
+        "/v2".to_owned(),
+        "exact".to_owned(),
+        "eip155:8453".to_owned(),
+        ASSET.to_owned(),
+        PAY_TO.to_owned(),
+        100,
+        0,
+        120,
+        Duration::from_secs(5),
+    )
+    .with_settle_timeout(Duration::from_secs(5));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let cc_srv = Arc::clone(&compute_calls);
+    let (disc_entered_tx, disc_entered_rx) = mpsc::channel();
+    let (disc_release_tx, disc_release_rx) = mpsc::channel();
+    let cfg = ServeConfig {
+        embed_alias: Some("embeddinggemma-2".to_owned()),
+        embed_dim: Some(8),
+        embed_backend: Some("cpu-simd (mock)".to_owned()),
+        embed_only: true,
+        max_queue: 4,
+        x402: Some(xcfg),
+        ..ServeConfig::default()
+    };
+    let server = thread::spawn(move || {
+        let mut dummy = EmbedOnlyModel;
+        let mut emb = MockEmbedder {
+            info: crate::embed::EmbedModelInfo {
+                alias: "embeddinggemma-2".to_owned(),
+                arch: "embedding_gemma2_text".to_owned(),
+                embedding_dim: 8,
+                max_seq_len: 16,
+                model_digest: [0x42; 32],
+                backend: "cpu-simd (mock)".to_owned(),
+            },
+            compute_calls: Some(cc_srv),
+            disconnect_gate: Some((disc_entered_tx, disc_release_rx)),
+        };
+        let queue = Arc::new(ServeQueue::new(cfg.max_queue));
+        serve_shared_with_embedder(listener, &cfg, &mut dummy, Some(&mut emb), (tx, rx), &queue)
+            .unwrap()
+    });
+
+    let post_raw = |extra_hdrs: &str, body_str: &str| -> (u16, String, Vec<u8>) {
+        let raw = format!(
+            "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n{extra_hdrs}Content-Length: {}\r\n\r\n{body_str}",
+            body_str.len()
+        );
+        raw_exchange(addr, raw.as_bytes())
+    };
+    let make_sig = |nonce: &str| -> String {
+        let json = format!(
+            "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"100\",\"asset\":\"{ASSET}\",\"payTo\":\"{PAY_TO}\",\"extra\":{{\"name\":\"USD Coin\",\"version\":\"2\"}}}},\"payload\":{{\"signature\":\"0xdeadbeef\",\"authorization\":{{\"from\":\"{PAYER}\",\"to\":\"{PAY_TO}\",\"value\":\"100\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{nonce}\"}}}}}}",
+        );
+        encode_base64(json.as_bytes())
+    };
+    let find_hdr = |head: &str, name: &str| -> Option<String> {
+        head.split("\r\n").find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+        })
+    };
+
+    // 1. Unpaid request -> 402 Payment Required with PAYMENT-REQUIRED header.
+    let body_ok = r#"{"model":"embeddinggemma-2","input":"hello world","dimensions":4}"#;
+    let (s402, h402, _) = post_raw("", body_ok);
+    assert_eq!(s402, 402, "{h402}");
+    assert!(find_hdr(&h402, "PAYMENT-REQUIRED").is_some());
+    assert_eq!(settle_calls.load(Ordering::Relaxed), 0);
+
+    // 2. Valid paid request -> settles BEFORE compute, returns 200 + PAYMENT-RESPONSE + k=v X-Slipstone-Usage.
+    let sig_ok = make_sig(&n_ok);
+    let (s200, h200, b200) = post_raw(&format!("PAYMENT-SIGNATURE: {sig_ok}\r\n"), body_ok);
+    assert_eq!(s200, 200, "{h200} {}", String::from_utf8_lossy(&b200));
+    assert!(
+        settle_seen_before_compute.load(Ordering::Acquire),
+        "x402 /settle MUST run before embedding forward compute"
+    );
+    assert_eq!(compute_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(settle_calls.load(Ordering::Relaxed), 1);
+    let pr = find_hdr(&h200, "PAYMENT-RESPONSE").expect("missing PAYMENT-RESPONSE");
+    let pr_json = String::from_utf8(decode_base64_strict(&pr, 4096).unwrap()).unwrap();
+    assert!(pr_json.contains("\"success\":true"), "{pr_json}");
+    let usage_hdr = find_hdr(&h200, "X-Slipstone-Usage").expect("missing X-Slipstone-Usage");
+    assert!(
+        usage_hdr.contains("prompt_tokens=4") && usage_hdr.contains("dimensions=4"),
+        "unexpected X-Slipstone-Usage: {usage_hdr}"
+    );
+
+    // 3. Replaying the same PAYMENT-SIGNATURE -> 402 with zero extra /settle calls.
+    let (s_rep, _, _) = post_raw(&format!("PAYMENT-SIGNATURE: {sig_ok}\r\n"), body_ok);
+    assert_eq!(s_rep, 402);
+    assert_eq!(settle_calls.load(Ordering::Relaxed), 1);
+
+    // 4. Facilitator /settle rejection -> 402, zero compute, reservation released cleanly.
+    let sig_deny = make_sig(&n_settle_deny);
+    let (s_deny, _, _) = post_raw(&format!("PAYMENT-SIGNATURE: {sig_deny}\r\n"), body_ok);
+    assert_eq!(s_deny, 402);
+    assert_eq!(settle_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(compute_calls.load(Ordering::Relaxed), 1);
+
+    // 5. Over-context input (20 words > max_seq_len 16) -> 400 context_length_exceeded, ZERO /settle!
+    let sig_over = make_sig(&n_over_ctx);
+    let body_over = r#"{"model":"embeddinggemma-2","input":"one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"}"#;
+    let (s_over, _, b_over) = post_raw(&format!("PAYMENT-SIGNATURE: {sig_over}\r\n"), body_over);
+    assert_eq!(s_over, 400, "{}", String::from_utf8_lossy(&b_over));
+    assert!(
+        String::from_utf8_lossy(&b_over).contains("context_length_exceeded"),
+        "{}",
+        String::from_utf8_lossy(&b_over)
+    );
+    assert_eq!(
+        settle_calls.load(Ordering::Relaxed),
+        2,
+        "over-context input must fail before /settle"
+    );
+
+    // 6. Client disconnect AFTER /verify and DURING prepare_batch (before /settle) -> ZERO /settle!
+    let sig_disc = make_sig(&n_disconnect);
+    let body_disc = r#"{"model":"embeddinggemma-2","input":"disconnect me","dimensions":4}"#;
+    let raw_disc = format!(
+        "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nPAYMENT-SIGNATURE: {sig_disc}\r\nContent-Length: {}\r\n\r\n{body_disc}",
+        body_disc.len()
+    );
+    {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(raw_disc.as_bytes()).unwrap();
+        s.flush().unwrap();
+        // Wait deterministically until /verify succeeded and prepare_batch is running.
+        disc_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("prepare_batch did not enter");
+        // Drop `s` before releasing prepare_batch so peer_probe observes disconnect before /settle.
+        drop(s);
+        let _ = disc_release_tx.send(());
+    }
+    // Send one free /health round-trip after shutdown synchronization to ensure the worker finished.
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        verify_calls.load(Ordering::Relaxed),
+        4,
+        "all 4 paid attempts should have reached /verify"
+    );
+    assert_eq!(
+        settle_calls.load(Ordering::Relaxed),
+        2,
+        "client disconnect before settlement must not settle"
+    );
+
+    stop.send(Control::Shutdown).unwrap();
+    let stats = server.join().unwrap();
+    assert_eq!(stats.embeddings, 1);
+    assert_eq!(stats.generations, 0);
+    fac_stop.store(true, Ordering::Release);
+    let _ = fac_thread.join();
 }

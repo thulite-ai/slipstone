@@ -1,7 +1,9 @@
-//! Direct Apple Metal 4 MSL kernels for `EmbeddingGemma-2`.
+//! Direct Apple Silicon Metal (MSL 3.2, running on Metal 3.2 and Metal 4)
+//! kernels for `EmbeddingGemma-2`.
 //!
 //! Zero Xcode toolchain at build time, zero external crates,
 //! safe-only Rust, zero `fast::` intrinsics, 64-bit `ulong` indexing,
+//! non-aliasing buffer signatures (explicit in-place `RMSNorm` and read/write `GeGLU`),
 //! and audited by `kernel_audit::audit_msl_source` in `tests/kernel_verify.rs`.
 #![forbid(unsafe_code)]
 
@@ -16,6 +18,7 @@ pub const ENTRIES: &[&str] = &[
     "embed_ple_gate_mul_f32",
     "embed_add_scaled_f32",
     "embed_mean_pool_f32",
+    "embed_rmsnorm_inplace_f32",
 ];
 
 /// Metal Shading Language source compiled by the Metal driver at load time.
@@ -270,8 +273,8 @@ kernel void embed_bidir_sdpa_f32(
     uint kv_hi = p.seq;
     if (p.window != 0u) {
         kv_lo = (q_pos > p.window) ? (q_pos - p.window) : 0u;
-        const uint hi_cand = q_pos + p.window + 1u;
-        kv_hi = (hi_cand < p.seq) ? hi_cand : p.seq;
+        const ulong hi_cand = ulong(q_pos) + ulong(p.window) + 1ul;
+        kv_hi = (hi_cand < ulong(p.seq)) ? uint(hi_cand) : p.seq;
     }
 
     float run_m = -INFINITY;
@@ -326,17 +329,16 @@ kernel void embed_bidir_sdpa_f32(
     }
 }
 
-// 6. embed_geglu_mul_f32: out[i] = gelu_pytorch_tanh(gate[i]) * up[i]
+// 6. embed_geglu_mul_f32: gate[i] = gelu_pytorch_tanh(gate[i]) * up[i] (in-place on gate)
 kernel void embed_geglu_mul_f32(
-    device const float* gate [[buffer(0)]],
+    device float* gate       [[buffer(0)]],
     device const float* up   [[buffer(1)]],
-    device float* out        [[buffer(2)]],
-    constant uint& n         [[buffer(3)]],
+    constant uint& n         [[buffer(2)]],
     uint gid                 [[thread_position_in_grid]]
 ) {
     if (gid < n) {
         const ulong idx = ulong(gid);
-        out[idx] = embed_gelu_tanh(gate[idx]) * up[idx];
+        gate[idx] = embed_gelu_tanh(gate[idx]) * up[idx];
     }
 }
 
@@ -383,6 +385,55 @@ kernel void embed_mean_pool_f32(
             acc += x[ulong(t) * ulong(p.dim) + ulong(gid)];
         }
         out[ulong(gid)] = acc / float(p.seq);
+    }
+}
+
+// 10. embed_rmsnorm_inplace_f32: single-buffer in-place RMSNorm compliant with
+//     Metal's non-aliasing device-buffer rules.
+//     Grid: (n_rows, 1, 1), Threadgroup: (256, 1, 1).
+kernel void embed_rmsnorm_inplace_f32(
+    device float* x             [[buffer(0)]],
+    device const float* w       [[buffer(1)]],
+    constant EmbedRmsParams& p  [[buffer(2)]],
+    uint tgid                   [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]],
+    uint sg                     [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sm[8];
+    const uint row = tgid;
+    float sum_sq = 0.0f;
+    if (row < p.n_rows) {
+        device float* x_row = x + ulong(row) * ulong(p.dim);
+        for (uint i = tid; i < p.dim; i += 256u) {
+            const float v = x_row[i];
+            sum_sq = fma(v, v, sum_sq);
+        }
+    }
+    const float sg_sum = simd_sum(sum_sq);
+    if (lane == 0u && sg < 8u) {
+        sm[sg] = sg_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            total += sm[i];
+        }
+        const float ms = total / float(p.dim);
+        sm[0] = 1.0f / sqrt(ms + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row < p.n_rows) {
+        const float inv_rms = sm[0];
+        device float* x_row = x + ulong(row) * ulong(p.dim);
+        for (uint i = tid; i < p.dim; i += 256u) {
+            float v = x_row[i] * inv_rms;
+            if (p.has_weight != 0u) {
+                v *= w[i];
+            }
+            x_row[i] = v;
+        }
     }
 }
 ";

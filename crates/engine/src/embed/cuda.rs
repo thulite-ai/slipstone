@@ -11,11 +11,11 @@ use slipstone_text::tokenizer::Tokenizer;
 
 use super::gemma2::{
     Bf16Matrix, EmbeddingGemma2Config, EmbeddingGemma2Cpu, LayerAttentionKind, bf16_to_f32,
-    embed_scale_bf16,
+    embed_scale_bf16, prepare_gemma2_batch,
 };
 use super::{
-    EmbedModel, EmbedModelInfo, EmbedOutput, MAX_EMBED_BATCH, MAX_EMBED_BATCH_TOKENS,
-    MAX_EMBED_INPUT_BYTES, finalize_embedding, ptx,
+    EmbedError, EmbedModel, EmbedModelInfo, EmbedOutput, PreparedEmbedBatch, finalize_embedding,
+    ptx,
 };
 use crate::Refusal;
 use crate::ffi::cuda::{
@@ -192,6 +192,7 @@ pub struct EmbeddingGemma2Cuda {
     max_q_dim: usize,
     max_kv_dim: usize,
     scratch: Option<CudaScratch>,
+    poisoned: bool,
 }
 
 impl fmt::Debug for EmbeddingGemma2Cuda {
@@ -240,14 +241,35 @@ fn build_rope_tables(
 }
 
 impl EmbeddingGemma2Cuda {
-    /// Construct a CUDA PTX `EmbeddingGemma-2` engine from an already validated
-    /// [`EmbeddingGemma2Cpu`] instance.
+    /// Construct a standalone CUDA PTX `EmbeddingGemma-2` engine from an already
+    /// validated [`EmbeddingGemma2Cpu`] instance, opening `libcuda.so.1` through
+    /// the hardened driver loader ([`crate::loader::driver_path`]).
     ///
     /// # Errors
     ///
-    /// Fails closed if CUDA cannot be opened, any layer has `head_dim > 512`,
-    /// PTX JIT compilation fails, or weight upload runs out of VRAM.
+    /// Fails closed if hardened driver loading fails, any layer has
+    /// `head_dim > 512`, PTX JIT compilation fails, or weight upload runs out
+    /// of VRAM.
     pub fn try_from_cpu(cpu: &EmbeddingGemma2Cpu) -> Result<Self, String> {
+        let cuda = Cuda::load_hardened(&crate::loader::driver_path())
+            .map_err(|r| ref_err("load hardened driver", &r))?;
+        let dev = cuda.device(0).map_err(|r| ref_err("device 0", &r))?;
+        let ctx = dev.context().map_err(|r| ref_err("context", &r))?;
+        Self::try_from_cpu_with_context(cpu, ctx)
+    }
+
+    /// Construct a CUDA PTX `EmbeddingGemma-2` engine sharing an existing
+    /// [`Context`] (and therefore sharing its [`crate::latch::FaultLatch`] and
+    /// live allocation accounting when co-hosted with a generation engine).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if any layer has `head_dim > 512`, PTX JIT compilation
+    /// fails, or weight upload runs out of VRAM.
+    pub fn try_from_cpu_with_context(
+        cpu: &EmbeddingGemma2Cpu,
+        ctx: Context,
+    ) -> Result<Self, String> {
         let cfg = cpu.config();
         for (i, lc) in cfg.layers.iter().enumerate() {
             if lc.head_dim > 512 {
@@ -257,9 +279,6 @@ impl EmbeddingGemma2Cuda {
                 ));
             }
         }
-        let cuda = Cuda::load().map_err(|r| ref_err("load driver", &r))?;
-        let dev = cuda.device(0).map_err(|r| ref_err("device 0", &r))?;
-        let ctx = dev.context().map_err(|r| ref_err("context", &r))?;
         let stream = ctx.stream().map_err(|r| ref_err("stream", &r))?;
         let kernels = EmbedCudaKernels::load(&ctx).map_err(|r| ref_err("load PTX", &r))?;
 
@@ -346,12 +365,21 @@ impl EmbeddingGemma2Cuda {
             max_q_dim,
             max_kv_dim,
             scratch: None,
+            poisoned: false,
         })
     }
 
     fn ensure_scratch(&mut self, seq_len: usize) -> Result<(), String> {
         if self.scratch.as_ref().is_some_and(|s| s.cap_seq >= seq_len) {
             return Ok(());
+        }
+        // Drain and drop previous scratch BEFORE allocating larger replacement
+        // buffers so peak VRAM never temporarily doubles during growth.
+        if self.scratch.is_some() {
+            self.stream
+                .synchronize()
+                .map_err(|r| ref_err("sync before scratch grow", &r))?;
+            self.scratch = None;
         }
         let cap_seq = seq_len.max(64).min(self.info.max_seq_len);
         let h = self.config.hidden_size;
@@ -374,8 +402,10 @@ impl EmbeddingGemma2Cuda {
             ropes.push(build_rope_tables(&self.ctx, cap_seq, hd, th)?);
         }
 
+        // Scratch activation buffers are written in full before any read; use
+        // `scratch` to avoid staging multi-gigabyte host zero buffers.
         let alloc = |n: usize, label: &str| {
-            DeviceSlice::<f32>::zeroed(&self.ctx, n).map_err(|r| ref_err(label, &r))
+            DeviceSlice::<f32>::scratch(&self.ctx, n.max(1)).map_err(|r| ref_err(label, &r))
         };
         let scratch = CudaScratch {
             cap_seq,
@@ -395,7 +425,8 @@ impl EmbeddingGemma2Cuda {
             ple_gate: alloc(cap_seq.saturating_mul(ple_h), "scratch ple_gate")?,
             proj: alloc(cap_seq.saturating_mul(dim), "scratch proj")?,
             pooled: alloc(dim, "scratch pooled")?,
-            dummy_weight: alloc(1, "scratch dummy")?,
+            dummy_weight: DeviceSlice::<f32>::zeroed(&self.ctx, 1)
+                .map_err(|r| ref_err("scratch dummy", &r))?,
             ropes,
         };
         self.scratch = Some(scratch);
@@ -420,61 +451,75 @@ impl EmbeddingGemma2Cuda {
         Ok(out)
     }
 
-    fn tokenize_batch(&self, inputs: &[String]) -> Result<(Vec<Vec<u32>>, usize), String> {
-        if inputs.is_empty() {
-            return Err("embeddings input must contain at least 1 string".to_owned());
+    /// Validate all launch grid/parameter dimensions before any CUDA upload or
+    /// kernel submission so recoverable dimension errors never leave kernels
+    /// queued in flight.
+    fn validate_launch_bounds(&self, seq: usize) -> Result<(), String> {
+        let h = self.config.hidden_size;
+        let ple_h = self.config.hidden_size_per_layer_input;
+        let inter = self.config.intermediate_size;
+        let n_layers = self.config.layers.len();
+        let dim = self.config.embedding_dim;
+        let _ = u32_of(seq)?;
+        let _ = u32_of(h)?;
+        let _ = u32_of(ple_h)?;
+        let _ = u32_of(inter)?;
+        let _ = u32_of(n_layers)?;
+        let _ = u32_of(dim)?;
+        let _ = u32_of(dim.div_ceil(256))?;
+        let ple_rows = n_layers
+            .checked_mul(ple_h)
+            .ok_or_else(|| "ple_rows overflow".to_owned())?;
+        let _ = u32_of(ple_rows)?;
+        let ple_elems = seq
+            .checked_mul(ple_rows)
+            .ok_or_else(|| "ple_elems overflow".to_owned())?;
+        let _ = u32_of(ple_elems)?;
+        let _ = u32_of(ple_elems.div_ceil(256))?;
+        let seq_n_layers = seq
+            .checked_mul(n_layers)
+            .ok_or_else(|| "seq*n_layers overflow".to_owned())?;
+        let _ = u32_of(seq_n_layers)?;
+        let seq_h = seq
+            .checked_mul(h)
+            .ok_or_else(|| "seq*hidden overflow".to_owned())?;
+        let _ = u32_of(seq_h)?;
+        let _ = u32_of(seq_h.div_ceil(256))?;
+        let mlp_n = seq
+            .checked_mul(inter)
+            .ok_or_else(|| "seq*intermediate overflow".to_owned())?;
+        let _ = u32_of(mlp_n)?;
+        let _ = u32_of(mlp_n.div_ceil(256))?;
+        let ple_g_n = seq
+            .checked_mul(ple_h)
+            .ok_or_else(|| "seq*ple_h overflow".to_owned())?;
+        let _ = u32_of(ple_g_n)?;
+        let _ = u32_of(ple_g_n.div_ceil(256))?;
+        let _ = u32_of(self.config.sliding_window)?;
+        for lc in &self.config.layers {
+            let q_dim = lc
+                .num_heads
+                .checked_mul(lc.head_dim)
+                .ok_or_else(|| "q_dim overflow".to_owned())?;
+            let kv_dim = lc
+                .num_kv_heads
+                .checked_mul(lc.head_dim)
+                .ok_or_else(|| "kv_dim overflow".to_owned())?;
+            let _ = u32_of(q_dim)?;
+            let _ = u32_of(kv_dim)?;
+            let _ = u32_of(lc.num_heads)?;
+            let _ = u32_of(lc.num_kv_heads)?;
+            let _ = u32_of(lc.head_dim)?;
+            let _ = u32_of(
+                seq.checked_mul(lc.num_heads)
+                    .ok_or_else(|| "seq*num_heads overflow".to_owned())?,
+            )?;
+            let _ = u32_of(
+                seq.checked_mul(lc.num_kv_heads)
+                    .ok_or_else(|| "seq*num_kv_heads overflow".to_owned())?,
+            )?;
         }
-        if inputs.len() > MAX_EMBED_BATCH {
-            return Err(format!(
-                "embeddings batch size {} exceeds maximum {MAX_EMBED_BATCH}",
-                inputs.len()
-            ));
-        }
-        let bos = u32::try_from(self.config.bos_token_id)
-            .map_err(|_| "invalid bos_token_id".to_owned())?;
-        let eos = u32::try_from(self.config.eos_token_id)
-            .map_err(|_| "invalid eos_token_id".to_owned())?;
-        let mut sequences = Vec::with_capacity(inputs.len());
-        let mut total_tokens = 0_usize;
-        for (idx, text) in inputs.iter().enumerate() {
-            if text.len() > MAX_EMBED_INPUT_BYTES {
-                return Err(format!(
-                    "input[{idx}] byte length {} exceeds maximum {MAX_EMBED_INPUT_BYTES}",
-                    text.len()
-                ));
-            }
-            let body = self.tokenizer.encode_as_text(text, false);
-            let seq_len = body
-                .len()
-                .checked_add(2)
-                .ok_or_else(|| "token sequence length overflow".to_owned())?;
-            if seq_len > self.info.max_seq_len {
-                return Err(format!(
-                    "input[{idx}] token length {seq_len} exceeds max_seq_len {}",
-                    self.info.max_seq_len
-                ));
-            }
-            total_tokens = total_tokens
-                .checked_add(seq_len)
-                .ok_or_else(|| "batch token count overflow".to_owned())?;
-            if total_tokens > MAX_EMBED_BATCH_TOKENS {
-                return Err(format!(
-                    "batch total tokens {total_tokens} exceeds maximum {MAX_EMBED_BATCH_TOKENS}"
-                ));
-            }
-            let mut ids = Vec::with_capacity(seq_len);
-            ids.push(bos);
-            for tok in body {
-                let id = u32::try_from(tok)
-                    .ok()
-                    .filter(|&u| (u as usize) < self.config.vocab_size)
-                    .ok_or_else(|| format!("tokenizer emitted out-of-range id {tok}"))?;
-                ids.push(id);
-            }
-            ids.push(eos);
-            sequences.push(ids);
-        }
-        Ok((sequences, total_tokens))
+        Ok(())
     }
 
     /// Run a single tokenized sequence on CUDA and return the unnormalized
@@ -482,355 +527,386 @@ impl EmbeddingGemma2Cuda {
     ///
     /// # Errors
     ///
-    /// Returns an error if `token_ids` is empty or any CUDA upload/launch/read fails.
+    /// Returns an error if `token_ids` is empty, exceeds `max_seq_len`, the
+    /// backend is poisoned, or any CUDA upload/launch/read fails.
     #[allow(
         clippy::too_many_lines,
         clippy::cast_precision_loss,
         reason = "sequential GPU launch schedule for the 24-layer EmbeddingGemma-2 forward pass"
     )]
     pub fn forward_sequence_raw(&mut self, token_ids: &[u32]) -> Result<Vec<f32>, String> {
+        if self.poisoned {
+            return Err(
+                "CUDA embed backend is poisoned after an unrecoverable stream synchronization failure"
+                    .to_owned(),
+            );
+        }
         let seq = token_ids.len();
         if seq == 0 {
             return Err("cannot embed empty token sequence".to_owned());
         }
-        self.ensure_scratch(seq)?;
-        let host_emb = self.lookup_embeddings_f32(token_ids)?;
-        let sc = self
-            .scratch
-            .as_mut()
-            .ok_or_else(|| "scratch not initialized".to_owned())?;
-        sc.hidden
-            .write_prefix_words(&host_emb)
-            .map_err(|r| ref_err("upload embeddings", &r))?;
-
-        let h = self.config.hidden_size;
-        let ple_h = self.config.hidden_size_per_layer_input;
-        let inter = self.config.intermediate_size;
-        let n_layers = self.config.layers.len();
-        let eps = self.config.rms_norm_eps;
-        let seq_u = u32_of(seq)?;
-        let h_u = u32_of(h)?;
-        let ple_h_u = u32_of(ple_h)?;
-        let inter_u = u32_of(inter)?;
-        let n_layers_u = u32_of(n_layers)?;
-        let seq_h_u = u32_of(seq.saturating_mul(h))?;
-
-        let gemm = |w: &DeviceSlice<u16>,
-                    x: &DeviceSlice<f32>,
-                    y: &DeviceSlice<f32>,
-                    rows: usize,
-                    cols: usize|
-         -> Result<(), String> {
-            self.kernels.go(
-                K_BF16_GEMM,
-                &self.stream,
-                LaunchDims {
-                    grid: [u32_of(rows)?, seq_u, 1],
-                    block: [256, 1, 1],
-                    shared_mem_bytes: 0,
-                },
-                &[
-                    w.arg(),
-                    x.arg(),
-                    y.arg(),
-                    Arg::U32(u32_of(rows)?),
-                    Arg::U32(u32_of(cols)?),
-                    Arg::U32(seq_u),
-                ],
-            )
-        };
-        let rmsnorm = |x: &DeviceSlice<f32>,
-                       w: Option<&DeviceSlice<f32>>,
-                       out: &DeviceSlice<f32>,
-                       n_rows: usize,
-                       dim: usize|
-         -> Result<(), String> {
-            let (w_arg, has_w) = match w {
-                Some(wt) => (wt.arg(), 1_u32),
-                None => (sc.dummy_weight.arg(), 0_u32),
-            };
-            self.kernels.go(
-                K_RMSNORM,
-                &self.stream,
-                LaunchDims {
-                    grid: [u32_of(n_rows)?, 1, 1],
-                    block: [256, 1, 1],
-                    shared_mem_bytes: 0,
-                },
-                &[
-                    x.arg(),
-                    w_arg,
-                    out.arg(),
-                    Arg::U32(u32_of(n_rows)?),
-                    Arg::U32(u32_of(dim)?),
-                    Arg::F32(eps),
-                    Arg::U32(has_w),
-                ],
-            )
-        };
-
-        // 1. PLE global projection -> scale by hidden_size^-0.5 -> RMSNorm.
-        let ple_rows = n_layers.saturating_mul(ple_h);
-        gemm(&self.ple_model_projection, &sc.hidden, &sc.ple, ple_rows, h)?;
-        let ple_elems = seq.saturating_mul(ple_rows);
-        self.kernels.go(
-            K_SCALE,
-            &self.stream,
-            LaunchDims {
-                grid: [u32_of(ple_elems.div_ceil(256))?, 1, 1],
-                block: [256, 1, 1],
-                shared_mem_bytes: 0,
-            },
-            &[
-                sc.ple.arg(),
-                Arg::F32((h as f32).powf(-0.5_f32)),
-                Arg::U32(u32_of(ple_elems)?),
-            ],
-        )?;
-        rmsnorm(
-            &sc.ple,
-            Some(&self.ple_projection_norm),
-            &sc.ple,
-            seq.saturating_mul(n_layers),
-            ple_h,
-        )?;
-
-        // 2. Encoder layers 0..n_layers.
-        for (li, (lc, lw)) in self
-            .config
-            .layers
-            .iter()
-            .zip(self.layers.iter())
-            .enumerate()
-        {
-            let q_dim = lc.num_heads.saturating_mul(lc.head_dim);
-            let kv_dim = lc.num_kv_heads.saturating_mul(lc.head_dim);
-            let rope = sc
-                .ropes
-                .iter()
-                .find(|r| r.head_dim == lc.head_dim && r.theta.to_bits() == lc.rope_theta.to_bits())
-                .ok_or_else(|| "missing precomputed RoPE table".to_owned())?;
-
-            // Attention block.
-            rmsnorm(&sc.hidden, Some(&lw.input_layernorm), &sc.normed, seq, h)?;
-            gemm(&lw.q_proj, &sc.normed, &sc.q, q_dim, h)?;
-            gemm(&lw.k_proj, &sc.normed, &sc.k, kv_dim, h)?;
-            gemm(&lw.v_proj, &sc.normed, &sc.v, kv_dim, h)?;
-            rmsnorm(
-                &sc.q,
-                Some(&lw.q_norm),
-                &sc.q,
-                seq.saturating_mul(lc.num_heads),
-                lc.head_dim,
-            )?;
-            rmsnorm(
-                &sc.k,
-                Some(&lw.k_norm),
-                &sc.k,
-                seq.saturating_mul(lc.num_kv_heads),
-                lc.head_dim,
-            )?;
-            rmsnorm(
-                &sc.v,
-                None,
-                &sc.v,
-                seq.saturating_mul(lc.num_kv_heads),
-                lc.head_dim,
-            )?;
-            self.kernels.go(
-                K_ROPE,
-                &self.stream,
-                LaunchDims {
-                    grid: [u32_of(lc.num_heads)?, seq_u, 1],
-                    block: [256, 1, 1],
-                    shared_mem_bytes: 0,
-                },
-                &[
-                    sc.q.arg(),
-                    rope.cos.arg(),
-                    rope.sin.arg(),
-                    Arg::U32(seq_u),
-                    Arg::U32(u32_of(lc.num_heads)?),
-                    Arg::U32(u32_of(lc.head_dim)?),
-                ],
-            )?;
-            self.kernels.go(
-                K_ROPE,
-                &self.stream,
-                LaunchDims {
-                    grid: [u32_of(lc.num_kv_heads)?, seq_u, 1],
-                    block: [256, 1, 1],
-                    shared_mem_bytes: 0,
-                },
-                &[
-                    sc.k.arg(),
-                    rope.cos.arg(),
-                    rope.sin.arg(),
-                    Arg::U32(seq_u),
-                    Arg::U32(u32_of(lc.num_kv_heads)?),
-                    Arg::U32(u32_of(lc.head_dim)?),
-                ],
-            )?;
-            let window_u = match lc.kind {
-                LayerAttentionKind::Full => 0_u32,
-                LayerAttentionKind::Sliding => u32_of(self.config.sliding_window)?,
-            };
-            self.kernels.go(
-                K_SDPA,
-                &self.stream,
-                LaunchDims {
-                    grid: [u32_of(lc.num_heads)?, seq_u, 1],
-                    block: [256, 1, 1],
-                    shared_mem_bytes: 0,
-                },
-                &[
-                    sc.q.arg(),
-                    sc.k.arg(),
-                    sc.v.arg(),
-                    sc.attn.arg(),
-                    Arg::U32(seq_u),
-                    Arg::U32(u32_of(lc.num_heads)?),
-                    Arg::U32(u32_of(lc.num_kv_heads)?),
-                    Arg::U32(u32_of(lc.head_dim)?),
-                    Arg::U32(window_u),
-                ],
-            )?;
-            gemm(&lw.o_proj, &sc.attn, &sc.sub_out, h, q_dim)?;
-            rmsnorm(
-                &sc.sub_out,
-                Some(&lw.post_attention_layernorm),
-                &sc.sub_out,
-                seq,
-                h,
-            )?;
-            self.kernels.go(
-                K_ADD_SCALED,
-                &self.stream,
-                LaunchDims {
-                    grid: [u32_of(seq.saturating_mul(h).div_ceil(256))?, 1, 1],
-                    block: [256, 1, 1],
-                    shared_mem_bytes: 0,
-                },
-                &[
-                    sc.hidden.arg(),
-                    sc.sub_out.arg(),
-                    Arg::F32(1.0_f32),
-                    Arg::U32(seq_h_u),
-                ],
-            )?;
-
-            // GeGLU MLP block.
-            rmsnorm(
-                &sc.hidden,
-                Some(&lw.pre_feedforward_layernorm),
-                &sc.normed,
-                seq,
-                h,
-            )?;
-            gemm(&lw.gate_proj, &sc.normed, &sc.gate, inter, h)?;
-            gemm(&lw.up_proj, &sc.normed, &sc.up, inter, h)?;
-            let mlp_n = seq.saturating_mul(inter);
-            self.kernels.go(
-                K_GEGLU,
-                &self.stream,
-                LaunchDims {
-                    grid: [u32_of(mlp_n.div_ceil(256))?, 1, 1],
-                    block: [256, 1, 1],
-                    shared_mem_bytes: 0,
-                },
-                &[
-                    sc.gate.arg(),
-                    sc.up.arg(),
-                    sc.gate.arg(),
-                    Arg::U32(u32_of(mlp_n)?),
-                ],
-            )?;
-            gemm(&lw.down_proj, &sc.gate, &sc.sub_out, h, inter)?;
-            rmsnorm(
-                &sc.sub_out,
-                Some(&lw.post_feedforward_layernorm),
-                &sc.sub_out,
-                seq,
-                h,
-            )?;
-            self.kernels.go(
-                K_ADD_SCALED,
-                &self.stream,
-                LaunchDims {
-                    grid: [u32_of(seq.saturating_mul(h).div_ceil(256))?, 1, 1],
-                    block: [256, 1, 1],
-                    shared_mem_bytes: 0,
-                },
-                &[
-                    sc.hidden.arg(),
-                    sc.sub_out.arg(),
-                    Arg::F32(1.0_f32),
-                    Arg::U32(seq_h_u),
-                ],
-            )?;
-
-            // PLE residual block + layer_scalar.
-            gemm(&lw.ple_input_gate, &sc.hidden, &sc.ple_gate, ple_h, h)?;
-            let ple_g_n = seq.saturating_mul(ple_h);
-            self.kernels.go(
-                K_PLE_GATE,
-                &self.stream,
-                LaunchDims {
-                    grid: [u32_of(ple_g_n.div_ceil(256))?, 1, 1],
-                    block: [256, 1, 1],
-                    shared_mem_bytes: 0,
-                },
-                &[
-                    sc.ple_gate.arg(),
-                    sc.ple.arg(),
-                    Arg::U32(seq_u),
-                    Arg::U32(n_layers_u),
-                    Arg::U32(u32_of(li)?),
-                    Arg::U32(ple_h_u),
-                ],
-            )?;
-            gemm(&lw.ple_projection, &sc.ple_gate, &sc.sub_out, h, ple_h)?;
-            rmsnorm(&sc.sub_out, Some(&lw.post_ple_norm), &sc.sub_out, seq, h)?;
-            self.kernels.go(
-                K_ADD_SCALED,
-                &self.stream,
-                LaunchDims {
-                    grid: [u32_of(seq.saturating_mul(h).div_ceil(256))?, 1, 1],
-                    block: [256, 1, 1],
-                    shared_mem_bytes: 0,
-                },
-                &[
-                    sc.hidden.arg(),
-                    sc.sub_out.arg(),
-                    Arg::F32(lw.layer_scalar),
-                    Arg::U32(seq_h_u),
-                ],
-            )?;
+        if seq > self.info.max_seq_len {
+            return Err(format!(
+                "token sequence length {seq} exceeds max_seq_len {}",
+                self.info.max_seq_len
+            ));
         }
+        self.validate_launch_bounds(seq)?;
+        let host_emb = self.lookup_embeddings_f32(token_ids)?;
+        self.ensure_scratch(seq)?;
 
-        // 3. Final RMSNorm -> embedding_projection -> mean pool.
-        rmsnorm(&sc.hidden, Some(&self.final_norm), &sc.normed, seq, h)?;
-        let dim = self.config.embedding_dim;
-        gemm(&self.embedding_projection, &sc.normed, &sc.proj, dim, h)?;
-        self.kernels.go(
-            K_MEAN_POOL,
-            &self.stream,
-            LaunchDims {
-                grid: [u32_of(dim.div_ceil(256))?, 1, 1],
-                block: [256, 1, 1],
-                shared_mem_bytes: 0,
-            },
-            &[
-                sc.proj.arg(),
-                sc.pooled.arg(),
-                Arg::U32(seq_u),
-                Arg::U32(u32_of(dim)?),
-            ],
-        )?;
-        let _ = (h_u, inter_u);
-        sc.pooled
-            .read_on(&self.stream)
-            .map_err(|r| ref_err("read pooled", &r))
+        let result: Result<Vec<f32>, String> = (|| {
+            let sc = self
+                .scratch
+                .as_ref()
+                .ok_or_else(|| "scratch not initialized".to_owned())?;
+            for lc in &self.config.layers {
+                if !sc.ropes.iter().any(|r| {
+                    r.head_dim == lc.head_dim && r.theta.to_bits() == lc.rope_theta.to_bits()
+                }) {
+                    return Err("missing precomputed RoPE table".to_owned());
+                }
+            }
+            sc.hidden
+                .write_prefix_words(&host_emb)
+                .map_err(|r| ref_err("upload embeddings", &r))?;
+
+            let h = self.config.hidden_size;
+            let ple_h = self.config.hidden_size_per_layer_input;
+            let inter = self.config.intermediate_size;
+            let n_layers = self.config.layers.len();
+            let eps = self.config.rms_norm_eps;
+            let seq_u = u32_of(seq)?;
+            let ple_h_u = u32_of(ple_h)?;
+            let n_layers_u = u32_of(n_layers)?;
+            let seq_h_u = u32_of(seq.saturating_mul(h))?;
+
+            let gemm = |w: &DeviceSlice<u16>,
+                        x: &DeviceSlice<f32>,
+                        y: &DeviceSlice<f32>,
+                        rows: usize,
+                        cols: usize|
+             -> Result<(), String> {
+                self.kernels.go(
+                    K_BF16_GEMM,
+                    &self.stream,
+                    LaunchDims {
+                        grid: [u32_of(rows)?, seq_u, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        w.arg(),
+                        x.arg(),
+                        y.arg(),
+                        Arg::U32(u32_of(rows)?),
+                        Arg::U32(u32_of(cols)?),
+                        Arg::U32(seq_u),
+                    ],
+                )
+            };
+            let rmsnorm = |x: &DeviceSlice<f32>,
+                           w: Option<&DeviceSlice<f32>>,
+                           out: &DeviceSlice<f32>,
+                           n_rows: usize,
+                           dim: usize|
+             -> Result<(), String> {
+                let (w_arg, has_w) = match w {
+                    Some(wt) => (wt.arg(), 1_u32),
+                    None => (sc.dummy_weight.arg(), 0_u32),
+                };
+                self.kernels.go(
+                    K_RMSNORM,
+                    &self.stream,
+                    LaunchDims {
+                        grid: [u32_of(n_rows)?, 1, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        x.arg(),
+                        w_arg,
+                        out.arg(),
+                        Arg::U32(u32_of(n_rows)?),
+                        Arg::U32(u32_of(dim)?),
+                        Arg::F32(eps),
+                        Arg::U32(has_w),
+                    ],
+                )
+            };
+
+            // 1. PLE global projection -> scale by hidden_size^-0.5 -> RMSNorm.
+            let ple_rows = n_layers.saturating_mul(ple_h);
+            gemm(&self.ple_model_projection, &sc.hidden, &sc.ple, ple_rows, h)?;
+            let ple_elems = seq.saturating_mul(ple_rows);
+            self.kernels.go(
+                K_SCALE,
+                &self.stream,
+                LaunchDims {
+                    grid: [u32_of(ple_elems.div_ceil(256))?, 1, 1],
+                    block: [256, 1, 1],
+                    shared_mem_bytes: 0,
+                },
+                &[
+                    sc.ple.arg(),
+                    Arg::F32((h as f32).powf(-0.5_f32)),
+                    Arg::U32(u32_of(ple_elems)?),
+                ],
+            )?;
+            rmsnorm(
+                &sc.ple,
+                Some(&self.ple_projection_norm),
+                &sc.ple,
+                seq.saturating_mul(n_layers),
+                ple_h,
+            )?;
+
+            // 2. Encoder layers 0..n_layers.
+            for (li, (lc, lw)) in self
+                .config
+                .layers
+                .iter()
+                .zip(self.layers.iter())
+                .enumerate()
+            {
+                let q_dim = lc.num_heads.saturating_mul(lc.head_dim);
+                let kv_dim = lc.num_kv_heads.saturating_mul(lc.head_dim);
+                let rope = sc
+                    .ropes
+                    .iter()
+                    .find(|r| {
+                        r.head_dim == lc.head_dim && r.theta.to_bits() == lc.rope_theta.to_bits()
+                    })
+                    .ok_or_else(|| "missing precomputed RoPE table".to_owned())?;
+
+                // Attention block.
+                rmsnorm(&sc.hidden, Some(&lw.input_layernorm), &sc.normed, seq, h)?;
+                gemm(&lw.q_proj, &sc.normed, &sc.q, q_dim, h)?;
+                gemm(&lw.k_proj, &sc.normed, &sc.k, kv_dim, h)?;
+                gemm(&lw.v_proj, &sc.normed, &sc.v, kv_dim, h)?;
+                rmsnorm(
+                    &sc.q,
+                    Some(&lw.q_norm),
+                    &sc.q,
+                    seq.saturating_mul(lc.num_heads),
+                    lc.head_dim,
+                )?;
+                rmsnorm(
+                    &sc.k,
+                    Some(&lw.k_norm),
+                    &sc.k,
+                    seq.saturating_mul(lc.num_kv_heads),
+                    lc.head_dim,
+                )?;
+                rmsnorm(
+                    &sc.v,
+                    None,
+                    &sc.v,
+                    seq.saturating_mul(lc.num_kv_heads),
+                    lc.head_dim,
+                )?;
+                self.kernels.go(
+                    K_ROPE,
+                    &self.stream,
+                    LaunchDims {
+                        grid: [u32_of(lc.num_heads)?, seq_u, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        sc.q.arg(),
+                        rope.cos.arg(),
+                        rope.sin.arg(),
+                        Arg::U32(seq_u),
+                        Arg::U32(u32_of(lc.num_heads)?),
+                        Arg::U32(u32_of(lc.head_dim)?),
+                    ],
+                )?;
+                self.kernels.go(
+                    K_ROPE,
+                    &self.stream,
+                    LaunchDims {
+                        grid: [u32_of(lc.num_kv_heads)?, seq_u, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        sc.k.arg(),
+                        rope.cos.arg(),
+                        rope.sin.arg(),
+                        Arg::U32(seq_u),
+                        Arg::U32(u32_of(lc.num_kv_heads)?),
+                        Arg::U32(u32_of(lc.head_dim)?),
+                    ],
+                )?;
+                let window_u = match lc.kind {
+                    LayerAttentionKind::Full => 0_u32,
+                    LayerAttentionKind::Sliding => u32_of(self.config.sliding_window)?,
+                };
+                self.kernels.go(
+                    K_SDPA,
+                    &self.stream,
+                    LaunchDims {
+                        grid: [u32_of(lc.num_heads)?, seq_u, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        sc.q.arg(),
+                        sc.k.arg(),
+                        sc.v.arg(),
+                        sc.attn.arg(),
+                        Arg::U32(seq_u),
+                        Arg::U32(u32_of(lc.num_heads)?),
+                        Arg::U32(u32_of(lc.num_kv_heads)?),
+                        Arg::U32(u32_of(lc.head_dim)?),
+                        Arg::U32(window_u),
+                    ],
+                )?;
+                gemm(&lw.o_proj, &sc.attn, &sc.sub_out, h, q_dim)?;
+                rmsnorm(
+                    &sc.sub_out,
+                    Some(&lw.post_attention_layernorm),
+                    &sc.sub_out,
+                    seq,
+                    h,
+                )?;
+                self.kernels.go(
+                    K_ADD_SCALED,
+                    &self.stream,
+                    LaunchDims {
+                        grid: [u32_of(seq.saturating_mul(h).div_ceil(256))?, 1, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        sc.hidden.arg(),
+                        sc.sub_out.arg(),
+                        Arg::F32(1.0_f32),
+                        Arg::U32(seq_h_u),
+                    ],
+                )?;
+
+                // GeGLU MLP block.
+                rmsnorm(
+                    &sc.hidden,
+                    Some(&lw.pre_feedforward_layernorm),
+                    &sc.normed,
+                    seq,
+                    h,
+                )?;
+                gemm(&lw.gate_proj, &sc.normed, &sc.gate, inter, h)?;
+                gemm(&lw.up_proj, &sc.normed, &sc.up, inter, h)?;
+                let mlp_n = seq.saturating_mul(inter);
+                self.kernels.go(
+                    K_GEGLU,
+                    &self.stream,
+                    LaunchDims {
+                        grid: [u32_of(mlp_n.div_ceil(256))?, 1, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        sc.gate.arg(),
+                        sc.up.arg(),
+                        sc.gate.arg(),
+                        Arg::U32(u32_of(mlp_n)?),
+                    ],
+                )?;
+                gemm(&lw.down_proj, &sc.gate, &sc.sub_out, h, inter)?;
+                rmsnorm(
+                    &sc.sub_out,
+                    Some(&lw.post_feedforward_layernorm),
+                    &sc.sub_out,
+                    seq,
+                    h,
+                )?;
+                self.kernels.go(
+                    K_ADD_SCALED,
+                    &self.stream,
+                    LaunchDims {
+                        grid: [u32_of(seq.saturating_mul(h).div_ceil(256))?, 1, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        sc.hidden.arg(),
+                        sc.sub_out.arg(),
+                        Arg::F32(1.0_f32),
+                        Arg::U32(seq_h_u),
+                    ],
+                )?;
+
+                // PLE residual block + layer_scalar.
+                gemm(&lw.ple_input_gate, &sc.hidden, &sc.ple_gate, ple_h, h)?;
+                let ple_g_n = seq.saturating_mul(ple_h);
+                self.kernels.go(
+                    K_PLE_GATE,
+                    &self.stream,
+                    LaunchDims {
+                        grid: [u32_of(ple_g_n.div_ceil(256))?, 1, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        sc.ple_gate.arg(),
+                        sc.ple.arg(),
+                        Arg::U32(seq_u),
+                        Arg::U32(n_layers_u),
+                        Arg::U32(u32_of(li)?),
+                        Arg::U32(ple_h_u),
+                    ],
+                )?;
+                gemm(&lw.ple_projection, &sc.ple_gate, &sc.sub_out, h, ple_h)?;
+                rmsnorm(&sc.sub_out, Some(&lw.post_ple_norm), &sc.sub_out, seq, h)?;
+                self.kernels.go(
+                    K_ADD_SCALED,
+                    &self.stream,
+                    LaunchDims {
+                        grid: [u32_of(seq.saturating_mul(h).div_ceil(256))?, 1, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        sc.hidden.arg(),
+                        sc.sub_out.arg(),
+                        Arg::F32(lw.layer_scalar),
+                        Arg::U32(seq_h_u),
+                    ],
+                )?;
+            }
+
+            // 3. Final RMSNorm -> embedding_projection -> mean pool.
+            rmsnorm(&sc.hidden, Some(&self.final_norm), &sc.normed, seq, h)?;
+            let dim = self.config.embedding_dim;
+            gemm(&self.embedding_projection, &sc.normed, &sc.proj, dim, h)?;
+            self.kernels.go(
+                K_MEAN_POOL,
+                &self.stream,
+                LaunchDims {
+                    grid: [u32_of(dim.div_ceil(256))?, 1, 1],
+                    block: [256, 1, 1],
+                    shared_mem_bytes: 0,
+                },
+                &[
+                    sc.proj.arg(),
+                    sc.pooled.arg(),
+                    Arg::U32(seq_u),
+                    Arg::U32(u32_of(dim)?),
+                ],
+            )?;
+            sc.pooled
+                .read_on(&self.stream)
+                .map_err(|r| ref_err("read pooled", &r))
+        })();
+
+        // Drain the nonblocking compute stream on any post-submission error so
+        // no queued kernels can race a subsequent default-stream upload into
+        // `sc.hidden`; poison the backend permanently if drain fails.
+        if result.is_err() && self.stream.synchronize().is_err() {
+            self.poisoned = true;
+        }
+        result
     }
 }
 
@@ -839,30 +915,49 @@ impl EmbedModel for EmbeddingGemma2Cuda {
         &self.info
     }
 
-    fn embed(
-        &mut self,
+    fn prepare_batch(
+        &self,
         inputs: &[String],
         dimensions: Option<usize>,
-    ) -> Result<EmbedOutput, String> {
-        let dim = match dimensions {
+    ) -> Result<PreparedEmbedBatch, EmbedError> {
+        prepare_gemma2_batch(
+            &self.tokenizer,
+            &self.config,
+            &self.info,
+            inputs,
+            dimensions,
+        )
+    }
+
+    fn embed_prepared(
+        &mut self,
+        batch: &PreparedEmbedBatch,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<EmbedOutput, EmbedError> {
+        let dim = match batch.dimensions {
             Some(d) if d == 0 || d > self.config.embedding_dim => {
-                return Err(format!(
+                return Err(EmbedError::InvalidInput(format!(
                     "dimensions {d} outside 1..={}",
                     self.config.embedding_dim
-                ));
+                )));
             }
             Some(d) => d,
             None => self.config.embedding_dim,
         };
-        let (sequences, prompt_tokens) = self.tokenize_batch(inputs)?;
-        let mut embeddings = Vec::with_capacity(sequences.len());
-        for seq in &sequences {
-            let raw = self.forward_sequence_raw(seq)?;
-            embeddings.push(finalize_embedding(&raw, Some(dim))?);
+        let mut embeddings = Vec::with_capacity(batch.sequences.len());
+        for seq in &batch.sequences {
+            if cancelled() {
+                return Err(EmbedError::Cancelled);
+            }
+            let raw = self
+                .forward_sequence_raw(seq)
+                .map_err(EmbedError::Internal)?;
+            let normed = finalize_embedding(&raw, Some(dim)).map_err(EmbedError::Internal)?;
+            embeddings.push(normed);
         }
         Ok(EmbedOutput {
             embeddings,
-            prompt_tokens,
+            prompt_tokens: batch.prompt_tokens,
             embedding_dim: dim,
         })
     }
@@ -884,9 +979,24 @@ mod tests {
     #[test]
     fn cuda_embed_matches_cpu_simd_on_synthetic_model() {
         let cpu = EmbeddingGemma2Cpu::load_synthetic_for_test();
-        let Ok(mut gpu) = EmbeddingGemma2Cuda::try_from_cpu(&cpu) else {
+        let Ok(cuda) = Cuda::load() else {
+            assert!(
+                std::env::var_os("SLIPSTONE_REQUIRE_CUDA").is_none(),
+                "SLIPSTONE_REQUIRE_CUDA set but CUDA driver failed to open"
+            );
             return;
         };
+        let Ok(dev) = cuda.device(0) else {
+            assert!(
+                std::env::var_os("SLIPSTONE_REQUIRE_CUDA").is_none(),
+                "SLIPSTONE_REQUIRE_CUDA set but CUDA device 0 unavailable"
+            );
+            return;
+        };
+        let ctx = dev.context().expect("CUDA context");
+        // Once a CUDA context is open, PTX compilation and upload must succeed.
+        let mut gpu = EmbeddingGemma2Cuda::try_from_cpu_with_context(&cpu, ctx.clone())
+            .expect("CUDA embed PTX compilation/load failed");
         let toks = [2_u32, 5, 11, 7, 19, 3, 29, 13, 1];
         let ref_v = cpu.forward_sequence_raw(&toks).unwrap();
         let got_v = gpu.forward_sequence_raw(&toks).unwrap();
@@ -904,6 +1014,15 @@ mod tests {
             &finalize_embedding(&ref_v, None).unwrap(),
         );
         assert!(cos > 0.999_999, "cosine={cos}");
+        // Raw forward enforces max_seq_len and recovers cleanly for a subsequent call.
+        let too_long = vec![1_u32; gpu.info().max_seq_len + 1];
+        assert!(gpu.forward_sequence_raw(&too_long).is_err());
+        let retry_v = gpu.forward_sequence_raw(&toks).unwrap();
+        assert_eq!(got_v, retry_v);
+        // Shared context tracks every embedding allocation and returns to zero on drop.
+        assert!(ctx.live_allocations().0 > 0);
+        drop(gpu);
+        assert_eq!(ctx.live_allocations(), (0, 0));
     }
 
     #[test]
@@ -912,7 +1031,9 @@ mod tests {
         let dir_str = std::env::var("SLIPSTONE_TEST_EMBED_DIR")
             .expect("set SLIPSTONE_TEST_EMBED_DIR to EmbeddingGemma-2 directory");
         let mut cpu = EmbeddingGemma2Cpu::load(Path::new(&dir_str), None, 4096).unwrap();
-        let mut gpu = EmbeddingGemma2Cuda::try_from_cpu(&cpu).unwrap();
+        let cuda = Cuda::load().expect("open CUDA");
+        let ctx = cuda.device(0).unwrap().context().unwrap();
+        let mut gpu = EmbeddingGemma2Cuda::try_from_cpu_with_context(&cpu, ctx).unwrap();
 
         let long_text = format!(
             "title: none | text: {}",

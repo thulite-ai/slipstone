@@ -1456,7 +1456,10 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
             ..ServeConfig::default()
         };
         let mut embedder = match &o.embed {
-            Some(eo) => Some(eo.load_into_config(&mut cfg_s).map_err(bad)?),
+            Some(eo) => Some(
+                eo.load_into_config_with_cuda_context(&mut cfg_s, ctx.clone())
+                    .map_err(bad)?,
+            ),
             None => None,
         };
         let listener =
@@ -1532,6 +1535,7 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
         fields.push(("free_mib_before_load", (free0 >> 20).to_string()));
         fields.push(("free_mib_after_load", (free >> 20).to_string()));
         fields.push(("generations", stats.generations.to_string()));
+        fields.push(("embeddings", stats.embeddings.to_string()));
         fields.push(("refused", stats.refused.to_string()));
         fields.push(("busy", stats.busy.to_string()));
         let busy_503 = if o.max_queue == 0 { stats.busy } else { 0 };

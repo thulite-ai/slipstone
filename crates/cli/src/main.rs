@@ -31,8 +31,8 @@ mod scan_cli;
 mod trace_cli;
 
 const HELP: &str = "\
-slipstone runs Ternary-Bonsai-2.5-27B and Inkling 2 Mini on NVIDIA CUDA and
-Apple Silicon Metal 4.
+slipstone runs Ternary-Bonsai-2.5-27B, Inkling 2 Mini, and EmbeddingGemma-2 on
+NVIDIA CUDA, Apple Silicon Metal 4, and CPU SIMD.
 
 usage:
   slipstone run    --model <path> --prompt \"...\"
@@ -540,11 +540,20 @@ fn main() -> ExitCode {
                     {
                         return code;
                     }
-                    if c == "serve"
-                        && let Some(ep) = embed_cli::extract_embed_model_path(rest)
-                        && let Err(code) = scan_cli::preflight_model(&ep, line.scan_policy)
-                    {
-                        return code;
+                    if c == "serve" {
+                        match embed_cli::extract_embed_model_path(rest) {
+                            Ok(Some(ep)) => {
+                                if let Err(code) = scan_cli::preflight_model(&ep, line.scan_policy)
+                                {
+                                    return code;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                eprintln!("slipstone serve: {e}\n(see `slipstone help serve`)");
+                                return ExitCode::from(2);
+                            }
+                        }
                     }
                     backend(c, line)
                 }

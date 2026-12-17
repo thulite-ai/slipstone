@@ -156,6 +156,7 @@ fn detect_caps() -> CpuSimdCaps {
     {
         #[cfg(target_os = "macos")]
         let sme2 = macos_sysctl_bool(c"hw.optional.arm.FEAT_SME2");
+        // SME2 probing is currently macOS-only (`sysctlbyname`); Linux AArch64 reports `false`.
         #[cfg(not(target_os = "macos"))]
         let sme2 = false;
         CpuSimdCaps {
@@ -283,21 +284,20 @@ fn i8_dot_i32_scalar(a: &[i8], b: &[i8]) -> i32 {
 mod x86 {
     use std::arch::x86_64::{
         __m128i, __m256, __m256d, __m256i, __m512, __m512d, __m512i, _mm_add_epi32, _mm_add_pd,
-        _mm_add_ps, _mm_cvtsd_f64, _mm_cvtss_f32, _mm_hadd_epi32, _mm_loadu_si128, _mm_movehl_ps,
-        _mm_shuffle_ps, _mm_unpackhi_pd, _mm256_add_epi32, _mm256_add_pd, _mm256_add_ps,
-        _mm256_castpd256_pd128, _mm256_castps256_ps128, _mm256_castsi256_ps,
-        _mm256_castsi256_si128, _mm256_cvtepu16_epi32, _mm256_extractf128_pd,
-        _mm256_extractf128_ps, _mm256_extracti128_si256, _mm256_fmadd_pd, _mm256_fmadd_ps,
-        _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_loadu_si256, _mm256_madd_epi16,
-        _mm256_maddubs_epi16, _mm256_mul_pd, _mm256_set1_epi16, _mm256_set1_pd, _mm256_set1_ps,
-        _mm256_setzero_pd, _mm256_setzero_ps, _mm256_setzero_si256, _mm256_sign_epi8,
-        _mm256_slli_epi32, _mm256_storeu_pd, _mm256_storeu_ps, _mm512_add_pd, _mm512_add_ps,
-        _mm512_castsi512_ps, _mm512_cvtepu16_epi32, _mm512_dpbusd_epi32, _mm512_fmadd_pd,
-        _mm512_fmadd_ps, _mm512_fnmadd_pd, _mm512_loadu_pd, _mm512_loadu_ps, _mm512_loadu_si512,
-        _mm512_mul_pd, _mm512_reduce_add_epi32, _mm512_reduce_add_pd, _mm512_reduce_add_ps,
-        _mm512_set1_epi8, _mm512_set1_pd, _mm512_set1_ps, _mm512_setzero_pd, _mm512_setzero_ps,
-        _mm512_setzero_si512, _mm512_slli_epi32, _mm512_storeu_pd, _mm512_storeu_ps,
-        _mm512_xor_si512,
+        _mm_add_ps, _mm_cvtsd_f64, _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_hadd_epi32,
+        _mm_loadu_si128, _mm_movehl_ps, _mm_shuffle_ps, _mm_unpackhi_pd, _mm256_add_epi32,
+        _mm256_add_pd, _mm256_add_ps, _mm256_castpd256_pd128, _mm256_castps256_ps128,
+        _mm256_castsi256_ps, _mm256_castsi256_si128, _mm256_cvtepi8_epi16, _mm256_cvtepu16_epi32,
+        _mm256_extractf128_pd, _mm256_extractf128_ps, _mm256_extracti128_si256, _mm256_fmadd_pd,
+        _mm256_fmadd_ps, _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_loadu_ps, _mm256_loadu_si256,
+        _mm256_madd_epi16, _mm256_mul_pd, _mm256_set1_pd, _mm256_set1_ps, _mm256_setzero_pd,
+        _mm256_setzero_ps, _mm256_setzero_si256, _mm256_slli_epi32, _mm256_storeu_pd,
+        _mm256_storeu_ps, _mm512_add_pd, _mm512_add_ps, _mm512_castsi512_ps, _mm512_cvtepu16_epi32,
+        _mm512_dpbusd_epi32, _mm512_fmadd_pd, _mm512_fmadd_ps, _mm512_fnmadd_pd, _mm512_loadu_pd,
+        _mm512_loadu_ps, _mm512_loadu_si512, _mm512_mul_pd, _mm512_reduce_add_epi32,
+        _mm512_reduce_add_pd, _mm512_reduce_add_ps, _mm512_set1_epi8, _mm512_set1_pd,
+        _mm512_set1_ps, _mm512_setzero_pd, _mm512_setzero_ps, _mm512_setzero_si512,
+        _mm512_slli_epi32, _mm512_storeu_pd, _mm512_storeu_ps, _mm512_xor_si512,
     };
 
     #[inline]
@@ -771,10 +771,16 @@ mod x86 {
         let op = out.as_mut_ptr();
         let mut r = 0_usize;
         while r + 4 <= rows {
-            let w0 = unsafe { wp.add(r * cols) };
-            let w1 = unsafe { wp.add((r + 1) * cols) };
-            let w2 = unsafe { wp.add((r + 2) * cols) };
-            let w3 = unsafe { wp.add((r + 3) * cols) };
+            // SAFETY: dispatcher verified `rows * cols <= w_bf16.len()` and `r + 4 <= rows`,
+            // so all four row starts stay strictly within `w_bf16`.
+            let (w0, w1, w2, w3) = unsafe {
+                (
+                    wp.add(r * cols),
+                    wp.add((r + 1) * cols),
+                    wp.add((r + 2) * cols),
+                    wp.add((r + 3) * cols),
+                )
+            };
             let mut a0 = _mm512_setzero_ps();
             let mut a1 = _mm512_setzero_ps();
             let mut a2 = _mm512_setzero_ps();
@@ -921,47 +927,36 @@ mod x86 {
         sum
     }
 
-    /// Exact signed `i8` dot product via AVX2 (note `i8::MIN * i8::MIN` handled via bias identity).
+    /// Exact signed `i8` dot product via AVX2 (`_mm256_cvtepi8_epi16` + `_mm256_madd_epi16`).
+    ///
+    /// Widens each 16-byte chunk to signed `i16` before pairwise multiply-add directly
+    /// into signed `i32` (`(-128)*(-128)*2 = 32768`), avoiding `_mm256_maddubs_epi16`
+    /// 16-bit saturation across all signed `i8` inputs.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn i8_dot_i32_avx2(a: &[i8], b: &[i8]) -> i32 {
         let n = a.len().min(b.len());
         let ap = a.as_ptr();
         let bp = b.as_ptr();
-        let ones16 = _mm256_set1_epi16(1);
         let mut acc = _mm256_setzero_si256();
         let mut i = 0_usize;
-        // `_mm256_sign_epi8(a, a)` leaves `i8::MIN` (-128) as `0x80` (128 unsigned!),
-        // while `_mm256_sign_epi8(b, a)` negates `b` when `a < 0`; if `b == -128` and
-        // `a < 0`, `-(-128)` wraps to `-128` in signed i8, so we use the exact unsigned
-        // bias trick (`a_u8 = a ^ 0x80`, subtract `128 * sum(b)`) which is exact for ALL i8!
-        let sign_flip = _mm256_set1_epi16(i16::from_ne_bytes([0x80, 0x80]));
-        let ones_u8 = _mm256_set1_epi16(i16::from_ne_bytes([1, 1]));
-        let mut bsum_acc = _mm256_setzero_si256();
-        let _ = _mm256_sign_epi8;
-        while i + 32 <= n {
-            // SAFETY: `i + 32 <= n`.
+        while i + 16 <= n {
+            // SAFETY: `i + 16 <= n <= a.len()` and `b.len()`.
             unsafe {
-                let va = _mm256_loadu_si256(ap.add(i).cast());
-                let vb = _mm256_loadu_si256(bp.add(i).cast());
-                let va_u8 = std::arch::x86_64::_mm256_xor_si256(va, sign_flip);
-                let p16 = _mm256_maddubs_epi16(va_u8, vb);
-                let p32 = _mm256_madd_epi16(p16, ones16);
-                acc = _mm256_add_epi32(acc, p32);
-                let b16 = _mm256_maddubs_epi16(ones_u8, vb);
-                let b32 = _mm256_madd_epi16(b16, ones16);
-                bsum_acc = _mm256_add_epi32(bsum_acc, b32);
+                let lhs_raw = _mm_loadu_si128(ap.add(i).cast());
+                let rhs_raw = _mm_loadu_si128(bp.add(i).cast());
+                let lhs_i16 = _mm256_cvtepi8_epi16(lhs_raw);
+                let rhs_i16 = _mm256_cvtepi8_epi16(rhs_raw);
+                let prod32 = _mm256_madd_epi16(lhs_i16, rhs_i16);
+                acc = _mm256_add_epi32(acc, prod32);
             }
-            i += 32;
+            i += 16;
         }
-        let reduce = |v: __m256i| -> i32 {
-            let hi = _mm256_extracti128_si256::<1>(v);
-            let lo = _mm256_castsi256_si128(v);
-            let s4 = _mm_add_epi32(lo, hi);
-            let s2 = _mm_hadd_epi32(s4, s4);
-            let s1 = _mm_hadd_epi32(s2, s2);
-            std::arch::x86_64::_mm_cvtsi128_si32(s1)
-        };
-        let mut sum = reduce(acc).wrapping_sub(reduce(bsum_acc).wrapping_shl(7));
+        let hi = _mm256_extracti128_si256::<1>(acc);
+        let lo = _mm256_castsi256_si128(acc);
+        let s4 = _mm_add_epi32(lo, hi);
+        let s2 = _mm_hadd_epi32(s4, s4);
+        let s1 = _mm_hadd_epi32(s2, s2);
+        let mut sum = _mm_cvtsi128_si32(s1);
         while i < n {
             // SAFETY: `i < n`.
             unsafe {
@@ -1228,6 +1223,10 @@ mod arm {
         sum
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "4-row-blocked NEON BF16 GEMV plus scalar tail rows"
+    )]
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn bf16_gemv_f32_neon(
         w_bf16: &[u16],
@@ -1241,10 +1240,16 @@ mod arm {
         let op = out.as_mut_ptr();
         let mut r = 0_usize;
         while r + 4 <= rows {
-            let w0 = unsafe { wp.add(r * cols) };
-            let w1 = unsafe { wp.add((r + 1) * cols) };
-            let w2 = unsafe { wp.add((r + 2) * cols) };
-            let w3 = unsafe { wp.add((r + 3) * cols) };
+            // SAFETY: dispatcher verified `rows * cols <= w_bf16.len()` and `r + 4 <= rows`,
+            // so all four row starts stay strictly within `w_bf16`.
+            let (w0, w1, w2, w3) = unsafe {
+                (
+                    wp.add(r * cols),
+                    wp.add((r + 1) * cols),
+                    wp.add((r + 2) * cols),
+                    wp.add((r + 3) * cols),
+                )
+            };
             let mut a0_lo = vdupq_n_f32(0.0);
             let mut a0_hi = vdupq_n_f32(0.0);
             let mut a1_lo = vdupq_n_f32(0.0);
@@ -1737,8 +1742,11 @@ pub fn i8_gemm_2x2_i32(a0: &[i8], a1: &[i8], b0: &[i8], b1: &[i8]) -> [i32; 4] {
     #[cfg(target_arch = "aarch64")]
     {
         let c = caps();
-        if c.neon && c.i8mm {
-            // SAFETY: `neon + i8mm` confirmed on AArch64.
+        // Fast I8MM 2x2 tile assumes a shared inner dimension `k` across all four operands;
+        // uneven slice lengths fall back to independent pairwise dot products for exact parity.
+        if c.neon && c.i8mm && a0.len() == a1.len() && b0.len() == b1.len() && a0.len() == b0.len()
+        {
+            // SAFETY: `neon + i8mm` confirmed on AArch64 and all four slices share equal length.
             return unsafe { arm::i8_gemm_2x2_i32_i8mm(a0, a1, b0, b1) };
         }
     }
@@ -1879,5 +1887,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn i8_dot_and_2x2_gemm_cover_saturation_extremes_and_unequal_lengths() {
+        let max32 = [i8::MAX; 32];
+        let min32 = [i8::MIN; 32];
+        assert_eq!(i8_dot_i32(&max32, &max32), 32 * 127 * 127);
+        assert_eq!(i8_dot_i32(&min32, &min32), 32 * (-128) * (-128));
+        assert_eq!(i8_dot_i32(&max32, &min32), 32 * 127 * (-128));
+
+        // Directly exercise the AVX2 path even on AVX-512 VNNI hosts.
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `avx2` confirmed immediately above.
+            unsafe {
+                assert_eq!(x86::i8_dot_i32_avx2(&max32, &max32), 516_128);
+                assert_eq!(x86::i8_dot_i32_avx2(&min32, &min32), 524_288);
+                assert_eq!(x86::i8_dot_i32_avx2(&max32, &min32), -520_192);
+                for n in [0_usize, 1, 15, 16, 17, 31, 32, 33, 64, 65, 128, 257, 519] {
+                    let a: Vec<i8> = (0..n)
+                        .map(|i| ((i.wrapping_mul(37) % 255) as i32 - 127) as i8)
+                        .collect();
+                    let b: Vec<i8> = (0..n)
+                        .map(|i| match i % 5 {
+                            0 => i8::MIN,
+                            1 => i8::MAX,
+                            _ => ((i.wrapping_mul(53) % 255) as i32 - 127) as i8,
+                        })
+                        .collect();
+                    assert_eq!(
+                        x86::i8_dot_i32_avx2(&a, &b),
+                        i8_dot_i32_scalar(&a, &b),
+                        "direct avx2 i8_dot n={n}"
+                    );
+                }
+            }
+        }
+
+        // Unequal operand lengths must match independent pairwise minima on every arch (incl. I8MM).
+        let a0 = [2_i8; 16];
+        let a1: [i8; 0] = [];
+        let b0 = [3_i8; 16];
+        let b1 = [5_i8; 8];
+        assert_eq!(
+            i8_gemm_2x2_i32(&a0, &a1, &b0, &b1),
+            [
+                i8_dot_i32_scalar(&a0, &b0),
+                i8_dot_i32_scalar(&a0, &b1),
+                i8_dot_i32_scalar(&a1, &b0),
+                i8_dot_i32_scalar(&a1, &b1),
+            ]
+        );
     }
 }

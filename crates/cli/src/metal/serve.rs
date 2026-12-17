@@ -1247,6 +1247,7 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
     fields.push(("images_encoded", model.encoded.0.to_string()));
     fields.push(("image_encode_s", num(model.encoded.1)));
     fields.push(("generations", stats.generations.to_string()));
+    fields.push(("embeddings", stats.embeddings.to_string()));
     fields.push(("refused", stats.refused.to_string()));
     fields.push(("busy", stats.busy.to_string()));
     let busy_503 = if o.max_queue == 0 { stats.busy } else { 0 };

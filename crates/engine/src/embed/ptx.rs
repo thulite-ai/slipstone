@@ -487,7 +487,7 @@ SDPA_STAGE:
 SDPA_STAGE_DONE:
     bar.sync 0;
 
-    // Compute inclusive sliding window bounds [kv_lo, kv_hi_excl).
+    // Compute inclusive sliding window bounds [kv_lo, kv_hi_excl) in 64-bit so q_pos + window + 1 cannot wrap u32.
     mov.u32 %r15, 0;            // kv_lo
     mov.u32 %r16, %r0;          // kv_hi_excl
     setp.ne.u32 %p4, %r4, 0;
@@ -495,9 +495,13 @@ SDPA_STAGE_DONE:
     setp.gt.u32 %p5, %r6, %r4;
     sub.u32 %r17, %r6, %r4;
     selp.u32 %r15, %r17, 0, %p5;
-    add.u32 %r18, %r6, %r4;
-    add.u32 %r18, %r18, 1;
-    min.u32 %r16, %r18, %r0;
+    cvt.u64.u32 %rd13, %r6;
+    cvt.u64.u32 %rd14, %r4;
+    add.u64 %rd13, %rd13, %rd14;
+    add.u64 %rd13, %rd13, 1;
+    cvt.u64.u32 %rd15, %r0;
+    min.u64 %rd13, %rd13, %rd15;
+    cvt.u32.u64 %r16, %rd13;
 
 SDPA_INIT_LOOP:
     mov.f32 %f10, 0fFF800000;   // running max m = -inf (maintained on thread 0)
