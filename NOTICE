@@ -29,6 +29,9 @@ Loyal 6GB
   Qwen3.8-27B (Apache-2.0, Copyright 2026 Alibaba Cloud). slipstone reads its
   TQ1_0, Q2_K, Q3_K, and F16 tensors and prism.hadamard explicit-post metadata
   directly from GGUF without bundling or modifying model weights.
+  crates/engine/tests/fixtures/loyal-6gb-chat-template.jinja holds the verbatim
+  Apache-2.0 chat template from LoyalAI/loyal-6gb as a benign regression
+  fixture for slipstone scan.
 
 Inkling 2 Mini
   Thinking Machines' Inkling 2 Mini is Apache-2.0, with a Model Acceptable
