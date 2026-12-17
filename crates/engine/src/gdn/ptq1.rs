@@ -50,17 +50,82 @@ pub const QK4_0: usize = 32;
 /// Encoded byte length of one `Q4_0` block: `2` (`d`, FP16) + `16` (`qs`).
 pub const Q4_0_BLOCK_BYTES: usize = 18;
 
+/// Elements per K-quant / `TQ1_0` super-block (`256` weights).
+pub const QK_K: usize = 256;
+
+/// Encoded byte length of one `TQ1_0` block: `48` (`qs`, 5 trits/byte = 240)
+/// + `4` (`qh`, 4 trits/byte = 16) + `2` (`d`, IEEE FP16 scale) = `54` bytes.
+pub const TQ1_0_BLOCK_BYTES: usize = 54;
+
+/// Encoded byte length of one `Q2_K` block: `16` (`scales`) + `64` (`qs`)
+/// + `2` (`d`, FP16) + `2` (`dmin`, FP16) = `84` bytes.
+pub const Q2_K_BLOCK_BYTES: usize = 84;
+
+/// Encoded byte length of one `Q3_K` block: `32` (`hmask`) + `64` (`qs`)
+/// + `12` (`scales`) + `2` (`d`, FP16) = `110` bytes.
+pub const Q3_K_BLOCK_BYTES: usize = 110;
+
 /// Block size of PrismML's normalized Sylvester Walsh-Hadamard transform.
 pub const FWHT_BLOCK: usize = 1024;
 
 /// `GGML_TYPE_F32`.
 pub const GGML_TYPE_F32: u32 = 0;
 
+/// `GGML_TYPE_F16`.
+pub const GGML_TYPE_F16: u32 = 1;
+
 /// `GGML_TYPE_Q4_0`.
 pub const GGML_TYPE_Q4_0: u32 = 2;
 
+/// `GGML_TYPE_Q2_K` (`QK_K = 256`, `84 B/block`, used by Loyal 6GB `token_embd.weight`).
+pub const GGML_TYPE_Q2_K: u32 = 10;
+
+/// `GGML_TYPE_Q3_K` (`QK_K = 256`, `110 B/block`, used by Loyal 6GB `output.weight`).
+pub const GGML_TYPE_Q3_K: u32 = 11;
+
+/// `GGML_TYPE_TQ1_0` (ggml ternary `QK_K = 256`, `54 B/block`, used by Loyal 6GB trunk).
+pub const GGML_TYPE_TQ1_0: u32 = 34;
+
 /// `GGML_TYPE_PTQ1_0` (PrismML packed ternary `QK = 128`).
 pub const GGML_TYPE_PTQ1_0: u32 = 143;
+
+/// Sign-multiplication convention for `prism.hadamard.sign_mode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HadamardSignMode {
+    /// No sign flip (`W_f = W * H`, input transform `H * x`).
+    Identity,
+    /// Pre-Hadamard signs (`W_f = W * D * H`, input transform `H * (D * x)`, Bonsai 2.5).
+    Explicit,
+    /// Post-Hadamard signs (`W_f = W * H * D`, input transform `D * (H * x)`, Loyal 6GB).
+    ExplicitPost,
+}
+
+/// Quantization format of the 64-layer trunk linear projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrunkLinearFormat {
+    /// PrismML `PTQ1_0` (`QK = 128`, `28 B/block`).
+    Ptq1_0,
+    /// Standard ggml `TQ1_0` (`QK_K = 256`, `54 B/block`).
+    Tq1_0,
+}
+
+/// Quantization format of `token_embd.weight`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedWeightFormat {
+    /// `PTQ1_0` (optionally inverse-Hadamard rotated when listed in `inverse_weights`).
+    Ptq1_0,
+    /// Unrotated `Q2_K` (`QK_K = 256`, `84 B/block`).
+    Q2K,
+}
+
+/// Quantization format of `output.weight` (LM head).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadWeightFormat {
+    /// `PTQ1_0` (rotated when listed in `rotated_weights`).
+    Ptq1_0,
+    /// Unrotated `Q3_K` (`QK_K = 256`, `110 B/block`).
+    Q3K,
+}
 
 const POW3: [u8; 5] = [1, 3, 9, 27, 81];
 
@@ -337,6 +402,294 @@ pub fn q4_0_gemv_ref(raw_w: &[u8], rows: usize, k: usize, x: &[f32]) -> Result<V
     Ok(y)
 }
 
+/// Quantize a single `256`-element slice into one `54`-byte `TQ1_0` block,
+/// matching ggml's `quantize_row_tq1_0_ref` bit-for-bit.
+///
+/// Layout:
+/// - `qs[0..32]`: `160` weights (`x[m + n*32]` for `n in 0..5`, `m in 0..32`)
+/// - `qs[32..48]`: `80` weights (`x[160 + m + n*16]` for `n in 0..5`, `m in 0..16`)
+/// - `qh[0..4]` (`bytes[48..52]`): `16` weights (`x[240 + h + n*4]` for `n in 0..4`, `h in 0..4`)
+/// - `d` (`bytes[52..54]`): IEEE FP16 max-abs scale.
+#[must_use]
+pub fn quantize_block_tq1_0(x: &[f32; QK_K]) -> [u8; TQ1_0_BLOCK_BYTES] {
+    let mut amax = 0.0_f32;
+    for &v in x {
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    let d_f16 = f32_to_f16(amax);
+    let id = if amax > 0.0 { 1.0_f32 / amax } else { 0.0_f32 };
+    let mut out = [0_u8; TQ1_0_BLOCK_BYTES];
+
+    // Stage 0: qs[0..32], 160 weights (5 trits/byte)
+    for m in 0..32 {
+        let mut q: u16 = 0;
+        for n in 0..5 {
+            let xi = (x[m + n * 32] * id).round().clamp(-1.0, 1.0) as i32 + 1;
+            q = q * 3 + xi as u16;
+        }
+        out[m] = ((u32::from(q) * 256 + 242) / 243) as u8;
+    }
+    // Stage 1: qs[32..48], 80 weights (5 trits/byte)
+    for m in 0..16 {
+        let mut q: u16 = 0;
+        for n in 0..5 {
+            let xi = (x[160 + m + n * 16] * id).round().clamp(-1.0, 1.0) as i32 + 1;
+            q = q * 3 + xi as u16;
+        }
+        out[32 + m] = ((u32::from(q) * 256 + 242) / 243) as u8;
+    }
+    // Tail: qh[0..4], 16 weights (4 trits/byte)
+    for h in 0..4 {
+        let mut q: u16 = 0;
+        for n in 0..4 {
+            let xi = (x[240 + h + n * 4] * id).round().clamp(-1.0, 1.0) as i32 + 1;
+            q = q * 3 + xi as u16;
+        }
+        q *= 3;
+        out[48 + h] = ((u32::from(q) * 256 + 242) / 243) as u8;
+    }
+    out[52..54].copy_from_slice(&d_f16.to_le_bytes());
+    out
+}
+
+/// Dequantize a single `54`-byte `TQ1_0` block into `256` `f32` values,
+/// matching ggml's `dequantize_row_tq1_0` bit-for-bit.
+#[must_use]
+pub fn dequantize_block_tq1_0(blk: &[u8; TQ1_0_BLOCK_BYTES]) -> [f32; QK_K] {
+    let d = f16_to_f32(u16::from_le_bytes([blk[52], blk[53]]));
+    let mut y = [0.0_f32; QK_K];
+    let mut pos = 0_usize;
+    for n in 0..5 {
+        for m in 0..32 {
+            y[pos] = f32::from(ptq1_0_trit(blk[m], n)) * d;
+            pos += 1;
+        }
+    }
+    for n in 0..5 {
+        for m in 0..16 {
+            y[pos] = f32::from(ptq1_0_trit(blk[32 + m], n)) * d;
+            pos += 1;
+        }
+    }
+    for n in 0..4 {
+        for h in 0..4 {
+            y[pos] = f32::from(ptq1_0_trit(blk[48 + h], n)) * d;
+            pos += 1;
+        }
+    }
+    y
+}
+
+/// Dequantize an entire `TQ1_0` row (`k` elements, `k % 256 == 0`).
+pub fn dequantize_row_tq1_0(raw: &[u8], k: usize) -> Result<Vec<f32>, Refusal> {
+    if k == 0 || k % QK_K != 0 {
+        return Err(shape("tq1_0", "k must be a positive multiple of 256"));
+    }
+    let nb = k / QK_K;
+    if raw.len() != nb * TQ1_0_BLOCK_BYTES {
+        return Err(shape("tq1_0", "raw byte length mismatches k"));
+    }
+    let mut out = Vec::with_capacity(k);
+    for b in 0..nb {
+        let mut blk = [0_u8; TQ1_0_BLOCK_BYTES];
+        blk.copy_from_slice(&raw[b * TQ1_0_BLOCK_BYTES..(b + 1) * TQ1_0_BLOCK_BYTES]);
+        out.extend_from_slice(&dequantize_block_tq1_0(&blk));
+    }
+    Ok(out)
+}
+
+/// Reference `f64`-accumulated `TQ1_0` GEMV: `y[r] = dot(W[r, ..], x[..])`.
+pub fn tq1_0_gemv_ref(raw_w: &[u8], rows: usize, k: usize, x: &[f32]) -> Result<Vec<f32>, Refusal> {
+    if k == 0 || k % QK_K != 0 || x.len() != k {
+        return Err(shape("tq1_0_gemv", "invalid k or x length"));
+    }
+    let nb = k / QK_K;
+    let row_bytes = nb * TQ1_0_BLOCK_BYTES;
+    if raw_w.len() != rows * row_bytes {
+        return Err(shape("tq1_0_gemv", "weight byte length mismatch"));
+    }
+    let mut y = vec![0.0_f32; rows];
+    for r in 0..rows {
+        let row = &raw_w[r * row_bytes..(r + 1) * row_bytes];
+        let mut acc = 0.0_f64;
+        for b in 0..nb {
+            let mut blk = [0_u8; TQ1_0_BLOCK_BYTES];
+            blk.copy_from_slice(&row[b * TQ1_0_BLOCK_BYTES..(b + 1) * TQ1_0_BLOCK_BYTES]);
+            let d = f64::from(f16_to_f32(u16::from_le_bytes([blk[52], blk[53]])));
+            let x_blk = &x[b * QK_K..(b + 1) * QK_K];
+            let mut blk_sum = 0.0_f64;
+            let mut pos = 0_usize;
+            for n in 0..5 {
+                for m in 0..32 {
+                    blk_sum += f64::from(ptq1_0_trit(blk[m], n)) * f64::from(x_blk[pos]);
+                    pos += 1;
+                }
+            }
+            for n in 0..5 {
+                for m in 0..16 {
+                    blk_sum += f64::from(ptq1_0_trit(blk[32 + m], n)) * f64::from(x_blk[pos]);
+                    pos += 1;
+                }
+            }
+            for n in 0..4 {
+                for h in 0..4 {
+                    blk_sum += f64::from(ptq1_0_trit(blk[48 + h], n)) * f64::from(x_blk[pos]);
+                    pos += 1;
+                }
+            }
+            acc += blk_sum * d;
+        }
+        y[r] = acc as f32;
+    }
+    Ok(y)
+}
+
+/// Dequantize a single `84`-byte `Q2_K` block (`256` weights), matching
+/// ggml's `dequantize_row_q2_K` bit-for-bit.
+#[must_use]
+pub fn dequantize_block_q2_k(blk: &[u8; Q2_K_BLOCK_BYTES]) -> [f32; QK_K] {
+    let scales = &blk[0..16];
+    let qs = &blk[16..80];
+    let d = f16_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+    let min = f16_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
+    let mut y = [0.0_f32; QK_K];
+    let mut out_pos = 0_usize;
+    let mut is = 0_usize;
+    for half in 0..2 {
+        let q = &qs[half * 32..(half + 1) * 32];
+        for j in 0..4 {
+            let shift = j * 2;
+            let sc0 = scales[is];
+            is += 1;
+            let dl0 = d * f32::from(sc0 & 0x0F);
+            let ml0 = min * f32::from(sc0 >> 4);
+            for l in 0..16 {
+                y[out_pos] = dl0 * f32::from((q[l] >> shift) & 3) - ml0;
+                out_pos += 1;
+            }
+            let sc1 = scales[is];
+            is += 1;
+            let dl1 = d * f32::from(sc1 & 0x0F);
+            let ml1 = min * f32::from(sc1 >> 4);
+            for l in 0..16 {
+                y[out_pos] = dl1 * f32::from((q[l + 16] >> shift) & 3) - ml1;
+                out_pos += 1;
+            }
+        }
+    }
+    y
+}
+
+/// Dequantize an entire `Q2_K` row (`k` elements, `k % 256 == 0`).
+pub fn dequantize_row_q2_k(raw: &[u8], k: usize) -> Result<Vec<f32>, Refusal> {
+    if k == 0 || k % QK_K != 0 {
+        return Err(shape("q2_k", "k must be a positive multiple of 256"));
+    }
+    let nb = k / QK_K;
+    if raw.len() != nb * Q2_K_BLOCK_BYTES {
+        return Err(shape("q2_k", "raw byte length mismatches k"));
+    }
+    let mut out = Vec::with_capacity(k);
+    for b in 0..nb {
+        let mut blk = [0_u8; Q2_K_BLOCK_BYTES];
+        blk.copy_from_slice(&raw[b * Q2_K_BLOCK_BYTES..(b + 1) * Q2_K_BLOCK_BYTES]);
+        out.extend_from_slice(&dequantize_block_q2_k(&blk));
+    }
+    Ok(out)
+}
+
+/// Dequantize a single `110`-byte `Q3_K` block (`256` weights), matching
+/// ggml's `dequantize_row_q3_K` bit-for-bit.
+#[must_use]
+pub fn dequantize_block_q3_k(blk: &[u8; Q3_K_BLOCK_BYTES]) -> [f32; QK_K] {
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+
+    let hm = &blk[0..32];
+    let qs = &blk[32..96];
+    let raw_sc = &blk[96..108];
+    let d_all = f16_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+
+    let mut aux = [
+        u32::from_le_bytes([raw_sc[0], raw_sc[1], raw_sc[2], raw_sc[3]]),
+        u32::from_le_bytes([raw_sc[4], raw_sc[5], raw_sc[6], raw_sc[7]]),
+        u32::from_le_bytes([raw_sc[8], raw_sc[9], raw_sc[10], raw_sc[11]]),
+        0_u32,
+    ];
+    let tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+    aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+    aux[0] = (aux[0] & KMASK2) | ((tmp & KMASK1) << 4);
+    aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+
+    let mut scales = [0_i8; 16];
+    for w in 0..4 {
+        let bytes = aux[w].to_le_bytes();
+        for b in 0..4 {
+            scales[w * 4 + b] = bytes[b].cast_signed();
+        }
+    }
+
+    let mut y = [0.0_f32; QK_K];
+    let mut out_pos = 0_usize;
+    let mut is = 0_usize;
+    let mut m: u8 = 1;
+    for half in 0..2 {
+        let q = &qs[half * 32..(half + 1) * 32];
+        for j in 0..4 {
+            let shift = j * 2;
+            let dl0 = d_all * f32::from(i16::from(scales[is]) - 32);
+            is += 1;
+            for l in 0..16 {
+                let qv = i32::from((q[l] >> shift) & 3) - if (hm[l] & m) != 0 { 0 } else { 4 };
+                y[out_pos] = dl0 * (qv as f32);
+                out_pos += 1;
+            }
+            let dl1 = d_all * f32::from(i16::from(scales[is]) - 32);
+            is += 1;
+            for l in 0..16 {
+                let qv =
+                    i32::from((q[l + 16] >> shift) & 3) - if (hm[l + 16] & m) != 0 { 0 } else { 4 };
+                y[out_pos] = dl1 * (qv as f32);
+                out_pos += 1;
+            }
+            m = m.wrapping_shl(1);
+        }
+    }
+    y
+}
+
+/// Reference `f64`-accumulated `Q3_K` GEMV: `y[r] = dot(W[r, ..], x[..])`.
+pub fn q3_k_gemv_ref(raw_w: &[u8], rows: usize, k: usize, x: &[f32]) -> Result<Vec<f32>, Refusal> {
+    if k == 0 || k % QK_K != 0 || x.len() != k {
+        return Err(shape("q3_k_gemv", "invalid k or x length"));
+    }
+    let nb = k / QK_K;
+    let row_bytes = nb * Q3_K_BLOCK_BYTES;
+    if raw_w.len() != rows * row_bytes {
+        return Err(shape("q3_k_gemv", "weight byte length mismatch"));
+    }
+    let mut y = vec![0.0_f32; rows];
+    for r in 0..rows {
+        let row = &raw_w[r * row_bytes..(r + 1) * row_bytes];
+        let mut acc = 0.0_f64;
+        for b in 0..nb {
+            let mut blk = [0_u8; Q3_K_BLOCK_BYTES];
+            blk.copy_from_slice(&row[b * Q3_K_BLOCK_BYTES..(b + 1) * Q3_K_BLOCK_BYTES]);
+            let vals = dequantize_block_q3_k(&blk);
+            let x_blk = &x[b * QK_K..(b + 1) * QK_K];
+            for j in 0..QK_K {
+                acc += f64::from(vals[j]) * f64::from(x_blk[j]);
+            }
+        }
+        y[r] = acc as f32;
+    }
+    Ok(y)
+}
+
 /// In-place normalized Sylvester Walsh-Hadamard transform over each `1024`-element
 /// contiguous block (`scale = 1 / sqrt(1024) = 1/32`).
 pub fn fwht_1024_inplace(x: &mut [f32]) -> Result<(), Refusal> {
@@ -372,17 +725,34 @@ pub fn fwht_1024_inplace(x: &mut [f32]) -> Result<(), Refusal> {
 
 /// Forward PrismML Hadamard input transform for a rotated weight matrix:
 /// optional `gdn_v_grouped` permutation (`[rep, nk, hd] -> [nk, rep, hd]`),
-/// then elementwise `signs` multiply, then normalized `FWHT_1024`.
+/// then elementwise `signs` multiply, then normalized `FWHT_1024` (`Explicit` mode).
 pub fn hadamard_forward(
     x: &[f32],
     signs: &[f32],
     gdn_v_perm: Option<(usize, usize, usize)>,
 ) -> Result<Vec<f32>, Refusal> {
-    if x.len() != signs.len() || x.len() % FWHT_BLOCK != 0 {
+    hadamard_forward_with_mode(x, signs, gdn_v_perm, HadamardSignMode::Explicit)
+}
+
+/// Forward PrismML Hadamard input transform supporting all three `prism.hadamard.sign_mode`
+/// conventions:
+/// - `Identity` — `FWHT_1024(perm(x))` (`signs` ignored / may be empty)
+/// - `Explicit` — `FWHT_1024(D * perm(x))` (Bonsai 2.5)
+/// - `ExplicitPost` — `D * FWHT_1024(perm(x))` (Loyal 6GB)
+pub fn hadamard_forward_with_mode(
+    x: &[f32],
+    signs: &[f32],
+    gdn_v_perm: Option<(usize, usize, usize)>,
+    mode: HadamardSignMode,
+) -> Result<Vec<f32>, Refusal> {
+    if x.is_empty() || x.len() % FWHT_BLOCK != 0 {
         return Err(shape(
             "hadamard_forward",
-            "x/signs length mismatch or not multiple of 1024",
+            "x length must be a positive multiple of 1024",
         ));
+    }
+    if mode != HadamardSignMode::Identity && x.len() != signs.len() {
+        return Err(shape("hadamard_forward", "x/signs length mismatch"));
     }
     let mut out = if let Some((hd, nk, rep)) = gdn_v_perm {
         if hd * nk * rep != x.len() {
@@ -404,10 +774,17 @@ pub fn hadamard_forward(
     } else {
         x.to_vec()
     };
-    for (v, &s) in out.iter_mut().zip(signs) {
-        *v *= s;
+    if mode == HadamardSignMode::Explicit {
+        for (v, &s) in out.iter_mut().zip(signs) {
+            *v *= s;
+        }
     }
     fwht_1024_inplace(&mut out)?;
+    if mode == HadamardSignMode::ExplicitPost {
+        for (v, &s) in out.iter_mut().zip(signs) {
+            *v *= s;
+        }
+    }
     Ok(out)
 }
 
@@ -472,6 +849,8 @@ pub struct BonsaiConfig {
     pub ssm_inner_size: usize,
     /// Hadamard block size (`1024`).
     pub hadamard_block: usize,
+    /// Hadamard sign-multiplication mode (`Identity`, `Explicit`, `ExplicitPost`).
+    pub hadamard_sign_mode: HadamardSignMode,
     /// Whether `ssm_out.weight` uses grouped V permutation (`[3, 16, 128] -> [16, 3, 128]`).
     pub gdn_v_grouped: bool,
     /// Explicit sign vectors keyed by input width (`5120`, `6144`, `17408`).
@@ -674,12 +1053,37 @@ fn ggml_tensor_bytes(dims: &[usize], ggml_type: u32) -> Result<usize, Refusal> {
     let rows: usize = dims.iter().skip(1).copied().product::<usize>().max(1);
     let row_bytes = match ggml_type {
         GGML_TYPE_F32 => ne0.checked_mul(4).ok_or(Refusal::Size)?,
+        GGML_TYPE_F16 => ne0.checked_mul(2).ok_or(Refusal::Size)?,
         GGML_TYPE_Q4_0 => {
             if ne0 % QK4_0 != 0 {
                 return Err(shape("gguf", "Q4_0 ne0 not multiple of 32"));
             }
             (ne0 / QK4_0)
                 .checked_mul(Q4_0_BLOCK_BYTES)
+                .ok_or(Refusal::Size)?
+        }
+        GGML_TYPE_Q2_K => {
+            if ne0 % QK_K != 0 {
+                return Err(shape("gguf", "Q2_K ne0 not multiple of 256"));
+            }
+            (ne0 / QK_K)
+                .checked_mul(Q2_K_BLOCK_BYTES)
+                .ok_or(Refusal::Size)?
+        }
+        GGML_TYPE_Q3_K => {
+            if ne0 % QK_K != 0 {
+                return Err(shape("gguf", "Q3_K ne0 not multiple of 256"));
+            }
+            (ne0 / QK_K)
+                .checked_mul(Q3_K_BLOCK_BYTES)
+                .ok_or(Refusal::Size)?
+        }
+        GGML_TYPE_TQ1_0 => {
+            if ne0 % QK_K != 0 {
+                return Err(shape("gguf", "TQ1_0 ne0 not multiple of 256"));
+            }
+            (ne0 / QK_K)
+                .checked_mul(TQ1_0_BLOCK_BYTES)
                 .ok_or(Refusal::Size)?
         }
         GGML_TYPE_PTQ1_0 => {
@@ -690,7 +1094,12 @@ fn ggml_tensor_bytes(dims: &[usize], ggml_type: u32) -> Result<usize, Refusal> {
                 .checked_mul(PTQ1_0_BLOCK_BYTES)
                 .ok_or(Refusal::Size)?
         }
-        _ => return Err(shape("gguf", "unsupported tensor ggml_type for Bonsai 2.5")),
+        _ => {
+            return Err(shape(
+                "gguf",
+                "unsupported tensor ggml_type for Qwen3.5 / Bonsai / Loyal",
+            ));
+        }
     };
     rows.checked_mul(row_bytes).ok_or(Refusal::Size)
 }
@@ -801,11 +1210,35 @@ impl BonsaiGguf {
         }
 
         let block_count = get_u("qwen35.block_count")?;
-        let mtp_layers = get_u("qwen35.nextn_predict_layers").unwrap_or(0);
-        if block_count <= mtp_layers {
+        let raw_mtp_layers = get_u("qwen35.nextn_predict_layers").unwrap_or(0);
+        if block_count <= raw_mtp_layers {
             return Err(shape("gguf", "block_count <= nextn_predict_layers"));
         }
-        let trunk_layers = block_count - mtp_layers;
+        let trunk_layers = block_count - raw_mtp_layers;
+
+        if let Some(GgufVal::Str(axis)) = kvs.get("prism.hadamard.axis")
+            && axis != "input-last-dimension"
+        {
+            return Err(shape("gguf", "unsupported prism.hadamard.axis"));
+        }
+        if let Some(GgufVal::Str(tr)) = kvs
+            .get("prism.hadamard.transform")
+            .or_else(|| kvs.get("prism.hadamard.name"))
+            && tr != "normalized-sylvester-walsh-hadamard"
+            && tr != "normalized-signed-sylvester-walsh-hadamard"
+        {
+            return Err(shape("gguf", "unsupported prism.hadamard.transform"));
+        }
+        let hadamard_sign_mode = match kvs.get("prism.hadamard.sign_mode") {
+            Some(GgufVal::Str(s)) => match s.as_str() {
+                "identity" => HadamardSignMode::Identity,
+                "explicit" => HadamardSignMode::Explicit,
+                "explicit-post" => HadamardSignMode::ExplicitPost,
+                _ => return Err(shape("gguf", "unsupported prism.hadamard.sign_mode")),
+            },
+            None => HadamardSignMode::Explicit,
+            _ => return Err(shape("gguf", "non-string prism.hadamard.sign_mode")),
+        };
 
         let hadamard_block = get_u("prism.hadamard.block_size")?;
         if hadamard_block != FWHT_BLOCK {
@@ -816,24 +1249,38 @@ impl BonsaiGguf {
             Some(GgufVal::U32(1) | GgufVal::I32(1) | GgufVal::Bool(true))
         );
 
-        let sign_widths = match kvs.get("prism.hadamard.sign_widths") {
-            Some(GgufVal::U32Arr(v)) => v.clone(),
-            _ => return Err(shape("gguf", "missing prism.hadamard.sign_widths")),
-        };
-        let sign_values = match kvs.get("prism.hadamard.sign_values") {
-            Some(GgufVal::F32Arr(v)) => v.clone(),
-            Some(GgufVal::U32Arr(v)) => v.iter().map(|&x| x.cast_signed() as f32).collect(),
-            _ => return Err(shape("gguf", "missing prism.hadamard.sign_values")),
-        };
         let mut signs_by_width = BTreeMap::new();
-        let mut off = 0_usize;
-        for w in sign_widths {
-            let wu = w as usize;
-            if off + wu > sign_values.len() {
-                return Err(shape("gguf", "sign_values shorter than sum(sign_widths)"));
+        if hadamard_sign_mode != HadamardSignMode::Identity {
+            let sign_widths = match kvs.get("prism.hadamard.sign_widths") {
+                Some(GgufVal::U32Arr(v)) => v.clone(),
+                _ => return Err(shape("gguf", "missing prism.hadamard.sign_widths")),
+            };
+            let sign_values = match kvs.get("prism.hadamard.sign_values") {
+                Some(GgufVal::F32Arr(v)) => v.clone(),
+                Some(GgufVal::U32Arr(v)) => v.iter().map(|&x| x.cast_signed() as f32).collect(),
+                _ => return Err(shape("gguf", "missing prism.hadamard.sign_values")),
+            };
+            if sign_values
+                .iter()
+                .any(|&v| v.to_bits() != 1.0_f32.to_bits() && v.to_bits() != (-1.0_f32).to_bits())
+            {
+                return Err(shape("gguf", "prism.hadamard.sign_values must be +/-1"));
             }
-            signs_by_width.insert(wu, sign_values[off..off + wu].to_vec());
-            off += wu;
+            let mut off = 0_usize;
+            for w in sign_widths {
+                let wu = w as usize;
+                if wu == 0 || wu % FWHT_BLOCK != 0 {
+                    return Err(shape("gguf", "sign_width not positive multiple of 1024"));
+                }
+                if off + wu > sign_values.len() {
+                    return Err(shape("gguf", "sign_values shorter than sum(sign_widths)"));
+                }
+                signs_by_width.insert(wu, sign_values[off..off + wu].to_vec());
+                off += wu;
+            }
+            if off != sign_values.len() {
+                return Err(shape("gguf", "sign_values longer than sum(sign_widths)"));
+            }
         }
         let rotated_weights: BTreeSet<String> = match kvs.get("prism.hadamard.weight_names") {
             Some(GgufVal::StrArr(v)) => v.iter().cloned().collect(),
@@ -914,12 +1361,33 @@ impl BonsaiGguf {
             .copied()
             .ok_or_else(|| shape("gguf", "missing output.weight"))?;
 
+        // Gate MTP loading on actual `blk.<trunk>.attn_norm.weight` presence
+        // (Loyal 6GB keeps `qwen35.nextn_predict_layers = 1` metadata with zero `blk.64.*` tensors).
+        let mtp_layers = if raw_mtp_layers > 0
+            && tensors.contains_key(&format!("blk.{trunk_layers}.attn_norm.weight"))
+        {
+            raw_mtp_layers
+        } else {
+            0
+        };
+
+        let hidden = get_u("qwen35.embedding_length")?;
+        let ffn_dim = get_u("qwen35.feed_forward_length")?;
+        let ssm_inner_size = get_u("qwen35.ssm.inner_size")?;
+        if hadamard_sign_mode == HadamardSignMode::Identity {
+            for w in [hidden, ssm_inner_size, ffn_dim] {
+                if w > 0 && w % FWHT_BLOCK == 0 {
+                    signs_by_width.entry(w).or_insert_with(|| vec![1.0_f32; w]);
+                }
+            }
+        }
+
         let cfg = BonsaiConfig {
             block_count,
             trunk_layers,
             mtp_layers,
-            hidden: get_u("qwen35.embedding_length")?,
-            ffn_dim: get_u("qwen35.feed_forward_length")?,
+            hidden,
+            ffn_dim,
             vocab_size,
             context_length: get_u("qwen35.context_length")?,
             num_q_heads: get_u("qwen35.attention.head_count")?,
@@ -933,8 +1401,9 @@ impl BonsaiGguf {
             ssm_group_count: get_u("qwen35.ssm.group_count")?,
             ssm_state_size: get_u("qwen35.ssm.state_size")?,
             ssm_time_step_rank: get_u("qwen35.ssm.time_step_rank")?,
-            ssm_inner_size: get_u("qwen35.ssm.inner_size")?,
+            ssm_inner_size,
             hadamard_block,
+            hadamard_sign_mode,
             gdn_v_grouped,
             signs_by_width,
             rotated_weights,
@@ -968,6 +1437,75 @@ impl BonsaiGguf {
         f.read_exact(&mut buf)
             .map_err(|_| shape("gguf", "read tensor failed"))?;
         Ok(buf)
+    }
+
+    /// Read a tensor whose on-disk type is either `F32` or `F16` and return `Vec<f32>`
+    /// (widening IEEE binary16 elements via [`f16_to_f32`]).
+    pub fn read_f32_or_f16(&self, f: &mut File, name: &str) -> Result<Vec<f32>, Refusal> {
+        let entry = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| shape("gguf", "missing tensor"))?;
+        let raw = self.read_raw(f, name)?;
+        match entry.ggml_type {
+            GGML_TYPE_F32 => Ok(raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()),
+            GGML_TYPE_F16 => Ok(raw
+                .chunks_exact(2)
+                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect()),
+            _ => Err(shape("gguf", "expected F32 or F16 tensor")),
+        }
+    }
+
+    /// Detect the trunk linear weight format (`PTQ1_0` vs `TQ1_0`) from layer 0.
+    pub fn trunk_linear_format(&self) -> Result<TrunkLinearFormat, Refusal> {
+        let entry = self
+            .tensors
+            .get("blk.0.ffn_gate.weight")
+            .ok_or_else(|| shape("gguf", "missing blk.0.ffn_gate.weight"))?;
+        match entry.ggml_type {
+            GGML_TYPE_PTQ1_0 => Ok(TrunkLinearFormat::Ptq1_0),
+            GGML_TYPE_TQ1_0 => Ok(TrunkLinearFormat::Tq1_0),
+            _ => Err(shape(
+                "gguf",
+                "unsupported trunk linear weight type (expected PTQ1_0 or TQ1_0)",
+            )),
+        }
+    }
+
+    /// Detect the `token_embd.weight` format (`PTQ1_0` vs `Q2_K`).
+    pub fn embed_weight_format(&self) -> Result<EmbedWeightFormat, Refusal> {
+        let entry = self
+            .tensors
+            .get("token_embd.weight")
+            .ok_or_else(|| shape("gguf", "missing token_embd.weight"))?;
+        match entry.ggml_type {
+            GGML_TYPE_PTQ1_0 => Ok(EmbedWeightFormat::Ptq1_0),
+            GGML_TYPE_Q2_K => Ok(EmbedWeightFormat::Q2K),
+            _ => Err(shape(
+                "gguf",
+                "unsupported token_embd.weight type (expected PTQ1_0 or Q2_K)",
+            )),
+        }
+    }
+
+    /// Detect the `output.weight` format (`PTQ1_0` vs `Q3_K`).
+    pub fn head_weight_format(&self) -> Result<HeadWeightFormat, Refusal> {
+        let entry = self
+            .tensors
+            .get("output.weight")
+            .ok_or_else(|| shape("gguf", "missing output.weight"))?;
+        match entry.ggml_type {
+            GGML_TYPE_PTQ1_0 => Ok(HeadWeightFormat::Ptq1_0),
+            GGML_TYPE_Q3_K => Ok(HeadWeightFormat::Q3K),
+            _ => Err(shape(
+                "gguf",
+                "unsupported output.weight type (expected PTQ1_0 or Q3_K)",
+            )),
+        }
     }
 
     /// Compute a complete, deterministic 32-byte cryptographic checkpoint digest
@@ -1542,6 +2080,7 @@ mod tests {
                 ssm_time_step_rank: 2,
                 ssm_inner_size: 128,
                 hadamard_block: 1024,
+                hadamard_sign_mode: HadamardSignMode::Explicit,
                 gdn_v_grouped: true,
                 signs_by_width: BTreeMap::new(),
                 rotated_weights: BTreeSet::new(),
@@ -1585,5 +2124,221 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tq1_0_quant_dequant_and_gemv_match_f64_oracle() {
+        let mut w_in = [0.0_f32; QK_K];
+        for (i, slot) in w_in.iter_mut().enumerate() {
+            *slot = match i % 3 {
+                0 => -0.75,
+                1 => 0.0,
+                _ => 0.75,
+            };
+        }
+        let blk = quantize_block_tq1_0(&w_in);
+        let dec = dequantize_block_tq1_0(&blk);
+        for (i, (&got, &want)) in dec.iter().zip(w_in.iter()).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-3,
+                "tq1_0 roundtrip mismatch at {i}: got={got} want={want}"
+            );
+        }
+        let mut raw = Vec::new();
+        let rows = 4;
+        let k = 512;
+        let mut dense = Vec::with_capacity(rows * k);
+        for r in 0..rows {
+            for b in 0..(k / QK_K) {
+                let mut v = [0.0_f32; QK_K];
+                for i in 0..QK_K {
+                    let s = ((r * 131 + b * 17 + i * 7) % 3) as i32 - 1;
+                    v[i] = (s as f32) * (0.25 + 0.125 * ((r + b) as f32));
+                }
+                let enc = quantize_block_tq1_0(&v);
+                raw.extend_from_slice(&enc);
+                dense.extend_from_slice(&dequantize_block_tq1_0(&enc));
+            }
+        }
+        let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.013).sin()).collect();
+        let y = tq1_0_gemv_ref(&raw, rows, k, &x).unwrap();
+        for r in 0..rows {
+            let expected: f64 = (0..k)
+                .map(|i| f64::from(dense[r * k + i]) * f64::from(x[i]))
+                .sum();
+            assert!(
+                (f64::from(y[r]) - expected).abs() < 1e-5,
+                "tq1_0_gemv_ref row {r}: got={} want={expected}",
+                y[r]
+            );
+        }
+    }
+
+    #[test]
+    fn q2_k_and_q3_k_dequant_match_ggml_specification() {
+        // Synthetic Q2_K block with distinct scales/mins across all 16 sub-blocks.
+        let mut q2 = [0_u8; Q2_K_BLOCK_BYTES];
+        for is in 0..16 {
+            let sc = ((is % 7) + 1) as u8;
+            let mn = ((is % 5) + 1) as u8;
+            q2[is] = (mn << 4) | sc;
+        }
+        for i in 0..64 {
+            q2[16 + i] = ((i as u8).wrapping_mul(37)) ^ 0xA5;
+        }
+        q2[80..82].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+        q2[82..84].copy_from_slice(&f32_to_f16(0.25).to_le_bytes());
+        let y2 = dequantize_block_q2_k(&q2);
+        // Check sub-block 0 (idx 0..16): sc=1, mn=1 => dl=0.5, ml=0.25, shift=0, q=q2[16+l]&3
+        for l in 0..16 {
+            let want = 0.5_f32 * f32::from(q2[16 + l] & 3) - 0.25_f32;
+            assert!((y2[l] - want).abs() < 1e-6, "q2_k sub0[{l}]");
+        }
+        // Check sub-block 15 (half=1, j=3, second 16 -> idx 240..256): sc=2, mn=1 => dl=1.0, ml=0.25
+        for l in 0..16 {
+            let want = 1.0_f32 * f32::from((q2[16 + 32 + 16 + l] >> 6) & 3) - 0.25_f32;
+            assert!((y2[240 + l] - want).abs() < 1e-6, "q2_k sub15[{l}]");
+        }
+
+        // Synthetic Q3_K block testing 6-bit scale unpacking and hmask bit planes.
+        let mut q3 = [0_u8; Q3_K_BLOCK_BYTES];
+        for i in 0..32 {
+            q3[i] = (i as u8).wrapping_mul(29) ^ 0x55;
+        }
+        for i in 0..64 {
+            q3[32 + i] = (i as u8).wrapping_mul(43) ^ 0x33;
+        }
+        // Encode 16 known 6-bit scales `s[0..16]` in `0..64`:
+        let want_s: [u8; 16] = [0, 1, 15, 16, 31, 32, 33, 47, 48, 63, 12, 24, 36, 44, 52, 60];
+        let mut sc_bytes = [0_u8; 12];
+        for i in 0..8 {
+            sc_bytes[i] = (want_s[i] & 0x0F) | ((want_s[i + 8] & 0x0F) << 4);
+        }
+        for i in 0..4 {
+            sc_bytes[8 + i] = ((want_s[i] >> 4) & 3)
+                | (((want_s[i + 4] >> 4) & 3) << 2)
+                | (((want_s[i + 8] >> 4) & 3) << 4)
+                | (((want_s[i + 12] >> 4) & 3) << 6);
+        }
+        q3[96..108].copy_from_slice(&sc_bytes);
+        q3[108..110].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+        let y3 = dequantize_block_q3_k(&q3);
+        for is in 0..16 {
+            let half = is / 8;
+            let j = (is % 8) / 2;
+            let hi16 = is % 2;
+            let shift = j * 2;
+            let m = 1_u8 << (half * 4 + j);
+            let dl = 0.5_f32 * f32::from(i16::from(want_s[is]) - 32);
+            for l in 0..16 {
+                let qb = q3[32 + half * 32 + hi16 * 16 + l];
+                let hb = q3[hi16 * 16 + l];
+                let qv = i32::from((qb >> shift) & 3) - if (hb & m) != 0 { 0 } else { 4 };
+                let want = dl * (qv as f32);
+                assert!(
+                    (y3[is * 16 + l] - want).abs() < 1e-6,
+                    "q3_k sub{is}[{l}]: got={} want={want}",
+                    y3[is * 16 + l]
+                );
+            }
+        }
+        let x: Vec<f32> = (0..QK_K).map(|i| ((i as f32) * 0.031).cos()).collect();
+        let g = q3_k_gemv_ref(&q3, 1, QK_K, &x).unwrap();
+        let dot: f64 = y3
+            .iter()
+            .zip(x.iter())
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        assert!((f64::from(g[0]) - dot).abs() < 1e-5);
+    }
+
+    #[test]
+    fn hadamard_explicit_vs_explicit_post_and_identity_preserve_inner_product() {
+        let n = 1024;
+        let w: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.11).cos()).collect();
+        let signs: Vec<f32> = (0..n)
+            .map(|i| if (i * 17 + 3) % 5 < 2 { -1.0 } else { 1.0 })
+            .collect();
+        let ref_dot: f64 = w
+            .iter()
+            .zip(x.iter())
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+
+        // Explicit: W_f = W * D * H -> dot(H(D*w), H(D*x)) == dot(w, x)
+        let wf_pre =
+            hadamard_forward_with_mode(&w, &signs, None, HadamardSignMode::Explicit).unwrap();
+        let xf_pre =
+            hadamard_forward_with_mode(&x, &signs, None, HadamardSignMode::Explicit).unwrap();
+        let dot_pre: f64 = wf_pre
+            .iter()
+            .zip(xf_pre.iter())
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        assert!((dot_pre - ref_dot).abs() < 1e-4);
+
+        // ExplicitPost: W_f = W * H * D -> dot(D*(H*w), D*(H*x)) == dot(w, x)
+        let wf_post =
+            hadamard_forward_with_mode(&w, &signs, None, HadamardSignMode::ExplicitPost).unwrap();
+        let xf_post =
+            hadamard_forward_with_mode(&x, &signs, None, HadamardSignMode::ExplicitPost).unwrap();
+        let dot_post: f64 = wf_post
+            .iter()
+            .zip(xf_post.iter())
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        assert!((dot_post - ref_dot).abs() < 1e-4);
+
+        // Cross-check: pre and post rotations are genuinely distinct transforms!
+        let diff: f32 = xf_pre
+            .iter()
+            .zip(xf_post.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .sum();
+        assert!(diff > 10.0, "explicit and explicit-post must differ");
+
+        // Identity: W_f = W * H -> dot(H*w, H*x) == dot(w, x)
+        let wf_id = hadamard_forward_with_mode(&w, &[], None, HadamardSignMode::Identity).unwrap();
+        let xf_id = hadamard_forward_with_mode(&x, &[], None, HadamardSignMode::Identity).unwrap();
+        let dot_id: f64 = wf_id
+            .iter()
+            .zip(xf_id.iter())
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        assert!((dot_id - ref_dot).abs() < 1e-4);
+    }
+
+    #[test]
+    #[ignore = "needs local Loyal 6GB GGUF via SLIPSTONE_TEST_LOYAL_GGUF"]
+    fn loyal_6gb_real_gguf_parses_header_and_blocks_cleanly() {
+        let path = std::env::var("SLIPSTONE_TEST_LOYAL_GGUF")
+            .unwrap_or_else(|_| "/home/nate/models-scratch/loyal-6gb/loyal-6gb.gguf".to_owned());
+        let (gguf, mut f, _stamp) = BonsaiGguf::open_with_file(Path::new(&path)).unwrap();
+        assert_eq!(gguf.cfg.trunk_layers, 64);
+        assert_eq!(gguf.cfg.mtp_layers, 0);
+        assert_eq!(gguf.cfg.hadamard_sign_mode, HadamardSignMode::ExplicitPost);
+        assert!(gguf.cfg.gdn_v_grouped);
+        assert_eq!(
+            gguf.trunk_linear_format().unwrap(),
+            TrunkLinearFormat::Tq1_0
+        );
+        assert_eq!(gguf.embed_weight_format().unwrap(), EmbedWeightFormat::Q2K);
+        assert_eq!(gguf.head_weight_format().unwrap(), HeadWeightFormat::Q3K);
+        assert_eq!(gguf.cfg.rotated_weights.len(), 400);
+        assert!(gguf.cfg.inverse_weights.is_empty());
+
+        // Spot-check finite dequantization of real TQ1_0, F16 ssm_alpha, Q2_K embed, Q3_K head.
+        let alpha = gguf
+            .read_f32_or_f16(&mut f, "blk.0.ssm_alpha.weight")
+            .unwrap();
+        assert_eq!(alpha.len(), 5120 * 48);
+        assert!(alpha.iter().all(|v| v.is_finite()));
+        let tq = gguf.read_raw(&mut f, "blk.0.ffn_down.weight").unwrap();
+        let row0 = dequantize_row_tq1_0(&tq[..(17408 / QK_K) * TQ1_0_BLOCK_BYTES], 17408).unwrap();
+        assert!(row0.iter().all(|v| v.is_finite()));
+        let emb = gguf.read_raw(&mut f, "token_embd.weight").unwrap();
+        let emb0 = dequantize_row_q2_k(&emb[..(5120 / QK_K) * Q2_K_BLOCK_BYTES], 5120).unwrap();
+        assert!(emb0.iter().all(|v| v.is_finite()));
     }
 }
