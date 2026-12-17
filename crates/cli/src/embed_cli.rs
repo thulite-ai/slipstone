@@ -44,6 +44,14 @@ impl EmbedCoHostOpts {
         &self,
         cfg: &mut ServeConfig,
     ) -> Result<Box<dyn EmbedModel>, String> {
+        if let Some(ref xcfg) = cfg.x402
+            && xcfg.amount == 0
+        {
+            return Err(
+                "--embed-model with --x402-* requires --x402-amount > 0 (flat per-request price)"
+                    .to_owned(),
+            );
+        }
         let model = load_embedding_model(
             &self.dir,
             self.alias.as_deref(),
@@ -588,5 +596,44 @@ mod tests {
             assert!(b2.take_flag(a, &mut next_val).unwrap());
         }
         assert!(b2.build().is_err());
+    }
+
+    #[test]
+    fn load_into_config_rejects_x402_without_flat_amount() {
+        let mut x = X402CliBuilder::default();
+        let x_args = strings(&[
+            "--x402-facilitator",
+            "http://127.0.0.1:4020",
+            "--x402-network",
+            "eip155:8453",
+            "--x402-asset",
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            "--x402-pay-to",
+            "0x1111111111111111111111111111111111111111",
+            "--x402-amount-per-1k-tokens",
+            "500",
+        ]);
+        let mut it = x_args.iter();
+        while let Some(a) = it.next() {
+            let mut next_val = || {
+                it.next()
+                    .cloned()
+                    .ok_or_else(|| format!("{a} needs a value"))
+            };
+            assert!(x.take_flag(a, &mut next_val).unwrap());
+        }
+        let xcfg = x.build(None).unwrap().unwrap();
+        let mut cfg = ServeConfig {
+            x402: Some(xcfg),
+            ..ServeConfig::default()
+        };
+        let opts = EmbedCoHostOpts {
+            dir: PathBuf::from("/nonexistent-eg2"),
+            alias: None,
+            device: EmbedDevice::Cpu,
+            max_seq_len: DEFAULT_EMBED_MAX_SEQ_LEN,
+        };
+        let err = opts.load_into_config(&mut cfg).unwrap_err();
+        assert!(err.contains("--x402-amount > 0"), "unexpected error: {err}");
     }
 }

@@ -38,6 +38,11 @@ Drafters
   the NVFP4 build slipstone was measured with is grant-ai's (Apache-2.0).
   Please cite the DFlash 2 work as its model card asks.
 
+EmbeddingGemma-2
+  Google DeepMind's EmbeddingGemma-2 (`google/embeddinggemma-2`) is licensed
+  under Apache-2.0. slipstone reads its safetensors weights and tokenizer
+  directly without bundling or modifying model weights.
+
 
 Code and data
 -------------
@@ -134,3 +139,8 @@ crates/engine/src/lora.rs.)
 Damjan Kalajdzievski. A Rank Stabilization Scaling Factor for Fine-Tuning with
 LoRA. 2023. (rsLoRA `alpha / sqrt(rank)` scaling support in
 crates/engine/src/lora.rs.)
+
+Aditya Kusupati, Gantavya Bhatt, Aniket Rege, Matthew Wallingford, Aditya
+Sinha, Vivek Ramanujan, William Howard-Snyder, Kaifeng Chen, Sham Kakade,
+Prateek Jain, Ali Farhadi. Matryoshka Representation Learning. NeurIPS 2022.
+(Dimension truncation and L2 re-normalization in crates/engine/src/embed/.)

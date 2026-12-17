@@ -114,3 +114,24 @@ Measured on exact `0.2.1` release binaries (`--abs 1e-4 --rel 1e-3 --min-cosine 
 With deliberate zero tolerance (`--abs 0 --rel 0`) comparing Linux `x86_64` CPU against Apple `arm64` CPU, `slipstone trace compare` exits `1` and pinpoints the exact first 1-ULP rounding difference (`token_pos 1`, `stage "core_drive_s0"`, `coords [18]`, `abs_err = 1.86e-9`).
 
 In `0.5.0`, `benchmarks/diff_parity.py` adds HTTP-level `logprobs` (`top_logprobs: 0..=20`), schema, and prefix-cache differential verification; on real Ternary-Bonsai-2.5-27B (`--deterministic` on RTX 5070 Ti), `diff_parity.py prefix --max-tokens 64 --top-logprobs 5` passes `3/3` prompts (up to `1,129` cached tokens) with `worst_mean_sym_kl_nats = 0.0`, `worst_max_abs_chosen_logprob_diff = 0.0`, `worst_min_prob_cosine = 1.0`, and `100%` exact token match.
+
+Single-GPU two-pass cross-engine baseline (`diff_parity.py record` + `compare --ref-file`, checked into [benchmarks/results/diff-parity-bonsai-cuda-vs-llama.json](../benchmarks/results/diff-parity-bonsai-cuda-vs-llama.json)) comparing `slipstone 0.5.0` (`--ctx-size 8192 --deterministic`) against Prism ML `llama-server` (`prism-b12232`, `-c 8192 -ngl 99 -fa on -ctk q4_0 -ctv q4_0 --reasoning off --reasoning-budget 0`) on Ternary-Bonsai-2.5-27B (RTX 5070 Ti, `temp=0`, `seed=42`, `top_logprobs=10`):
+- **`long_prefix_recall` (`1,129` tokens):** **`97.9%`** exact token match (`47/48`), `mean_sym_kl = 0.00079 nats`, `min_prob_cosine = 0.9976`, `text_identical = true`.
+- **`deterministic_arithmetic` (`64` tokens):** **`95.3%`** exact token match (`61/64`), `mean_sym_kl = 0.01761 nats`, `min_prob_cosine = 0.9942`.
+- **`json_schema_strict`:** both engines emit schema-valid JSON (`json_valid = true`, `min_prob_cosine = 0.9958`, `mean_sym_kl = 0.00496 nats` before divergence at token 4 due to grammar-mask formatting differences).
+
+---
+
+## `EmbeddingGemma-2` parity and latency (CUDA PTX, Metal 4 MSL, CPU SIMD)
+
+Verified against `transformers 5.22.2` (`PyTorch float32` oracle) on real `google/embeddinggemma-2` weights across 4 prompts spanning `14`, `26`, `15`, and `1,178` tokens (exercising inclusive bidirectional local sliding-window `|i - j| <= 512` + full global attention, Per-Layer Embeddings, and Matryoshka `256`-D re-normalization):
+- **Tokenizer parity:** `slipstone-text` matches `AutoTokenizer` **100% bit-exact** across all 4 prompts (`14`, `26`, `15`, `1,178` tokens).
+- **Numerical parity vs PyTorch `float32`:** CPU SIMD (`AVX-512` on x86_64 and `NEON` on Apple M6) matches PyTorch to **`max_diff < 5e-5`** (observed `2e-6`, cosine difference `<= 2e-6`); both RTX 5070 Ti CUDA PTX and Apple M6 Metal 4 MSL match CPU SIMD & PyTorch to **`cosine > 0.99999`** across all 4 prompts including the `1,178`-token sequence.
+
+| Backend & Hardware | Workload | Load | Embed latency | Notes |
+|---|---|---:|---:|---|
+| **CUDA PTX** (RTX 5070 Ti 16 GB) | `slipstone embed`, 2 inputs (`40` tok, `256d`) | `2,151.8 ms` | **`18.3 ms`** | **`4.4x`** faster than AVX-512; `cos(cpu, cuda) = 1.000000` |
+| **CPU AVX-512F + VNNI** (Ryzen 7 9850X3D) | `slipstone embed`, 2 inputs (`40` tok, `256d`) | `2,095.1 ms` | `80.7 ms` | Zero GPU required (`--device cpu`) |
+| **Metal 4 MSL** (Apple M6 32 GiB) | `slipstone embed`, 2 inputs (`40` tok, `768d`) | `1,537.1 ms` | **`62.7 ms`** | Cold single-shot CLI (includes first GPU dispatch) |
+| **CPU NEON + DotProd + I8MM** (Apple M6) | `slipstone embed`, 2 inputs (`40` tok, `768d`) | `1,393.1 ms` | `84.8 ms` | Zero GPU required (`--device cpu`) |
+| **Co-hosted CUDA HTTP** (Bonsai `32K` + EmbeddingGemma-2, RTX 5070 Ti) | `POST /v1/embeddings`, 3 inputs (`63` tok, `256d`) | — | **`28.3 ms`** | Alongside live `POST /v1/chat/completions` (`85.5 ms`), `10.64 GiB` VRAM used (`5.1 GiB` free), `0` leaked allocations |

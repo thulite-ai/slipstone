@@ -6,8 +6,8 @@ Run `slipstone doctor` first to verify whether your GPU and driver meet the mini
 
 | Platform | Minimum requirement | Notes |
 |---|---|---|
-| **Linux x86_64 (NVIDIA CUDA)** | Compute capability `8.0+` (Ampere / Ada / Blackwell) and NVIDIA driver supporting CUDA `11.8+` (PTX ISA 7.8) | No CUDA toolkit or `nvcc` needed; `libcuda.so.1` is loaded at run time. |
-| **macOS arm64 (Apple Silicon)** | Apple GPU family supporting **Metal 4** | Check `GPU family` in `slipstone doctor`. No Xcode needed. |
+| **Linux x86_64 (NVIDIA CUDA)** | Compute capability `8.0+` (Ampere / Ada / Blackwell) and NVIDIA driver supporting CUDA `11.8+` (PTX ISA 7.8) | No CUDA toolkit or `nvcc` needed; `libcuda.so.1` is loaded at run time. Runtime CPU SIMD (`AVX-512F/VNNI`, `AVX2+FMA`) accelerates `.slipsnap` and CPU `EmbeddingGemma-2`. |
+| **macOS arm64 (Apple Silicon)** | Apple GPU family supporting **Metal 4** | Check `GPU family` in `slipstone doctor`. No Xcode needed. Runtime CPU SIMD (`NEON`, `DotProd`, `I8MM`, `SME2` probe) accelerates `.slipsnap` and CPU `EmbeddingGemma-2`. |
 
 ### Other platforms
 
@@ -28,6 +28,7 @@ Always size `--ctx-size` to your available memory. CUDA `serve` and Inkling Meta
 | **Ternary-Bonsai-2.5-27B** | Metal 4 (`q4_0` KV) | `65,536` | Plain (`--no-mtp`, skips `blk.64` weights & KV) | **`7.04 GiB`** GPU buffers (`7.40 GiB` initial `phys_footprint`) | Apple M6 Mac mini 32 GiB |
 | **Inkling 2 Mini** (`q3`/`q8`) | CUDA | `196,608` | `dspark Q8_0` drafter | **`15.02 GiB`** peak VRAM (`15,376 MiB`) | RTX 5070 Ti 16 GB |
 | **Inkling 2 Mini** (`q3`/`q8`) | Metal 4 | `1,048,576` | `DFlash2` drafter (`--max-rows 128`) | `~21 GiB` GPU buffers, **no swap growth** | Apple M6 Mac mini 32 GiB |
+| **EmbeddingGemma-2** (768-D) | CUDA / Metal 4 / CPU SIMD | `8,192` (`<=32,768`) | Standalone or co-hosted (`--embed-model`) | **`~265 MiB`** GPU weights + `256 MiB` host table (`10.64 GiB` total co-hosted with Bonsai `32K` on 16 GB GPU) | RTX 5070 Ti 16 GB / Apple M6 32 GiB / Ryzen 7 9850X3D |
 
 In `0.4.0` on Apple M6, Metal 4 MPP Flash-SDPA and opt-in `--tree-draft` (`Twig`) add `0` extra GPU bytes (`6,705,328,192` bytes at 4K ctx; `7.36 GiB` at 64K ctx), while `.slipsnap` (`--prefix-codec balanced` or `compact`) compresses RAM and disk prefix snapshots `3.91x`–`4.29x`.
 

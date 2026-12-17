@@ -2,7 +2,7 @@
 
 **slipstone** is a standalone GPU inference engine written in pure Rust for **NVIDIA CUDA** (Linux x86_64, `sm_80+`, driver CUDA 11.8+) and **Apple Silicon Metal 4** (macOS arm64). One `cargo build --release` produces a single binary with zero crates.io dependencies, zero `build.rs` scripts, no Python runtime, no C/C++ wrapper, and no CUDA toolkit or Xcode project.
 
-`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health`) with per-request sampling, bounded `logprobs` (`top_logprobs: 0..=20`), token-ID control framing, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, a bounded FIFO queue with client disconnect cancellation (between prefill chunks on Metal and between decode steps), independent-turn system-prompt KV prefix caching with optional `.slipsnap` (`SinkState` + `KVTC`) compression, disk hibernation (`--snapshot-dir`), `X-Slipstone-Scope` isolation, SafeKV cache policies (`X-Slipstone-Cache-Policy`, `--public-system-cache`, `--prefix-timing-floor-ms`), per-request hot-swap LoRA adapters (`X-Slipstone-Adapter`, `--adapter-dir`), `--deterministic` (`SamePath`) serving on Bonsai, opt-in supply-chain metadata scanning (`slipstone scan`, `--scan-policy`), opt-in token-ID session resume (`--max-sessions`), `X-Slipstone-Usage` metering headers, optional off-by-default `x402` v2 payment middleware (`--x402-*`), and graceful `SIGINT`/`SIGTERM` shutdown.
+`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/models`, `/v1/stats`, and `/health`) with per-request sampling, bounded `logprobs` (`top_logprobs: 0..=20`), token-ID control framing, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, standalone or co-hosted `EmbeddingGemma-2` embeddings (Matryoshka `dimensions`, `float`/`base64`), a bounded FIFO queue with client disconnect cancellation (between prefill chunks on Metal and between decode steps), independent-turn system-prompt KV prefix caching with optional `.slipsnap` (`SinkState` + `KVTC`) compression, disk hibernation (`--snapshot-dir`), `X-Slipstone-Scope` isolation, SafeKV cache policies (`X-Slipstone-Cache-Policy`, `--public-system-cache`, `--prefix-timing-floor-ms`), per-request hot-swap LoRA adapters (`X-Slipstone-Adapter`, `--adapter-dir`), `--deterministic` (`SamePath`) serving on Bonsai, opt-in supply-chain metadata scanning (`slipstone scan`, `--scan-policy`), opt-in token-ID session resume (`--max-sessions`), `X-Slipstone-Usage` metering headers, optional off-by-default `x402` v2 payment middleware (`--x402-*`), and graceful `SIGINT`/`SIGTERM` shutdown.
 
 ## 1. Install and verify (no GPU required)
 
@@ -52,6 +52,7 @@ Exits `0` when a supported NVIDIA (`sm_80+`) or Apple Metal 4 GPU is usable, or 
 | **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.8 GiB` GGUF | `5.8 GiB` | `262144` CUDA / `65536` Metal | `13.46 GiB` CUDA (262K) / `7.36 GiB` Metal GPU buffers (64K, MTP) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | NVIDIA CUDA (`sm_80+`) | `18.8 GiB` raw | `~12 GiB` repacked | `196608` on 16 GB GPU | `15.02 GiB` peak VRAM (with `dspark`) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | Apple Silicon Metal 4 | `18.8 GiB` raw | `~12 GiB` repacked | `262144` default / `1048576` on 32 GiB | `~21 GiB` GPU buffers, no swap growth |
+| **EmbeddingGemma-2** (Google DeepMind, 768-D text encoder) | NVIDIA CUDA (`sm_80+`), Apple Metal 4, & CPU SIMD (`AVX-512` / `AVX2` / `NEON`) | `~1.5 GiB` HF | `~1.5 GiB` (direct) | `--embed-max-tokens 8192` (`<=32768`) | `~265 MiB` GPU weights + `256 MiB` host table (co-hosts on 16 GB GPU) |
 
 See [docs/models.md](docs/models.md) for `hf` installation, `curl` alternatives, and exact download commands for optional drafters (`dspark`, `DFlash2`) and vision (`--mmproj`), and [docs/hardware.md](docs/hardware.md) for full memory and platform details.
 
@@ -112,7 +113,20 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
-Runnable scripts for **streaming**, **`/v1/responses`**, **tool calling**, **JSON Schema**, and **vision (`--mmproj`)** are in [examples/](examples/) (`sh examples/chat.sh`, `sh examples/stream.sh`, `sh examples/responses.sh`, `sh examples/tools.sh`, `sh examples/json-schema.sh`, `sh examples/vision.sh`).
+Runnable scripts for **streaming**, **`/v1/responses`**, **tool calling**, **JSON Schema**, **vision (`--mmproj`)**, and **embeddings (`/v1/embeddings`)** are in [examples/](examples/) (`sh examples/chat.sh`, `sh examples/stream.sh`, `sh examples/responses.sh`, `sh examples/tools.sh`, `sh examples/json-schema.sh`, `sh examples/vision.sh`, `sh examples/embeddings.sh`).
+
+### EmbeddingGemma-2 (standalone CLI, standalone HTTP, or co-hosted on one GPU)
+
+```sh
+hf download google/embeddinggemma-2 --local-dir models/embeddinggemma-2
+
+# Single-shot CLI (auto-selects CUDA PTX / Metal 4 MSL / CPU SIMD)
+./target/release/slipstone embed --model models/embeddinggemma-2 \
+  --dimensions 256 --input "pure Rust GPU inference engine"
+
+# Standalone /v1/embeddings server (or pass --embed-model alongside --model to co-host)
+./target/release/slipstone serve --embed-model models/embeddinggemma-2
+```
 
 ---
 
@@ -123,7 +137,7 @@ Runnable scripts for **streaming**, **`/v1/responses`**, **tool calling**, **JSO
 | [docs/models.md](docs/models.md) | Model, `dspark`, `DFlash2`, and `mmproj` download URLs, disk budgets, and repack options |
 | [docs/hardware.md](docs/hardware.md) | Minimum GPU/driver/Metal 4 specs, measured memory footprints, and `--ctx-size` table |
 | [docs/api.md](docs/api.md) | Strict `/v1/responses` vs lenient `/v1/chat/completions`, sampling, `logprobs`, `SafeKV`, hot-swap LoRA, `--deterministic`, `X-Slipstone-Scope`, `X-Slipstone-Usage`, optional `x402` v2, errors, and OpenAI SDK snippet |
-| [examples/](examples/) | Six zero-dependency runnable `curl` scripts covering every server feature |
+| [examples/](examples/) | Seven zero-dependency runnable `curl` scripts covering every server feature |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptom-to-fix table keyed to `slipstone doctor`, repack, auth, `.slipsnap`, `x402`, OOM, and API errors |
 | [docs/deploy.md](docs/deploy.md) | Loopback TLS proxy ([contrib/Caddyfile](contrib/Caddyfile)), `systemd`, `launchd`, `.slipsnap` / `x402` ops, and `--stdin-shutdown` |
 | [docs/benchmarks.md](docs/benchmarks.md) | Full equal-client-clock benchmark tables, `diff_parity.py`, and [reproduction guide](benchmarks/README.md) |
@@ -148,14 +162,15 @@ Runnable scripts for **streaming**, **`/v1/responses`**, **tool calling**, **JSO
 
 | Command | Purpose |
 |---|---|
-| `slipstone serve --model <path>` | Serve `/v1/chat/completions` (with `logprobs`), `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health` with bounded FIFO queueing, `.slipsnap` prefix compression/hibernation (`--prefix-codec`, `--snapshot-dir`), SafeKV (`X-Slipstone-Cache-Policy`, `--public-system-cache`, `--prefix-timing-floor-ms`), per-request hot-swap LoRA (`--adapter-dir`, `X-Slipstone-Adapter`), `--deterministic`, `--scan-policy`, `--tree-draft` (Metal Bonsai), `--max-sessions`, `X-Slipstone-Scope`, `X-Slipstone-Usage`, optional `--x402-*`, `--bind`, `--allow-remote`, and `--api-key` (`SLIPSTONE_API_KEY`). |
+| `slipstone serve --model <path>` | Serve `/v1/chat/completions` (with `logprobs`), `/v1/responses`, `/v1/embeddings` (standalone or co-hosted via `--embed-model`), `/v1/models`, `/v1/stats`, and `/health` with bounded FIFO queueing, `.slipsnap` prefix compression/hibernation (`--prefix-codec`, `--snapshot-dir`), SafeKV (`X-Slipstone-Cache-Policy`, `--public-system-cache`, `--prefix-timing-floor-ms`), per-request hot-swap LoRA (`--adapter-dir`, `X-Slipstone-Adapter`), `--deterministic`, `--scan-policy`, `--tree-draft` (Metal Bonsai), `--max-sessions`, `X-Slipstone-Scope`, `X-Slipstone-Usage`, optional `--x402-*`, `--bind`, `--allow-remote`, and `--api-key` (`SLIPSTONE_API_KEY`). |
+| `slipstone embed --model <dir> --input "..."` | Compute L2-normalized `EmbeddingGemma-2` text embeddings on CUDA PTX, Apple Metal 4 MSL, or runtime-dispatched CPU SIMD (`--dimensions 1..=768`, `--encoding-format float\|base64`, `--device auto\|cpu\|cuda\|metal`, `--stdin`, `--out`). |
 | `slipstone scan <path>` | Audit `.gguf`, `.safetensors`, `tokenizer_config.json`, `chat_template.jinja`, `additional_chat_templates/`, Ollama `Modelfile`, or model directories for prompt-injection, SSTI, NUL-key smuggling, Unicode spoofing, and unexpected code artifacts (`--json`, `--out`, `--strict`, `--expect-template-sha256`). |
 | `slipstone run --model <path> --prompt "..."` | Single-shot inference; answer to stdout, thinking and timings to stderr. |
 | `slipstone bench --model <path> [--out r.json]` | Built-in prefill, decode, speculative parity, and needle recall benchmark. |
 | `slipstone check --model <dir>` | End-to-end HTTP, streaming, tool-call, structured-output, and needle check against an unauthenticated local Inkling server. |
 | `slipstone repack (--hf <dir> \| --src <path>) --out <dir>` | Repack Inkling 2 Mini weights (`q3` experts and `q8` attention by default; `--attn-quant bf16` optional for CUDA). |
 | `slipstone trace <record\|inspect\|compare>` | Record bounded `.sliptrace` checkpoints on CPU, CUDA, or Metal 4 and localize the first divergence offline on CPU. |
-| `slipstone doctor [--cuda-driver <path>]` | Verify driver, GPU compute capability and live smoke kernel (CUDA), or Metal 4 device/family/memory/math mode (macOS). |
+| `slipstone doctor [--cuda-driver <path>]` | Verify CPU SIMD tier (`AVX-512`/`AVX2`/`NEON`/`DotProd`/`I8MM`/`SME2`), NVIDIA driver/GPU compute capability and live smoke kernel (CUDA), or Metal 4 device/family/memory/math mode (macOS). |
 
 Run `slipstone help <command>` for flags (passing an unknown flag prints the backend's full usage line).
 
@@ -186,7 +201,7 @@ All throughput numbers use the identical client wall clock via [benchmarks/run_p
 
 ## Limitations
 
-- **Two open models only:** Ternary-Bonsai-2.5-27B (CUDA and Metal 4) and Inkling 2 Mini (Metal 4 and CUDA). Adding a new architecture means writing its PTX/MSL kernels and forward pass in Rust; there is no generic graph interpreter.
+- **Three open models only:** Ternary-Bonsai-2.5-27B (CUDA and Metal 4), Inkling 2 Mini (Metal 4 and CUDA), and EmbeddingGemma-2 (CUDA, Metal 4, and CPU SIMD). Adding a new architecture means writing its PTX/MSL kernels and forward pass in Rust; there is no generic graph interpreter.
 - **Platforms:** Linux x86_64 with NVIDIA `sm_80+` and macOS arm64 with Apple Silicon Metal 4. No native Windows, AMD ROCm, Intel, Vulkan, or multi-GPU tensor parallelism.
 - **Concurrency:** one generation runs on the GPU at a time (no continuous batching); concurrent requests wait in the bounded FIFO queue.
 - **Parsers & network:** HTTP, JSON, GGUF, safetensors, `Modelfile`, LoRA, PNG, JPEG, `.sliptrace`, and `.slipsnap` readers are safe Rust and fail closed with unit tests, but have not been continuously fuzz-tested. Plain HTTP only; put TLS in front off loopback ([docs/deploy.md](docs/deploy.md)).
@@ -198,8 +213,8 @@ crates/
   text/          slipstone-text: SentencePiece & Byte-Level BPE tokenizers,
                  chat templates, output parsers, Go-compatible JSON
   engine/        slipstone-engine:
-    ffi/         dlopen, CUDA driver API, Metal ObjC runtime, POSIX socket/signal helpers
-                 (sole #[allow(unsafe_code)] module in the workspace)
+    ffi/         dlopen, CUDA driver API, Metal ObjC runtime, runtime CPU SIMD micro-kernels,
+                 and POSIX socket/signal helpers (sole #[allow(unsafe_code)] module in the workspace)
     loader.rs    hardened libcuda.so.1 opener (refuses 0o022 paths, records SHA-256)
     scan.rs      zero-dep supply-chain metadata scanner (GGUF, safetensors, Jinja, Modelfile)
     lora.rs      dual-format PEFT / GGUF LoRA loader, canonical SHA-256 digests, f64 oracle
@@ -208,12 +223,13 @@ crates/
     trace.rs     streaming .sliptrace (SLIPTRC1) writer, reader, and CPU comparator
     snapshot/    .slipsnap (SLIPSNP1) SinkState + KVTC prefix codec and 0600 disk store
     x402.rs      optional x402 v2 ERC-3009 payment middleware and X-Slipstone-Usage metering
+    embed/       EmbeddingGemma-2 text encoder (CPU SIMD, CUDA PTX, Metal 4 MSL, Matryoshka)
     gdn/         Ternary-Bonsai-2.5-27B (GGUF/PTQ1_0, Gated DeltaNet, CUDA graphs + MTP + LoRA,
                  parallel BPE, native Metal 4 engine, Twig tree speculation, 53 base + 6 optional MPP MSL kernels)
     inkling2/    Inkling 2 Mini (CUDA + metal/ Metal 4, PNG/JPEG vision, dspark/DFlash2,
                  repacker, JSON-schema grammar guide, shared HTTP/FIFO/SafeKV/stop server)
     recurloop/   Synthetic-weight two-stream recurrent reference (CPU FP32, CUDA PTX, Metal 4 MSL)
-  cli/           slipstone: serve, run, bench, scan, check, repack, trace, doctor
+  cli/           slipstone: serve, embed, run, bench, scan, check, repack, trace, doctor
 docs/            models, hardware, API, troubleshooting, deploy, benchmarks, and assets
 examples/        runnable zero-dependency curl scripts for every HTTP feature
 contrib/         Caddy TLS proxy, systemd service, and macOS launchd plist templates
@@ -227,7 +243,7 @@ Note on source layout: `crates/engine/src/inkling2/` retains numbered kernel sta
 
 Built with AI coding agents under human architecture, review, and hardware verification.
 
-Built to run **Ternary-Bonsai-2.5-27B** by Prism ML and **Inkling 2 Mini** by Thinking Machines. The dspark GGUF conversion is by Unsloth; DFlash2 is by INCO AI (NVFP4 build by grant-ai). `slipstone-text` ports parts of Ollama's Go tokenizer, template, and JSON packages. Full attributions and paper citations are in [NOTICE](NOTICE).
+Built to run **Ternary-Bonsai-2.5-27B** by Prism ML, **Inkling 2 Mini** by Thinking Machines, and **EmbeddingGemma-2** by Google DeepMind. The dspark GGUF conversion is by Unsloth; DFlash2 is by INCO AI (NVFP4 build by grant-ai). `slipstone-text` ports parts of Ollama's Go tokenizer, template, and JSON packages. Full attributions and paper citations are in [NOTICE](NOTICE).
 
 ## License
 

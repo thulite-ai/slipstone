@@ -31,6 +31,7 @@ curl -fL --retry 3 -o models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
 | **dspark** drafter (CUDA) | `unsloth/Inkling-2-Mini-GGUF` | `dspark-Inkling-2-Mini-Q8_0.gguf` | `481 MiB` | `481 MiB` | Optional (Inkling CUDA) |
 | **DFlash2** drafter (Metal 4) | `grant-ai/Inkling-2-Mini-EXL3` | `dflash2/*` (3 files) | `~284 MiB` | `~284 MiB` | Optional (Inkling Metal) |
 | **Vision tower** (`mmproj`) | `unsloth/Inkling-2-Mini-GGUF` | `mmproj-BF16.gguf` | `612 MiB` | `612 MiB` | Optional (Inkling vision) |
+| **EmbeddingGemma-2** (text encoder) | `google/embeddinggemma-2` | Full repo (`config.json`, `tokenizer.json`, `model.safetensors`) | `~1.5 GiB` | `~1.5 GiB` (direct) | Optional (`slipstone embed` / `--embed-model`) |
 
 ---
 
@@ -153,6 +154,42 @@ Pass `--mmproj models/mmproj-BF16.gguf` alongside `slipstone serve --model model
 
 ---
 
+## 4. EmbeddingGemma-2 (NVIDIA CUDA, Apple Metal 4, and CPU SIMD)
+
+`EmbeddingGemma-2` loads directly from the upstream Hugging Face `safetensors` directory (no repack step, `O_NOFOLLOW` fail-closed reader). The `256 MiB` token embedding table stays in host RAM while only `~265 MiB` of active BF16 transformer/PLE/projection weights upload to GPU, so it can run standalone or co-hosted on a single 16 GB GPU alongside Ternary-Bonsai-2.5-27B.
+
+```sh
+hf download google/embeddinggemma-2 --local-dir models/embeddinggemma-2
+```
+
+Run single-shot embeddings via CLI (`--device auto` prefers CUDA PTX on Linux or Metal 4 MSL on macOS and falls back to runtime-dispatched CPU SIMD):
+
+```sh
+slipstone embed \
+  --model models/embeddinggemma-2 \
+  --dimensions 256 \
+  --input "task: search result | query: pure Rust GPU inference engine" \
+  --input "title: none | text: slipstone is a standalone pure-Rust GPU inference engine for CUDA and Metal 4."
+```
+
+Serve `POST /v1/embeddings` standalone:
+
+```sh
+slipstone serve --embed-model models/embeddinggemma-2 --bind 127.0.0.1:8080
+```
+
+Or co-host `/v1/embeddings` alongside a generation model on the same server and port (pass `--embed-device cpu` to keep `0 MiB` GPU overhead when VRAM is tight):
+
+```sh
+slipstone serve \
+  --model models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
+  --ctx-size 32768 \
+  --embed-model models/embeddinggemma-2 \
+  --embed-device cuda
+```
+
+---
+
 ## Model licenses
 
-Model weights carry their own upstream licenses (Apache-2.0 for Bonsai-2.5-27B, Inkling 2 Mini with Thinking Machines' Model Acceptable Use Policy, and Apache-2.0 for dspark and DFlash2). See [NOTICE](../NOTICE) for full attributions.
+Model weights carry their own upstream licenses (Apache-2.0 for Bonsai-2.5-27B, Inkling 2 Mini with Thinking Machines' Model Acceptable Use Policy, Apache-2.0 for dspark and DFlash2, and Apache-2.0 for EmbeddingGemma-2). See [NOTICE](../NOTICE) for full attributions.

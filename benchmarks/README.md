@@ -141,11 +141,20 @@ python3 benchmarks/diff_parity.py prefix \
   --cand-url http://127.0.0.1:8080 --cand-model bonsai-2.5-27b \
   --max-tokens 64 --top-logprobs 10
 
-# 3. Cross-engine parity against a reference OpenAI-compatible endpoint
+# 3. Cross-engine parity against a live reference OpenAI-compatible endpoint
 python3 benchmarks/diff_parity.py compare \
   --ref-url http://127.0.0.1:8000 --ref-model bonsai-2.5-27b \
   --cand-url http://127.0.0.1:8080 --cand-model bonsai-2.5-27b \
   --max-tokens 64 --top-logprobs 10
+
+# 4. Single-GPU two-pass cross-engine parity (record reference, swap servers, compare)
+python3 benchmarks/diff_parity.py record \
+  --ref-url http://127.0.0.1:8000 --ref-model bonsai-2.5-27b \
+  --max-tokens 64 --top-logprobs 10 --out /tmp/ref-run.json
+python3 benchmarks/diff_parity.py compare \
+  --ref-file /tmp/ref-run.json \
+  --cand-url http://127.0.0.1:8080 --cand-model bonsai-2.5-27b \
+  --max-tokens 64 --top-logprobs 10 --out /tmp/diff-compare.json
 ```
 
-Exits `0` when every prompt passes exact token-match, symmetric KL, chosen-logprob drift, probability cosine, strict JSON Schema, and (in `prefix` mode) warm cache-hit thresholds, and `1` on any divergence or missing logprob/schema violation.
+Exits `0` when every prompt passes exact token-match, symmetric KL, chosen-logprob drift, probability cosine, strict JSON Schema, and (in `prefix` mode) warm cache-hit thresholds, and `1` on any divergence or missing logprob/schema violation. A sanitized single-GPU two-pass comparison between `slipstone --deterministic` and Prism ML `llama-server` (`prism-b12232`) is checked into [results/diff-parity-bonsai-cuda-vs-llama.json](results/diff-parity-bonsai-cuda-vs-llama.json).

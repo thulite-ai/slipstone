@@ -16,11 +16,12 @@ Three strict rules catch OpenAI SDK users on their first request:
 
 | Method & Path | Auth (`--api-key`) | Description |
 |---|---|---|
-| `GET /health` | Always open | Returns `{"status":"ok","model":"<alias>","ctx_size":...,"speculative":...,"busy":...,"queued":...,"max_queue":...}` (plus `"deterministic":true` when started with `--deterministic`). |
-| `GET /v1/stats` | Required if key set | Returns a live telemetry snapshot without acquiring the generation lock: uptime, queue/request/session counters, prompt cache hit ratio, mean TTFT / decode tok/s, speculative acceptance stats, optional `.slipsnap` `snapshot_cache`, `cache_policy`, `adapters`, `deterministic`, and `x402` counters, plus process/GPU memory (`rss_bytes`, `phys_footprint_bytes` on macOS, `vram_used_bytes` / `vram_total_bytes` on Bonsai CUDA). |
-| `GET /v1/models` | Required if key set | Lists the active model alias (and optional `--fast-alias`). |
-| `POST /v1/chat/completions` | Required if key set | OpenAI Chat Completions (`stream: false` JSON or `stream: true` SSE, optional `logprobs` + `top_logprobs: 0..=20`). |
-| `POST /v1/responses` | Required if key set | OpenAI Responses API (`stream: true`, `max_output_tokens` required; `store: true` / `previous_response_id` require `--max-sessions`). |
+| `GET /health` | Always open | Returns `{"status":"ok","model":"<alias>","ctx_size":...,"speculative":...,"busy":...,"queued":...,"max_queue":...}` (plus `"embed_model"` / `"embed_dim"` when `--embed-model` is loaded, and `"deterministic":true` when started with `--deterministic`). |
+| `GET /v1/stats` | Required if key set | Returns a live telemetry snapshot without acquiring the generation lock: uptime, queue/request/session counters, prompt cache hit ratio, mean TTFT / decode tok/s, speculative acceptance stats, optional `.slipsnap` `snapshot_cache`, `cache_policy`, `adapters`, `deterministic`, `embeddings`, and `x402` counters, plus process/GPU memory (`rss_bytes`, `phys_footprint_bytes` on macOS, `vram_used_bytes` / `vram_total_bytes` on Bonsai CUDA). |
+| `GET /v1/models` | Required if key set | Lists the active model alias (optional `--fast-alias`, and `--embed-alias` when `--embed-model` is loaded). |
+| `POST /v1/chat/completions` | Required if key set | OpenAI Chat Completions (`stream: false` JSON or `stream: true` SSE, optional `logprobs` + `top_logprobs: 0..=20`; returns `501 generation_unsupported` on standalone `--embed-model` servers). |
+| `POST /v1/responses` | Required if key set | OpenAI Responses API (`stream: true`, `max_output_tokens` required; `store: true` / `previous_response_id` require `--max-sessions`; returns `501 generation_unsupported` on standalone `--embed-model` servers). |
+| `POST /v1/embeddings` | Required if key set | OpenAI Embeddings API (`EmbeddingGemma-2` standalone or co-hosted via `--embed-model`, batch `1..=64`, Matryoshka `dimensions: 1..=768`, `encoding_format: "float" \| "base64"`; returns `501 embeddings_unsupported` unless `--embed-model` is configured). |
 
 When `--api-key` or `SLIPSTONE_API_KEY` is configured (`16` to `512` bytes of printable ASCII, no spaces), send `Authorization: Bearer <key>`. Auth is checked on the request head before reading the body.
 
@@ -86,6 +87,24 @@ Both `/v1/chat/completions` and `/v1/responses` use **token-ID control framing**
 
 ---
 
+## `POST /v1/embeddings`
+
+Available when `slipstone serve` starts with `--embed-model <dir>` (either standalone without `--model`, or co-hosted alongside Bonsai / Inkling on one GPU). Requests share the server's bounded FIFO queue and disconnect probe.
+
+Strict 5-field top-level allowlist (duplicate JSON keys and unrecognized fields return `400 invalid_request_error`):
+
+| Field | Notes |
+|---|---|
+| `model` | Required. Exact match to `--embed-alias` (defaults to the `--embed-model` directory name, e.g. `embeddinggemma-2`; returns `404 model_not_found` otherwise). |
+| `input` | Required. Either a single UTF-8 string or a non-empty array of up to `64` strings (max `256 KiB` per string; per-input token cap `--embed-max-tokens` defaults to `8,192`, hard ceiling `32,768`; max `32,768` total tokens per batch). |
+| `dimensions` | Optional integer `1..=768` (Matryoshka truncation followed by L2 re-normalization; defaults to native `768`). |
+| `encoding_format` | Optional `"float"` (default, JSON array of finite IEEE 754 floats) or `"base64"` (RFC 4648 base64 of packed little-endian `f32` bytes). |
+| `user` | Optional opaque string accepted for OpenAI SDK compatibility (ignored by inference). |
+
+Every `200 OK` embedding response returns L2-normalized vectors in input order (`object: "list"`, `data[i].embedding`, `model`, `usage: {prompt_tokens, total_tokens}`) and emits `X-Slipstone-Usage: {"prompt_tokens":<u64>,"total_tokens":<u64>,"inputs":<usize>,"dimensions":<usize>}`. Calling `/v1/embeddings` without `--embed-model` fails closed with `501 embeddings_unsupported`; calling `/v1/chat/completions` or `/v1/responses` on a standalone `--embed-model` server fails closed with `501 generation_unsupported`.
+
+---
+
 ## `GET /v1/stats`
 
 Returns a JSON operational snapshot without acquiring the generation lock (protected by `Authorization: Bearer <key>` whenever `--api-key` / `SLIPSTONE_API_KEY` is set):
@@ -126,22 +145,23 @@ Returns a JSON operational snapshot without acquiring the generation lock (prote
 }
 ```
 
-`speculative_stats` is omitted when no speculative drafting rounds have run. `/v1/stats` also includes `"deterministic"` (boolean), `"cache_policy"` (`bypass`, `public_system_only`, `timing_padded_requests`, `public_system_cache_enabled`, `prefix_timing_floor_ms`), and `"adapters"` (`requests`, `loaded`) telemetry objects. When `--prefix-codec` (other than `none`) or `--snapshot-dir` is enabled on Bonsai, `/v1/stats` also includes a `"snapshot_cache"` object (`codec`, `ram_entries`, `ram_bytes`, `ram_uncompressed_bytes`, `compression_ratio`, `ram_hits`, `disk_entries`, `disk_bytes`, `disk_hits`, `disk_write_errors`). When optional `x402` v2 payment middleware is enabled (`--x402-*`), `/v1/stats` also includes an `"x402"` object (`enabled`, `scheme`, `network`, `asset`, `pay_to`, `challenges`, `verified`, `settled`, `rejected`, `facilitator_errors`, `settled_amount` — with `settled` and `settled_amount` read atomically together and never exposing facilitator URLs or credentials). All `/v1/stats` counters are server-wide aggregates across scopes (and expose aggregate `x402` revenue totals when enabled); protect `/v1/stats` with `--api-key` or reverse-proxy ACLs. On macOS, `memory` also includes `phys_footprint_bytes` (from `proc_pid_rusage`); on Bonsai CUDA, `memory` includes `vram_used_bytes` and `vram_total_bytes`.
+`speculative_stats` is omitted when no speculative drafting rounds have run. `/v1/stats` also includes `"deterministic"` (boolean), `"cache_policy"` (`bypass`, `public_system_only`, `timing_padded_requests`, `public_system_cache_enabled`, `prefix_timing_floor_ms`), and `"adapters"` (`requests`, `loaded`) telemetry objects. When `--embed-model` is loaded, `/v1/stats` includes an `"embeddings"` object (`model`, `dim`, `backend`, `requests`, `inputs`, `tokens`). When `--prefix-codec` (other than `none`) or `--snapshot-dir` is enabled on Bonsai, `/v1/stats` also includes a `"snapshot_cache"` object (`codec`, `ram_entries`, `ram_bytes`, `ram_uncompressed_bytes`, `compression_ratio`, `ram_hits`, `disk_entries`, `disk_bytes`, `disk_hits`, `disk_write_errors`). When optional `x402` v2 payment middleware is enabled (`--x402-*`), `/v1/stats` also includes an `"x402"` object (`enabled`, `scheme`, `network`, `asset`, `pay_to`, `challenges`, `verified`, `settled`, `rejected`, `facilitator_errors`, `settled_amount` — with `settled` and `settled_amount` read atomically together and never exposing facilitator URLs or credentials). All `/v1/stats` counters are server-wide aggregates across scopes (and expose aggregate `x402` revenue totals when enabled); protect `/v1/stats` with `--api-key` or reverse-proxy ACLs. On macOS, `memory` also includes `phys_footprint_bytes` (from `proc_pid_rusage`); on Bonsai CUDA, `memory` includes `vram_used_bytes` and `vram_total_bytes`.
 
 ---
 
 ## Response metering (`X-Slipstone-Usage`) and optional `x402` v2 payment hook
 
-Every `200 OK` generation response includes an `X-Slipstone-Usage` HTTP header (integers only; zero prompt text or scope data):
+Every `200 OK` generation or embedding response includes an `X-Slipstone-Usage` HTTP header (integers only; zero prompt text or scope data):
 - Non-streaming (`POST /v1/chat/completions` with `"stream": false`): `X-Slipstone-Usage: prompt_tokens=<u64>, completion_tokens=<u64>, cached_tokens=<u64>, total_tokens=<u64>`
 - Streaming SSE (`POST /v1/responses` and streaming `/v1/chat/completions`): `X-Slipstone-Usage: prompt_tokens=<u64>, max_completion_tokens=<u64>`. Terminal token counts appear in `response.completed` on `/v1/responses`, and in the final SSE chunk on `/v1/chat/completions` when `"stream_options": {"include_usage": true}` is set.
+- Embeddings (`POST /v1/embeddings`): `X-Slipstone-Usage: {"prompt_tokens":<u64>,"total_tokens":<u64>,"inputs":<usize>,"dimensions":<usize>}`
 
-To gate `POST /v1/responses` and `POST /v1/chat/completions` behind **x402 v2** ERC-3009 (`exact`) HTTP micropayments (strictly **off by default**; `GET /health`, `/v1/models`, and `/v1/stats` remain free), pass:
+To gate `POST /v1/responses`, `POST /v1/chat/completions`, and `POST /v1/embeddings` behind **x402 v2** ERC-3009 (`exact`) HTTP micropayments (strictly **off by default**; `GET /health`, `/v1/models`, and `/v1/stats` remain free), pass:
 
 - `--x402-facilitator http://127.0.0.1:<port>[/base]` (or `[::1]`; strictly loopback, port `1..=65535`, no DNS or remote cleartext hops — use a local loopback TLS sidecar proxy for remote facilitators; set `SLIPSTONE_X402_FACILITATOR_TOKEN` to send `Authorization: Bearer <token>` to the facilitator; deploy on a single-tenant host or, on default Linux where `net.ipv4.ip_unprivileged_port_start >= 1024`, bind the local facilitator to a root-owned privileged port `< 1024` so unprivileged local users cannot squat the port or intercept the token; on macOS, ordinary users can bind low ports, so run on a single-tenant host)
 - `--x402-network eip155:<chain-id>` (e.g. `eip155:8453`), `--x402-asset 0x<40-hex>`, `--x402-pay-to 0x<40-hex>`
 - Optional `--x402-asset-name <name>` (default `"USD Coin"`) and `--x402-asset-version <ver>` (default `"2"`) for the mandatory ERC-3009 EIP-712 `extra: { name, version }` tuple
-- `--x402-amount <atomic_units>` and/or `--x402-amount-per-1k-tokens <atomic_units>` (exact `u128` ceiling pricing on the request's parsed `max_output_tokens` / `max_tokens` ceiling; total price must be `> 0`; omitting `max_tokens` on `/v1/chat/completions` prices at the server's `--max-output-tokens` ceiling even if context fitting later narrows the output budget; prompt and image tokens are not priced)
+- `--x402-amount <atomic_units>` and/or `--x402-amount-per-1k-tokens <atomic_units>` (exact `u128` ceiling pricing on the request's parsed `max_output_tokens` / `max_tokens` ceiling; total price must be `> 0`; omitting `max_tokens` on `/v1/chat/completions` prices at the server's `--max-output-tokens` ceiling even if context fitting later narrows the output budget; `POST /v1/embeddings` has `0` output tokens and prices strictly at `--x402-amount`, so `--embed-model` with `--x402-*` requires `--x402-amount > 0` at startup; prompt and image tokens are not priced)
 - Optional `--x402-scheme exact`, `--x402-timeout-s <1..=60>` (default `5`, `/verify` wall-clock timeout), `--x402-settle-timeout-s <1..=120>` (default `30`, `/settle` wall-clock timeout), `--x402-max-timeout-s <5..=3600>` (default `120`; startup fails closed if `< queue_timeout + verify_timeout + settle_timeout + 10s`)
 
 Unpaid or invalid requests receive `402 Payment Required` with a canonical RFC 4648 base64-encoded `PAYMENT-REQUIRED` JSON header (`x402Version: 2`, `<= 8,192 B` encoded / `<= 6,144 B` decoded, depth `<= 8`). Paid retries supply `PAYMENT-SIGNATURE: <base64(PaymentPayload)>`; Slipstone enforces:
@@ -163,7 +183,7 @@ Unpaid or invalid requests receive `402 Payment Required` with a canonical RFC 4
 | `403` | `public_system_cache_disabled` | `X-Slipstone-Cache-Policy: public-system-only` requested without starting the server with `--public-system-cache`. |
 | `404` | `model_not_found` / `adapter_not_found` / `previous_response_id_not_found` | `model` does not match `--alias` (or `--fast-alias`), `X-Slipstone-Adapter` is not found in `--adapter-dir`, or `previous_response_id` does not exist in the caller's effective scope. |
 | `429` | `queue_full` / rate limit | All `--max-queue` waiting slots are occupied (`Retry-After: 1`), or 8 failed auth attempts from one peer IP within 60 seconds. |
-| `501` | `scope_unsupported` / `logprobs_unsupported` / `cache_policy_unsupported` / `adapter_unsupported` | Feature header or `logprobs: true` requested on a backend or configuration that does not support it (fails closed). |
+| `501` | `scope_unsupported` / `logprobs_unsupported` / `cache_policy_unsupported` / `adapter_unsupported` / `embeddings_unsupported` / `generation_unsupported` | Feature header, `logprobs: true`, `/v1/embeddings` (without `--embed-model`), or generation route (on standalone `--embed-model`) requested on a backend or configuration that does not support it (fails closed). |
 | `502` | `x402_facilitator_error` | Local `x402` facilitator unreachable, timed out, or returned an unexpected / malformed / mismatched response. If emitted after `/settle` transmission began, the settlement outcome may be ambiguous and the authorization stays locked in the in-memory ledger. |
 | `503` | `busy` / `queue_timeout` / `x402_verify_busy` / `shutting_down` | `--max-queue 0` busy, waited longer than `--queue-timeout-s`, 16 concurrent `x402` `/verify` calls or 128 in-flight payment reservations saturated (`Retry-After: 1`), connection cap reached (64), or server draining on `SIGINT`/`SIGTERM`. |
 
@@ -190,3 +210,14 @@ print(resp.choices[0].message.content)
 ```
 
 For streaming, pass `stream=True` and inspect both `delta.content` and (when reasoning is enabled) `getattr(delta, "reasoning_content", None)`.
+
+For embeddings (when started with `--embed-model`):
+
+```python
+emb = client.embeddings.create(
+    model="embeddinggemma-2",
+    input=["pure Rust GPU inference engine"],
+    dimensions=256,
+)
+print(len(emb.data[0].embedding), emb.usage.prompt_tokens)
+```
