@@ -119,13 +119,12 @@ bounded FIFO for waiting requests:
   --snapshot-dir-mib N  Bonsai: disk budget in MiB for --snapshot-dir (default 4096)
   --adapter-dir <dir>   Bonsai: optional 0700 directory for hot-swap LoRA adapters
   --max-adapters N      Bonsai: resident LoRA adapters cached in RAM (1 to 64, default 8)
-  --public-system-cache opt-in public system-prompt-only prefix cache tier for
+  --public-system-cache Bonsai: opt-in public system-prompt-only prefix cache tier for
                         X-Slipstone-Cache-Policy: public-system-only
-  --prefix-timing-floor-ms N  pad fast prefix-cache TTFT up to N ms (0 to 60000)
-  --deterministic       Vosti/SamePath deterministic mode (fixed reduction order,
-                        no adaptive draft mutation, X-Slipstone-Deterministic)
-  --embed-model <dir>   optional compact Platonic JEPA checkpoint directory for
-                        POST /v1/embeddings (jepa_config.json + model.safetensors)
+  --prefix-timing-floor-ms N  pad fast prefix-cache TTFT up to N ms (0 to 60000;
+                        redacts cached_tokens in client usage while active)
+  --deterministic       Bonsai: single-token SamePath deterministic mode (disables
+                        speculation and lossy snapshots; emits X-Slipstone-Deterministic)
   --max-queue N         waiting requests allowed (0 to 32, default 8)
   --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)
   --max-sessions N      stored /v1/responses token-ID sessions (0 to 256, default 0)
@@ -144,8 +143,8 @@ bounded FIFO for waiting requests:
   --x402-settle-timeout-s S  facilitator /settle timeout (1 to 120, default 30)
   --x402-max-timeout-s S  advertised maxTimeoutSeconds (5 to 3600, default 120)
   --stdin-shutdown      exit when stdin closes
-  --scan-policy MODE    pre-flight metadata supply-chain scan (`warn`, `strict`,
-                        `off`; default `warn`)
+  --scan-policy MODE    opt-in pre-flight metadata supply-chain scan (`off`, `warn`,
+                        `strict`; default `off`; `strict` blocks High/Critical)
 
 Reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`) is set per request
 in the HTTP JSON body (`reasoning_effort` on chat, `reasoning.effort` on
@@ -295,7 +294,7 @@ struct Line {
     out: Option<String>,
     /// Original `--model` path for pre-flight supply-chain scanning.
     model_path: Option<String>,
-    /// `--scan-policy` for pre-flight scanning (`warn` by default).
+    /// `--scan-policy` for pre-flight scanning (`off` by default).
     scan_policy: slipstone_engine::scan::ScanPolicy,
 }
 
@@ -308,7 +307,7 @@ fn rewrite(command: &str, args: &[String]) -> Result<Line, String> {
     let mut out = Vec::with_capacity(args.len().saturating_add(4));
     let mut model = None;
     let mut model_path = None;
-    let mut scan_policy = slipstone_engine::scan::ScanPolicy::Warn;
+    let mut scan_policy = slipstone_engine::scan::ScanPolicy::Off;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {

@@ -89,10 +89,20 @@ where
     F: FnMut(u32) -> Vec<u8>,
 {
     let k = top_k.min(TOP_LOGPROBS_MAX);
+    // Unify `+inf` handling with `sampling::value(l)` (`+inf -> f32::MAX`) so
+    // ranking and log-softmax agree across every candidate token.
+    let norm_val = |v: f32| -> Option<f64> {
+        if v.is_nan() || v == f32::NEG_INFINITY {
+            None
+        } else {
+            Some(f64::from(value(v)))
+        }
+    };
     let mut max_logit = f64::NEG_INFINITY;
     for &v in logits {
-        let f = f64::from(v);
-        if f.is_finite() && f > max_logit {
+        if let Some(f) = norm_val(v)
+            && f > max_logit
+        {
             max_logit = f;
         }
     }
@@ -100,10 +110,9 @@ where
     let mut top: Vec<(u32, f64)> = Vec::with_capacity(k.saturating_add(1));
 
     for (idx, &v) in logits.iter().enumerate() {
-        let f = f64::from(v);
-        if !f.is_finite() {
+        let Some(f) = norm_val(v) else {
             continue;
-        }
+        };
         if max_logit.is_finite() {
             sum_exp += (f - max_logit).exp();
         }
@@ -128,23 +137,26 @@ where
         }
     }
 
-    let lse = if max_logit.is_finite() && sum_exp > 0.0 {
-        max_logit + sum_exp.ln()
+    // Subtract `max_logit` BEFORE subtracting `sum_exp.ln()` so extreme finite
+    // magnitudes (e.g. `2^80`) never absorb `ln(sum_exp)` into floating rounding.
+    let ln_sum_exp = if max_logit.is_finite() && sum_exp > 0.0 {
+        sum_exp.ln()
     } else {
         0.0
     };
-    let to_lp = |val: f64| -> f64 {
-        if val.is_finite() && max_logit.is_finite() && sum_exp > 0.0 {
-            (val - lse).min(0.0)
-        } else {
-            -9999.0
+    let to_lp = |val: Option<f64>| -> f64 {
+        match val {
+            Some(v) if max_logit.is_finite() && sum_exp > 0.0 => {
+                ((v - max_logit) - ln_sum_exp).min(0.0)
+            }
+            _ => -9999.0,
         }
     };
 
     let chosen_val = usize::try_from(chosen_id)
         .ok()
         .and_then(|i| logits.get(i).copied())
-        .map_or(f64::NEG_INFINITY, f64::from);
+        .and_then(norm_val);
     let chosen = TokenLogprobEntry {
         token_id: chosen_id,
         bytes: piece_of(chosen_id),
@@ -155,7 +167,7 @@ where
         .map(|(tid, val)| TokenLogprobEntry {
             token_id: tid,
             bytes: piece_of(tid),
-            logprob: to_lp(val),
+            logprob: to_lp(Some(val)),
         })
         .collect();
 

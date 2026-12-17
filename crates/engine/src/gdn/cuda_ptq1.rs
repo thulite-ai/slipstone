@@ -5123,4 +5123,110 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn cuda_lora_matches_f64_oracle() {
+        let Ok(cuda) = crate::ffi::cuda::Cuda::load() else {
+            return;
+        };
+        let Ok(dev) = cuda.device(0) else {
+            return;
+        };
+        let ctx = dev.context().unwrap();
+        let stream = ctx.stream().unwrap();
+        let ptq = Ptq1CudaKernels::load(&ctx).unwrap();
+
+        for &(batch_n, in_dim, out_dim, rank) in &[
+            (1_usize, 512_usize, 384_usize, 4_usize),
+            (1_usize, 1024, 512, 32),
+            (4_usize, 768, 512, 64),
+        ] {
+            let scale = 16.0_f32 / (rank as f32);
+            let x: Vec<f32> = (0..batch_n * in_dim)
+                .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02)
+                .collect();
+            let a_w: Vec<f32> = (0..rank * in_dim)
+                .map(|i| (((i * 19) % 89) as f32 - 44.0) * 0.015)
+                .collect();
+            let b_w: Vec<f32> = (0..out_dim * rank)
+                .map(|i| (((i * 23) % 83) as f32 - 41.0) * 0.015)
+                .collect();
+            let y0: Vec<f32> = (0..batch_n * out_dim)
+                .map(|i| (((i * 11) % 53) as f32 - 26.0) * 0.05)
+                .collect();
+
+            let pair = crate::lora::LoraPair {
+                layer: 0,
+                target: crate::lora::LoraTarget::QProj,
+                rank,
+                in_dim,
+                out_dim,
+                scale,
+                a: a_w.clone(),
+                b: b_w.clone(),
+            };
+            let mut y_ref = y0.clone();
+            crate::lora::lora_apply_ref_f64(&pair, &x, &mut y_ref, batch_n).unwrap();
+
+            let d_x = DeviceSlice::upload(&ctx, &x).unwrap();
+            let d_a = DeviceSlice::upload(&ctx, &a_w).unwrap();
+            let d_b = DeviceSlice::upload(&ctx, &b_w).unwrap();
+            let mut d_h = DeviceSlice::<f32>::zeroed(&ctx, batch_n * rank).unwrap();
+            let mut d_y = DeviceSlice::upload(&ctx, &y0).unwrap();
+
+            ptq.lora_add_f32(
+                &stream, &d_x, &d_a, &d_b, &mut d_h, &mut d_y, batch_n, in_dim, out_dim, rank,
+                scale,
+            )
+            .unwrap();
+            let y_gpu = d_y.read_on(&stream).unwrap();
+            assert!(
+                y_gpu.iter().all(|v| v.is_finite()),
+                "CUDA LoRA produced non-finite output for B={batch_n} in={in_dim} out={out_dim} r={rank}"
+            );
+            let max_err = y_gpu
+                .iter()
+                .zip(y_ref.iter())
+                .map(|(g, r)| (g - r).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err < 1e-4,
+                "CUDA LoRA mismatch for B={batch_n} in={in_dim} out={out_dim} r={rank}: max_err={max_err}"
+            );
+
+            // Zero-B identity: zero B weights must leave y bit-exact with y0.
+            let d_b_zero = DeviceSlice::upload(&ctx, &vec![0.0_f32; out_dim * rank]).unwrap();
+            let mut d_y_zero = DeviceSlice::upload(&ctx, &y0).unwrap();
+            ptq.lora_add_f32(
+                &stream,
+                &d_x,
+                &d_a,
+                &d_b_zero,
+                &mut d_h,
+                &mut d_y_zero,
+                batch_n,
+                in_dim,
+                out_dim,
+                rank,
+                scale,
+            )
+            .unwrap();
+            let y_zero_gpu = d_y_zero.read_on(&stream).unwrap();
+            assert!(
+                y_zero_gpu
+                    .iter()
+                    .zip(y0.iter())
+                    .all(|(g, orig)| g.to_bits() == orig.to_bits()),
+                "CUDA LoRA zero-B identity failed for B={batch_n} in={in_dim} out={out_dim} r={rank}"
+            );
+
+            // VRAM zeroization check (`DeviceSlice::zero_all_words`).
+            d_a.zero_all_words().unwrap();
+            d_b.zero_all_words().unwrap();
+            d_h.zero_all_words().unwrap();
+            assert!(d_a.read_on(&stream).unwrap().iter().all(|&v| v == 0.0));
+            assert!(d_b.read_on(&stream).unwrap().iter().all(|&v| v == 0.0));
+            assert!(d_h.read_on(&stream).unwrap().iter().all(|&v| v == 0.0));
+        }
+    }
 }

@@ -8,13 +8,13 @@ probability cosine similarity, JSON-schema validity, and prefix-cache hit parity
 Examples:
   # Cross-engine differential parity (e.g., vLLM or llama-server vs Slipstone)
   python3 benchmarks/diff_parity.py compare \
-      --ref-url http://127.0.0.1:8000 --ref-model bonsai-27b \
-      --cand-url http://127.0.0.1:8080 --cand-model bonsai-27b \
+      --ref-url http://127.0.0.1:8000 --ref-model bonsai-2.5-27b \
+      --cand-url http://127.0.0.1:8080 --cand-model bonsai-2.5-27b \
       --top-logprobs 10 --max-tokens 64
 
   # Single-endpoint cold vs warm prefix-cache parity check
   python3 benchmarks/diff_parity.py prefix \
-      --cand-url http://127.0.0.1:8080 --cand-model bonsai-27b \
+      --cand-url http://127.0.0.1:8080 --cand-model bonsai-2.5-27b \
       --top-logprobs 10 --max-tokens 64
 
   # Offline self-test (in-process mock OpenAI servers; no GPU needed)
@@ -134,25 +134,36 @@ def extract_token_records(resp: dict[str, Any]) -> tuple[str, list[dict[str, Any
     return content, records, cached
 
 
-def top_distribution(entry: dict[str, Any]) -> dict[str, float]:
-    dist: dict[str, float] = {}
+def token_key(entry: dict[str, Any]) -> tuple[int, ...]:
+    """Canonical token identity using exact byte array when present (preventing
+    distinct raw-byte tokens that display as U+FFFD from aliasing)."""
+    raw_bytes = entry.get("bytes")
+    if isinstance(raw_bytes, list) and all(isinstance(b, int) and 0 <= b <= 255 for b in raw_bytes):
+        return tuple(raw_bytes)
+    return tuple(str(entry.get("token", "")).encode("utf-8", errors="surrogatepass"))
+
+
+def top_distribution(entry: dict[str, Any]) -> dict[tuple[int, ...], float]:
+    dist: dict[tuple[int, ...], float] = {}
     tops = entry.get("top_logprobs") or []
-    if not tops and "token" in entry and "logprob" in entry:
-        tops = [{"token": entry["token"], "logprob": entry["logprob"]}]
+    if not tops and "logprob" in entry and ("bytes" in entry or "token" in entry):
+        tops = [entry]
     for item in tops:
-        tok = str(item.get("token", ""))
+        key = token_key(item)
         lp = float(item.get("logprob", -9999.0))
         if math.isfinite(lp):
-            dist[tok] = math.exp(min(0.0, lp))
+            dist[key] = math.exp(min(0.0, lp))
     return dist
 
 
 def compare_distributions(
-    ref_dist: dict[str, float], cand_dist: dict[str, float], eps: float = 1e-12
+    ref_dist: dict[tuple[int, ...], float],
+    cand_dist: dict[tuple[int, ...], float],
+    eps: float = 1e-12,
 ) -> tuple[float, float, float]:
     keys = sorted(set(ref_dist.keys()) | set(cand_dist.keys()))
     if not keys:
-        return 0.0, 0.0, 1.0
+        return float("inf"), float("inf"), 0.0
     p_raw = [max(ref_dist.get(k, 0.0), eps) for k in keys]
     q_raw = [max(cand_dist.get(k, 0.0), eps) for k in keys]
     ps = sum(p_raw)
@@ -176,6 +187,48 @@ def compare_distributions(
     return max(0.0, sym_kl), max(0.0, js), cos
 
 
+def validate_json_schema(value: Any, schema: dict[str, Any]) -> bool:
+    """Validate a parsed JSON value against a strict JSON Schema subset
+    (`type`, `properties`, `required`, `additionalProperties`, `items`, `enum`)."""
+    if "enum" in schema and value not in schema["enum"]:
+        return False
+    want_type = schema.get("type")
+    if want_type == "object":
+        if not isinstance(value, dict):
+            return False
+        for req_k in schema.get("required") or []:
+            if req_k not in value:
+                return False
+        props = schema.get("properties") or {}
+        if schema.get("additionalProperties") is False:
+            for k in value:
+                if k not in props:
+                    return False
+        for k, sub in props.items():
+            if k in value and isinstance(sub, dict):
+                if not validate_json_schema(value[k], sub):
+                    return False
+        return True
+    if want_type == "array":
+        if not isinstance(value, list):
+            return False
+        items_schema = schema.get("items")
+        if isinstance(items_schema, dict):
+            return all(validate_json_schema(el, items_schema) for el in value)
+        return True
+    if want_type == "string":
+        return isinstance(value, str)
+    if want_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if want_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if want_type == "boolean":
+        return isinstance(value, bool)
+    if want_type == "null":
+        return value is None
+    return True
+
+
 def argmax_margin(entry: dict[str, Any]) -> float | None:
     tops = entry.get("top_logprobs") or []
     vals = sorted(
@@ -192,6 +245,8 @@ def compare_responses(
     ref_resp: dict[str, Any],
     cand_resp: dict[str, Any],
     expect_json: bool = False,
+    json_schema: dict[str, Any] | None = None,
+    require_warm_cache: bool = False,
 ) -> dict[str, Any]:
     ref_text, ref_recs, ref_cached = extract_token_records(ref_resp)
     cand_text, cand_recs, cand_cached = extract_token_records(cand_resp)
@@ -206,19 +261,20 @@ def compare_responses(
     cos_vals: list[float] = []
     margins: list[float] = []
 
+    # Score positions up to and including the first divergence (where both models
+    # still share identical prefix history); stop after divergence to avoid
+    # scoring misaligned suffixes.
     for i in range(n_cmp):
         r = ref_recs[i]
         c = cand_recs[i]
-        r_tok = str(r.get("token", ""))
-        c_tok = str(c.get("token", ""))
-        if r_tok == c_tok:
-            matches += 1
-        elif first_div is None:
-            first_div = i
+        r_key = token_key(r)
+        c_key = token_key(c)
         r_lp = float(r.get("logprob", -9999.0))
         c_lp = float(c.get("logprob", -9999.0))
         if math.isfinite(r_lp) and math.isfinite(c_lp):
             max_abs_lp = max(max_abs_lp, abs(r_lp - c_lp))
+        else:
+            max_abs_lp = float("inf")
         skl, js, cos = compare_distributions(top_distribution(r), top_distribution(c))
         kl_vals.append(skl)
         js_vals.append(js)
@@ -226,34 +282,55 @@ def compare_responses(
         m = argmax_margin(r)
         if m is not None:
             margins.append(m)
+        if r_key == c_key:
+            matches += 1
+        else:
+            first_div = i
+            break
 
     if first_div is None and n_ref != n_cand:
         first_div = n_cmp
 
     denom = max(n_ref, n_cand)
-    exact_rate = (matches / denom) if denom > 0 else (1.0 if ref_text == cand_text else 0.0)
+    has_scored_tokens = n_ref > 0 and n_cand > 0 and len(kl_vals) > 0
+    exact_rate = (matches / denom) if denom > 0 else 0.0
     json_valid: bool | None = None
-    if expect_json:
+    if expect_json or json_schema is not None:
         try:
-            json.loads(cand_text)
-            json_valid = True
+            parsed_json = json.loads(cand_text)
+            json_valid = (
+                validate_json_schema(parsed_json, json_schema)
+                if isinstance(json_schema, dict)
+                else True
+            )
         except json.JSONDecodeError:
             json_valid = False
+
+    warm_cache_hit = (not require_warm_cache) or (cand_cached > 0)
 
     return {
         "id": prompt_id,
         "ref_tokens": n_ref,
         "cand_tokens": n_cand,
+        "scored_positions": len(kl_vals),
+        "has_scored_tokens": has_scored_tokens,
         "exact_token_match_rate": round(exact_rate, 6),
         "first_divergence_pos": first_div,
-        "max_abs_chosen_logprob_diff": round(max_abs_lp, 6),
-        "mean_sym_kl_nats": round(sum(kl_vals) / len(kl_vals), 6) if kl_vals else 0.0,
-        "max_js_divergence_nats": round(max(js_vals), 6) if js_vals else 0.0,
-        "min_prob_cosine": round(min(cos_vals), 6) if cos_vals else 1.0,
+        "max_abs_chosen_logprob_diff": round(max_abs_lp, 6) if math.isfinite(max_abs_lp) else None,
+        "mean_sym_kl_nats": (
+            round(sum(kl_vals) / len(kl_vals), 6)
+            if (kl_vals and all(math.isfinite(x) for x in kl_vals))
+            else None
+        ),
+        "max_js_divergence_nats": (
+            round(max(js_vals), 6) if (js_vals and all(math.isfinite(x) for x in js_vals)) else None
+        ),
+        "min_prob_cosine": round(min(cos_vals), 6) if cos_vals else 0.0,
         "mean_ref_argmax_margin": round(sum(margins) / len(margins), 6) if margins else None,
         "ref_cached_tokens": ref_cached,
         "cand_cached_tokens": cand_cached,
-        "text_identical": ref_text == cand_text,
+        "warm_cache_hit": warm_cache_hit,
+        "text_identical": bool(ref_text) and ref_text == cand_text,
         "json_valid": json_valid,
     }
 
@@ -275,6 +352,7 @@ def build_payload(
     top_logprobs: int,
     temperature: float,
     seed: int,
+    reasoning_effort: str | None = "none",
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": model,
@@ -286,9 +364,20 @@ def build_payload(
         "logprobs": True,
         "top_logprobs": top_logprobs,
     }
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     if "response_format" in item:
         payload["response_format"] = item["response_format"]
     return payload
+
+
+def extract_schema(item: dict[str, Any]) -> dict[str, Any] | None:
+    rf = item.get("response_format")
+    if isinstance(rf, dict) and rf.get("type") == "json_schema":
+        js = rf.get("json_schema")
+        if isinstance(js, dict) and isinstance(js.get("schema"), dict):
+            return js["schema"]
+    return None
 
 
 def evaluate_suite(
@@ -296,25 +385,56 @@ def evaluate_suite(
     max_kl: float,
     min_cosine: float,
     min_token_match: float,
+    max_chosen_diff: float = 0.25,
 ) -> tuple[bool, dict[str, Any]]:
-    worst_kl = max((r["mean_sym_kl_nats"] for r in results), default=0.0)
-    worst_cos = min((r["min_prob_cosine"] for r in results), default=1.0)
-    worst_match = min((r["exact_token_match_rate"] for r in results), default=1.0)
+    if not results:
+        return False, {
+            "passed": False,
+            "error": "empty prompt suite",
+            "prompts": 0,
+            "results": [],
+        }
+    missing_scores = any(not r.get("has_scored_tokens", False) for r in results)
+    kl_list = [
+        r["mean_sym_kl_nats"] for r in results if isinstance(r.get("mean_sym_kl_nats"), (int, float))
+    ]
+    diff_list = [
+        r["max_abs_chosen_logprob_diff"]
+        for r in results
+        if isinstance(r.get("max_abs_chosen_logprob_diff"), (int, float))
+    ]
+    worst_kl = max(kl_list) if len(kl_list) == len(results) else float("inf")
+    worst_chosen_diff = max(diff_list) if len(diff_list) == len(results) else float("inf")
+    worst_cos = min(r["min_prob_cosine"] for r in results)
+    worst_match = min(r["exact_token_match_rate"] for r in results)
     bad_json = any(r["json_valid"] is False for r in results)
+    bad_cache = any(r.get("warm_cache_hit") is False for r in results)
     passed = (
-        worst_kl <= max_kl
+        not missing_scores
+        and math.isfinite(worst_kl)
+        and worst_kl <= max_kl
+        and math.isfinite(worst_chosen_diff)
+        and worst_chosen_diff <= max_chosen_diff
         and worst_cos >= min_cosine
         and worst_match >= min_token_match
         and not bad_json
+        and not bad_cache
     )
     summary = {
         "passed": passed,
         "prompts": len(results),
-        "worst_mean_sym_kl_nats": worst_kl,
+        "missing_scores": missing_scores,
+        "bad_json": bad_json,
+        "bad_cache": bad_cache,
+        "worst_mean_sym_kl_nats": worst_kl if math.isfinite(worst_kl) else None,
+        "worst_max_abs_chosen_logprob_diff": (
+            worst_chosen_diff if math.isfinite(worst_chosen_diff) else None
+        ),
         "worst_min_prob_cosine": worst_cos,
         "worst_exact_token_match_rate": worst_match,
         "thresholds": {
             "max_kl": max_kl,
+            "max_chosen_diff": max_chosen_diff,
             "min_cosine": min_cosine,
             "min_token_match": min_token_match,
         },
@@ -408,7 +528,15 @@ def run_self_test() -> int:
             pl = build_payload("mock", p, 32, 5, 0.0, 42)
             r1 = post_chat(urls[0], pl)
             r2 = post_chat(urls[1], pl)
-            same_res.append(compare_responses(p["id"], r1, r2, "response_format" in p))
+            same_res.append(
+                compare_responses(
+                    p["id"],
+                    r1,
+                    r2,
+                    expect_json="response_format" in p,
+                    json_schema=extract_schema(p),
+                )
+            )
         ok_same, sum_same = evaluate_suite(same_res, max_kl=0.05, min_cosine=0.99, min_token_match=1.0)
         if not ok_same:
             print(f"SELF-TEST FAIL (expected pass): {json.dumps(sum_same)}", file=sys.stderr)
@@ -426,12 +554,99 @@ def run_self_test() -> int:
             print("SELF-TEST FAIL (drifted candidate unexpectedly passed)", file=sys.stderr)
             return 1
 
+        # 3. Negative controls: empty suite, missing logprobs, distinct byte tokens
+        #    displaying as U+FFFD, invalid JSON schema ({}), and warm prefix check
+        #    with 0 cached tokens must ALL fail.
+        neg_empty, _ = evaluate_suite([], 0.05, 0.99, 1.0)
+        no_lp = {"choices": [{"message": {"content": "hi"}, "logprobs": None}]}
+        neg_no_lp, _ = evaluate_suite([compare_responses("nolp", no_lp, no_lp)], 0.05, 0.99, 1.0)
+        fffd_a = {
+            "choices": [
+                {
+                    "message": {"content": "\ufffd"},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "\ufffd",
+                                "bytes": [0xC3],
+                                "logprob": -0.01,
+                                "top_logprobs": [{"token": "\ufffd", "bytes": [0xC3], "logprob": -0.01}],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        fffd_b = {
+            "choices": [
+                {
+                    "message": {"content": "\ufffd"},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "\ufffd",
+                                "bytes": [0xE2],
+                                "logprob": -0.01,
+                                "top_logprobs": [{"token": "\ufffd", "bytes": [0xE2], "logprob": -0.01}],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        neg_fffd, _ = evaluate_suite([compare_responses("fffd", fffd_a, fffd_b)], 0.05, 0.99, 1.0)
+        bad_schema_resp = {
+            "choices": [
+                {
+                    "message": {"content": "{}"},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "{}",
+                                "bytes": [123, 125],
+                                "logprob": -0.01,
+                                "top_logprobs": [{"token": "{}", "bytes": [123, 125], "logprob": -0.01}],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        neg_schema, _ = evaluate_suite(
+            [
+                compare_responses(
+                    "schema",
+                    bad_schema_resp,
+                    bad_schema_resp,
+                    expect_json=True,
+                    json_schema=extract_schema(DEFAULT_PROMPTS[2]),
+                )
+            ],
+            0.05,
+            0.99,
+            1.0,
+        )
+        neg_cache, _ = evaluate_suite(
+            [compare_responses("cache0", bad_schema_resp, bad_schema_resp, require_warm_cache=True)],
+            0.05,
+            0.99,
+            1.0,
+        )
+        if any([neg_empty, neg_no_lp, neg_fffd, neg_schema, neg_cache]):
+            print(
+                f"SELF-TEST FAIL (negative control passed: empty={neg_empty} no_lp={neg_no_lp} "
+                f"fffd={neg_fffd} schema={neg_schema} cache0={neg_cache})",
+                file=sys.stderr,
+            )
+            return 1
+
         print(
             json.dumps(
                 {
                     "self_test": "ok",
                     "identical_passed": ok_same,
                     "drift_detected": not ok_drift,
+                    "negative_controls_rejected": True,
                     "prompts_checked": len(same_res),
                 },
                 indent=2,
@@ -470,8 +685,10 @@ def main() -> int:
         sp.add_argument("--temperature", type=float, default=0.0)
         sp.add_argument("--seed", type=int, default=42)
         sp.add_argument("--max-kl", type=float, default=0.05)
+        sp.add_argument("--max-chosen-diff", type=float, default=0.25)
         sp.add_argument("--min-cosine", type=float, default=0.99)
         sp.add_argument("--min-token-match", type=float, default=0.95)
+        sp.add_argument("--reasoning-effort", default="none")
         sp.add_argument("--out", default=None)
 
     args = parser.parse_args()
@@ -488,21 +705,45 @@ def main() -> int:
         for item in prompts:
             pid = str(item.get("id", f"prompt_{len(results)}"))
             expect_json = "response_format" in item
+            schema = extract_schema(item)
             ref_pl = build_payload(
-                args.ref_model, item, args.max_tokens, args.top_logprobs, args.temperature, args.seed
+                args.ref_model,
+                item,
+                args.max_tokens,
+                args.top_logprobs,
+                args.temperature,
+                args.seed,
+                args.reasoning_effort,
             )
             cand_pl = build_payload(
-                args.cand_model, item, args.max_tokens, args.top_logprobs, args.temperature, args.seed
+                args.cand_model,
+                item,
+                args.max_tokens,
+                args.top_logprobs,
+                args.temperature,
+                args.seed,
+                args.reasoning_effort,
             )
             ref_resp = post_chat(args.ref_url, ref_pl, api_key=args.ref_api_key)
             cand_resp = post_chat(args.cand_url, cand_pl, api_key=args.cand_api_key)
-            results.append(compare_responses(pid, ref_resp, cand_resp, expect_json))
+            results.append(
+                compare_responses(
+                    pid, ref_resp, cand_resp, expect_json=expect_json, json_schema=schema
+                )
+            )
     else:
         for idx, item in enumerate(prompts):
             pid = str(item.get("id", f"prompt_{idx}"))
             expect_json = "response_format" in item
+            schema = extract_schema(item)
             pl = build_payload(
-                args.cand_model, item, args.max_tokens, args.top_logprobs, args.temperature, args.seed
+                args.cand_model,
+                item,
+                args.max_tokens,
+                args.top_logprobs,
+                args.temperature,
+                args.seed,
+                args.reasoning_effort,
             )
             scope_cold = hashlib.sha256(f"diff-cold-{pid}-{time.time_ns()}".encode()).hexdigest()
             scope_warm = hashlib.sha256(f"diff-warm-{pid}-{time.time_ns()}".encode()).hexdigest()
@@ -525,13 +766,23 @@ def main() -> int:
                 api_key=args.cand_api_key,
                 extra_headers={"X-Slipstone-Scope": scope_warm},
             )
-            results.append(compare_responses(pid, cold, warm, expect_json))
+            results.append(
+                compare_responses(
+                    pid,
+                    cold,
+                    warm,
+                    expect_json=expect_json,
+                    json_schema=schema,
+                    require_warm_cache=True,
+                )
+            )
 
     passed, summary = evaluate_suite(
         results,
         max_kl=args.max_kl,
         min_cosine=args.min_cosine,
         min_token_match=args.min_token_match,
+        max_chosen_diff=args.max_chosen_diff,
     )
     rendered = json.dumps(summary, indent=2)
     if args.out:

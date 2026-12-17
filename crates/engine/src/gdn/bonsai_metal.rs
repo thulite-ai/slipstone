@@ -52,7 +52,7 @@ use crate::inkling2::schema::{AnswerGuide, Constraint as _};
 use crate::inkling2::schema_fast::Advance as _;
 use crate::inkling2::serve::{
     CachePolicy, Generated, HttpError, Model, PromptDialect, SpeculativeStats, StreamSinkEvent,
-    Turn, public_system_scope_digest,
+    Turn, effective_execution_scope, public_system_scope_digest,
 };
 use crate::inkling2::shape;
 use crate::sampling::{History, PenalizedLogits, Sampler, SamplingOptions, sample_guided_scores};
@@ -1343,6 +1343,12 @@ impl BonsaiMetalEngine {
     #[must_use]
     pub const fn has_active_lora(&self) -> bool {
         self.active_lora.is_some()
+    }
+
+    /// Content digest of the currently active Metal `LoRA` adapter, if any.
+    #[must_use]
+    pub fn active_lora_digest(&self) -> Option<[u8; 32]> {
+        self.active_lora.as_ref().map(|l| l.digest)
     }
 
     /// Overwrite active GPU LoRA buffers with zeros and unbind the adapter
@@ -4404,7 +4410,7 @@ impl BonsaiMetalEngine {
         let before = self.mtp_stats;
         let out = self.step_mtp_until(tok, k, stop_tok)?;
         let drafted = self.mtp_stats.drafted - before.drafted;
-        if stop_tok.is_none_or(|s| out.last() != Some(&s)) {
+        if drafted > 0 && stop_tok.is_none_or(|s| out.last() != Some(&s)) {
             self.draft_policy
                 .observe(drafted, self.mtp_stats.accepted - before.accepted);
         }
@@ -4433,7 +4439,7 @@ impl BonsaiMetalEngine {
         if avail == 0 {
             return Err(shape("bonsai_metal_mtp", "context length exceeded"));
         }
-        let k_draft = if self.mtp.is_some() {
+        let k_draft = if self.mtp.is_some() && !self.has_active_lora() && !self.deterministic {
             n_draft
                 .min(MAX_METAL_DRAFT_LEN)
                 .min(avail.saturating_sub(1))
@@ -5326,7 +5332,11 @@ where
             let own = vocab_pieces
                 .get(raw_greedy as usize)
                 .map_or(&[][..], Vec::as_slice);
-            if !is_eos(raw_greedy) && !own.is_empty() && g.can_advance_bytes(own) {
+            if !is_eos(raw_greedy)
+                && !own.is_empty()
+                && (answer_begun || !blank(own))
+                && g.can_advance_bytes(own)
+            {
                 let _ = g.advance(own);
                 return Ok((raw_greedy, false));
             }
@@ -5828,6 +5838,10 @@ impl Model for BonsaiMetalServeModel {
             .map_or(0, crate::lora::LoraAdapterStore::loaded_count)
     }
 
+    fn supports_deterministic(&self) -> bool {
+        true
+    }
+
     fn set_deterministic(&mut self, enabled: bool) {
         self.opts.deterministic = enabled;
         self.engine.set_deterministic(enabled);
@@ -5962,12 +5976,18 @@ impl Model for BonsaiMetalServeModel {
         //    - `PublicSystemOnly`: domain-separated `PUBLIC_SYSTEM_SCOPE` capped
         //      strictly at the verified `system_prefix` boundary (no user turns).
         //    - `Private`: strict per-`X-Slipstone-Scope` live/RAM/disk reuse.
+        let det = self.opts.deterministic;
+        self.engine.set_deterministic(det);
         let policy = self.cache_policy;
         let track_live = policy == CachePolicy::Private;
-        let req_scope = match policy {
-            CachePolicy::PublicSystemOnly => public_system_scope_digest(),
+        let base_req_scope = match policy {
+            CachePolicy::PublicSystemOnly => crate::lora::effective_adapter_scope(
+                public_system_scope_digest(),
+                self.engine.active_lora_digest(),
+            ),
             CachePolicy::Private | CachePolicy::Bypass => self.current_scope,
         };
+        let req_scope = effective_execution_scope(base_req_scope, det);
         let max_cache_len = match policy {
             CachePolicy::Private => prompt.len().saturating_sub(1),
             CachePolicy::PublicSystemOnly => system_prefix
@@ -6151,8 +6171,6 @@ impl Model for BonsaiMetalServeModel {
                 .windows(2)
                 .last()
                 .is_some_and(|w| w.first().copied() == Some(sp.think_open));
-        let det = self.opts.deterministic;
-        self.engine.set_deterministic(det);
         let req = self.sampling;
         let seed = req
             .seed

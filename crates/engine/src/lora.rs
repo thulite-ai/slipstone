@@ -23,7 +23,7 @@
     reason = "ML acronyms (LoRA, SwiGLU, GGUF, PEFT)"
 )]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -51,6 +51,19 @@ pub const DEFAULT_MAX_ADAPTERS: usize = 8;
 
 /// Hard upper cap for `--max-adapters`.
 pub const MAX_ADAPTERS_LIMIT: usize = 64;
+
+/// Maximum top-level entries indexed in `--adapter-dir` for digest lookups.
+const MAX_INDEXED_ENTRIES: usize = 256;
+
+/// Bonsai 2.5 / Qwen3.5 GDN V-head layout constants used to convert Hugging Face
+/// PEFT grouped `[nk, rep, hd]` GDN adapters into Slipstone / GGUF tiled
+/// `[rep, nk, hd]` layout (`llama.cpp` `convert_lora_to_gguf.py` convention).
+const BONSAI_GDN_NK: usize = 16;
+const BONSAI_GDN_REP: usize = 3;
+const BONSAI_GDN_HD: usize = 128;
+const BONSAI_GDN_QK_DIM: usize = BONSAI_GDN_NK * BONSAI_GDN_HD * 2;
+const BONSAI_GDN_V_DIM: usize = BONSAI_GDN_NK * BONSAI_GDN_REP * BONSAI_GDN_HD;
+const BONSAI_GDN_QKV_DIM: usize = BONSAI_GDN_QK_DIM + BONSAI_GDN_V_DIM;
 
 /// Maximum allowed length for `X-Slipstone-Adapter` header values.
 pub const MAX_ADAPTER_SELECTOR_LEN: usize = 128;
@@ -454,11 +467,64 @@ pub fn lora_apply_ref_f64(
 }
 
 /// Fail-closed content-addressed LoRA adapter directory (`--adapter-dir`, `0700`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FileStamp {
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct EntryStamp {
+    primary: FileStamp,
+    secondary: FileStamp,
+}
+
+fn stamp_of(meta: &fs::Metadata) -> FileStamp {
+    FileStamp {
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+    }
+}
+
+fn entry_stamp(path: &Path, is_dir: bool) -> Option<EntryStamp> {
+    if is_dir {
+        let cfg = fs::symlink_metadata(path.join("adapter_config.json")).ok()?;
+        let st = fs::symlink_metadata(path.join("adapter_model.safetensors")).ok()?;
+        if cfg.file_type().is_symlink()
+            || !cfg.is_file()
+            || st.file_type().is_symlink()
+            || !st.is_file()
+        {
+            return None;
+        }
+        Some(EntryStamp {
+            primary: stamp_of(&cfg),
+            secondary: stamp_of(&st),
+        })
+    } else {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        Some(EntryStamp {
+            primary: stamp_of(&meta),
+            secondary: FileStamp::default(),
+        })
+    }
+}
+
+/// Fail-closed content-addressed LoRA adapter directory (`--adapter-dir`, `0700`).
 #[derive(Debug)]
 pub struct LoraAdapterStore {
     root: PathBuf,
     max_adapters: usize,
     loaded: VecDeque<LoraAdapter>,
+    digest_index: HashMap<[u8; SHA256_BYTES], (PathBuf, String, bool)>,
+    scanned_entries: HashMap<PathBuf, EntryStamp>,
     hits: u64,
     loads: u64,
     evictions: u64,
@@ -502,6 +568,8 @@ impl LoraAdapterStore {
             root: dir,
             max_adapters: cap,
             loaded: VecDeque::new(),
+            digest_index: HashMap::new(),
+            scanned_entries: HashMap::new(),
             hits: 0,
             loads: 0,
             evictions: 0,
@@ -589,8 +657,32 @@ impl LoraAdapterStore {
         Some(digest)
     }
 
+    fn record_index(
+        &mut self,
+        path: PathBuf,
+        stem: String,
+        is_dir: bool,
+        stamp: Option<EntryStamp>,
+        digest: [u8; SHA256_BYTES],
+    ) {
+        if self.digest_index.len() >= MAX_INDEXED_ENTRIES {
+            self.digest_index.clear();
+        }
+        if self.scanned_entries.len() >= MAX_INDEXED_ENTRIES {
+            self.scanned_entries.clear();
+        }
+        if let Some(st) = stamp {
+            self.scanned_entries.insert(path.clone(), st);
+        }
+        self.digest_index.insert(digest, (path, stem, is_dir));
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "direct lookup plus bounded metadata-stamped digest scan"
+    )]
     fn load_from_disk(
-        &self,
+        &mut self,
         selector: &str,
         want_digest: Option<[u8; SHA256_BYTES]>,
     ) -> Result<LoraAdapter, String> {
@@ -601,10 +693,22 @@ impl LoraAdapterStore {
                 return Err(format!("adapter {selector:?} is a symlink (refused)"));
             }
             if meta.is_dir() {
-                return load_peft_dir(&direct_dir, selector);
+                let stamp = entry_stamp(&direct_dir, true);
+                let adapter = load_peft_dir(&direct_dir, selector)?;
+                self.record_index(direct_dir, selector.to_owned(), true, stamp, adapter.digest);
+                return Ok(adapter);
             }
             if meta.is_file() {
-                return load_gguf_adapter(&direct_dir, selector);
+                let stamp = entry_stamp(&direct_dir, false);
+                let adapter = load_gguf_adapter(&direct_dir, selector)?;
+                self.record_index(
+                    direct_dir,
+                    selector.to_owned(),
+                    false,
+                    stamp,
+                    adapter.digest,
+                );
+                return Ok(adapter);
             }
         }
         let direct_gguf = self.root.join(format!("{selector}.gguf"));
@@ -613,20 +717,57 @@ impl LoraAdapterStore {
                 return Err(format!("adapter {selector:?} is a symlink (refused)"));
             }
             if meta.is_file() {
-                return load_gguf_adapter(&direct_gguf, selector);
+                let stamp = entry_stamp(&direct_gguf, false);
+                let adapter = load_gguf_adapter(&direct_gguf, selector)?;
+                self.record_index(
+                    direct_gguf,
+                    selector.to_owned(),
+                    false,
+                    stamp,
+                    adapter.digest,
+                );
+                return Ok(adapter);
             }
         }
 
-        // 2. If selector is a 64-hex digest, scan top-level entries for a matching digest.
+        // 2. If selector is a 64-hex digest, check our bounded index first and only
+        //    re-read top-level entries whose metadata stamp is new or modified.
         if let Some(want) = want_digest {
+            if let Some((path, stem, is_dir)) = self.digest_index.get(&want).cloned() {
+                let loaded = if is_dir {
+                    load_peft_dir(&path, &stem)
+                } else {
+                    load_gguf_adapter(&path, &stem)
+                };
+                if let Ok(adapter) = loaded
+                    && adapter.digest == want
+                {
+                    return Ok(adapter);
+                }
+                self.digest_index.remove(&want);
+                self.scanned_entries.remove(&path);
+            }
             let entries =
                 fs::read_dir(&self.root).map_err(|e| format!("read --adapter-dir: {e}"))?;
+            let mut visited = 0_usize;
             for entry in entries.flatten() {
+                if visited >= MAX_INDEXED_ENTRIES {
+                    break;
+                }
+                visited = visited.saturating_add(1);
                 let path = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&path) else {
                     continue;
                 };
                 if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let is_dir = meta.is_dir();
+                let is_gguf = meta.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+                if !is_dir && !is_gguf {
                     continue;
                 }
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -635,21 +776,28 @@ impl LoraAdapterStore {
                 if !validate_adapter_selector(stem) {
                     continue;
                 }
-                let loaded = if meta.is_dir() {
-                    load_peft_dir(&path, stem)
-                } else if meta.is_file()
-                    && path
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-                {
-                    load_gguf_adapter(&path, stem)
-                } else {
+                let Some(stamp) = entry_stamp(&path, is_dir) else {
                     continue;
                 };
-                if let Ok(adapter) = loaded
-                    && adapter.digest == want
-                {
-                    return Ok(adapter);
+                if self.scanned_entries.get(&path) == Some(&stamp) {
+                    continue;
+                }
+                let loaded = if is_dir {
+                    load_peft_dir(&path, stem)
+                } else {
+                    load_gguf_adapter(&path, stem)
+                };
+                if self.scanned_entries.len() >= MAX_INDEXED_ENTRIES {
+                    self.scanned_entries.clear();
+                }
+                self.scanned_entries.insert(path.clone(), stamp);
+                if let Ok(adapter) = loaded {
+                    let digest = adapter.digest;
+                    let stem_owned = stem.to_owned();
+                    self.record_index(path, stem_owned, is_dir, Some(stamp), digest);
+                    if digest == want {
+                        return Ok(adapter);
+                    }
                 }
             }
         }
@@ -709,10 +857,52 @@ pub fn load_peft_dir(dir: &Path, name: &str) -> Result<LoraAdapter, String> {
     };
     let find_field =
         |key: &str| -> Option<&Json> { members.iter().find(|(k, _)| k == key).map(|(_, v)| v) };
-    if let Some(Json::String(pt)) = find_field("peft_type")
-        && !pt.eq_ignore_ascii_case("LORA")
-    {
-        return Err(format!("adapter_config.json: unsupported peft_type {pt:?}"));
+    match find_field("peft_type") {
+        None | Some(Json::Null) => {}
+        Some(Json::String(pt)) if pt.eq_ignore_ascii_case("LORA") => {}
+        Some(other) => {
+            return Err(format!(
+                "adapter_config.json: unsupported peft_type {other:?}"
+            ));
+        }
+    }
+    let use_rslora = match find_field("use_rslora") {
+        None | Some(Json::Null | Json::Bool(false)) => false,
+        Some(Json::Bool(true)) => true,
+        Some(_) => return Err("adapter_config.json: use_rslora must be a boolean".to_owned()),
+    };
+    match find_field("use_dora") {
+        None | Some(Json::Null | Json::Bool(false)) => {}
+        _ => return Err("adapter_config.json: use_dora is not supported".to_owned()),
+    }
+    match find_field("fan_in_fan_out") {
+        None | Some(Json::Null | Json::Bool(false)) => {}
+        _ => return Err("adapter_config.json: fan_in_fan_out=true is not supported".to_owned()),
+    }
+    match find_field("bias") {
+        None | Some(Json::Null) => {}
+        Some(Json::String(b)) if b.eq_ignore_ascii_case("none") => {}
+        _ => return Err("adapter_config.json: bias must be \"none\"".to_owned()),
+    }
+    for pat_key in ["rank_pattern", "alpha_pattern"] {
+        match find_field(pat_key) {
+            None | Some(Json::Null) => {}
+            Some(Json::Object(m)) if m.is_empty() => {}
+            _ => {
+                return Err(format!(
+                    "adapter_config.json: non-empty {pat_key} is not supported"
+                ));
+            }
+        }
+    }
+    match find_field("modules_to_save") {
+        None | Some(Json::Null) => {}
+        Some(Json::Array(a)) if a.is_empty() => {}
+        _ => {
+            return Err(
+                "adapter_config.json: non-empty modules_to_save is not supported".to_owned(),
+            );
+        }
     }
     let rank = match find_field("r") {
         Some(Json::Number(n)) => n
@@ -772,7 +962,7 @@ pub fn load_peft_dir(dir: &Path, name: &str) -> Result<LoraAdapter, String> {
             continue;
         }
         let Some((layer, target, is_a)) = parse_peft_tensor_name(tname) else {
-            continue;
+            return Err(format!("unsupported PEFT LoRA tensor {tname:?}"));
         };
         let Json::Object(tfields) = meta else {
             return Err(format!("tensor {tname}: malformed metadata"));
@@ -841,14 +1031,32 @@ pub fn load_peft_dir(dir: &Path, name: &str) -> Result<LoraAdapter, String> {
             .map_err(|e| format!("tensor {tname}: read: {e}"))?;
         let vals = decode_tensor_f32(&raw, dtype)?;
         if is_a {
+            if pending_a
+                .iter()
+                .any(|(l, t, _, _, _)| *l == layer && *t == target)
+            {
+                return Err(format!(
+                    "duplicate PEFT lora_A for layer {layer} {}",
+                    target.tag()
+                ));
+            }
             pending_a.push((layer, target, rows, cols, vals));
         } else {
+            if pending_b
+                .iter()
+                .any(|(l, t, _, _, _)| *l == layer && *t == target)
+            {
+                return Err(format!(
+                    "duplicate PEFT lora_B for layer {layer} {}",
+                    target.tag()
+                ));
+            }
             pending_b.push((layer, target, rows, cols, vals));
         }
     }
 
     let mut pairs = Vec::with_capacity(pending_a.len());
-    for (layer, target, a_rows, a_cols, a_vals) in pending_a {
+    for (layer, target, a_rows, a_cols, mut a_vals) in pending_a {
         let Some(pos) = pending_b
             .iter()
             .position(|(bl, bt, _, _, _)| *bl == layer && *bt == target)
@@ -858,15 +1066,27 @@ pub fn load_peft_dir(dir: &Path, name: &str) -> Result<LoraAdapter, String> {
                 target.tag()
             ));
         };
-        let (_, _, b_rows, b_cols, b_vals) = pending_b.remove(pos);
+        let (_, _, b_rows, b_cols, mut b_vals) = pending_b.remove(pos);
         if a_rows != b_cols || a_rows != rank {
             return Err(format!(
                 "layer {layer} {}: rank mismatch (A=[{a_rows},{a_cols}], B=[{b_rows},{b_cols}], r={rank})",
                 target.tag()
             ));
         }
+        reorder_gdn_v_heads_peft_to_tiled(
+            target,
+            a_rows,
+            a_cols,
+            b_rows,
+            &mut a_vals,
+            &mut b_vals,
+        )?;
         #[allow(clippy::cast_precision_loss, reason = "rank <= 64")]
-        let scale = alpha / (a_rows as f32);
+        let scale = if use_rslora {
+            alpha / (a_rows as f32).sqrt()
+        } else {
+            alpha / (a_rows as f32)
+        };
         pairs.push(LoraPair {
             layer,
             target,
@@ -884,20 +1104,162 @@ pub fn load_peft_dir(dir: &Path, name: &str) -> Result<LoraAdapter, String> {
     LoraAdapter::from_pairs(name.to_owned(), LoraFormat::PeftSafetensors, alpha, pairs)
 }
 
+/// Convert Hugging Face PEFT GDN V-head ordering (grouped `[nk=16, rep=3, hd=128]`)
+/// into Slipstone / `llama.cpp` GGUF tiled `[rep=3, nk=16, hd=128]` ordering so
+/// PEFT and `convert_lora_to_gguf.py` adapters produce identical weights and digests.
+fn reorder_gdn_v_heads_peft_to_tiled(
+    target: LoraTarget,
+    rank: usize,
+    in_dim: usize,
+    out_dim: usize,
+    a: &mut [f32],
+    b: &mut [f32],
+) -> Result<(), String> {
+    if !matches!(
+        target,
+        LoraTarget::InProjQkv | LoraTarget::InProjZ | LoraTarget::OutProj
+    ) {
+        return Ok(());
+    }
+    let nk = BONSAI_GDN_NK;
+    let rep = BONSAI_GDN_REP;
+    let hd = BONSAI_GDN_HD;
+    let v_dim = BONSAI_GDN_V_DIM;
+
+    let mut idx = vec![0_usize; v_dim];
+    for r in 0..rep {
+        for k in 0..nk {
+            for d in 0..hd {
+                let dst = r
+                    .saturating_mul(nk)
+                    .saturating_add(k)
+                    .saturating_mul(hd)
+                    .saturating_add(d);
+                let src = k
+                    .saturating_mul(rep)
+                    .saturating_add(r)
+                    .saturating_mul(hd)
+                    .saturating_add(d);
+                if let Some(slot) = idx.get_mut(dst) {
+                    *slot = src;
+                }
+            }
+        }
+    }
+
+    match target {
+        LoraTarget::InProjQkv => {
+            if out_dim != BONSAI_GDN_QKV_DIM {
+                return Err(format!(
+                    "in_proj_qkv out_dim {out_dim} != expected Bonsai GDN layout {BONSAI_GDN_QKV_DIM}"
+                ));
+            }
+            let qk_off = BONSAI_GDN_QK_DIM
+                .checked_mul(rank)
+                .ok_or_else(|| "in_proj_qkv offset overflow".to_owned())?;
+            let src_v = b
+                .get(qk_off..)
+                .ok_or_else(|| "in_proj_qkv B slice out of bounds".to_owned())?
+                .to_vec();
+            for (dst_row, &src_row) in idx.iter().enumerate() {
+                let dst_start = qk_off.saturating_add(dst_row.saturating_mul(rank));
+                let src_start = src_row.saturating_mul(rank);
+                if let (Some(dst_s), Some(src_s)) = (
+                    b.get_mut(dst_start..dst_start.saturating_add(rank)),
+                    src_v.get(src_start..src_start.saturating_add(rank)),
+                ) {
+                    dst_s.copy_from_slice(src_s);
+                }
+            }
+        }
+        LoraTarget::InProjZ => {
+            if out_dim != v_dim {
+                return Err(format!(
+                    "in_proj_z out_dim {out_dim} != expected Bonsai GDN layout {v_dim}"
+                ));
+            }
+            let src_b = b.to_vec();
+            for (dst_row, &src_row) in idx.iter().enumerate() {
+                let dst_start = dst_row.saturating_mul(rank);
+                let src_start = src_row.saturating_mul(rank);
+                if let (Some(dst_s), Some(src_s)) = (
+                    b.get_mut(dst_start..dst_start.saturating_add(rank)),
+                    src_b.get(src_start..src_start.saturating_add(rank)),
+                ) {
+                    dst_s.copy_from_slice(src_s);
+                }
+            }
+        }
+        LoraTarget::OutProj => {
+            if in_dim != v_dim {
+                return Err(format!(
+                    "out_proj in_dim {in_dim} != expected Bonsai GDN layout {v_dim}"
+                ));
+            }
+            let src_a = a.to_vec();
+            for r in 0..rank {
+                let row_off = r.saturating_mul(in_dim);
+                for (dst_col, &src_col) in idx.iter().enumerate() {
+                    if let (Some(dst_v), Some(&src_v)) = (
+                        a.get_mut(row_off.saturating_add(dst_col)),
+                        src_a.get(row_off.saturating_add(src_col)),
+                    ) {
+                        *dst_v = src_v;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse_peft_tensor_name(name: &str) -> Option<(usize, LoraTarget, bool)> {
-    let is_a = if name.contains(".lora_A.") {
-        true
-    } else if name.contains(".lora_B.") {
-        false
-    } else {
-        return None;
-    };
     let parts: Vec<&str> = name.split('.').collect();
+    // Never allow MTP, vision, or audio sub-models to alias trunk `layers.<idx>`.
+    if parts.iter().any(|&p| {
+        matches!(
+            p,
+            "mtp" | "visual" | "vision_tower" | "vision_model" | "audio_tower"
+        )
+    }) {
+        return None;
+    }
     let layers_pos = parts.iter().position(|&p| p == "layers")?;
     let layer: usize = parts.get(layers_pos.saturating_add(1))?.parse().ok()?;
-    let lora_pos = parts.iter().position(|&p| p == "lora_A" || p == "lora_B")?;
-    let mod_name = parts.get(lora_pos.checked_sub(1)?)?;
+    let block = *parts.get(layers_pos.saturating_add(2))?;
+    let mod_name = *parts.get(layers_pos.saturating_add(3))?;
+    let lora_tag = *parts.get(layers_pos.saturating_add(4))?;
+    let is_a = match lora_tag {
+        "lora_A" => true,
+        "lora_B" => false,
+        _ => return None,
+    };
+    let tail = parts.get(layers_pos.saturating_add(5)..)?;
+    let valid_tail =
+        matches!(tail, ["weight"]) || matches!(tail, [adapter, "weight"] if !adapter.is_empty());
+    if !valid_tail {
+        return None;
+    }
     let target = LoraTarget::from_peft_module(mod_name)?;
+    let block_ok = match block {
+        "self_attn" => matches!(
+            target,
+            LoraTarget::QProj | LoraTarget::KProj | LoraTarget::VProj | LoraTarget::OProj
+        ),
+        "linear_attn" => matches!(
+            target,
+            LoraTarget::InProjQkv | LoraTarget::InProjZ | LoraTarget::OutProj
+        ),
+        "mlp" => matches!(
+            target,
+            LoraTarget::GateProj | LoraTarget::UpProj | LoraTarget::DownProj
+        ),
+        _ => false,
+    };
+    if !block_ok {
+        return None;
+    }
     Some((layer, target, is_a))
 }
 
@@ -946,11 +1308,11 @@ pub fn load_gguf_adapter(path: &Path, name: &str) -> Result<LoraAdapter, String>
     let mut alignment: u64 = 32;
 
     for _ in 0..kv_count {
-        let key = read_gguf_str(&mut f)?;
+        let key = read_gguf_str(&mut f, file_len)?;
         let vtype = read_u32_le(&mut f)?;
         match (key.as_str(), vtype) {
-            ("general.type", 8) => general_type = Some(read_gguf_str(&mut f)?),
-            ("adapter.type", 8) => adapter_type = Some(read_gguf_str(&mut f)?),
+            ("general.type", 8) => general_type = Some(read_gguf_str(&mut f, file_len)?),
+            ("adapter.type", 8) => adapter_type = Some(read_gguf_str(&mut f, file_len)?),
             ("adapter.lora.alpha", 6) => alpha = Some(f32::from_le_bytes(read_exact_arr(&mut f)?)),
             ("general.alignment", 4) => {
                 let a = u64::from(read_u32_le(&mut f)?);
@@ -975,7 +1337,7 @@ pub fn load_gguf_adapter(path: &Path, name: &str) -> Result<LoraAdapter, String>
 
     let mut infos = Vec::with_capacity(tensor_count);
     for _ in 0..tensor_count {
-        let tname = read_gguf_str(&mut f)?;
+        let tname = read_gguf_str(&mut f, file_len)?;
         let n_dims = usize::try_from(read_u32_le(&mut f)?)
             .ok()
             .filter(|&d| (1..=4).contains(&d))
@@ -1013,7 +1375,7 @@ pub fn load_gguf_adapter(path: &Path, name: &str) -> Result<LoraAdapter, String>
 
     for info in &infos {
         let Some((layer, target, is_a)) = parse_gguf_lora_name(&info.name) else {
-            continue;
+            return Err(format!("unsupported GGUF LoRA tensor {:?}", info.name));
         };
         let &[d0, d1] = info.dims.as_slice() else {
             return Err(format!("gguf tensor {}: expected 2D", info.name));
@@ -1056,20 +1418,38 @@ pub fn load_gguf_adapter(path: &Path, name: &str) -> Result<LoraAdapter, String>
         // - `lora_a`: `ne0 = in_dim, ne1 = rank` -> already row-major `[rank, in_dim]`.
         // - `lora_b`: `ne0 = rank, ne1 = out_dim` -> already row-major `[out_dim, rank]`.
         if is_a {
+            if pending_a
+                .iter()
+                .any(|(l, t, _, _, _)| *l == layer && *t == target)
+            {
+                return Err(format!(
+                    "duplicate GGUF lora_a for layer {layer} {}",
+                    target.tag()
+                ));
+            }
             pending_a.push((layer, target, ne1, ne0, vals));
         } else {
+            if pending_b
+                .iter()
+                .any(|(l, t, _, _, _)| *l == layer && *t == target)
+            {
+                return Err(format!(
+                    "duplicate GGUF lora_b for layer {layer} {}",
+                    target.tag()
+                ));
+            }
             pending_b.push((layer, target, ne1, ne0, vals));
         }
     }
 
-    let first_rank = pending_a.first().map_or(1, |(_, _, r, _, _)| *r);
-    #[allow(clippy::cast_precision_loss, reason = "rank <= 64")]
-    let resolved_alpha = alpha.unwrap_or(first_rank as f32);
-    if !resolved_alpha.is_finite() || resolved_alpha <= 0.0 {
-        return Err(format!("gguf invalid adapter.lora.alpha: {resolved_alpha}"));
+    if let Some(a) = alpha
+        && (!a.is_finite() || a <= 0.0)
+    {
+        return Err(format!("gguf invalid adapter.lora.alpha: {a}"));
     }
 
     let mut pairs = Vec::with_capacity(pending_a.len());
+    let mut max_rank = 0_usize;
     for (layer, target, rank, in_dim, a_vals) in pending_a {
         let Some(pos) = pending_b
             .iter()
@@ -1087,8 +1467,11 @@ pub fn load_gguf_adapter(path: &Path, name: &str) -> Result<LoraAdapter, String>
                 target.tag()
             ));
         }
+        max_rank = max_rank.max(rank);
+        // When `adapter.lora.alpha` is absent, scale every pair by `1.0`
+        // (`alpha_i = rank_i`) so scaling never depends on tensor enumeration order.
         #[allow(clippy::cast_precision_loss, reason = "rank <= 64")]
-        let scale = resolved_alpha / (rank as f32);
+        let scale = alpha.map_or(1.0_f32, |a| a / (rank as f32));
         pairs.push(LoraPair {
             layer,
             target,
@@ -1103,10 +1486,12 @@ pub fn load_gguf_adapter(path: &Path, name: &str) -> Result<LoraAdapter, String>
     if !pending_b.is_empty() {
         return Err("lora_b without matching lora_a".to_owned());
     }
+    #[allow(clippy::cast_precision_loss, reason = "rank <= 64")]
+    let nominal_alpha = alpha.unwrap_or(max_rank.max(1) as f32);
     LoraAdapter::from_pairs(
         name.to_owned(),
         LoraFormat::GgufAdapter,
-        resolved_alpha,
+        nominal_alpha,
         pairs,
     )
 }
@@ -1204,10 +1589,13 @@ fn read_u64_le(f: &mut File) -> Result<u64, String> {
     Ok(u64::from_le_bytes(read_exact_arr(f)?))
 }
 
-fn read_gguf_str(f: &mut File) -> Result<String, String> {
-    let len = usize::try_from(read_u64_le(f)?)
+fn read_gguf_str(f: &mut File, file_len: u64) -> Result<String, String> {
+    let raw_len = read_u64_le(f)?;
+    let pos = f.stream_position().map_err(|e| format!("gguf pos: {e}"))?;
+    let rem = file_len.saturating_sub(pos);
+    let len = usize::try_from(raw_len)
         .ok()
-        .filter(|&n| n <= 65_536)
+        .filter(|&n| n <= 65_536 && raw_len <= rem)
         .ok_or_else(|| "gguf string length out of bounds".to_owned())?;
     let mut buf = vec![0_u8; len];
     f.read_exact(&mut buf)
@@ -1453,6 +1841,368 @@ mod tests {
         let nan_dir = root.join("nan-weights");
         write_peft_fixture(&nan_dir, 4, 4.0, &[f32::NAN; 16], &[0.0; 16], 4, 4);
         assert!(store.resolve("nan-weights").is_err());
+
+        // Unsupported PEFT config options must fail closed.
+        for (tag, cfg) in [
+            (
+                "dora",
+                r#"{"peft_type":"LORA","r":2,"lora_alpha":4,"use_dora":true}"#,
+            ),
+            (
+                "fanin",
+                r#"{"peft_type":"LORA","r":2,"lora_alpha":4,"fan_in_fan_out":true}"#,
+            ),
+            (
+                "bias",
+                r#"{"peft_type":"LORA","r":2,"lora_alpha":4,"bias":"all"}"#,
+            ),
+            (
+                "rankpat",
+                r#"{"peft_type":"LORA","r":2,"lora_alpha":4,"rank_pattern":{"q_proj":4}}"#,
+            ),
+            (
+                "modsave",
+                r#"{"peft_type":"LORA","r":2,"lora_alpha":4,"modules_to_save":["lm_head"]}"#,
+            ),
+        ] {
+            let d = root.join(tag);
+            write_peft_fixture(&d, 2, 4.0, &[0.1; 8], &[0.2; 8], 4, 4);
+            fs::write(d.join("adapter_config.json"), cfg).unwrap();
+            assert!(
+                load_peft_dir(&d, tag).is_err(),
+                "{tag} PEFT config must fail closed"
+            );
+        }
+
+        // `use_rslora: true` scales by `alpha / sqrt(r)`.
+        let rslora_dir = root.join("rslora");
+        write_peft_fixture(&rslora_dir, 4, 8.0, &[0.1; 16], &[0.2; 16], 4, 4);
+        fs::write(
+            rslora_dir.join("adapter_config.json"),
+            r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"use_rslora":true}"#,
+        )
+        .unwrap();
+        let rs = load_peft_dir(&rslora_dir, "rslora").unwrap();
+        assert!((rs.pairs[0].scale - 4.0_f32).abs() < 1e-6);
+
+        // `mtp.layers.0` and unrecognized tensors must fail closed (never silently skipped or aliased).
+        assert!(
+            parse_peft_tensor_name("base_model.model.mtp.layers.0.self_attn.q_proj.lora_A.weight")
+                .is_none()
+        );
+        assert!(
+            parse_peft_tensor_name(
+                "base_model.model.visual.layers.0.self_attn.q_proj.lora_A.weight"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_peft_tensor_name(
+                "base_model.model.model.layers.0.self_attn.q_proj.lora_A.default.weight"
+            )
+            .is_some()
+        );
+
+        let mtp_dir = root.join("mtp-spoof");
+        fs::create_dir_all(&mtp_dir).unwrap();
+        fs::write(
+            mtp_dir.join("adapter_config.json"),
+            r#"{"peft_type":"LORA","r":2,"lora_alpha":2}"#,
+        )
+        .unwrap();
+        let bytes = vec![0_u8; 2 * 4 * 4];
+        let hdr = format!(
+            r#"{{"base_model.model.mtp.layers.0.self_attn.q_proj.lora_A.weight":{{"dtype":"F32","shape":[2,4],"data_offsets":[0,{}]}}}}"#,
+            bytes.len()
+        );
+        let mut f = File::create(mtp_dir.join("adapter_model.safetensors")).unwrap();
+        f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(hdr.as_bytes()).unwrap();
+        f.write_all(&bytes).unwrap();
+        assert!(load_peft_dir(&mtp_dir, "mtp-spoof").is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "full Bonsai GDN PEFT vs GGUF fixture test"
+    )]
+    fn peft_gdn_v_head_permutation_matches_gguf_and_hadamard_runtime() {
+        let root = temp_dir("gdn-vperm");
+        let rank = 2_usize;
+        let alpha = 4.0_f32;
+        let hid = 5_120_usize;
+        let qkv_out = BONSAI_GDN_QKV_DIM; // 10240
+        let v_dim = BONSAI_GDN_V_DIM; // 6144
+        let nk = BONSAI_GDN_NK;
+        let rep = BONSAI_GDN_REP;
+        let hd = BONSAI_GDN_HD;
+
+        let mk = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i.wrapping_mul(31).wrapping_add(seed)) % 97) as f32 - 48.0) * 0.01)
+                .collect()
+        };
+
+        // HF grouped weights for InProjQkv, InProjZ, OutProj on GDN layer 0.
+        let qkv_a = mk(rank * hid, 1);
+        let qkv_b_grouped = mk(qkv_out * rank, 2);
+        let z_a = mk(rank * hid, 3);
+        let z_b_grouped = mk(v_dim * rank, 4);
+        let out_a_grouped = mk(rank * v_dim, 5);
+        let out_b = mk(hid * rank, 6);
+
+        // Manually apply the llama.cpp `convert_lora_to_gguf.py` grouped -> tiled permutation.
+        let mut idx = vec![0_usize; v_dim];
+        for r in 0..rep {
+            for k in 0..nk {
+                for d in 0..hd {
+                    idx[(r * nk + k) * hd + d] = (k * rep + r) * hd + d;
+                }
+            }
+        }
+        let mut qkv_b_tiled = qkv_b_grouped.clone();
+        for (dst, &src) in idx.iter().enumerate() {
+            let d0 = (BONSAI_GDN_QK_DIM + dst) * rank;
+            let s0 = (BONSAI_GDN_QK_DIM + src) * rank;
+            qkv_b_tiled[d0..d0 + rank].copy_from_slice(&qkv_b_grouped[s0..s0 + rank]);
+        }
+        let mut z_b_tiled = vec![0.0_f32; v_dim * rank];
+        for (dst, &src) in idx.iter().enumerate() {
+            z_b_tiled[dst * rank..(dst + 1) * rank]
+                .copy_from_slice(&z_b_grouped[src * rank..(src + 1) * rank]);
+        }
+        let mut out_a_tiled = vec![0.0_f32; rank * v_dim];
+        for r in 0..rank {
+            for (dst, &src) in idx.iter().enumerate() {
+                out_a_tiled[r * v_dim + dst] = out_a_grouped[r * v_dim + src];
+            }
+        }
+
+        // Write multi-tensor PEFT directory (grouped HF order).
+        let peft_dir = root.join("gdn-peft");
+        fs::create_dir_all(&peft_dir).unwrap();
+        fs::write(
+            peft_dir.join("adapter_config.json"),
+            format!(r#"{{"peft_type":"LORA","r":{rank},"lora_alpha":{alpha}}}"#),
+        )
+        .unwrap();
+        let tensors_peft: [(&str, usize, usize, &[f32]); 6] = [
+            (
+                "base_model.model.model.layers.0.linear_attn.in_proj_qkv.lora_A.weight",
+                rank,
+                hid,
+                &qkv_a,
+            ),
+            (
+                "base_model.model.model.layers.0.linear_attn.in_proj_qkv.lora_B.weight",
+                qkv_out,
+                rank,
+                &qkv_b_grouped,
+            ),
+            (
+                "base_model.model.model.layers.0.linear_attn.in_proj_z.lora_A.weight",
+                rank,
+                hid,
+                &z_a,
+            ),
+            (
+                "base_model.model.model.layers.0.linear_attn.in_proj_z.lora_B.weight",
+                v_dim,
+                rank,
+                &z_b_grouped,
+            ),
+            (
+                "base_model.model.model.layers.0.linear_attn.out_proj.lora_A.weight",
+                rank,
+                v_dim,
+                &out_a_grouped,
+            ),
+            (
+                "base_model.model.model.layers.0.linear_attn.out_proj.lora_B.weight",
+                hid,
+                rank,
+                &out_b,
+            ),
+        ];
+        let mut data = Vec::new();
+        let mut hdr_parts = Vec::new();
+        for (name, r, c, vals) in tensors_peft {
+            let start = data.len();
+            for &v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            let end = data.len();
+            hdr_parts.push(format!(
+                r#""{name}":{{"dtype":"F32","shape":[{r},{c}],"data_offsets":[{start},{end}]}}"#
+            ));
+        }
+        let hdr = format!("{{{}}}", hdr_parts.join(","));
+        let mut f = File::create(peft_dir.join("adapter_model.safetensors")).unwrap();
+        f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(hdr.as_bytes()).unwrap();
+        f.write_all(&data).unwrap();
+
+        // Write multi-tensor GGUF adapter (already tiled by `convert_lora_to_gguf.py`).
+        let gguf_path = root.join("gdn-gguf.gguf");
+        let mut gbuf = Vec::new();
+        let push_str = |v: &mut Vec<u8>, s: &str| {
+            v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            v.extend_from_slice(s.as_bytes());
+        };
+        gbuf.extend_from_slice(b"GGUF");
+        gbuf.extend_from_slice(&3_u32.to_le_bytes());
+        gbuf.extend_from_slice(&6_u64.to_le_bytes());
+        gbuf.extend_from_slice(&3_u64.to_le_bytes());
+        push_str(&mut gbuf, "general.type");
+        gbuf.extend_from_slice(&8_u32.to_le_bytes());
+        push_str(&mut gbuf, "adapter");
+        push_str(&mut gbuf, "adapter.type");
+        gbuf.extend_from_slice(&8_u32.to_le_bytes());
+        push_str(&mut gbuf, "lora");
+        push_str(&mut gbuf, "adapter.lora.alpha");
+        gbuf.extend_from_slice(&6_u32.to_le_bytes());
+        gbuf.extend_from_slice(&alpha.to_le_bytes());
+
+        let tensors_gguf: [(&str, usize, usize, &[f32]); 6] = [
+            ("blk.0.attn_qkv.weight.lora_a", hid, rank, &qkv_a),
+            ("blk.0.attn_qkv.weight.lora_b", rank, qkv_out, &qkv_b_tiled),
+            ("blk.0.attn_gate.weight.lora_a", hid, rank, &z_a),
+            ("blk.0.attn_gate.weight.lora_b", rank, v_dim, &z_b_tiled),
+            ("blk.0.ssm_out.weight.lora_a", v_dim, rank, &out_a_tiled),
+            ("blk.0.ssm_out.weight.lora_b", rank, hid, &out_b),
+        ];
+        let mut gdata = Vec::new();
+        for (name, ne0, ne1, vals) in tensors_gguf {
+            let off = gdata.len() as u64;
+            for &v in vals {
+                gdata.extend_from_slice(&v.to_le_bytes());
+            }
+            push_str(&mut gbuf, name);
+            gbuf.extend_from_slice(&2_u32.to_le_bytes());
+            gbuf.extend_from_slice(&(ne0 as u64).to_le_bytes());
+            gbuf.extend_from_slice(&(ne1 as u64).to_le_bytes());
+            gbuf.extend_from_slice(&0_u32.to_le_bytes());
+            gbuf.extend_from_slice(&off.to_le_bytes());
+        }
+        while gbuf.len() % 32 != 0 {
+            gbuf.push(0);
+        }
+        gbuf.extend_from_slice(&gdata);
+        fs::write(&gguf_path, gbuf).unwrap();
+
+        let peft_ad = load_peft_dir(&peft_dir, "gdn-peft").unwrap();
+        let gguf_ad = load_gguf_adapter(&gguf_path, "gdn-gguf").unwrap();
+        assert_eq!(
+            peft_ad.digest, gguf_ad.digest,
+            "HF PEFT and llama.cpp GGUF GDN adapters must match identically after V-head reorder"
+        );
+
+        // Runtime mathematical parity: feeding tiled `x_tiled` into `OutProj` must equal
+        // feeding HF grouped `x_grouped` into the unpermuted HF `out_a_grouped`.
+        let x_grouped = mk(v_dim, 77);
+        let x_tiled: Vec<f32> = idx.iter().map(|&src| x_grouped[src]).collect();
+        let out_pair_tiled = peft_ad.find(0, LoraTarget::OutProj).unwrap();
+        let out_pair_grouped = LoraPair {
+            layer: 0,
+            target: LoraTarget::OutProj,
+            rank,
+            in_dim: v_dim,
+            out_dim: hid,
+            scale: out_pair_tiled.scale,
+            a: out_a_grouped,
+            b: out_b,
+        };
+        let mut y_tiled = vec![0.0_f32; hid];
+        let mut y_grouped = vec![0.0_f32; hid];
+        lora_apply_ref_f64(out_pair_tiled, &x_tiled, &mut y_tiled, 1).unwrap();
+        lora_apply_ref_f64(&out_pair_grouped, &x_grouped, &mut y_grouped, 1).unwrap();
+        let max_err = y_tiled
+            .iter()
+            .zip(&y_grouped)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_err < 1e-5, "OutProj V-head parity max_err={max_err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gguf_missing_alpha_is_order_independent_and_rejects_unknown_tensors() {
+        let root = temp_dir("gguf-order");
+        let build_gguf = |path: &Path, order: &[(u32, usize, &str)]| {
+            let mut gbuf = Vec::new();
+            let push_str = |v: &mut Vec<u8>, s: &str| {
+                v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                v.extend_from_slice(s.as_bytes());
+            };
+            gbuf.extend_from_slice(b"GGUF");
+            gbuf.extend_from_slice(&3_u32.to_le_bytes());
+            gbuf.extend_from_slice(&((order.len() * 2) as u64).to_le_bytes());
+            gbuf.extend_from_slice(&2_u64.to_le_bytes()); // omit adapter.lora.alpha
+            push_str(&mut gbuf, "general.type");
+            gbuf.extend_from_slice(&8_u32.to_le_bytes());
+            push_str(&mut gbuf, "adapter");
+            push_str(&mut gbuf, "adapter.type");
+            gbuf.extend_from_slice(&8_u32.to_le_bytes());
+            push_str(&mut gbuf, "lora");
+
+            let mut gdata = Vec::new();
+            for &(layer, rank, stem) in order {
+                let a: Vec<f32> = (0..rank * 4).map(|i| (i as f32) * 0.1).collect();
+                let b: Vec<f32> = (0..4 * rank).map(|i| (i as f32) * 0.05).collect();
+                let off_a = gdata.len() as u64;
+                for &v in &a {
+                    gdata.extend_from_slice(&v.to_le_bytes());
+                }
+                let off_b = gdata.len() as u64;
+                for &v in &b {
+                    gdata.extend_from_slice(&v.to_le_bytes());
+                }
+                push_str(&mut gbuf, &format!("blk.{layer}.{stem}.weight.lora_a"));
+                gbuf.extend_from_slice(&2_u32.to_le_bytes());
+                gbuf.extend_from_slice(&4_u64.to_le_bytes());
+                gbuf.extend_from_slice(&(rank as u64).to_le_bytes());
+                gbuf.extend_from_slice(&0_u32.to_le_bytes());
+                gbuf.extend_from_slice(&off_a.to_le_bytes());
+
+                push_str(&mut gbuf, &format!("blk.{layer}.{stem}.weight.lora_b"));
+                gbuf.extend_from_slice(&2_u32.to_le_bytes());
+                gbuf.extend_from_slice(&(rank as u64).to_le_bytes());
+                gbuf.extend_from_slice(&4_u64.to_le_bytes());
+                gbuf.extend_from_slice(&0_u32.to_le_bytes());
+                gbuf.extend_from_slice(&off_b.to_le_bytes());
+            }
+            while gbuf.len() % 32 != 0 {
+                gbuf.push(0);
+            }
+            gbuf.extend_from_slice(&gdata);
+            fs::write(path, gbuf).unwrap();
+        };
+
+        let p1 = root.join("order1.gguf");
+        let p2 = root.join("order2.gguf");
+        build_gguf(&p1, &[(0, 2, "attn_q"), (1, 4, "attn_k")]);
+        build_gguf(&p2, &[(1, 4, "attn_k"), (0, 2, "attn_q")]);
+        let a1 = load_gguf_adapter(&p1, "order1").unwrap();
+        let a2 = load_gguf_adapter(&p2, "order2").unwrap();
+        assert_eq!(a1.digest, a2.digest);
+        assert!(a1.pairs.iter().all(|p| (p.scale - 1.0).abs() < 1e-6));
+
+        // Unknown tensor name must fail closed.
+        let p_bad = root.join("unknown.gguf");
+        build_gguf(&p_bad, &[(0, 2, "ssm_a")]);
+        assert!(load_gguf_adapter(&p_bad, "unknown").is_err());
+
+        // Digest lookup caches scanned entries across misses and still resolves real digests.
+        let mut store = LoraAdapterStore::open(root.clone(), 4).unwrap();
+        let bogus = "0".repeat(64);
+        assert!(store.resolve(&bogus).is_err());
+        assert_eq!(store.scanned_entries.len(), 3);
+        let hex = crate::snapshot::format_hex_32(&a1.digest);
+        assert_eq!(store.resolve(&hex).unwrap().digest, a1.digest);
 
         let _ = fs::remove_dir_all(&root);
     }

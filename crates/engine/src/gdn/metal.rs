@@ -6717,6 +6717,10 @@ mod tests {
             cmd.finish().unwrap();
 
             let y_gpu = download_f32(&buf_y, batch_n * out_dim);
+            assert!(
+                y_gpu.iter().all(|v| v.is_finite()),
+                "Metal LoRA produced non-finite output for B={batch_n} in={in_dim} out={out_dim} r={rank}"
+            );
             let max_err = y_gpu
                 .iter()
                 .zip(y_ref.iter())
@@ -6725,6 +6729,34 @@ mod tests {
             assert!(
                 max_err < 1e-4,
                 "Metal LoRA mismatch for B={batch_n} in={in_dim} out={out_dim} r={rank}: max_err={max_err}"
+            );
+
+            // Zero-B identity: zero B weights must leave y bit-exact with y0.
+            let buf_b_zero = upload_f32(&dev, &vec![0.0_f32; out_dim * rank]);
+            let buf_y_zero = upload_f32(&dev, &y0);
+            let mut cmd_z = dev.batch().unwrap();
+            ops.encode_lora_add_f32(
+                &mut cmd_z,
+                &buf_x,
+                &buf_a,
+                &buf_b_zero,
+                &buf_h,
+                &buf_y_zero,
+                batch_n,
+                in_dim,
+                out_dim,
+                rank,
+                scale,
+            )
+            .unwrap();
+            cmd_z.finish().unwrap();
+            let y_zero_gpu = download_f32(&buf_y_zero, batch_n * out_dim);
+            assert!(
+                y_zero_gpu
+                    .iter()
+                    .zip(y0.iter())
+                    .all(|(g, orig)| g.to_bits() == orig.to_bits()),
+                "Metal LoRA zero-B identity failed for B={batch_n} in={in_dim} out={out_dim} r={rank}"
             );
         }
     }

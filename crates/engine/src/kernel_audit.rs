@@ -1,18 +1,27 @@
-//! Static PTX & MSL kernel invariant verifier (`v0.5.0`).
+//! Static PTX & MSL kernel invariant linter (`v0.5.0`).
 //!
-//! Inspired by formal GPU kernel verification (`TensorLean`), this zero-dependency
-//! static auditor parses Slipstone's embedded PTX and MSL kernel sources at test
-//! time and enforces structural and concurrency safety invariants without needing
-//! external vendor compilers:
-//! - Exact entry-point table parity (no missing, extra, or duplicate kernels).
+//! Zero-dependency static source linter that scans every embedded PTX and MSL
+//! kernel module in `slipstone-engine` at test time without requiring external
+//! vendor compilers (`nvcc` / Xcode):
+//! - Exact entry-point table parity across every MSL and PTX module (no
+//!   missing, extra, or duplicate kernels, including `#define`-stamped MSL).
 //! - Balanced delimiters (`{}` / `()`) and explicit `ret;` terminators in PTX.
-//! - Zero fast-math (`fast::`) or unbounded loops (`while (true)`, `for (;;)`).
+//! - Zero Metal `fast::` math intrinsics and zero unbounded loops (`while (true)`,
+//!   `for (;;)`). Note: PTX kernels intentionally use `ex2.approx.f32` for
+//!   softmax/SiLU exponentials, which is outside this rule.
 //! - PTX 64-bit addressing (`.address_size 64`, `.version`, `.target`) and
-//!   shared-memory synchronization (`st.shared` + `ld.shared` must have a
-//!   `bar.sync`/`barrier` and NEVER a predicated `@%p bar.sync` deadlock).
-//! - MSL barrier safety (no `threadgroup_barrier` inside single-lane/thread-divergent
-//!   guards such as `if (tid == 0)` or `if (lane == 0)`).
-//! - 64-bit index widening (`ulong` / `size_t`) on split-K, KV, GQA, and LoRA kernels.
+//!   shared-memory barrier presence (`st.shared` + `ld.shared` must include a
+//!   `bar.sync`/`barrier` unless single-thread `%tid.x == 0`-guarded, and NEVER
+//!   a predicated `@%p bar.sync` deadlock).
+//! - MSL barrier lint (flags `threadgroup_barrier` inside `if`/`else` guards on
+//!   thread-, lane-, or simdgroup-index parameters extracted from the kernel
+//!   signature).
+//! - 64-bit index widening casts (`ulong(...)` / `(ulong)` / `size_t(...)`) on
+//!   split-K and LoRA MSL kernels.
+//!
+//! Note: this is a structural source-level invariant lint, not a formal proof
+//! of memory safety or runtime race freedom; numerical correctness is verified
+//! separately against `f64` reference oracles on real CUDA and Metal hardware.
 #![forbid(unsafe_code)]
 #![allow(
     clippy::doc_markdown,
@@ -168,17 +177,80 @@ fn check_balanced_delimiters(src: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn is_single_lane_guard(cond: &str) -> bool {
-    let c: String = cond.chars().filter(|ch| !ch.is_whitespace()).collect();
-    c.contains("tid==0")
-        || c.contains("lane==0")
-        || c.contains("tid<")
-        || c.contains("lane<")
-        || c.contains("0==tid")
-        || c.contains("0==lane")
+/// Extract thread/lane/simdgroup parameter variable names declared in an MSL
+/// kernel parameter list via Metal thread-index attributes.
+fn extract_msl_thread_vars(params: &str) -> Vec<String> {
+    const ATTRS: &[&str] = &[
+        "thread_index_in_threadgroup",
+        "thread_index_in_simdgroup",
+        "simdgroup_index_in_threadgroup",
+        "thread_position_in_threadgroup",
+    ];
+    let mut vars = vec!["tid".to_owned(), "lane".to_owned()];
+    for part in params.split(',') {
+        let Some(attr_idx) = part.find("[[") else {
+            continue;
+        };
+        let attr_tail = part.get(attr_idx..).unwrap_or("");
+        if !ATTRS.iter().any(|a| attr_tail.contains(a)) {
+            continue;
+        }
+        let decl = part.get(..attr_idx).unwrap_or("").trim();
+        if let Some(ident) = decl.split_whitespace().last() {
+            let clean = ident.trim_start_matches(['*', '&']);
+            if !clean.is_empty()
+                && clean
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !vars.iter().any(|v| v == clean)
+            {
+                vars.push(clean.to_owned());
+            }
+        }
+    }
+    vars
 }
 
-fn check_msl_divergent_barriers(body: &str) -> Option<String> {
+fn contains_ident_cmp(compact: &str, var: &str) -> bool {
+    let bytes = compact.as_bytes();
+    let vlen = var.len();
+    let mut pos = 0_usize;
+    while let Some(rel) = compact.get(pos..).and_then(|s| s.find(var)) {
+        let idx = pos.saturating_add(rel);
+        let before_ok = idx == 0
+            || bytes
+                .get(idx.saturating_sub(1))
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        let after_idx = idx.saturating_add(vlen);
+        let after_ok = bytes
+            .get(after_idx)
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        if before_ok && after_ok {
+            let after = compact.get(after_idx..).unwrap_or("");
+            let before = compact.get(..idx).unwrap_or("");
+            if after.starts_with("==")
+                || after.starts_with("!=")
+                || after.starts_with('<')
+                || after.starts_with('>')
+                || before.ends_with("==")
+                || before.ends_with("!=")
+                || before.ends_with('<')
+                || before.ends_with('>')
+            {
+                return true;
+            }
+        }
+        pos = idx.saturating_add(1);
+    }
+    false
+}
+
+fn is_single_lane_guard(cond: &str, thread_vars: &[String]) -> bool {
+    let c: String = cond.chars().filter(|ch| !ch.is_whitespace()).collect();
+    thread_vars.iter().any(|v| contains_ident_cmp(&c, v))
+}
+
+fn check_msl_divergent_barriers(body: &str, thread_vars: &[String]) -> Option<String> {
     let mut search = 0_usize;
     while let Some(rel) = body.get(search..).and_then(|s| s.find("if")) {
         let pos = search.saturating_add(rel);
@@ -219,22 +291,49 @@ fn check_msl_divergent_barriers(body: &str) -> Option<String> {
             continue;
         };
         let cond = body.get(p_open.saturating_add(1)..pc).unwrap_or("");
-        if !is_single_lane_guard(cond) {
+        if !is_single_lane_guard(cond, thread_vars) {
             continue;
         }
         let after_cond = body.get(pc.saturating_add(1)..).unwrap_or("").trim_start();
-        let stmt = if after_cond.starts_with('{') {
+        let (stmt, after_stmt_offset) = if after_cond.starts_with('{') {
             let offset_open = body.len().saturating_sub(after_cond.len());
-            extract_braced_body(body, offset_open)
-                .and_then(|(s, e)| body.get(s..e))
-                .unwrap_or("")
+            if let Some((s, e)) = extract_braced_body(body, offset_open) {
+                (body.get(s..e).unwrap_or(""), e)
+            } else {
+                ("", offset_open)
+            }
         } else {
-            after_cond.split(';').next().unwrap_or("")
+            let s = after_cond.split(';').next().unwrap_or("");
+            let offset_s = body.len().saturating_sub(after_cond.len());
+            (s, offset_s.saturating_add(s.len()).saturating_add(1))
         };
         if stmt.contains("threadgroup_barrier") {
             return Some(format!(
                 "threadgroup_barrier inside thread-divergent guard `if ({cond})`"
             ));
+        }
+        // Also inspect any attached `else` branch under the same divergent condition.
+        let tail = body.get(after_stmt_offset..).unwrap_or("").trim_start();
+        if let Some(after_else) = tail.strip_prefix("else")
+            && after_else
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+        {
+            let else_body = after_else.trim_start();
+            let else_stmt = if else_body.starts_with('{') {
+                let offset_open = body.len().saturating_sub(else_body.len());
+                extract_braced_body(body, offset_open)
+                    .and_then(|(s, e)| body.get(s..e))
+                    .unwrap_or("")
+            } else {
+                else_body.split(';').next().unwrap_or("")
+            };
+            if else_stmt.contains("threadgroup_barrier") {
+                return Some(format!(
+                    "threadgroup_barrier inside thread-divergent `else` of `if ({cond})`"
+                ));
+            }
         }
     }
     None
@@ -427,17 +526,21 @@ pub fn audit_msl_source(
         }
         entries.push(kname.clone());
 
-        if let Some((b_start, b_end)) =
-            extract_braced_body(&clean, name_start.saturating_add(paren_rel))
-        {
+        let sig_start = name_start.saturating_add(paren_rel);
+        if let Some((b_start, b_end)) = extract_braced_body(&clean, sig_start) {
+            let params_str = clean.get(sig_start..b_start).unwrap_or("");
+            let thread_vars = extract_msl_thread_vars(params_str);
             let body = clean.get(b_start..b_end).unwrap_or("");
-            if let Some(err) = check_msl_divergent_barriers(body) {
+            if let Some(err) = check_msl_divergent_barriers(body, &thread_vars) {
                 push_v(&mut violations, module, &kname, "barrier_safety", err);
             }
-            if (kname.contains("splitk") || kname.contains("lora_"))
-                && !body.contains("ulong")
-                && !body.contains("size_t")
-            {
+            let has_wide_cast = body.contains("ulong(")
+                || body.contains("(ulong)")
+                || body.contains("ulong ")
+                || body.contains("size_t(")
+                || body.contains("(size_t)")
+                || body.contains("size_t ");
+            if (kname.contains("splitk") || kname.contains("lora_")) && !has_wide_cast {
                 push_v(
                     &mut violations,
                     module,
@@ -722,8 +825,8 @@ mod tests {
     #[test]
     fn msl_auditor_catches_divergent_barrier_fast_math_and_32bit_splitk() {
         let bad_barrier = r"
-kernel void broken_bar(device float* x [[buffer(0)]], uint tid [[thread_index_in_threadgroup]]) {
-    if (tid == 0u) {
+kernel void broken_bar(device float* x [[buffer(0)]], uint t [[thread_index_in_threadgroup]]) {
+    if (t == 0u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }";
@@ -731,6 +834,20 @@ kernel void broken_bar(device float* x [[buffer(0)]], uint tid [[thread_index_in
         assert!(
             rep.violations.iter().any(|v| v.rule == "barrier_safety"),
             "{rep:?}"
+        );
+
+        let bad_else_barrier = r"
+kernel void broken_else(device float* x [[buffer(0)]], uint t [[thread_index_in_threadgroup]]) {
+    if (t == 0u) {
+        x[0] = 1.0f;
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}";
+        let rep_e = audit_msl_source("synthetic", bad_else_barrier, None);
+        assert!(
+            rep_e.violations.iter().any(|v| v.rule == "barrier_safety"),
+            "{rep_e:?}"
         );
 
         let bad_fast = r"

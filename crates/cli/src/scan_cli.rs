@@ -9,22 +9,24 @@ use std::process::ExitCode;
 use slipstone_engine::scan::{ScanOptions, ScanPolicy, ScanReport, Severity, scan_path};
 
 pub(crate) const HELP: &str = "\
-slipstone scan <path> [--expect-template-sha256 <hex>] [--strict] [--out <json>] [--quiet]
+slipstone scan <path> [--expect-template-sha256 <hex>] [--strict] [--json] [--out <json>] [--follow-symlinks] [--quiet]
 
 Scans a GGUF file, Hugging Face model directory, .safetensors header, .jinja
 chat template, or Ollama Modelfile for metadata-level supply-chain threats
 without loading model weights or needing a GPU:
   - Forced tool-call prefills & prompt-override directives (JFrog XRAY-1204820)
-  - Embedded shell / download / C2 dropper payloads
-  - Jinja2 SSTI / sandbox-escape gadgets
-  - Unicode Tag-block (U+E0000..U+E007F), Trojan Source Bidi, and invisible
-    zero-width / variation-selector smuggling
-  - Hugging Face `auto_map` (trust_remote_code) hooks and template SHA-256 drift
+  - GGUF NUL-key truncation smuggling & embedded shell / C2 payloads
+  - Jinja2 SSTI / sandbox-escape gadgets (including split-literal & hex escapes)
+  - Unicode Tag-block (U+E0000..U+E007F), Variation Selectors Supplement,
+    Trojan Source Bidi overrides, and invisible smuggling characters
+  - Hugging Face `auto_map`, bundled `.py` / pickle files, and template SHA-256 drift
 
 Flags:
   --expect-template-sha256 <64-hex>  fail if primary chat_template SHA-256 differs
-  --strict                           treat Medium findings (auto_map, SYSTEM) as blocking
-  --out <json>                       write machine-readable JSON report
+  --strict                           treat Medium findings (auto_map, .py, pickle, SYSTEM) as blocking
+  --json                             print machine-readable JSON report to stdout
+  --out <json>                       write machine-readable JSON report to file
+  --follow-symlinks                  allow symlink targets (e.g. Hugging Face hub caches)
   --quiet                            suppress human-readable stdout report
 
 Exit codes:
@@ -34,10 +36,16 @@ Exit codes:
 ";
 
 #[derive(Debug, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent CLI flags (strict, json, follow_symlinks, quiet)"
+)]
 struct Args {
     target: PathBuf,
     expect_template_sha256: Option<String>,
     strict: bool,
+    json: bool,
+    follow_symlinks: bool,
     out: Option<PathBuf>,
     quiet: bool,
 }
@@ -46,6 +54,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut target: Option<PathBuf> = None;
     let mut expect_template_sha256 = None;
     let mut strict = false;
+    let mut json = false;
+    let mut follow_symlinks = false;
     let mut out = None;
     let mut quiet = false;
 
@@ -59,6 +69,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 expect_template_sha256 = Some(v.clone());
             }
             "--strict" => strict = true,
+            "--json" => json = true,
+            "--follow-symlinks" => follow_symlinks = true,
             "--out" => {
                 let v = it
                     .next()
@@ -83,6 +95,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         target,
         expect_template_sha256,
         strict,
+        json,
+        follow_symlinks,
         out,
         quiet,
     })
@@ -108,6 +122,7 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
 
     let opts = ScanOptions {
         expect_template_sha256: parsed.expect_template_sha256,
+        follow_symlinks: parsed.follow_symlinks,
     };
     let report = match scan_path(&parsed.target, &opts) {
         Ok(r) => r,
@@ -117,14 +132,24 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
         }
     };
 
-    if let Some(out_path) = &parsed.out
-        && let Err(e) = std::fs::write(out_path, report.to_json())
+    let json_text = if parsed.json || parsed.out.is_some() {
+        Some(report.to_json(parsed.strict))
+    } else {
+        None
+    };
+
+    if let (Some(out_path), Some(txt)) = (&parsed.out, &json_text)
+        && let Err(e) = std::fs::write(out_path, txt)
     {
         eprintln!("slipstone scan: writing {}: {e}", out_path.display());
         return ExitCode::from(2);
     }
 
-    if !parsed.quiet {
+    if parsed.json {
+        if let Some(txt) = &json_text {
+            print!("{txt}");
+        }
+    } else if !parsed.quiet {
         print_report(&report, parsed.strict);
     }
 

@@ -735,13 +735,13 @@ impl ChatStream {
     }
 
     fn chunk(&self, delta: &str, finish: Option<&str>, out: &mut Vec<u8>) {
-        self.chunk_with_logprobs(delta, None, finish, out);
+        self.chunk_with_logprobs(delta, &[], finish, out);
     }
 
     fn chunk_with_logprobs(
         &self,
         delta: &str,
-        logprobs: Option<&TokenLogprob>,
+        logprobs: &[TokenLogprob],
         finish: Option<&str>,
         out: &mut Vec<u8>,
     ) {
@@ -749,9 +749,10 @@ impl ChatStream {
             return;
         }
         let finish = finish.map_or_else(|| "null".to_owned(), q);
-        let lp_json = match logprobs {
-            Some(lp) if self.opts.logprobs => format_logprobs_object(core::slice::from_ref(lp)),
-            _ => "null".to_owned(),
+        let lp_json = if self.opts.logprobs && !logprobs.is_empty() {
+            format_logprobs_object(logprobs)
+        } else {
+            "null".to_owned()
         };
         let json = format!(
             "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"system_fingerprint\":null,\"choices\":[{{\"index\":0,\"delta\":{delta},\"logprobs\":{lp_json},\"finish_reason\":{finish}}}]}}",
@@ -788,14 +789,16 @@ impl ChatStream {
 
     /// Answer text, as `delta.content`.
     pub fn text(&mut self, delta: &str, out: &mut Vec<u8>) {
-        self.text_with_logprob(delta, None, out);
+        self.text_with_logprobs(delta, &[], out);
     }
 
-    /// Answer text with an optional per-token log-probability record.
-    pub fn text_with_logprob(
+    /// Answer text with zero or more per-token log-probability records
+    /// corresponding to the newly released visible bytes (supporting multi-token
+    /// UTF-8 assembly and stop-prefix buffering).
+    pub fn text_with_logprobs(
         &mut self,
         delta: &str,
-        logprob: Option<TokenLogprob>,
+        logprobs: &[TokenLogprob],
         out: &mut Vec<u8>,
     ) {
         if delta.is_empty() || self.called() || self.ended {
@@ -805,14 +808,12 @@ impl ChatStream {
         if self.opts.stream {
             self.chunk_with_logprobs(
                 &format!("{{\"content\":{}}}", q(delta)),
-                logprob.as_ref(),
+                logprobs,
                 None,
                 out,
             );
-        } else if self.opts.logprobs
-            && let Some(lp) = logprob
-        {
-            self.content_logprobs.push(lp);
+        } else if self.opts.logprobs && !logprobs.is_empty() {
+            self.content_logprobs.extend_from_slice(logprobs);
         }
     }
 

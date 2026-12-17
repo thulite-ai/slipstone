@@ -539,6 +539,55 @@ impl<T: Element> DeviceSlice<T> {
         Ok(bytes.chunks_exact(T::BYTES).map(T::get).collect())
     }
 
+    /// Synchronise `stream` and read only `len` elements starting at element
+    /// `offset` directly as host words (avoiding full-buffer downloads).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Shape`] if `offset + len > self.len`, or CUDA error.
+    pub fn read_words_range_on(
+        &self,
+        stream: &Stream,
+        offset: usize,
+        len: usize,
+    ) -> Result<Vec<T>, Refusal>
+    where
+        T: crate::ffi::cuda::HostWord + Default,
+    {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| shape("device slice", "range overflow"))?;
+        if end > self.len {
+            return Err(shape("device slice", "range past buffer"));
+        }
+        stream.synchronize()?;
+        let mut out = vec![T::default(); len];
+        if len > 0 {
+            let byte_off = offset
+                .checked_mul(T::BYTES)
+                .ok_or_else(|| shape("device slice", "byte offset overflow"))?;
+            self.buffer.download_words(byte_off, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Overwrite every element of this device slice with zero words (used for
+    /// clearing temporary `LoRA` weights from CUDA VRAM before drop).
+    ///
+    /// # Errors
+    ///
+    /// Returns CUDA error on upload failure.
+    pub fn zero_all_words(&self) -> Result<(), Refusal>
+    where
+        T: crate::ffi::cuda::HostWord + Default,
+    {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let zeros = vec![T::default(); self.len];
+        self.buffer.upload_words(0, &zeros)
+    }
+
     /// Queue a copy of `n` elements staged at byte `off` of `staging`
     /// ([`stage`]) into this buffer's first `n` on `stream`, in order with
     /// its launches (no host wait).

@@ -631,7 +631,6 @@ pub struct MtpRoundTiming {
     pub kv_accept_ms: f64,
 }
 
-/// Pure-Rust CUDA engine for `Ternary-Bonsai-2.5-27B`.
 struct CudaLoraPairGpu {
     layer: usize,
     target: crate::lora::LoraTarget,
@@ -659,6 +658,14 @@ impl CudaLoraGpu {
 
     fn has(&self, layer: usize, target: crate::lora::LoraTarget) -> bool {
         self.find(layer, target).is_some()
+    }
+
+    fn zeroize(&self) {
+        for p in &self.pairs {
+            let _ = p.a.zero_all_words();
+            let _ = p.b.zero_all_words();
+        }
+        let _ = self.scratch_h.zero_all_words();
     }
 }
 
@@ -1186,10 +1193,19 @@ impl BonsaiCudaEngine {
         self.active_lora.is_some()
     }
 
-    /// Unbind any active CUDA LoRA adapter and drop its device weight buffers
-    /// (immutable base weights and base CUDA graphs remain completely untouched).
+    /// Content digest of the currently active CUDA `LoRA` adapter, if any.
+    #[must_use]
+    pub fn active_lora_digest(&self) -> Option<[u8; 32]> {
+        self.active_lora.as_ref().map(|l| l.digest)
+    }
+
+    /// Overwrite active CUDA `LoRA` device weight and scratch buffers with zeros
+    /// and unbind the adapter (immutable base weights and base CUDA graphs remain
+    /// completely untouched).
     pub fn clear_active_lora(&mut self) {
-        self.active_lora = None;
+        if let Some(lora) = self.active_lora.take() {
+            lora.zeroize();
+        }
     }
 
     /// Validate and upload a hot-swap [`crate::lora::LoraAdapter`] onto CUDA VRAM
@@ -1277,6 +1293,7 @@ impl BonsaiCudaEngine {
         }
         let scratch_h =
             DeviceSlice::scratch(&self.ctx, MAX_DECODE_BATCH * crate::lora::MAX_LORA_RANK)?;
+        self.clear_active_lora();
         self.active_lora = Some(CudaLoraGpu {
             digest: adapter.digest,
             pairs: gpu_pairs,
@@ -1652,11 +1669,12 @@ impl BonsaiCudaEngine {
                             qkv_sk,
                         )?;
                     } else {
-                        self.ptq1.ptq1_0_mma_pack16_b(
+                        self.ptq1.ptq1_0_mma_pack16_auto_b(
                             stream,
                             &w.attn_qkv,
                             &self.scratch.x_q8,
                             &mut self.scratch.gdn_qkv_b,
+                            &mut self.scratch.split_buf,
                             conv_c,
                             hid,
                             batch,
@@ -1801,11 +1819,12 @@ impl BonsaiCudaEngine {
                             z_sk,
                         )?;
                     } else {
-                        self.ptq1.ptq1_0_mma_pack16_b(
+                        self.ptq1.ptq1_0_mma_pack16_auto_b(
                             stream,
                             &w.attn_gate,
                             &self.scratch.x_q8,
                             &mut self.scratch.gdn_z_b,
+                            &mut self.scratch.split_buf,
                             d_inner,
                             hid,
                             batch,
@@ -2041,11 +2060,12 @@ impl BonsaiCudaEngine {
                             q_sk,
                         )?;
                     } else {
-                        self.ptq1.ptq1_0_mma_pack16_b(
+                        self.ptq1.ptq1_0_mma_pack16_auto_b(
                             stream,
                             &w.attn_q,
                             &self.scratch.x_q8,
                             &mut self.scratch.q_full_b,
+                            &mut self.scratch.split_buf,
                             12_288,
                             hid,
                             batch,
@@ -2117,11 +2137,12 @@ impl BonsaiCudaEngine {
                             kv_sk,
                         )?;
                     } else {
-                        self.ptq1.ptq1_0_mma_pack16_b(
+                        self.ptq1.ptq1_0_mma_pack16_auto_b(
                             stream,
                             &w.attn_k,
                             &self.scratch.x_q8,
                             &mut self.scratch.k_raw_b,
+                            &mut self.scratch.split_buf,
                             1024,
                             hid,
                             batch,
@@ -2136,11 +2157,12 @@ impl BonsaiCudaEngine {
                             &mut self.scratch.k_raw_b,
                             batch,
                         )?;
-                        self.ptq1.ptq1_0_mma_pack16_b(
+                        self.ptq1.ptq1_0_mma_pack16_auto_b(
                             stream,
                             &w.attn_v,
                             &self.scratch.x_q8,
                             &mut self.scratch.v_raw_b,
+                            &mut self.scratch.split_buf,
                             1024,
                             hid,
                             batch,
@@ -3716,7 +3738,13 @@ impl BonsaiCudaEngine {
         if avail == 0 {
             return Err(shape("bonsai_mtp", "context full"));
         }
-        let k_draft = n_draft.min(MAX_DRAFT_LEN).min(avail.saturating_sub(1));
+        // Never replay base MTP CUDA graphs while a hot-swap LoRA adapter or
+        // deterministic `SamePath` mode is active: fall back to exact `step_plain`.
+        let k_draft = if self.has_active_lora() || self.deterministic {
+            0
+        } else {
+            n_draft.min(MAX_DRAFT_LEN).min(avail.saturating_sub(1))
+        };
         if k_draft == 0 {
             return Ok(vec![self.step_plain(stream, tok)?]);
         }
@@ -4054,12 +4082,9 @@ impl BonsaiCudaEngine {
         if row >= MAX_DECODE_BATCH {
             return Err(shape("bonsai_logits", "row >= MAX_DECODE_BATCH"));
         }
-        let all = self.scratch.logits_b.read_on(stream)?;
         let v = self.cfg.vocab_size;
-        Ok(all
-            .get(row * v..(row + 1) * v)
-            .ok_or(Refusal::Size)?
-            .to_vec())
+        let start = row.checked_mul(v).ok_or(Refusal::Size)?;
+        self.scratch.logits_b.read_words_range_on(stream, start, v)
     }
 
     /// Page-locked bytes of one snapshot's state block: every GDN layer's

@@ -1070,6 +1070,17 @@ fn compute_token_logprob_exact_f64_ordering_and_tiebreak() {
         crate::sampling::compute_token_logprob(&logits, 3, 2, |id| format!("t{id}").into_bytes());
     assert!(nonfinite.chosen.logprob.is_finite());
     assert!(nonfinite.chosen.logprob <= -9999.0);
+
+    // Extreme finite magnitudes (`2^80`) preserve exact `-ln(2)` normalization.
+    let huge = f32::from_bits(0x6780_0000); // 2^80
+    let ext = crate::sampling::compute_token_logprob(&[huge, huge], 0, 2, |id| vec![id as u8]);
+    let want = -(2.0_f64.ln());
+    assert!(
+        (ext.chosen.logprob - want).abs() < 1e-12,
+        "expected {want}, got {}",
+        ext.chosen.logprob
+    );
+    assert!((ext.top[1].logprob - want).abs() < 1e-12);
 }
 
 #[test]

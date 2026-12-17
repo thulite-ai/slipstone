@@ -41,7 +41,6 @@ pub mod codes;
 pub mod ffi;
 pub mod gdn;
 pub mod inkling2;
-pub mod jepa;
 pub mod kernel_audit;
 pub mod latch;
 pub mod limits;

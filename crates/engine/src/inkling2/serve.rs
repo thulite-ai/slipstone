@@ -349,7 +349,6 @@ fn http_err(status: u16, code: &'static str, message: impl Into<String>) -> Http
     }
 }
 
-/// One request, read whole.
 /// Maximum allowed TTFT timing-channel floor (`--prefix-timing-floor-ms`, 60 seconds).
 pub const MAX_PREFIX_TIMING_FLOOR_MS: u64 = 60_000;
 
@@ -399,6 +398,21 @@ impl CachePolicy {
 #[must_use]
 pub fn public_system_scope_digest() -> [u8; 32] {
     crate::sha256::sha256(b"SLIPSNP1-PUBLIC-SYSTEM-V1\0")
+}
+
+/// Fold `deterministic` (`SamePath` single-token execution) into a 32-byte
+/// scope digest so deterministic snapshots never cross-hydrate non-deterministic
+/// wide-prefill snapshots (and vice versa). When `deterministic == false`,
+/// returns `scope_digest` unchanged for full backward compatibility.
+#[must_use]
+pub fn effective_execution_scope(scope_digest: [u8; 32], deterministic: bool) -> [u8; 32] {
+    if !deterministic {
+        return scope_digest;
+    }
+    let mut h = crate::sha256::Sha256::new();
+    h.update(b"SLIPSNP1-DET-SAMEPATH-V1\0");
+    h.update(&scope_digest);
+    h.finalize()
 }
 
 /// One request's head, body, and parsed slipstone headers.
@@ -3500,6 +3514,14 @@ pub trait Model {
         0
     }
 
+    /// Whether this backend enforces `Vosti` / `SamePath` deterministic execution
+    /// (single-token prefill, disabled speculation, fixed default seed, and
+    /// deterministic tie-breaking). Backends returning `false` refuse startup
+    /// when [`ServeConfig::deterministic`] is enabled.
+    fn supports_deterministic(&self) -> bool {
+        false
+    }
+
     /// Enable or disable `Vosti` / `SamePath` deterministic execution (fixed
     /// single-path reduction order, no cross-request adaptive draft state, fixed
     /// default seed, deterministic ascending-ID tie-breaking).
@@ -3840,12 +3862,9 @@ pub struct ServeConfig {
     /// Optional minimum TTFT floor in milliseconds (`--prefix-timing-floor-ms`,
     /// `0..=60000`) to pad fast prefix-cache hits against timing-channel probes.
     pub prefix_timing_floor_ms: u64,
-    /// Full-stack `Vosti` / `SamePath` deterministic execution mode
-    /// (`--deterministic`, default `false`).
+    /// Full-stack `SamePath` deterministic execution mode
+    /// (`--deterministic`, Bonsai CUDA & Metal, default `false`).
     pub deterministic: bool,
-    /// Optional compact Platonic JEPA representation encoder backing
-    /// `POST /v1/embeddings` (`--embed-model <dir>`, off by default).
-    pub embed_model: Option<Arc<crate::jepa::JepaEncoder>>,
 }
 
 impl Default for ServeConfig {
@@ -3866,7 +3885,6 @@ impl Default for ServeConfig {
             public_system_cache: false,
             prefix_timing_floor_ms: 0,
             deterministic: false,
-            embed_model: None,
         }
     }
 }
@@ -4498,10 +4516,10 @@ fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String 
         format!(",\"x402\":{}", counts.x402.stats_json(xcfg))
     });
     let cache_policy_field = format!(
-        ",\"cache_policy\":{{\"bypass\":{},\"public_system_only\":{},\"timing_padded_hits\":{},\"public_system_cache_enabled\":{},\"prefix_timing_floor_ms\":{}}}",
+        ",\"cache_policy\":{{\"bypass\":{},\"public_system_only\":{},\"timing_padded_requests\":{},\"public_system_cache_enabled\":{},\"prefix_timing_floor_ms\":{}}}",
         counts.cache_policy_bypass.load(Ordering::Relaxed),
         counts.cache_policy_public_system.load(Ordering::Relaxed),
-        counts.timing_padded_hits.load(Ordering::Relaxed),
+        counts.timing_padded_requests.load(Ordering::Relaxed),
         cfg.public_system_cache,
         cfg.prefix_timing_floor_ms,
     );
@@ -4510,14 +4528,9 @@ fn stats_json(cfg: &ServeConfig, queue: &ServeQueue, counts: &Counts) -> String 
         counts.adapter_requests.load(Ordering::Relaxed),
         counts.adapters_loaded.load(Ordering::Relaxed),
     );
-    let embed_field = format!(
-        ",\"embeddings\":{{\"enabled\":{},\"requests\":{}}}",
-        cfg.embed_model.is_some(),
-        counts.embeddings_requests.load(Ordering::Relaxed),
-    );
 
     format!(
-        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"deterministic\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{cache_policy_field}{adapters_field}{embed_field}{x402_field},\"memory\":{{{}}}}}",
+        "{{\"version\":{},\"model\":{}{fast_field},\"ctx_size\":{},\"speculative\":{},\"deterministic\":{},\"uptime_s\":{uptime_s},\"queue\":{{\"busy\":{busy},\"queued\":{queued},\"max_queue\":{max_queue},\"queued_total\":{queued_total},\"queue_full\":{queue_full},\"timed_out\":{timed_out},\"cancelled\":{cancelled}}},\"requests\":{{\"generations\":{generations},\"refused\":{refused}}},\"sessions\":{{\"active\":{active_sessions},\"max\":{}}},\"tokens\":{{\"prompt\":{prompt_tokens},\"cached_prompt\":{cached_prompt_tokens},\"generated\":{generated_tokens},\"cache_hit_ratio\":{cache_hit_ratio:.4}}},\"latency\":{{\"mean_ttft_ms\":{mean_ttft_ms:.2},\"decode_tok_s\":{decode_tok_s:.2}}}{spec_field}{snap_field}{cache_policy_field}{adapters_field}{x402_field},\"memory\":{{{}}}}}",
         q(env!("CARGO_PKG_VERSION")),
         q(&cfg.alias),
         cfg.ctx_size,
@@ -4593,16 +4606,10 @@ pub fn is_generation(method: &str, path: &str) -> bool {
 pub fn route_refusal(method: &str, path: &str) -> Option<HttpError> {
     match (method, path) {
         ("GET", "/health" | "/v1/models" | "/v1/stats")
-        | ("POST", "/v1/responses" | "/v1/chat/completions" | "/v1/embeddings") => None,
-        (
-            _,
-            "/health"
-            | "/v1/models"
-            | "/v1/stats"
-            | "/v1/responses"
-            | "/v1/chat/completions"
-            | "/v1/embeddings",
-        ) => Some(http_err(405, "method", "method not allowed")),
+        | ("POST", "/v1/responses" | "/v1/chat/completions") => None,
+        (_, "/health" | "/v1/models" | "/v1/stats" | "/v1/responses" | "/v1/chat/completions") => {
+            Some(http_err(405, "method", "method not allowed"))
+        }
         _ => Some(http_err(404, "not_found", "no such path")),
     }
 }
@@ -4665,9 +4672,6 @@ fn accept_one(
         "/v1/stats" => {
             let _ = write_json(&mut stream, 200, &stats_json(cfg, queue, counts));
         }
-        "/v1/embeddings" => {
-            return handle_embeddings(stream, parse_gate, head, cfg, queue, counts);
-        }
         _ => {
             return submit_job(
                 stream,
@@ -4683,164 +4687,6 @@ fn accept_one(
             );
         }
     }
-    let _ = stream.shutdown(Shutdown::Both);
-}
-
-const EMBEDDING_INPUTS_MAX: usize = 64;
-
-#[allow(
-    clippy::too_many_lines,
-    reason = "single-pass HTTP parser, validator, and OpenAI embeddings serializer"
-)]
-fn handle_embeddings(
-    mut stream: TcpStream,
-    parse_gate: &ParseGate,
-    head: RequestHead,
-    cfg: &ServeConfig,
-    queue: &Arc<ServeQueue>,
-    counts: &Counts,
-) {
-    let refuse = |stream: &mut TcpStream, e: &HttpError| {
-        counts.refused.fetch_add(1, Ordering::Relaxed);
-        answer_error(stream, e);
-    };
-    let Some(enc) = cfg.embed_model.as_ref() else {
-        return refuse(
-            &mut stream,
-            &http_err(
-                501,
-                "embeddings_unsupported",
-                "POST /v1/embeddings requires --embed-model <dir>",
-            ),
-        );
-    };
-    let req = match read_body(
-        &mut Deadline::new(&stream, BODY_DEADLINE).while_serving(queue),
-        head,
-    ) {
-        Ok(r) => r,
-        Err(_) if queue.is_shutting_down() => return refuse(&mut stream, &shutting_down_error()),
-        Err(e) => return refuse(&mut stream, &e),
-    };
-    let Some(parse_permit) = parse_gate.acquire(queue) else {
-        return refuse(&mut stream, &shutting_down_error());
-    };
-    let body_res = (|| -> Result<(String, Vec<String>), HttpError> {
-        let txt = std::str::from_utf8(&req.body)
-            .map_err(|_| http_err(400, "bad_request", "embeddings body: invalid UTF-8"))?;
-        let doc = go_json::parse(txt)
-            .map_err(|e| http_err(400, "bad_request", format!("embeddings body: {e}")))?;
-        let Json::Object(members) = &doc else {
-            return Err(http_err(
-                400,
-                "bad_request",
-                "embeddings body must be a JSON object",
-            ));
-        };
-        let get_f = |k: &str| members.iter().find(|(mk, _)| mk == k).map(|(_, v)| v);
-        let model_name = match get_f("model") {
-            None | Some(Json::Null) => enc.name.clone(),
-            Some(Json::String(s)) => {
-                if s != &enc.name && s != &cfg.alias {
-                    return Err(http_err(
-                        404,
-                        "model_not_found",
-                        format!("unknown embedding model {s:?}"),
-                    ));
-                }
-                s.clone()
-            }
-            Some(_) => {
-                return Err(http_err(400, "bad_request", "model: expected string"));
-            }
-        };
-        match get_f("encoding_format") {
-            None | Some(Json::Null) => {}
-            Some(Json::String(s)) if s == "float" => {}
-            Some(_) => {
-                return Err(http_err(
-                    400,
-                    "bad_request",
-                    "encoding_format: only \"float\" is supported",
-                ));
-            }
-        }
-        let inputs = match get_f("input") {
-            Some(Json::String(s)) => vec![s.clone()],
-            Some(Json::Array(arr)) => {
-                if arr.is_empty() || arr.len() > EMBEDDING_INPUTS_MAX {
-                    return Err(http_err(
-                        400,
-                        "bad_request",
-                        format!("input: expected 1..={EMBEDDING_INPUTS_MAX} strings"),
-                    ));
-                }
-                let mut list = Vec::with_capacity(arr.len());
-                for item in arr {
-                    let Json::String(s) = item else {
-                        return Err(http_err(
-                            400,
-                            "bad_request",
-                            "input array elements must be strings",
-                        ));
-                    };
-                    list.push(s.clone());
-                }
-                list
-            }
-            _ => {
-                return Err(http_err(
-                    400,
-                    "bad_request",
-                    "input: expected string or non-empty string array",
-                ));
-            }
-        };
-        Ok((model_name, inputs))
-    })();
-    drop(req);
-    drop(parse_permit);
-
-    let (model_name, inputs) = match body_res {
-        Ok(v) => v,
-        Err(e) => return refuse(&mut stream, &e),
-    };
-    let mut data_json = String::from("[");
-    let mut total_tokens = 0_usize;
-    for (idx, text) in inputs.iter().enumerate() {
-        let (vec, n_tok) = match enc.encode_text(text) {
-            Ok(v) => v,
-            Err(e) => return refuse(&mut stream, &http_err(500, "server_error", e)),
-        };
-        total_tokens = total_tokens.saturating_add(n_tok);
-        if idx > 0 {
-            data_json.push(',');
-        }
-        let _ = write!(
-            data_json,
-            "{{\"object\":\"embedding\",\"index\":{idx},\"embedding\":["
-        );
-        for (vi, &val) in vec.iter().enumerate() {
-            if vi > 0 {
-                data_json.push(',');
-            }
-            let safe_v = if val.is_finite() { val } else { 0.0 };
-            let _ = write!(data_json, "{safe_v:.7}");
-        }
-        data_json.push_str("]}");
-    }
-    data_json.push(']');
-    counts.embeddings_requests.fetch_add(1, Ordering::Relaxed);
-    let resp_json = format!(
-        "{{\"object\":\"list\",\"data\":{data_json},\"model\":{},\"usage\":{{\"prompt_tokens\":{total_tokens},\"total_tokens\":{total_tokens}}}}}",
-        q(&model_name)
-    );
-    let extra = if cfg.deterministic {
-        "X-Slipstone-Deterministic: tier=family\r\n"
-    } else {
-        ""
-    };
-    let _ = write_json_with(&mut stream, 200, &resp_json, extra);
     let _ = stream.shutdown(Shutdown::Both);
 }
 
@@ -5188,10 +5034,9 @@ struct Counts {
     snapshot_stats: Mutex<Option<crate::snapshot::SnapshotCacheStats>>,
     cache_policy_bypass: AtomicU64,
     cache_policy_public_system: AtomicU64,
-    timing_padded_hits: AtomicU64,
+    timing_padded_requests: AtomicU64,
     adapter_requests: AtomicU64,
     adapters_loaded: AtomicUsize,
-    embeddings_requests: AtomicU64,
     x402: crate::x402::X402Stats,
     x402_ledger: Arc<crate::x402::PaymentLedger>,
 }
@@ -5223,10 +5068,9 @@ impl Counts {
             snapshot_stats: Mutex::new(None),
             cache_policy_bypass: AtomicU64::new(0),
             cache_policy_public_system: AtomicU64::new(0),
-            timing_padded_hits: AtomicU64::new(0),
+            timing_padded_requests: AtomicU64::new(0),
             adapter_requests: AtomicU64::new(0),
             adapters_loaded: AtomicUsize::new(0),
-            embeddings_requests: AtomicU64::new(0),
             x402: crate::x402::X402Stats::default(),
             x402_ledger: Arc::new(crate::x402::PaymentLedger::new()),
         }
@@ -5394,6 +5238,12 @@ pub fn serve_shared<M: Model>(
     if let Some(ref xcfg) = cfg.x402 {
         xcfg.validate_with_queue_timeout(cfg.queue_timeout)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
+    if cfg.deterministic && !model.supports_deterministic() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--deterministic is not supported by this backend",
+        ));
     }
     listener.set_nonblocking(true)?;
     let counts = Counts::new();
@@ -5968,7 +5818,7 @@ fn run_job<M: Model>(
         );
         counts.adapter_requests.fetch_add(1, Ordering::Relaxed);
     }
-    if cfg.deterministic {
+    if cfg.deterministic && model.supports_deterministic() {
         extra.push_str("X-Slipstone-Deterministic: tier=family\r\n");
     }
     counts
@@ -6028,7 +5878,9 @@ fn run_job<M: Model>(
         t0,
     );
     if timing_padded {
-        counts.timing_padded_hits.fetch_add(1, Ordering::Relaxed);
+        counts
+            .timing_padded_requests
+            .fetch_add(1, Ordering::Relaxed);
     }
     counts.update_gpu_memory(model.gpu_memory());
     counts.update_snapshot_stats(model.snapshot_stats());
@@ -6490,20 +6342,16 @@ impl Events {
         }
     }
 
-    fn text(&mut self, delta: &str, ids: &Ids, out: &mut Vec<u8>) {
-        self.text_with_logprob(delta, None, ids, out);
-    }
-
-    fn text_with_logprob(
+    fn text_with_logprobs(
         &mut self,
         delta: &str,
-        logprob: Option<TokenLogprob>,
+        logprobs: &[TokenLogprob],
         ids: &Ids,
         out: &mut Vec<u8>,
     ) {
         match self {
             Events::Responses(r) => r.text(delta, ids, out),
-            Events::Chat(c) => c.text_with_logprob(delta, logprob, out),
+            Events::Chat(c) => c.text_with_logprobs(delta, logprobs, out),
         }
     }
 
@@ -6677,6 +6525,12 @@ struct Answer<'a> {
     rs: Events,
     parser: StreamParser,
     bytes: Vec<u8>,
+    /// Logprob records for tokens currently buffered in `bytes` awaiting
+    /// completion of a multi-byte UTF-8 sequence.
+    pending_utf8_lps: Vec<TokenLogprob>,
+    /// Logprob records associated with visible text chunks currently buffered
+    /// inside `stop` (`(byte_len, records)`).
+    stop_held_lps: VecDeque<(usize, Vec<TokenLogprob>)>,
     out: Vec<u8>,
     turn: &'a Turn,
     ids: &'a Ids,
@@ -6689,19 +6543,39 @@ struct Answer<'a> {
 }
 
 impl Answer<'_> {
+    /// Drain logprob records corresponding to the next `released_bytes` bytes
+    /// released from `self.stop`.
+    fn drain_stop_lps(&mut self, mut released_bytes: usize) -> Vec<TokenLogprob> {
+        let mut out = Vec::new();
+        while released_bytes > 0 {
+            let Some((front_len, _)) = self.stop_held_lps.front() else {
+                break;
+            };
+            if *front_len <= released_bytes {
+                if let Some((n, mut lps)) = self.stop_held_lps.pop_front() {
+                    released_bytes = released_bytes.saturating_sub(n);
+                    out.append(&mut lps);
+                }
+            } else {
+                if let Some((n, lps)) = self.stop_held_lps.front_mut() {
+                    *n = n.saturating_sub(released_bytes);
+                    out.append(lps);
+                }
+                released_bytes = 0;
+            }
+        }
+        out
+    }
+
     /// Parse `chunk` (`done` on the last) into events; whether to go on
     /// (no call made, no stop sequence met, no failure). The answer text
     /// passes the stop sequences (the thinking does not): what may begin
     /// one is held until it cannot, or until the answer ends or calls.
-    fn add(&mut self, chunk: &str, is_special: Option<bool>, done: bool) -> bool {
-        self.add_with_logprob(chunk, is_special, None, done)
-    }
-
-    fn add_with_logprob(
+    fn add_with_logprobs(
         &mut self,
         chunk: &str,
         is_special: Option<bool>,
-        logprob: Option<TokenLogprob>,
+        logprobs: Vec<TokenLogprob>,
         done: bool,
     ) -> bool {
         if self.stopped {
@@ -6732,12 +6606,22 @@ impl Answer<'_> {
         // marker, a token of its own, so no later text shares its chunk. A
         // stop sequence in the text ends the answer before the call was
         // written, and the call's end, like the answer's, decides a held one.
+        if !content.is_empty() && !logprobs.is_empty() {
+            self.stop_held_lps.push_back((content.len(), logprobs));
+        }
         let (visible, mut hit) = self.stop.push(&content);
+        let vis_lps = self.drain_stop_lps(visible.len());
         self.rs
-            .text_with_logprob(&visible, logprob, self.ids, &mut self.out);
+            .text_with_logprobs(&visible, &vis_lps, self.ids, &mut self.out);
+        if hit {
+            self.stop_held_lps.clear();
+        }
         if !hit && (done || !calls.is_empty()) {
             let (held, ended) = self.stop.finish();
-            self.rs.text(&held, self.ids, &mut self.out);
+            let held_lps = self.drain_stop_lps(held.len());
+            self.rs
+                .text_with_logprobs(&held, &held_lps, self.ids, &mut self.out);
+            self.stop_held_lps.clear();
             hit = ended;
         }
         if hit {
@@ -6845,6 +6729,8 @@ fn stream_generation<M: Model>(
         rs: events,
         parser,
         bytes: Vec::new(),
+        pending_utf8_lps: Vec::new(),
+        stop_held_lps: VecDeque::new(),
         out: Vec::new(),
         turn,
         ids,
@@ -6892,6 +6778,7 @@ fn stream_generation<M: Model>(
     let mut saw_token_flags = false;
     let mut first_token_checked = false;
     let mut timing_padded = false;
+    let mut timing_pad_ms = 0.0_f64;
     let result = model.generate_cancellable(
         tokens,
         turn.max_output_tokens,
@@ -6917,6 +6804,7 @@ fn stream_generation<M: Model>(
                 if cfg.prefix_timing_floor_ms > 0 && cache_policy != CachePolicy::Bypass {
                     let floor = Duration::from_millis(cfg.prefix_timing_floor_ms);
                     if t0.elapsed() < floor {
+                        let pad_start = Instant::now();
                         while let Some(rem) = floor.checked_sub(t0.elapsed()) {
                             if rem.is_zero() {
                                 break;
@@ -6927,6 +6815,7 @@ fn stream_generation<M: Model>(
                             }
                             thread::sleep(rem.min(Duration::from_millis(5)));
                         }
+                        timing_pad_ms = pad_start.elapsed().as_secs_f64() * 1000.0;
                         timing_padded = true;
                     }
                 }
@@ -6942,7 +6831,8 @@ fn stream_generation<M: Model>(
                 if !a.bytes.is_empty() {
                     let dangling = String::from_utf8_lossy(&a.bytes).into_owned();
                     a.bytes.clear();
-                    cont = a.add(&dangling, Some(false), false);
+                    let dangling_lps = core::mem::take(&mut a.pending_utf8_lps);
+                    cont = a.add_with_logprobs(&dangling, Some(false), dangling_lps, false);
                     if !a.out.is_empty() {
                         alive = alive && sse.send(&a.out).is_ok();
                         a.out.clear();
@@ -6950,13 +6840,22 @@ fn stream_generation<M: Model>(
                 }
                 if cont && alive && !a.stopped {
                     let special = String::from_utf8_lossy(piece);
-                    cont = a.add_with_logprob(&special, Some(true), logprob, false);
+                    let sp_lps = logprob.into_iter().collect();
+                    cont = a.add_with_logprobs(&special, Some(true), sp_lps, false);
                 }
                 cont
             } else {
                 a.bytes.extend_from_slice(piece);
+                if let Some(lp) = logprob {
+                    a.pending_utf8_lps.push(lp);
+                }
                 let chunk = slipstone_text::tokenizer::flush_valid_utf8_prefix(&mut a.bytes);
-                a.add_with_logprob(&chunk, is_special, logprob, false)
+                if chunk.is_empty() {
+                    true
+                } else {
+                    let ready_lps = core::mem::take(&mut a.pending_utf8_lps);
+                    a.add_with_logprobs(&chunk, is_special, ready_lps, false)
+                }
             };
             if !a.out.is_empty() {
                 alive = alive && sse.send(&a.out).is_ok();
@@ -6967,6 +6866,32 @@ fn stream_generation<M: Model>(
     );
     drop(lease);
     alive = alive && !sse.disconnected();
+    // Immediate-EOS replies never triggered the first-token callback; still pad
+    // them to the timing floor before returning so zero-token responses cannot
+    // act as a TTFT cache-hit oracle.
+    if alive
+        && !first_token_checked
+        && result.is_ok()
+        && cfg.prefix_timing_floor_ms > 0
+        && cache_policy != CachePolicy::Bypass
+    {
+        let floor = Duration::from_millis(cfg.prefix_timing_floor_ms);
+        if t0.elapsed() < floor {
+            while let Some(rem) = floor.checked_sub(t0.elapsed()) {
+                if rem.is_zero() {
+                    break;
+                }
+                if sse.disconnected() {
+                    alive = false;
+                    break;
+                }
+                thread::sleep(rem.min(Duration::from_millis(5)));
+            }
+            if alive {
+                timing_padded = true;
+            }
+        }
+    }
     let mut completed_session: Option<CompletedSession> = None;
     if alive {
         let called_in_stream = a.rs.called();
@@ -6976,13 +6901,21 @@ fn stream_generation<M: Model>(
                 tail.push_str(&String::from_utf8_lossy(&a.bytes));
                 a.bytes.clear();
             }
-            a.add(&tail, saw_token_flags.then_some(false), true);
+            let tail_lps = core::mem::take(&mut a.pending_utf8_lps);
+            a.add_with_logprobs(&tail, saw_token_flags.then_some(false), tail_lps, true);
         }
         a.usage.output_tokens = emitted;
         match (&result, &a.failed) {
             (Err(e), _) | (Ok(_), Some(e)) => a.rs.error(e, &mut a.out),
             (Ok(g), None) => {
-                a.usage.cached_tokens = g.cached_tokens;
+                // Redact client-visible `cached_tokens` while the TTFT timing floor
+                // is enabled so response bodies and `X-Slipstone-Usage` cannot act
+                // as a direct cache-hit oracle (`PromptPeek` / `SafeKV`).
+                a.usage.cached_tokens = if cfg.prefix_timing_floor_ms > 0 {
+                    0
+                } else {
+                    g.cached_tokens
+                };
                 // An end token as the ceiling's last token is a finished answer,
                 // and so is one a stop sequence ended (on the ceiling's last
                 // token too).
@@ -7063,13 +6996,14 @@ fn stream_generation<M: Model>(
     }
     let metrics = match result {
         Ok(g) => {
+            let pure_decode_ms = (g.decode_ms - timing_pad_ms).max(0.0);
             eprintln!(
                 "served {} prompt tokens ({} cached): first token {:.1} ms, {} tokens, {:.1} ms decoding, {:.1} ms in all{}",
                 tokens.len(),
                 g.cached_tokens,
                 g.first_token_ms,
                 emitted,
-                g.decode_ms,
+                pure_decode_ms,
                 t0.elapsed().as_secs_f64() * 1000.0,
                 if alive { "" } else { " (client gone)" }
             );
@@ -7082,7 +7016,7 @@ fn stream_generation<M: Model>(
                     cached_tokens: g.cached_tokens,
                     emitted,
                     first_token_ms: g.first_token_ms,
-                    decode_ms: g.decode_ms,
+                    decode_ms: pure_decode_ms,
                 })
             }
         }

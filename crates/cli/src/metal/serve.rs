@@ -963,10 +963,7 @@ struct ServeOpts {
     max_queue: usize,
     queue_timeout: std::time::Duration,
     max_sessions: usize,
-    public_system_cache: bool,
     prefix_timing_floor_ms: u64,
-    deterministic: bool,
-    embed_model: Option<PathBuf>,
     decode: Decode,
     /// The vision tower's `mmproj` GGUF.
     mmproj: Option<PathBuf>,
@@ -1103,13 +1100,6 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
     model.spec_stats = wire::SpeculativeStats::default();
     eprintln!("warm-up in {:.1} s", warm.elapsed().as_secs_f64());
     let speculative = o.decode != Decode::Plain;
-    let embed_model = match o.embed_model.as_deref() {
-        Some(dir) => Some(Arc::new(
-            slipstone_engine::jepa::JepaEncoder::load_safetensors(dir)
-                .map_err(|e| bad(format!("--embed-model: {e}")))?,
-        )),
-        None => None,
-    };
     let cfg_s = ServeConfig {
         alias: o.alias.clone(),
         fast_alias: o.fast_alias.clone(),
@@ -1124,10 +1114,9 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
         queue_timeout: o.queue_timeout,
         max_sessions: o.max_sessions,
         x402: o.x402.clone(),
-        public_system_cache: o.public_system_cache,
+        public_system_cache: false,
         prefix_timing_floor_ms: o.prefix_timing_floor_ms,
-        deterministic: o.deterministic,
-        embed_model,
+        deterministic: false,
     };
     let queue = Arc::new(wire::ServeQueue::new(cfg_s.max_queue));
     let public =
@@ -1838,10 +1827,7 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
         max_queue: wire::DEFAULT_MAX_QUEUE,
         queue_timeout: wire::DEFAULT_QUEUE_TIMEOUT,
         max_sessions: 0,
-        public_system_cache: false,
         prefix_timing_floor_ms: 0,
-        deterministic: false,
-        embed_model: None,
         decode: Decode::Plain,
         mmproj: None,
         image_rows: IMAGE_ROWS,
@@ -1912,17 +1898,14 @@ pub(crate) fn serve_main(args: &[String]) -> ExitCode {
                 .and_then(|v| wire::parse_max_sessions(&v))
                 .map(|n| o.max_sessions = n),
             "--public-system-cache" => {
-                o.public_system_cache = true;
-                Ok(())
+                Err("serve: --public-system-cache is only supported on Bonsai models".to_owned())
             }
             "--prefix-timing-floor-ms" => value()
                 .and_then(|v| wire::parse_prefix_timing_floor_ms(&v))
                 .map(|n| o.prefix_timing_floor_ms = n),
             "--deterministic" => {
-                o.deterministic = true;
-                Ok(())
+                Err("serve: --deterministic is only supported on Bonsai models".to_owned())
             }
-            "--embed-model" => value().map(|v| o.embed_model = Some(PathBuf::from(v))),
             "--stdin-shutdown" => {
                 o.stdin_shutdown = true;
                 Ok(())

@@ -45,7 +45,7 @@ use crate::inkling2::schema::{AnswerGuide, Constraint};
 use crate::inkling2::schema_fast::Advance as _;
 use crate::inkling2::serve::{
     CachePolicy, Generated, HttpError, Model, PromptDialect, SpeculativeStats, StreamSinkEvent,
-    Turn, public_system_scope_digest,
+    Turn, effective_execution_scope, public_system_scope_digest,
 };
 use crate::sampling::{History, PenalizedLogits, Sampler, SamplingOptions, sample_guided_scores};
 
@@ -1386,6 +1386,10 @@ impl Model for BonsaiServeModel<'_> {
             .map_or(0, crate::lora::LoraAdapterStore::loaded_count)
     }
 
+    fn supports_deterministic(&self) -> bool {
+        true
+    }
+
     fn set_deterministic(&mut self, enabled: bool) {
         self.opts.deterministic = enabled;
         self.engine.set_deterministic(enabled);
@@ -1551,11 +1555,21 @@ impl BonsaiServeModel<'_> {
             .unwrap_or_default()
     }
 
-    /// The token for the engine's next position from row `row` of its last
-    /// pass, chosen on the host under `sampler`: the logits read back,
-    /// penalized by `history` (when penalties apply) and, with `guide`, drawn
-    /// over the tokens it allows (taken by it), white space refused first when
-    /// `white` (an answer's start, as the greedy guided path refuses it).
+    /// Compute exact `f64` per-token log-probabilities from already-downloaded
+    /// raw model logits for `chosen`.
+    fn logprob_from_logits(
+        &self,
+        logits: &[f32],
+        chosen: u32,
+        top_k: usize,
+    ) -> crate::sampling::TokenLogprob {
+        let pieces = &self.vocab_pieces;
+        crate::sampling::compute_token_logprob(logits, chosen, top_k, |id| {
+            pieces.get(id as usize).cloned().unwrap_or_default()
+        })
+    }
+
+    /// Download one logit row and compute exact `f64` per-token log-probabilities.
     fn capture_logprob(
         &self,
         row: usize,
@@ -1566,26 +1580,33 @@ impl BonsaiServeModel<'_> {
             .engine
             .read_logits_row(self.stream, row)
             .map_err(|e| format!("read_logits: {e}"))?;
-        let pieces = &self.vocab_pieces;
-        Ok(crate::sampling::compute_token_logprob(
-            &logits,
-            chosen,
-            top_k,
-            |id| pieces.get(id as usize).cloned().unwrap_or_default(),
-        ))
+        Ok(self.logprob_from_logits(&logits, chosen, top_k))
     }
 
-    fn draw(
+    /// The token for the engine's next position from row `row` of its last
+    /// pass, chosen on the host under `sampler`: the logits read back once,
+    /// optionally scored for `logprobs`, penalized by `history` (when penalties
+    /// apply) and, with `guide`, drawn over the tokens it allows (taken by it),
+    /// white space refused first when `white` (an answer's start, as the greedy
+    /// guided path refuses it).
+    fn draw_with_logprob(
         &self,
         row: usize,
         sampler: &Sampler,
         history: Option<&History>,
         guide: Option<(&mut AnswerGuide, bool)>,
-    ) -> Result<u32, String> {
+        logprobs_k: Option<usize>,
+    ) -> Result<(u32, Option<crate::sampling::TokenLogprob>), String> {
         let mut logits = self
             .engine
             .read_logits_row(self.stream, row)
             .map_err(|e| format!("read_logits: {e}"))?;
+        // Preserve raw logits for `logprobs` before applying any leading-whitespace mask.
+        let raw_for_lp = if logprobs_k.is_some() && matches!(guide, Some((_, true))) {
+            Some(logits.clone())
+        } else {
+            None
+        };
         if let Some((_, true)) = guide {
             for &t in &self.white_toks {
                 if let Some(l) = usize::try_from(t).ok().and_then(|t| logits.get_mut(t)) {
@@ -1600,11 +1621,27 @@ impl BonsaiServeModel<'_> {
         let pos = u64::try_from(self.engine.pos()).map_err(|_| "position past u64".to_owned())?;
         let sp = self.tok.special;
         let is_eos = |id: u32| id == sp.im_end || id == sp.endoftext;
-        let Some((g, _)) = guide else {
-            return Ok(sampler.pick_scores(&scores, pos));
+        let chosen = if let Some((g, _)) = guide {
+            sample_guided_scores(g, &scores, &self.guided_pieces, is_eos, sampler, pos)
+                .ok_or_else(|| "schema guide allowed no token".to_owned())?
+        } else {
+            sampler.pick_scores(&scores, pos)
         };
-        sample_guided_scores(g, &scores, &self.guided_pieces, is_eos, sampler, pos)
-            .ok_or_else(|| "schema guide allowed no token".to_owned())
+        let lp = logprobs_k
+            .filter(|_| !is_eos(chosen))
+            .map(|k| self.logprob_from_logits(raw_for_lp.as_deref().unwrap_or(&logits), chosen, k));
+        Ok((chosen, lp))
+    }
+
+    fn draw(
+        &self,
+        row: usize,
+        sampler: &Sampler,
+        history: Option<&History>,
+        guide: Option<(&mut AnswerGuide, bool)>,
+    ) -> Result<u32, String> {
+        self.draw_with_logprob(row, sampler, history, guide, None)
+            .map(|(tok, _)| tok)
     }
 
     /// One request: restore or reset, prefill, decode. With `ids`, every reply
@@ -1622,7 +1659,7 @@ impl BonsaiServeModel<'_> {
         let system_prefix = self
             .system_prefix_hint
             .take()
-            .filter(|_| self.opts.prefix_slots > 1 || self.disk_store.is_some());
+            .filter(|_| self.opts.prefix_slots > 0 || self.disk_store.is_some());
         if prompt.is_empty() {
             return Err("empty prompt".to_owned());
         }
@@ -1686,10 +1723,14 @@ impl BonsaiServeModel<'_> {
         //      at the verified `system_prefix` boundary (never user/tool/assistant turns).
         //    - `Private`: strict per-`X-Slipstone-Scope` lookup and reuse.
         let policy = self.cache_policy;
-        let req_scope = match policy {
-            CachePolicy::PublicSystemOnly => public_system_scope_digest(),
+        let base_req_scope = match policy {
+            CachePolicy::PublicSystemOnly => crate::lora::effective_adapter_scope(
+                public_system_scope_digest(),
+                self.engine.active_lora_digest(),
+            ),
             CachePolicy::Private | CachePolicy::Bypass => self.current_scope,
         };
+        let req_scope = effective_execution_scope(base_req_scope, det);
         let max_cache_len = match policy {
             CachePolicy::Private => prompt.len().saturating_sub(1),
             CachePolicy::PublicSystemOnly => system_prefix
@@ -1880,11 +1921,12 @@ impl BonsaiServeModel<'_> {
                         break;
                     }
                     let s = host.as_ref().map_or(sampler, |h| h.sampler);
-                    let chosen = self.draw(
+                    let (chosen, lp) = self.draw_with_logprob(
                         row,
                         &s,
                         host.as_ref().map(|h| &h.history),
                         Some((&mut *g, !answer_begun)),
+                        logprobs_k,
                     )?;
                     // A pick is the guide overruling the device's own draw;
                     // a host draw has no unmasked draw to compare with.
@@ -1896,10 +1938,6 @@ impl BonsaiServeModel<'_> {
                         break;
                     }
                     let piece = self.piece(chosen);
-                    let lp = match logprobs_k {
-                        Some(k) => Some(self.capture_logprob(row, chosen, k)?),
-                        None => None,
-                    };
                     answer_begun |= !blank(&piece);
                     emitted += 1;
                     self.last_tokens.push(chosen);
@@ -1945,15 +1983,25 @@ impl BonsaiServeModel<'_> {
                     let fits = !is_eos(cur)
                         && !self.tok.is_special_id(cur)
                         && !own.is_empty()
+                        && (answer_begun || !blank(&own))
                         && g.can_advance_bytes(&own);
-                    let chosen = if fits {
+                    let (chosen, lp) = if fits {
                         let _ = g.advance(&own);
-                        cur
+                        let lp = match logprobs_k {
+                            Some(k) => Some(self.capture_logprob(row, cur, k)?),
+                            None => None,
+                        };
+                        (cur, lp)
                     } else {
                         let mut logits = self
                             .engine
                             .read_logits_row(self.stream, row)
                             .map_err(|e| format!("read_logits: {e}"))?;
+                        let raw_for_lp = if logprobs_k.is_some() && !answer_begun {
+                            Some(logits.clone())
+                        } else {
+                            None
+                        };
                         // White space is not among the choices for an answer's start ([`is_white`]).
                         if !answer_begun {
                             for &t in &self.white_toks {
@@ -1965,8 +2013,17 @@ impl BonsaiServeModel<'_> {
                             }
                         }
                         self.trace_picks += 1;
-                        g.pick(&logits, &self.guided_pieces, is_eos)
-                            .ok_or_else(|| "schema guide allowed no token".to_owned())?
+                        let pick = g
+                            .pick(&logits, &self.guided_pieces, is_eos)
+                            .ok_or_else(|| "schema guide allowed no token".to_owned())?;
+                        let lp = logprobs_k.filter(|_| !is_eos(pick)).map(|k| {
+                            self.logprob_from_logits(
+                                raw_for_lp.as_deref().unwrap_or(&logits),
+                                pick,
+                                k,
+                            )
+                        });
+                        (pick, lp)
                     };
                     if is_eos(chosen) {
                         ended = true;
@@ -1979,10 +2036,12 @@ impl BonsaiServeModel<'_> {
                     if let Some(log) = ids.as_deref_mut() {
                         log.push(chosen);
                     }
-                    if !sink(StreamSinkEvent::Token(
-                        &piece,
-                        Some(self.tok.is_special_id(chosen)),
-                    )) {
+                    let sp_flag = Some(self.tok.is_special_id(chosen));
+                    let sent = match lp.as_ref() {
+                        Some(rec) => sink(StreamSinkEvent::TokenLogprob(&piece, sp_flag, rec)),
+                        None => sink(StreamSinkEvent::Token(&piece, sp_flag)),
+                    };
+                    if !sent {
                         sink_alive = false;
                         break;
                     }
@@ -1993,6 +2052,7 @@ impl BonsaiServeModel<'_> {
                     let round = if self.opts.guided_drafts
                         && self.opts.draft_len > 0
                         && !det
+                        && logprobs_k.is_none()
                         && !self.engine.has_active_lora()
                     {
                         if self.opts.draft_adapt {

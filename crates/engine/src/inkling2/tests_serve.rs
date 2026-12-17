@@ -7418,12 +7418,18 @@ fn cache_policy_headers_enforcement_and_timing_floor() {
             emit: &mut dyn FnMut(&[u8]) -> bool,
         ) -> Result<Generated, String> {
             self.seen.push(self.cur);
+            let t_dec = Instant::now();
             let _ = emit(b"ok");
+            let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
             Ok(Generated {
                 tokens: 1,
-                cached_tokens: 0,
+                cached_tokens: if self.cur == CachePolicy::Bypass {
+                    0
+                } else {
+                    128
+                },
                 first_token_ms: 0.5,
-                decode_ms: 0.5,
+                decode_ms,
                 ended: true,
             })
         }
@@ -7517,12 +7523,23 @@ fn cache_policy_headers_enforcement_and_timing_floor() {
         m.seen
     });
     let t_pub = Instant::now();
-    let (st_pub, _, _) = post_with_policy(a3, "X-Slipstone-Cache-Policy: PUBLIC-SYSTEM-ONLY\r\n");
+    let (st_pub, head_pub, body_pub) =
+        post_with_policy(a3, "X-Slipstone-Cache-Policy: PUBLIC-SYSTEM-ONLY\r\n");
     assert_eq!(st_pub, 200);
     assert!(
         t_pub.elapsed() >= Duration::from_millis(35),
         "timing floor must pad fast response: {:?}",
         t_pub.elapsed()
+    );
+    // Client-visible cached_tokens must be redacted to 0 while --prefix-timing-floor-ms > 0.
+    let pub_doc = go_json::parse(&String::from_utf8(body_pub).unwrap()).unwrap();
+    assert!(matches!(
+        at(&pub_doc, &["usage", "prompt_tokens_details", "cached_tokens"]),
+        Some(Json::Number(n)) if n == "0"
+    ));
+    assert!(
+        head_pub.contains("cached_tokens=0"),
+        "X-Slipstone-Usage must redact cached_tokens when timing floor is active: {head_pub}"
     );
     let (st_byp, _, _) = post_with_policy(a3, "X-Slipstone-Cache-Policy: bypass\r\n");
     assert_eq!(st_byp, 200);
@@ -7540,13 +7557,26 @@ fn cache_policy_headers_enforcement_and_timing_floor() {
         Some(Json::Number(n)) if n == "1"
     ));
     assert!(matches!(
-        at(&doc, &["cache_policy", "timing_padded_hits"]),
+        at(&doc, &["cache_policy", "timing_padded_requests"]),
         Some(Json::Number(n)) if n == "1"
     ));
     assert!(matches!(
         at(&doc, &["cache_policy", "public_system_cache_enabled"]),
         Some(Json::Bool(true))
     ));
+    // Server telemetry retains real cached_prompt and subtracts timing-floor sleep from decode_ms.
+    assert!(matches!(
+        at(&doc, &["tokens", "cached_prompt"]),
+        Some(Json::Number(n)) if n == "128"
+    ));
+    let dec_tps = match at(&doc, &["latency", "decode_tok_s"]) {
+        Some(Json::Number(n)) => n.parse::<f64>().unwrap(),
+        other => panic!("missing decode_tok_s: {other:?}"),
+    };
+    assert!(
+        dec_tps > 100.0,
+        "timing floor sleep must be subtracted from decode_ms (got decode_tok_s={dec_tps})"
+    );
     stop3.send(Control::Shutdown).unwrap();
     let seen = h3.join().unwrap();
     assert_eq!(
@@ -7795,14 +7825,37 @@ fn hot_swap_adapter_headers_receipts_and_strict_scope_session_isolation() {
 
 #[test]
 fn deterministic_mode_emits_header_health_stats_and_bit_identical_repeats() {
+    struct UnsupportedDetModel;
+    impl Model for UnsupportedDetModel {
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(vec![1; text.len().max(1)])
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!()
+        }
+    }
+
     struct DetModel {
         det_seen: Vec<bool>,
         det: bool,
+        sampling: SamplingOptions,
         logprobs_k: Option<usize>,
     }
     impl Model for DetModel {
         fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
             Ok(vec![1; text.len().clamp(1, 16)])
+        }
+        fn supports_deterministic(&self) -> bool {
+            true
+        }
+        fn set_sampling(&mut self, options: &SamplingOptions) {
+            self.sampling = *options;
         }
         fn supports_logprobs(&self) -> bool {
             true
@@ -7838,18 +7891,25 @@ fn deterministic_mode_emits_header_health_stats_and_bit_identical_repeats() {
             sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
         ) -> Result<Generated, String> {
             self.det_seen.push(self.det);
-            // Exact tied logits: ascending token ID 0 must always win deterministically.
             let logits = [2.5_f32, 2.5_f32, 1.0_f32];
             let words: [&[u8]; 3] = [b"alpha", b"beta", b"gamma"];
+            let seed = self.sampling.seed.unwrap_or(0);
+            let sampler = self.sampling.resolve(None, seed);
+            let chosen = sampler.pick(&logits, 0);
+            let chosen_bytes = words.get(chosen as usize).copied().unwrap_or(b"?");
             let lp = crate::sampling::compute_token_logprob(
                 &logits,
-                0,
+                chosen,
                 self.logprobs_k.unwrap_or(0),
                 |id| words.get(id as usize).copied().unwrap_or(b"?").to_vec(),
             );
             let _ = match self.logprobs_k {
-                Some(_) => sink(StreamSinkEvent::TokenLogprob(b"alpha", Some(false), &lp)),
-                None => sink(StreamSinkEvent::Token(b"alpha", Some(false))),
+                Some(_) => sink(StreamSinkEvent::TokenLogprob(
+                    chosen_bytes,
+                    Some(false),
+                    &lp,
+                )),
+                None => sink(StreamSinkEvent::Token(chosen_bytes, Some(false))),
             };
             Ok(Generated {
                 tokens: 1,
@@ -7861,6 +7921,23 @@ fn deterministic_mode_emits_header_health_stats_and_bit_identical_repeats() {
         }
     }
 
+    // Scope domain separation: deterministic SamePath snapshots never cross-hydrate wide prefill.
+    let base_scope = [0x42_u8; 32];
+    assert_eq!(effective_execution_scope(base_scope, false), base_scope);
+    assert_ne!(effective_execution_scope(base_scope, true), base_scope);
+
+    // Backends with default `supports_deterministic() == false` must refuse startup.
+    let bad_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (btx, brx) = mpsc::channel();
+    let mut bad_m = UnsupportedDetModel;
+    let bad_cfg = ServeConfig {
+        deterministic: true,
+        speculative: false,
+        ..config()
+    };
+    let err = serve(bad_listener, &bad_cfg, &mut bad_m, (btx, brx)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -7869,6 +7946,7 @@ fn deterministic_mode_emits_header_health_stats_and_bit_identical_repeats() {
         let mut m = DetModel {
             det_seen: Vec::new(),
             det: false,
+            sampling: SamplingOptions::default(),
             logprobs_k: None,
         };
         let cfg_det = ServeConfig {
@@ -7893,6 +7971,7 @@ fn deterministic_mode_emits_header_health_stats_and_bit_identical_repeats() {
         Some(Json::Bool(true))
     ));
 
+    // Greedy tied logits: ascending token ID 0 (`alpha`) always wins.
     let body = format!(
         r#"{{"model":"{ALIAS}","stream":false,"logprobs":true,"top_logprobs":3,"messages":[{{"role":"user","content":"Hi"}}]}}"#
     );
@@ -7909,7 +7988,26 @@ fn deterministic_mode_emits_header_health_stats_and_bit_identical_repeats() {
     let d2 = go_json::parse(&String::from_utf8(r2.body).unwrap()).unwrap();
     assert_eq!(
         at_str(&d1, &["choices", "0", "message", "content"]),
+        Some("alpha")
+    );
+    assert_eq!(
+        at_str(&d1, &["choices", "0", "message", "content"]),
         at_str(&d2, &["choices", "0", "message", "content"])
+    );
+
+    // Sampled request with omitted seed uses fixed default seed=0 and stays bit-identical.
+    let sampled_body = format!(
+        r#"{{"model":"{ALIAS}","stream":false,"temperature":0.7,"messages":[{{"role":"user","content":"Hi"}}]}}"#
+    );
+    let rs1 = fetch(addr, "POST", "/v1/chat/completions", Some(&sampled_body)).unwrap();
+    let rs2 = fetch(addr, "POST", "/v1/chat/completions", Some(&sampled_body)).unwrap();
+    assert_eq!(rs1.status, 200);
+    assert_eq!(rs2.status, 200);
+    let ds1 = go_json::parse(&String::from_utf8(rs1.body).unwrap()).unwrap();
+    let ds2 = go_json::parse(&String::from_utf8(rs2.body).unwrap()).unwrap();
+    assert_eq!(
+        at_str(&ds1, &["choices", "0", "message", "content"]),
+        at_str(&ds2, &["choices", "0", "message", "content"])
     );
 
     let sse_body = format!(
@@ -7927,172 +8025,133 @@ fn deterministic_mode_emits_header_health_stats_and_bit_identical_repeats() {
 
     stop.send(Control::Shutdown).unwrap();
     let seen = h.join().unwrap();
-    assert_eq!(seen, vec![true, true, true]);
+    assert_eq!(seen, vec![true, true, true, true, true]);
 }
 
 #[test]
-fn embeddings_route_handles_501_validation_batching_and_stats() {
-    // 1. Without embed_model: GET -> 405, POST -> 501 embeddings_unsupported.
-    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let a1 = l1.local_addr().unwrap();
-    let (tx1, rx1) = mpsc::channel();
-    let stop1 = tx1.clone();
-    let h1 = thread::spawn(move || {
-        let mut fake = Fake::new(None);
-        serve(l1, &config(), &mut fake, (tx1, rx1)).unwrap()
-    });
-    assert_eq!(
-        fetch(a1, "GET", "/v1/embeddings", None).unwrap().status,
-        405
-    );
-    let r501 = fetch(a1, "POST", "/v1/embeddings", Some(r#"{"input":"hello"}"#)).unwrap();
-    assert_eq!(r501.status, 501);
-    assert!(String::from_utf8_lossy(&r501.body).contains("embeddings_unsupported"));
-    stop1.send(Control::Shutdown).unwrap();
-    let _ = h1.join().unwrap();
-
-    // 2. With compact in-memory JEPA encoder: single + batch inputs, validation, stats.
-    let jcfg = crate::jepa::JepaConfig {
-        vocab_size: 256,
-        hidden_dim: 8,
-        num_layers: 1,
-        num_heads: 2,
-        ffn_dim: 16,
-        max_seq_len: 16,
-        layer_norm_eps: 1e-5,
-        pooling: crate::jepa::PoolingMode::Mean,
-        l2_normalize: true,
-        bridge_orthogonality_tol: crate::jepa::DEFAULT_ORTHOGONALITY_TOL,
-    };
-    let det = |n: usize, seed: usize| -> Vec<f32> {
-        (0..n)
-            .map(|i| {
-                let bucket = u16::try_from((i * 29 + seed * 13) % 71).unwrap_or(0);
-                (f32::from(bucket) - 35.0) * 0.02
+fn logprobs_preserved_across_split_utf8_and_stop_buffering() {
+    struct SplitUtf8StopModel;
+    impl Model for SplitUtf8StopModel {
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(vec![1; text.len().max(1)])
+        }
+        fn supports_logprobs(&self) -> bool {
+            true
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!()
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            // Emit split 2-byte UTF-8 `é` (`[0xC3]`, `[0xA9]`), a partial stop prefix `"E"`
+            // followed by non-stop `"x"`, and finally stop sequence `"END"` (split `"EN"` + `"D"`).
+            let seq: &[(&[u8], u32, f64)] = &[
+                (&[0xC3], 10, -0.10),
+                (&[0xA9], 11, -0.20),
+                (b"E", 12, -0.30),
+                (b"x", 13, -0.40),
+                (b"EN", 14, -0.50),
+                (b"D", 15, -0.60),
+            ];
+            for &(bytes, tid, lp) in seq {
+                let rec = TokenLogprob {
+                    chosen: crate::sampling::TokenLogprobEntry {
+                        token_id: tid,
+                        bytes: bytes.to_vec(),
+                        logprob: lp,
+                    },
+                    top: vec![crate::sampling::TokenLogprobEntry {
+                        token_id: tid,
+                        bytes: bytes.to_vec(),
+                        logprob: lp,
+                    }],
+                };
+                if !sink(StreamSinkEvent::TokenLogprob(bytes, Some(false), &rec)) {
+                    break;
+                }
+            }
+            Ok(Generated {
+                tokens: seq.len(),
+                cached_tokens: 0,
+                first_token_ms: 1.0,
+                decode_ms: 1.0,
+                ended: true,
             })
-            .collect()
-    };
-    let blk = crate::jepa::JepaBlock {
-        norm1_w: vec![1.0; 8],
-        norm1_b: vec![0.0; 8],
-        wq: det(64, 1),
-        wk: det(64, 2),
-        wv: det(64, 3),
-        wo: det(64, 4),
-        norm2_w: vec![1.0; 8],
-        norm2_b: vec![0.0; 8],
-        fc1_w: det(128, 5),
-        fc1_b: vec![0.0; 16],
-        fc2_w: det(128, 6),
-        fc2_b: vec![0.0; 8],
-    };
-    let enc = Arc::new(
-        crate::jepa::JepaEncoder::try_new(
-            "platonic-jepa-tiny".to_owned(),
-            jcfg,
-            det(256 * 8, 7),
-            det(16 * 8, 8),
-            vec![blk],
-            vec![1.0; 8],
-            vec![0.0; 8],
-            None,
-        )
-        .unwrap(),
-    );
+        }
+    }
 
-    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let a2 = l2.local_addr().unwrap();
-    let (tx2, rx2) = mpsc::channel();
-    let stop2 = tx2.clone();
-    let h2 = thread::spawn(move || {
-        let mut fake = Fake::new(None);
-        let cfg_e = ServeConfig {
-            embed_model: Some(enc),
-            deterministic: true,
-            ..config()
-        };
-        serve(l2, &cfg_e, &mut fake, (tx2, rx2)).unwrap()
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let h = thread::spawn(move || {
+        let mut m = SplitUtf8StopModel;
+        serve(listener, &config(), &mut m, (tx, rx)).unwrap();
     });
 
+    // Non-streaming JSON: expects `"éEx"` with ALL 4 pre-stop token records (`[0xC3]`, `[0xA9]`, `E`, `x`)
+    // and NONE of the cut `"END"` records.
+    let body_json = format!(
+        r#"{{"model":"{ALIAS}","stream":false,"logprobs":true,"top_logprobs":1,"stop":["END"],"messages":[{{"role":"user","content":"go"}}]}}"#
+    );
+    let r_json = fetch(addr, "POST", "/v1/chat/completions", Some(&body_json)).unwrap();
+    assert_eq!(r_json.status, 200);
+    let doc = go_json::parse(&String::from_utf8(r_json.body).unwrap()).unwrap();
     assert_eq!(
-        fetch(a2, "POST", "/v1/embeddings", Some(r#"{"input":[]}"#))
-            .unwrap()
-            .status,
-        400
+        at_str(&doc, &["choices", "0", "message", "content"]),
+        Some("éEx")
     );
+    let Some(Json::Array(content_lps)) = at(&doc, &["choices", "0", "logprobs", "content"]) else {
+        panic!("expected logprobs.content array");
+    };
     assert_eq!(
-        fetch(
-            a2,
-            "POST",
-            "/v1/embeddings",
-            Some(r#"{"input":"hi","encoding_format":"base64"}"#)
-        )
-        .unwrap()
-        .status,
-        400
+        content_lps.len(),
+        4,
+        "must preserve both split-UTF-8 bytes and stop-held 'E' + 'x', dropping only cut 'END'"
     );
+
+    // Streaming SSE: total emitted logprob records across chunks must match non-streaming 1-to-1!
+    let body_sse = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"logprobs":true,"top_logprobs":1,"stop":["END"],"messages":[{{"role":"user","content":"go"}}]}}"#
+    );
+    let r_sse = fetch(addr, "POST", "/v1/chat/completions", Some(&body_sse)).unwrap();
+    assert_eq!(r_sse.status, 200);
+    let sse_text = String::from_utf8(r_sse.body).unwrap();
+    let mut sse_content = String::new();
+    let mut sse_lp_count = 0_usize;
+    for line in sse_text.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let cdoc = go_json::parse(data).unwrap();
+        if let Some(d) = at_str(&cdoc, &["choices", "0", "delta", "content"]) {
+            sse_content.push_str(d);
+        }
+        if let Some(Json::Array(arr)) = at(&cdoc, &["choices", "0", "logprobs", "content"]) {
+            sse_lp_count += arr.len();
+        }
+    }
+    assert_eq!(sse_content, "éEx");
     assert_eq!(
-        fetch(
-            a2,
-            "POST",
-            "/v1/embeddings",
-            Some(r#"{"model":"wrong","input":"hi"}"#)
-        )
-        .unwrap()
-        .status,
-        404
+        sse_lp_count, 4,
+        "streaming SSE must preserve all 4 token logprobs identically to non-streaming"
     );
 
-    let r_single = fetch(
-        a2,
-        "POST",
-        "/v1/embeddings",
-        Some(r#"{"model":"platonic-jepa-tiny","input":"hello"}"#),
-    )
-    .unwrap();
-    assert_eq!(r_single.status, 200);
-    assert!(
-        r_single
-            .head
-            .contains("X-Slipstone-Deterministic: tier=family")
-    );
-    let doc1 = go_json::parse(&String::from_utf8(r_single.body).unwrap()).unwrap();
-    assert_eq!(at_str(&doc1, &["object"]), Some("list"));
-    assert_eq!(at_str(&doc1, &["model"]), Some("platonic-jepa-tiny"));
-    assert!(matches!(
-        at(&doc1, &["data", "0", "embedding"]),
-        Some(Json::Array(arr)) if arr.len() == 8
-    ));
-
-    let r_batch = fetch(
-        a2,
-        "POST",
-        "/v1/embeddings",
-        Some(r#"{"input":["a","bc"]}"#),
-    )
-    .unwrap();
-    assert_eq!(r_batch.status, 200);
-    let doc2 = go_json::parse(&String::from_utf8(r_batch.body).unwrap()).unwrap();
-    assert!(matches!(
-        at(&doc2, &["data"]),
-        Some(Json::Array(arr)) if arr.len() == 2
-    ));
-    assert!(matches!(
-        at(&doc2, &["usage", "prompt_tokens"]),
-        Some(Json::Number(n)) if n == "3"
-    ));
-
-    let st = fetch(a2, "GET", "/v1/stats", None).unwrap();
-    let sdoc = go_json::parse(&String::from_utf8(st.body).unwrap()).unwrap();
-    assert!(matches!(
-        at(&sdoc, &["embeddings", "enabled"]),
-        Some(Json::Bool(true))
-    ));
-    assert!(matches!(
-        at(&sdoc, &["embeddings", "requests"]),
-        Some(Json::Number(n)) if n == "2"
-    ));
-
-    stop2.send(Control::Shutdown).unwrap();
-    let _ = h2.join().unwrap();
+    stop.send(Control::Shutdown).unwrap();
+    h.join().unwrap();
 }
