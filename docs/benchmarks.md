@@ -95,6 +95,21 @@ Measured directly on the upstream Apache-2.0 `LoyalAI/loyal-6gb` GGUF (`loyal-6g
 
 ---
 
+## Nanbeige4.3-3B (`22×2` Looped Transformer + `DFlash2`) on NVIDIA RTX 5070 Ti CUDA & Apple M6 Metal 4
+
+Measured on the exact `0.9.0` distributable release binaries (`10.24 MiB` Linux x86_64 ELF PIE and `4.66 MiB` macOS arm64 Mach-O) directly on the official Apache-2.0 GGUFs (`Nanbeige4.3-3B-Q4_K_M.gguf`, `2.7 GiB`, SHA-256 `13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8`, and `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf`, `491 MiB`, SHA-256 `f6973fb3f00262bf5af11c53a8883038ceecdef25dcd275970edb272fdd00b85`) via `slipstone bench --ctx-size 4096 --max-tokens 128`:
+
+| Backend & Hardware (`0.9.0`) | Load time | GPU memory | 45-tok prefill | Standalone decode | `DFlash2` decode | `DFlash2` parity (128 tok) | KV snapshot parity |
+|---|---:|---:|---:|---:|---|---|---|
+| **NVIDIA CUDA PTX** (RTX 5070 Ti 16 GB, `DeviceArena` + CUDA graphs) | **`3.97 s`** | **`3.83 GiB`** VRAM | **`309.4 tok/s`**\* | **`77.6 tok/s`**\* | **`96.0 tok/s`**\* (**`1.24×`**, `46.7%` accept) | **PASS** (batch-invariant bit-identical) | **PASS** |
+| **Apple Silicon Metal 4** (Apple M6 32 GiB, `B=1` GEMV + pure-FP32 `simdgroup_float8x8`) | **`0.42 s`** | **`3.81 GiB`** buffers | **`103.1 tok/s`** | **`28.0 tok/s`** | **`47.2 tok/s`** (**`1.68×`**, `46.7%` accept) | **PASS** (`128/128` pure-FP32 empirical parity)\*\* | **PASS** |
+
+\* Note on CUDA RTX 5070 Ti numbers: measured while an unrelated background process held `~3.7 GiB` VRAM and `~14%` GPU utilization; idle RTX 5070 Ti throughput will be higher.
+
+\*\* Cross-silicon & numerics note: both CUDA PTX and Metal 4 MSL produce identical `128/128` greedy tokens and identical `46.7%` `DFlash2` acceptance rates matching `llama.cpp` CUDA, as well as bit-identical `X-Slipstone-Base-Digest` (`998155d1...433da4`) and character-identical HTTP `/v1/responses` multi-turn recall and strict JSON-schema replies. CUDA uses the same GEMM and 16-split attention path for `B = 1..=16` (strictly batch-invariant); Metal uses vectorized `B = 1` FP32 GEMV for single-token decode and pure-FP32 `simdgroup_float8x8` tiled GEMM for `B = 2..=8` with uniform 16-split attention (matching `128/128` empirically on `slipstone bench`, while rare FP32 reduction-order near-ties can theoretically differ outside `--deterministic`).
+
+---
+
 ## Inkling 2 Mini on NVIDIA RTX 5070 Ti 16 GB, CUDA, 196K ctx (`dspark Q8_0`)
 
 Measured on the exact `0.2.1` Linux binary (`--ctx-size 196608 --draft-gguf dspark-Inkling-2-Mini-Q8_0.gguf`, greedy, `--reasoning-effort low`). Full report: [slipstone-inkling-cuda.json](../benchmarks/results/slipstone-inkling-cuda.json).

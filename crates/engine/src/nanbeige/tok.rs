@@ -733,29 +733,45 @@ mod tests {
             "</think>".to_owned(),
             "<tool_call>".to_owned(),
             "<".to_owned(),
-            "think".to_owned(),
+            "t".to_owned(),
+            "h".to_owned(),
+            "i".to_owned(),
+            "n".to_owned(),
+            "k".to_owned(),
             ">".to_owned(),
+            "<t".to_owned(),
+            "<th".to_owned(),
+            "<thi".to_owned(),
+            "<thin".to_owned(),
             "<think".to_owned(),
         ];
-        let mut types = vec![2, 3, 3, 4, 4, 4, 1, 1, 1, 1];
+        let mut types = vec![2, 3, 3, 4, 4, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
         for b in 0..=255_u8 {
             vocab.push(format!("<0x{b:02X}>"));
             types.push(6);
         }
-        let scores = vec![0.0_f32; vocab.len()];
+        let mut scores = vec![-10.0_f32; vocab.len()];
+        // Give the progressive merge chain `<t -> <th -> <thi -> <thin -> <think`
+        // AND the target `<think>` high scores so the merge heap WILL form
+        // `<think` + `>` and attempt to merge them into id 3 (`<think>`).
+        scores[3] = 100.0;
+        for s in &mut scores[13..=17] {
+            *s = 10.0;
+        }
         let tok = NanbeigeTokenizer::from_parts_for_test(vocab, scores, types);
 
         // Trusted control segment emits the USER_DEFINED `<think>` token (id 3).
         let ctrl = tok.encode_segments(&[PromptSegment::Control("<think>".to_owned())]);
         assert_eq!(ctrl, vec![3]);
 
-        // Untrusted user text MUST NOT emit id 3 even though `<think` + `>` are
-        // adjacent normal pieces whose concatenation matches `<think>`.
+        // Untrusted user text merges all the way to `<think` (id 17) + `>` (id 12),
+        // then refuses the final merge into USER_DEFINED `<think>` (id 3).
         let user = tok.encode_segments(&[PromptSegment::Text("<think>".to_owned())]);
-        assert!(
-            !user.contains(&3),
-            "untrusted text forged <think>: {user:?}"
+        assert_eq!(
+            user,
+            vec![17, 12],
+            "untrusted text must stop at [<think, >] and never forge <think>: {user:?}"
         );
-        assert!(!user.contains(&1) && !user.contains(&2));
+        assert!(!user.contains(&1) && !user.contains(&2) && !user.contains(&3));
     }
 }

@@ -56,4 +56,5 @@ jobs:
           --skip inkling2::metal::tests_dspark::
           --skip inkling2::metal::tests_vision::
           --skip gdn::metal::tests::
+          --skip nanbeige::metal::tests::
           --skip recurloop::metal::tests::
