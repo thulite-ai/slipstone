@@ -726,6 +726,7 @@ impl Sampler {
         (fallback_id, false)
     }
 }
+/// The tokens penalties look at: the last [`REPEAT_WINDOW`] of the prompt and
 /// the output, and how often each token was generated.
 #[derive(Clone, Debug, Default)]
 pub struct History {

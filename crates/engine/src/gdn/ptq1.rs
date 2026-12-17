@@ -2616,14 +2616,19 @@ mod tests {
 
     #[test]
     fn repack_tq1_0_to_ptq1_0_is_bit_exact_and_matches_pack16() {
-        // Exhaustively verify every possible u8 value (including non-canonical 243..=255),
-        // subnormal, negative, zero, and normal f16 scales convert bit-for-bit identically.
+        // Exhaustively verify every possible u8 value 0..=255 (including non-canonical
+        // 243..=255) in both 5-trit body (0..48) and 4-trit tail (48..52) positions,
+        // across subnormal, negative, zero, and normal f16 scales.
         let scales: [u16; 6] = [0x0000, 0x0001, 0x3C00, 0xBC00, 0x4512, 0xC307];
-        for (trial, &d_bits) in scales.iter().enumerate() {
+        for bval in 0..=255_u8 {
+            let d_bits = scales[usize::from(bval) % scales.len()];
             let mut blk = [0_u8; TQ1_0_BLOCK_BYTES];
-            for i in 0..52 {
-                blk[i] = ((trial * 53 + i * 7 + 13) & 0xFF) as u8;
+            for (i, slot) in blk[..52].iter_mut().enumerate() {
+                *slot = bval.wrapping_add((i as u8).wrapping_mul(5));
             }
+            // Pin exact `bval` in both a 5-trit body slot and a 4-trit tail slot.
+            blk[0] = bval;
+            blk[48] = bval;
             blk[52..54].copy_from_slice(&d_bits.to_le_bytes());
 
             let orig = dequantize_block_tq1_0(&blk);
@@ -2635,11 +2640,11 @@ mod tests {
             let d0 = dequantize_block_ptq1_0(&b0);
             let d1 = dequantize_block_ptq1_0(&b1);
             for i in 0..128 {
-                assert_eq!(orig[i].to_bits(), d0[i].to_bits(), "trial {trial} idx {i}");
+                assert_eq!(orig[i].to_bits(), d0[i].to_bits(), "bval {bval} idx {i}");
                 assert_eq!(
                     orig[128 + i].to_bits(),
                     d1[i].to_bits(),
-                    "trial {trial} idx {}",
+                    "bval {bval} idx {}",
                     128 + i
                 );
             }

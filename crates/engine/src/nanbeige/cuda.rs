@@ -813,10 +813,10 @@ impl NanbeigeCudaKernels {
         layer_slot: usize,
         ctx_cap: usize,
     ) -> Result<(), Refusal> {
-        if head_dim == 0 || !head_dim.is_multiple_of(32) || head_dim > 256 {
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(64) {
             return Err(shape(
                 "nanbeige rope_kv_norm_q8_0",
-                format!("unsupported head_dim {head_dim} for Q8_0 KV"),
+                format!("unsupported head_dim {head_dim} for Q8_0 KV (expected 64 or 128)"),
             ));
         }
         let dims = LaunchDims {
@@ -1337,6 +1337,13 @@ struct NanbeigeCudaLoraPair {
     b: DeviceSlice<f32>,
 }
 
+impl Drop for NanbeigeCudaLoraPair {
+    fn drop(&mut self) {
+        let _ = self.a.zero_all_words();
+        let _ = self.b.zero_all_words();
+    }
+}
+
 #[derive(Debug)]
 struct NanbeigeCudaLora {
     digest: [u8; 32],
@@ -1831,7 +1838,8 @@ impl NanbeigeCudaEngine {
         let kvw = self.cfg.kv_width();
         let ffn = self.cfg.ffn_size;
 
-        let mut gpu_pairs = Vec::with_capacity(adapter.pairs.len());
+        // Validate every pair before uploading any GPU buffers so an invalid
+        // adapter never allocates or leaves partial device weights.
         for pair in &adapter.pairs {
             if pair.layer >= self.cfg.n_layers {
                 return Err(shape(
@@ -1869,6 +1877,9 @@ impl NanbeigeCudaEngine {
                     ),
                 ));
             }
+        }
+        let mut gpu_pairs = Vec::with_capacity(adapter.pairs.len());
+        for pair in &adapter.pairs {
             let a_dev = DeviceSlice::upload(&self.ctx, &pair.a)?;
             let b_dev = DeviceSlice::upload(&self.ctx, &pair.b)?;
             gpu_pairs.push(NanbeigeCudaLoraPair {

@@ -3341,9 +3341,10 @@ impl BonsaiCudaEngine {
     /// Enqueue all 64 trunk layers (+ optional `Q3_K`/`PTQ1_0` LM head + argmax/top-k)
     /// for `TQ1_0` checkpoints (e.g. `LoyalAI/loyal-6gb` with `Q2_K` embeddings, `Q3_K`
     /// output head, `F16` `ssm_alpha`/`ssm_beta`, and `prism.hadamard explicit-post`).
-    /// Trunk weights are bit-exact repacked into `PTQ1_0_PACK16` at load time so decode
-    /// and wide `B = 256` prefill execute the full `m16n8k32` Tensor Core, split-K fused
-    /// conv/RoPE/add-RMSNorm, and fused SwiGLU pipeline with zero extra quantization loss.
+    /// Trunk weights are bit-exact repacked into `PTQ1_0_PACK16` at load time (zero
+    /// weight-repack loss) so decode and wide `B = 256` prefill execute the `m16n8k32`
+    /// Tensor Core, `dp4a` split-K, and fused SwiGLU pipeline with per-128 symmetric
+    /// INT8 (`Q8_PTQ`) activation quantization.
     /// 100% pure kernel launches so it captures cleanly into persistent CUDA graphs.
     fn enqueue_trunk_batch_tq1(
         &mut self,

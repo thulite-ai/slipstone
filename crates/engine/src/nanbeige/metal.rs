@@ -570,13 +570,13 @@ impl NanbeigeMetalKernels {
         pos0: usize,
     ) -> Result<(), Refusal> {
         let kn = "nb_rope_kv_norm_q8_0";
-        let half_d = head_dim / 2;
-        if head_dim == 0 || !head_dim.is_multiple_of(32) || half_d > 256 {
+        if head_dim != 128 {
             return Err(shape(
                 kn,
-                format!("unsupported head_dim {head_dim} for Q8_0 KV"),
+                format!("unsupported head_dim {head_dim} for Q8_0 KV (expected 128)"),
             ));
         }
+        let half_d = head_dim / 2;
         check_bytes(
             kn,
             "cos_sin",
@@ -1120,6 +1120,13 @@ struct NanbeigeMetalLoraPair {
     b: Buffer,
 }
 
+impl Drop for NanbeigeMetalLoraPair {
+    fn drop(&mut self) {
+        let _ = self.a.zero();
+        let _ = self.b.zero();
+    }
+}
+
 #[derive(Debug)]
 struct NanbeigeMetalLora {
     digest: [u8; 32],
@@ -1505,7 +1512,8 @@ impl NanbeigeMetalEngine {
         let kvw = self.cfg.kv_width();
         let ffn = self.cfg.ffn_size;
 
-        let mut gpu_pairs = Vec::with_capacity(adapter.pairs.len());
+        // Validate every pair before uploading any GPU buffers so an invalid
+        // adapter never allocates or leaves partial device weights.
         for pair in &adapter.pairs {
             if pair.layer >= self.cfg.n_layers {
                 return Err(shape(
@@ -1543,6 +1551,9 @@ impl NanbeigeMetalEngine {
                     ),
                 ));
             }
+        }
+        let mut gpu_pairs = Vec::with_capacity(adapter.pairs.len());
+        for pair in &adapter.pairs {
             let mut dummy = 0_usize;
             let a_buf = upload_f32_buf(&self.device, &pair.a, &mut dummy)?;
             let b_buf = upload_f32_buf(&self.device, &pair.b, &mut dummy)?;
