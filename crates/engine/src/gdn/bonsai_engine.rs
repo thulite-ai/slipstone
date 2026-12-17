@@ -6266,14 +6266,12 @@ mod tests {
         use crate::snapshot::{CodecProfile, decode_slipsnap, encode_slipsnap};
         use std::time::Instant;
 
-        let path_buf = std::env::var_os("SLIPSTONE_TEST_LOYAL_GGUF").map_or_else(
-            || std::path::PathBuf::from("/home/nate/models-scratch/loyal-6gb/loyal-6gb.gguf"),
-            std::path::PathBuf::from,
-        );
-        let path = path_buf.as_path();
-        if !path.exists() {
+        let Some(path_os) = std::env::var_os("SLIPSTONE_TEST_LOYAL_GGUF") else {
             return;
-        }
+        };
+        let path_buf = std::path::PathBuf::from(path_os);
+        let path = path_buf.as_path();
+        assert!(path.exists(), "Loyal 6GB GGUF missing at {}", path.display());
         let cuda = Cuda::load().unwrap();
         let dev = cuda.device(0).unwrap();
         let ctx = dev.context().unwrap();

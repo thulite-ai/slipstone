@@ -2312,8 +2312,9 @@ mod tests {
     #[test]
     #[ignore = "needs local Loyal 6GB GGUF via SLIPSTONE_TEST_LOYAL_GGUF"]
     fn loyal_6gb_real_gguf_parses_header_and_blocks_cleanly() {
-        let path = std::env::var("SLIPSTONE_TEST_LOYAL_GGUF")
-            .unwrap_or_else(|_| "/home/nate/models-scratch/loyal-6gb/loyal-6gb.gguf".to_owned());
+        let Some(path) = std::env::var_os("SLIPSTONE_TEST_LOYAL_GGUF") else {
+            return;
+        };
         let (gguf, mut f, _stamp) = BonsaiGguf::open_with_file(Path::new(&path)).unwrap();
         assert_eq!(gguf.cfg.trunk_layers, 64);
         assert_eq!(gguf.cfg.mtp_layers, 0);
