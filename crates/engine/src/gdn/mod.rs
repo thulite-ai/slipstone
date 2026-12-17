@@ -32,6 +32,7 @@ pub mod config;
 pub mod cuda;
 pub mod cuda_bonsai_attn;
 pub mod cuda_ptq1;
+pub mod cuda_tq1;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod metal;
 pub mod msl;
@@ -39,6 +40,7 @@ pub mod ptq1;
 pub mod ptx;
 pub mod ptx_bonsai_attn;
 pub mod ptx_ptq1;
+pub mod ptx_tq1;
 pub mod reference;
 pub mod twig;
 

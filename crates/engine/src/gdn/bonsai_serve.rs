@@ -1010,10 +1010,14 @@ impl<'a> BonsaiServeModel<'a> {
         engine: BonsaiCudaEngine,
         stream: &'a Stream,
         tok: BonsaiTokenizer,
-        opts: BonsaiServeOpts,
+        mut opts: BonsaiServeOpts,
         disk_store: Option<crate::snapshot::SnapshotDiskStore>,
         adapter_store: Option<crate::lora::LoraAdapterStore>,
     ) -> Self {
+        if !engine.has_mtp() {
+            opts.draft_len = 0;
+            opts.tree_draft = false;
+        }
         let vocab_pieces: Vec<Vec<u8>> = (0..tok.vocab_size())
             .map(|id| {
                 #[allow(clippy::cast_possible_truncation, reason = "vocab_size <= 248320")]

@@ -977,7 +977,7 @@ pub(crate) fn check(o: &BonsaiCheckOpts) -> Result<(String, bool), Refusal> {
                 (rt.draft_verify_ms + rt.rollback_ms + rt.kv_accept_ms) / n
             );
         }
-        {
+        if eng.has_mtp() {
             let mut runs = Vec::new();
             for _ in 0..5 {
                 runs.push(eng.profile_mtp_draft(&stream, &ctx, o.profile_grid)?);
@@ -1313,6 +1313,11 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
     let mut eng = BonsaiCudaEngine::load(&ctx, &o.gguf, o.ctx_size)?;
     eng.set_prefill_batch(o.serve.prefill_batch)?;
     eng.set_sampled_draft(o.serve.sampled_draft);
+    let mut serve_opts = o.serve.clone();
+    if !eng.has_mtp() {
+        serve_opts.draft_len = 0;
+        serve_opts.tree_draft = false;
+    }
     let (free_b, _) = ctx.memory()?;
     eprintln!(
         "serve: loaded {} @ {} ctx in {:.2}s (engine {:.0} MiB, GPU free {:.0} MiB, draft_len={}, draft_adapt={}, prefill_batch={}, thinking_cap={:?})",
@@ -1321,18 +1326,18 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         t0.elapsed().as_secs_f64(),
         mib(eng.vram_bytes()),
         mib(free_b),
-        o.serve.draft_len,
-        o.serve.draft_adapt,
-        o.serve.prefill_batch,
-        o.serve.thinking_cap
+        serve_opts.draft_len,
+        serve_opts.draft_adapt,
+        serve_opts.prefill_batch,
+        serve_opts.thinking_cap
     );
     eprintln!(
         "serve: tokens chosen by {:?} (seed {:?}, greedy answer {}, effort note {}, guided drafts {})",
-        o.serve.sample,
-        o.serve.seed,
-        o.serve.greedy_answer,
-        o.serve.effort_note,
-        o.serve.guided_drafts
+        serve_opts.sample,
+        serve_opts.seed,
+        serve_opts.greedy_answer,
+        serve_opts.effort_note,
+        serve_opts.guided_drafts
     );
 
     let mut cfg = ServeConfig {
@@ -1340,7 +1345,7 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         fast_alias: None,
         ctx_size: o.ctx_size,
         max_output_tokens: o.max_output_tokens,
-        speculative: o.serve.draft_len > 0,
+        speculative: serve_opts.draft_len > 0,
         vision: false,
         // Bonsai caps its thinking with `--thinking-cap`, not Inkling 2's budget.
         think_budget: slipstone_text::think_budget::ThinkBudgetConfig::default(),
@@ -1364,7 +1369,7 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         None => None,
     };
 
-    let mut model = BonsaiServeModel::try_new(eng, &stream, tok, o.serve.clone()).map_err(bad)?;
+    let mut model = BonsaiServeModel::try_new(eng, &stream, tok, serve_opts).map_err(bad)?;
     let listener = std::net::TcpListener::bind(o.listen)
         .map_err(|e| bad(format!("listen {}: {e}", o.listen)))?;
     let (tx, rx) = mpsc::channel::<Control>();

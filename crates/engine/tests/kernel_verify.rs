@@ -93,6 +93,7 @@ fn all_msl_modules_pass_static_invariants_and_entry_parity() {
 fn all_ptx_modules_pass_static_invariants_and_entry_parity() {
     let gdn_names = entry_names(&gdn::cuda::GDN_ENTRIES);
     let ptq1_names = entry_names(&gdn::cuda_ptq1::PTQ1_ENTRIES);
+    let tq1_names = entry_names(&gdn::cuda_tq1::TQ1_ENTRIES);
     let attn_names = entry_names(&gdn::cuda_bonsai_attn::BONSAI_ATTN_ENTRIES);
     let public_ptx: &[(&str, &str, &[&str])] = &[
         (
@@ -109,6 +110,11 @@ fn all_ptx_modules_pass_static_invariants_and_entry_parity() {
             "gdn::ptx_ptq1::TEXT",
             gdn::ptx_ptq1::TEXT.to_str().unwrap(),
             &ptq1_names,
+        ),
+        (
+            "gdn::ptx_tq1::TEXT",
+            gdn::ptx_tq1::TEXT.to_str().unwrap(),
+            &tq1_names,
         ),
         (
             "gdn::ptx_bonsai_attn::TEXT",
@@ -212,6 +218,7 @@ fn kernel_manifest_covers_every_msl_and_ptx_file_in_engine() {
         "src/gdn/ptx.rs",
         "src/gdn/ptx_bonsai_attn.rs",
         "src/gdn/ptx_ptq1.rs",
+        "src/gdn/ptx_tq1.rs",
         "src/inkling2/metal/msl.rs",
         "src/inkling2/metal/msl_dflash2.rs",
         "src/inkling2/metal/msl_dspark.rs",

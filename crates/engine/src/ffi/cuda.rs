@@ -886,12 +886,25 @@ impl Context {
                 call: "cuMemAlloc_v2",
             });
         }
+        let end_ok = u64::try_from(bytes)
+            .ok()
+            .and_then(|b| ptr.checked_add(b))
+            .is_some();
+        if !end_ok {
+            // SAFETY: free the just-allocated pointer whose end address overflows u64.
+            let _ = unsafe { (self.table().mem_free)(ptr) };
+            return Err(Refusal::Size);
+        }
         self.latch().allocated(bytes);
-        Ok(Buffer(Rc::new(Allocation {
-            ctx: Rc::clone(&self.0),
-            ptr,
+        Ok(Buffer {
+            alloc: Rc::new(Allocation {
+                ctx: Rc::clone(&self.0),
+                ptr,
+                bytes,
+            }),
+            offset: 0,
             bytes,
-        })))
+        })
     }
 
     /// Load a PTX module through the driver's JIT, keeping its error log.
@@ -1110,28 +1123,77 @@ impl Drop for Allocation {
     }
 }
 
-/// A device buffer, freed on drop (or when the last graph that captured it
-/// drops).
-pub struct Buffer(Rc<Allocation>);
+/// A device buffer (or 256-byte-aligned sub-range view of a shared device
+/// allocation), freed when the last view and the last captured graph drop.
+pub struct Buffer {
+    alloc: Rc<Allocation>,
+    offset: usize,
+    bytes: usize,
+}
 
 impl core::fmt::Debug for Buffer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "Buffer({} bytes)", self.0.bytes)
+        write!(f, "Buffer({} bytes)", self.bytes)
     }
 }
 
 impl Buffer {
-    /// Its size in bytes.
-    #[must_use]
-    pub fn bytes(&self) -> usize {
-        self.0.bytes
+    /// Device base address of this buffer view (validated non-overflowing at
+    /// construction).
+    #[inline]
+    fn ptr(&self) -> u64 {
+        self.alloc.ptr.wrapping_add(self.offset as u64)
     }
 
-    /// Whether `other` is this same allocation (a launch can refuse an
-    /// output that aliases an input another block still reads).
+    /// Its size in bytes.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Create a 256-byte-aligned sub-range view of this allocation (`offset..offset + bytes`).
+    ///
+    /// Keeps the parent `cuMemAlloc_v2` allocation alive until the last view and
+    /// captured graph drop, avoiding NVIDIA's 2 MiB per-allocation page rounding
+    /// across hundreds of model weight and state tensors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Size`] if `bytes == 0`, `offset` is not 256-byte aligned,
+    /// or address arithmetic overflows; [`Refusal::BufferTooSmall`] if
+    /// `offset + bytes > self.bytes()`.
+    pub fn subslice(&self, offset: usize, bytes: usize) -> Result<Self, Refusal> {
+        if bytes == 0 || !offset.is_multiple_of(256) {
+            return Err(Refusal::Size);
+        }
+        let end = offset.checked_add(bytes).ok_or(Refusal::Size)?;
+        if end > self.bytes {
+            return Err(Refusal::BufferTooSmall {
+                needs: end,
+                has: self.bytes,
+            });
+        }
+        let new_offset = self.offset.checked_add(offset).ok_or(Refusal::Size)?;
+        let new_end = new_offset.checked_add(bytes).ok_or(Refusal::Size)?;
+        let new_end_u64 = u64::try_from(new_end).map_err(|_| Refusal::Size)?;
+        if self.alloc.ptr.checked_add(new_end_u64).is_none() {
+            return Err(Refusal::Size);
+        }
+        Ok(Self {
+            alloc: Rc::clone(&self.alloc),
+            offset: new_offset,
+            bytes,
+        })
+    }
+
+    /// Whether `other` overlaps this buffer view (a launch can refuse an output
+    /// that aliases an input another block still reads, while allowing disjoint
+    /// sub-slices of one arena allocation).
     #[must_use]
     pub fn is_same(&self, other: &Buffer) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Rc::ptr_eq(&self.alloc, &other.alloc)
+            && self.offset < other.offset.saturating_add(other.bytes)
+            && other.offset < self.offset.saturating_add(self.bytes)
     }
 
     /// Copy `source` to the buffer's start, and wait until the bytes are in
@@ -1146,25 +1208,29 @@ impl Buffer {
     ///
     /// `Poisoned`, `Capture`, `BufferTooSmall`, or `Driver`.
     pub fn upload(&self, source: &[u8]) -> Result<(), Refusal> {
-        let latch = self.0.ctx.latch();
+        let latch = self.alloc.ctx.latch();
         latch.gate()?;
         latch.refuse_while_capturing("cuMemcpyHtoD_v2")?;
-        if source.len() > self.0.bytes {
+        if source.len() > self.bytes {
             return Err(Refusal::BufferTooSmall {
                 needs: source.len(),
-                has: self.0.bytes,
+                has: self.bytes,
             });
         }
         // SAFETY: the host side is a live slice of source.len() bytes; the
-        // device side is this buffer, at least that long (checked above).
+        // device side is this buffer view, at least that long (checked above).
         latch.check("cuMemcpyHtoD_v2", unsafe {
-            (self.0.ctx.table().memcpy_htod)(self.0.ptr, source.as_ptr().cast(), source.len())
+            (self.alloc.ctx.table().memcpy_htod)(
+                self.ptr(),
+                source.as_ptr().cast(),
+                source.len(),
+            )
         })?;
         // SAFETY: the null stream is this current context's legacy default
         // stream, the one the copy above was queued on; no capture runs
         // (refused above), so synchronising it is allowed.
         latch.check("cuStreamSynchronize", unsafe {
-            (self.0.ctx.table().stream_synchronize)(core::ptr::null_mut())
+            (self.alloc.ctx.table().stream_synchronize)(core::ptr::null_mut())
         })
     }
 
@@ -1181,19 +1247,23 @@ impl Buffer {
     /// `Poisoned`, `Capture`, `BufferTooSmall`, or `Driver` (including an
     /// earlier launch's fault).
     pub fn download(&self, out: &mut [u8]) -> Result<(), Refusal> {
-        let latch = self.0.ctx.latch();
+        let latch = self.alloc.ctx.latch();
         latch.gate()?;
         latch.refuse_while_capturing("cuMemcpyDtoH_v2")?;
-        if out.len() > self.0.bytes {
+        if out.len() > self.bytes {
             return Err(Refusal::BufferTooSmall {
                 needs: out.len(),
-                has: self.0.bytes,
+                has: self.bytes,
             });
         }
         // SAFETY: the host side is a live, exclusively borrowed slice of
         // out.len() bytes; the device side is at least that long.
         latch.check("cuMemcpyDtoH_v2", unsafe {
-            (self.0.ctx.table().memcpy_dtoh)(out.as_mut_ptr().cast(), self.0.ptr, out.len())
+            (self.alloc.ctx.table().memcpy_dtoh)(
+                out.as_mut_ptr().cast(),
+                self.ptr(),
+                out.len(),
+            )
         })
     }
 
@@ -1212,13 +1282,13 @@ impl Buffer {
     /// The byte range `off..off + bytes` of this buffer, checked.
     fn word_range(&self, off: usize, bytes: usize) -> Result<u64, Refusal> {
         let end = off.checked_add(bytes).ok_or(Refusal::Size)?;
-        if end > self.0.bytes {
+        if end > self.bytes {
             return Err(Refusal::BufferTooSmall {
                 needs: end,
-                has: self.0.bytes,
+                has: self.bytes,
             });
         }
-        self.0.ptr.checked_add(off as u64).ok_or(Refusal::Size)
+        self.ptr().checked_add(off as u64).ok_or(Refusal::Size)
     }
 
     /// Copy `source`'s words to the buffer at byte `off`, then wait until
@@ -1230,7 +1300,7 @@ impl Buffer {
     ///
     /// `Poisoned`, `Capture`, `Size`, `BufferTooSmall`, or `Driver`.
     pub fn upload_words<T: HostWord>(&self, off: usize, source: &[T]) -> Result<(), Refusal> {
-        let latch = self.0.ctx.latch();
+        let latch = self.alloc.ctx.latch();
         latch.gate()?;
         latch.refuse_while_capturing("cuMemcpyHtoD_v2")?;
         let bytes = size_of_val(source);
@@ -1239,13 +1309,13 @@ impl Buffer {
         // plain words (HostWord: no padding); the device side is this
         // buffer's range off..off + bytes, inside it (checked above).
         latch.check("cuMemcpyHtoD_v2", unsafe {
-            (self.0.ctx.table().memcpy_htod)(dst, source.as_ptr().cast(), bytes)
+            (self.alloc.ctx.table().memcpy_htod)(dst, source.as_ptr().cast(), bytes)
         })?;
         // SAFETY: the null stream is this current context's legacy default
         // stream, the one the copy above was queued on; no capture runs
         // (refused above), so synchronising it is allowed.
         latch.check("cuStreamSynchronize", unsafe {
-            (self.0.ctx.table().stream_synchronize)(core::ptr::null_mut())
+            (self.alloc.ctx.table().stream_synchronize)(core::ptr::null_mut())
         })
     }
 
@@ -1257,7 +1327,7 @@ impl Buffer {
     ///
     /// `Poisoned`, `Capture`, `Size`, `BufferTooSmall`, or `Driver`.
     pub fn download_words<T: HostWord>(&self, off: usize, out: &mut [T]) -> Result<(), Refusal> {
-        let latch = self.0.ctx.latch();
+        let latch = self.alloc.ctx.latch();
         latch.gate()?;
         latch.refuse_while_capturing("cuMemcpyDtoH_v2")?;
         let bytes = size_of_val(out);
@@ -1266,7 +1336,7 @@ impl Buffer {
         // exactly `bytes` bytes of words every bit pattern of which is valid
         // (HostWord); the device side is this buffer's range, inside it.
         latch.check("cuMemcpyDtoH_v2", unsafe {
-            (self.0.ctx.table().memcpy_dtoh)(out.as_mut_ptr().cast(), src, bytes)
+            (self.alloc.ctx.table().memcpy_dtoh)(out.as_mut_ptr().cast(), src, bytes)
         })
     }
 }
@@ -1305,12 +1375,12 @@ impl Buffer {
         (src, src_off): (&PinnedBytes, usize),
         len: usize,
     ) -> Result<(), Refusal> {
-        let latch = self.0.ctx.latch();
+        let latch = self.alloc.ctx.latch();
         latch.gate()?;
         latch.refuse_while_capturing("cuMemcpyHtoDAsync_v2")?;
         self.check_async(stream, src, (dst_off, src_off), len)?;
         let copy = self
-            .0
+            .alloc
             .ctx
             .table()
             .memcpy_htod_async
@@ -1319,8 +1389,7 @@ impl Buffer {
             })?;
         src.before_copy_on(stream)?;
         let dst = self
-            .0
-            .ptr
+            .ptr()
             .checked_add(dst_off as u64)
             .ok_or(Refusal::Size)?;
         // SAFETY: the device range dst_off..+len lies in this live buffer and
@@ -1355,12 +1424,12 @@ impl Buffer {
         (dst, dst_off): (&PinnedBytes, usize),
         len: usize,
     ) -> Result<(), Refusal> {
-        let latch = self.0.ctx.latch();
+        let latch = self.alloc.ctx.latch();
         latch.gate()?;
         latch.refuse_while_capturing("cuMemcpyDtoHAsync_v2")?;
         self.check_async(stream, dst, (src_off, dst_off), len)?;
         let copy = self
-            .0
+            .alloc
             .ctx
             .table()
             .memcpy_dtoh_async
@@ -1369,8 +1438,7 @@ impl Buffer {
             })?;
         dst.before_copy_on(stream)?;
         let src = self
-            .0
-            .ptr
+            .ptr()
             .checked_add(src_off as u64)
             .ok_or(Refusal::Size)?;
         // SAFETY: the device range src_off..+len lies in this live buffer and
@@ -1398,14 +1466,15 @@ impl Buffer {
         (buf_off, host_off): (usize, usize),
         len: usize,
     ) -> Result<(), Refusal> {
-        if !Rc::ptr_eq(&stream.ctx, &self.0.ctx) || !Rc::ptr_eq(&host.host.ctx, &self.0.ctx) {
+        if !Rc::ptr_eq(&stream.ctx, &self.alloc.ctx) || !Rc::ptr_eq(&host.host.ctx, &self.alloc.ctx)
+        {
             return Err(Refusal::Arguments { kernel: "copy" });
         }
         let buf_end = buf_off.checked_add(len).ok_or(Refusal::Size)?;
-        if buf_end > self.0.bytes {
+        if buf_end > self.bytes {
             return Err(Refusal::BufferTooSmall {
                 needs: buf_end,
-                has: self.0.bytes,
+                has: self.bytes,
             });
         }
         let host_end = host_off.checked_add(len).ok_or(Refusal::Size)?;
@@ -1837,7 +1906,7 @@ impl Function {
         }
         let matches = args.len() == self.params.len()
             && args.iter().zip(&self.params).all(|(a, p)| match (a, p) {
-                (Arg::Buffer(b), KernelParam::Pointer) => Rc::ptr_eq(&b.0.ctx, ctx),
+                (Arg::Buffer(b), KernelParam::Pointer) => Rc::ptr_eq(&b.alloc.ctx, ctx),
                 (Arg::U32(_), KernelParam::U32)
                 | (Arg::I32(_), KernelParam::I32)
                 | (Arg::F32(_), KernelParam::F32) => true,
@@ -1854,7 +1923,7 @@ impl Function {
         let mut slots: Vec<u64> = args
             .iter()
             .map(|a| match a {
-                Arg::Buffer(b) => b.0.ptr,
+                Arg::Buffer(b) => b.ptr(),
                 Arg::U32(v) => low(v.to_ne_bytes()),
                 Arg::I32(v) => low(v.to_ne_bytes()),
                 Arg::F32(v) => low(v.to_ne_bytes()),
@@ -2037,7 +2106,7 @@ impl Stream {
             kept.push(KeepAlive::Module(Rc::clone(module)));
             for a in args {
                 if let Arg::Buffer(b) = a {
-                    kept.push(KeepAlive::Allocation(Rc::clone(&b.0)));
+                    kept.push(KeepAlive::Allocation(Rc::clone(&b.alloc)));
                 }
             }
         }

@@ -26,13 +26,15 @@ use super::cuda_bonsai_attn::{
     TOPK_STAGE1_ELEMS, rope_inv_freq_f64_bytes,
 };
 use super::cuda_ptq1::{HadamardMode, Ptq1CudaKernels, Q8_Q4_SLOT_BYTES, READ_XOR_THREADS};
+use super::cuda_tq1::Tq1CudaKernels;
 use super::ptq1::{
-    BonsaiConfig, BonsaiGguf, GGML_TYPE_F32, GGML_TYPE_PTQ1_0, GGML_TYPE_Q4_0, PTQ1_0_BLOCK_BYTES,
-    QK_PTQ1_0, repack_ptq1_0_pack16, repack_q4_0_pack16,
+    BonsaiConfig, BonsaiGguf, EmbedWeightFormat, GGML_TYPE_F16, GGML_TYPE_PTQ1_0, GGML_TYPE_Q2_K,
+    GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_TQ1_0, HadamardSignMode, HeadWeightFormat,
+    PTQ1_0_BLOCK_BYTES, QK_PTQ1_0, TrunkLinearFormat, repack_ptq1_0_pack16, repack_q4_0_pack16,
 };
 use crate::Refusal;
 use crate::ffi::cuda::{Context, GraphExec, PinnedBytes, Stream};
-use crate::inkling2::{DeviceSlice, shape, stage, staged};
+use crate::inkling2::{DeviceArena, DeviceArenaPlan, DeviceSlice, shape, stage, staged};
 
 /// Maximum tokens processed in one speculative verify pass (`1` target + up to `7` MTP drafts,
 /// filling all `N = 8` columns of one `m16n8k32` Tensor Core MMA tile at zero extra trunk compute!).
@@ -87,6 +89,13 @@ const GQA_SPLITS_PREFILL_128: usize = 16;
 /// `batch * n_splits <= 2048` (`0` extra `part_o` VRAM and half the combine traffic).
 const GQA_SPLITS_PREFILL_256: usize = 8;
 
+/// Maximum prefill batch for `TQ1_0` checkpoints (`64` = one full `64x64` Tensor Core tile,
+/// cutting scratch VRAM from ~220 MiB down to ~55 MiB so 6 GB checkpoints fit on 8 GB GPUs).
+const TQ1_MAX_PREFILL_BATCH: usize = 64;
+
+/// Split count for `Q4_0` GQA at wide `TQ1_0` prefill batches (`batch <= 64`).
+const GQA_SPLITS_PREFILL_64: usize = 8;
+
 /// GQA partials held per query head: the larger of the prefill (`128 * 16 == 256 * 8`)
 /// and decode (`8 * 32`) needs.
 const GQA_PARTIALS_PER_HEAD: usize =
@@ -115,7 +124,7 @@ enum MtpHDest {
 }
 
 fn upload_raw(
-    ctx: &Context,
+    arena: &mut DeviceArena,
     gguf: &BonsaiGguf,
     f: &mut File,
     name: &str,
@@ -129,13 +138,13 @@ fn upload_raw(
         return Err(shape("bonsai_load", "unexpected GGML tensor type"));
     }
     let bytes = gguf.read_raw(f, name)?;
-    DeviceSlice::upload(ctx, &bytes)
+    arena.upload(&bytes)
 }
 
 /// Read a `PTQ1_0` matrix `[rows, k]` (`dims[0] = k, dims[1] = rows`) from GGUF, repack it
 /// into our zero-overhead coalesced 16-row Tensor Core `PACK16` layout, and upload to CUDA.
 fn upload_ptq1_pack16(
-    ctx: &Context,
+    arena: &mut DeviceArena,
     gguf: &BonsaiGguf,
     f: &mut File,
     name: &str,
@@ -157,13 +166,13 @@ fn upload_ptq1_pack16(
         .ok_or_else(|| shape("bonsai_load", "missing rows dim"))?;
     let raw = gguf.read_raw(f, name)?;
     let packed = repack_ptq1_0_pack16(&raw, rows, k)?;
-    DeviceSlice::upload(ctx, &packed)
+    arena.upload(&packed)
 }
 
 /// Read a `Q4_0` matrix `[rows, k]` (`dims[0] = k, dims[1] = rows`) from GGUF, repack it
 /// into our zero-overhead coalesced 16-row Tensor Core `Q4_PACK16` layout, and upload to CUDA.
 fn upload_q4_pack16(
-    ctx: &Context,
+    arena: &mut DeviceArena,
     gguf: &BonsaiGguf,
     f: &mut File,
     name: &str,
@@ -185,39 +194,99 @@ fn upload_q4_pack16(
         .ok_or_else(|| shape("bonsai_load", "missing rows dim"))?;
     let raw = gguf.read_raw(f, name)?;
     let packed = repack_q4_0_pack16(&raw, rows, k)?;
-    DeviceSlice::upload(ctx, &packed)
+    arena.upload(&packed)
+}
+
+/// Native F32 or F16 storage for GDN `ssm_alpha`/`ssm_beta` projections.
+enum SsmGateWeights {
+    F32 {
+        alpha: DeviceSlice<f32>,
+        beta: DeviceSlice<f32>,
+    },
+    F16 {
+        alpha: DeviceSlice<u8>,
+        beta: DeviceSlice<u8>,
+    },
+}
+
+fn upload_ssm_gates(
+    arena: &mut DeviceArena,
+    gguf: &BonsaiGguf,
+    f: &mut File,
+    alpha_name: &str,
+    beta_name: &str,
+) -> Result<SsmGateWeights, Refusal> {
+    let a_ty = gguf
+        .tensors
+        .get(alpha_name)
+        .ok_or_else(|| shape("bonsai_load", "missing ssm_alpha tensor"))?
+        .ggml_type;
+    let b_ty = gguf
+        .tensors
+        .get(beta_name)
+        .ok_or_else(|| shape("bonsai_load", "missing ssm_beta tensor"))?
+        .ggml_type;
+    if a_ty == GGML_TYPE_F16 && b_ty == GGML_TYPE_F16 {
+        Ok(SsmGateWeights::F16 {
+            alpha: upload_raw(arena, gguf, f, alpha_name, GGML_TYPE_F16)?,
+            beta: upload_raw(arena, gguf, f, beta_name, GGML_TYPE_F16)?,
+        })
+    } else {
+        Ok(SsmGateWeights::F32 {
+            alpha: arena.upload(&gguf.read_f32_or_f16(f, alpha_name)?)?,
+            beta: arena.upload(&gguf.read_f32_or_f16(f, beta_name)?)?,
+        })
+    }
+}
+
+fn upload_trunk_linear(
+    arena: &mut DeviceArena,
+    gguf: &BonsaiGguf,
+    f: &mut File,
+    name: &str,
+    fmt: TrunkLinearFormat,
+) -> Result<DeviceSlice<u8>, Refusal> {
+    match fmt {
+        TrunkLinearFormat::Ptq1_0 => upload_ptq1_pack16(arena, gguf, f, name),
+        TrunkLinearFormat::Tq1_0 => upload_raw(arena, gguf, f, name, GGML_TYPE_TQ1_0),
+    }
 }
 
 fn upload_f32(
-    ctx: &Context,
+    arena: &mut DeviceArena,
     gguf: &BonsaiGguf,
     f: &mut File,
     name: &str,
 ) -> Result<DeviceSlice<f32>, Refusal> {
+    let vals = gguf.read_f32_or_f16(f, name)?;
+    arena.upload(&vals)
+}
+
+fn reserve_tensor(
+    plan: &mut DeviceArenaPlan,
+    gguf: &BonsaiGguf,
+    name: &str,
+    promote_f16_to_f32: bool,
+) -> Result<(), Refusal> {
     let entry = gguf
         .tensors
         .get(name)
-        .ok_or_else(|| shape("bonsai_load", "missing f32 tensor"))?;
-    if entry.ggml_type != GGML_TYPE_F32 {
-        return Err(shape("bonsai_load", "expected F32 tensor"));
-    }
-    let raw = gguf.read_raw(f, name)?;
-    let (chunks, rem) = raw.as_chunks::<4>();
-    if !rem.is_empty() {
-        return Err(shape("bonsai_load", "f32 tensor length not multiple of 4"));
-    }
-    let vals: Vec<f32> = chunks.iter().map(|c| f32::from_le_bytes(*c)).collect();
-    DeviceSlice::upload(ctx, &vals)
+        .ok_or_else(|| shape("bonsai_load", format!("missing tensor {name}")))?;
+    let bytes = if promote_f16_to_f32 && entry.ggml_type == GGML_TYPE_F16 {
+        entry.byte_len.checked_mul(2).ok_or(Refusal::Size)?
+    } else {
+        entry.byte_len
+    };
+    plan.reserve(bytes)
 }
 
 /// Device weights for one Gated DeltaNet trunk layer (48 layers in Bonsai 2.5 27B).
 struct GdnLayerWeights {
     attn_norm: DeviceSlice<f32>,
-    attn_qkv: DeviceSlice<u8>,   // PTQ1_0 [10240, 5120]
-    attn_gate: DeviceSlice<u8>,  // PTQ1_0 [6144, 5120]
-    ssm_alpha: DeviceSlice<f32>, // F32 [48, 5120]
-    ssm_beta: DeviceSlice<f32>,  // F32 [48, 5120]
-    ssm_a: DeviceSlice<f32>,     // F32 [48]
+    attn_qkv: DeviceSlice<u8>,  // PTQ1_0 or TQ1_0 [10240, 5120]
+    attn_gate: DeviceSlice<u8>, // PTQ1_0 or TQ1_0 [6144, 5120]
+    ssm_gates: SsmGateWeights,  // F32 or F16 [48, 5120]
+    ssm_a: DeviceSlice<f32>,    // F32 [48]
     ssm_dt_bias: DeviceSlice<f32>,
     ssm_conv1d: DeviceSlice<f32>, // F32 [10240, 4]
     ssm_norm: DeviceSlice<f32>,   // F32 [128]
@@ -313,6 +382,7 @@ struct Scratch {
     mtp_pos_dev: DeviceSlice<u32>, // [1] GPU cursor for CUDA-graph-captured blk.64 MTP RoPE/KV/GQA
     h: DeviceSlice<f32>,           // [MAX_DECODE_BATCH, 5120]
     norm_x: DeviceSlice<f32>,      // [MAX_DECODE_BATCH, 5120]
+    rot_x: DeviceSlice<f32>,       // [MAX_PREFILL_BATCH, 17408] for TQ1_0/Q3_K (1 float on PTQ1_0)
     x_q8: DeviceSlice<u8>, // [(17408/128) * (MAX_PREFILL_BATCH/8) * 1152] Q8_PTQ by tile of 8 tokens
     x_q4: DeviceSlice<u8>, // [(17408/32) * MAX_PREFILL_BATCH * 36] s8 activations for the Q4_0 MTP head
     split_buf: DeviceSlice<f32>, // [4 * 128 * 10240] deterministic Split-K MMA scratch (20 MiB)
@@ -669,7 +739,11 @@ impl CudaLoraGpu {
     }
 }
 
-/// Pure-Rust CUDA engine for `Ternary-Bonsai-2.5-27B`.
+/// Pure-Rust CUDA engine for `Ternary-Bonsai-2.5-27B` and `TQ1_0` `qwen35` models.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent runtime switches and per-section Hadamard rotation flags"
+)]
 pub struct BonsaiCudaEngine {
     /// The context the buffers live in (page-locked blocks for prefix snapshots).
     ctx: Context,
@@ -678,24 +752,31 @@ pub struct BonsaiCudaEngine {
     max_seq: usize,
     pos: usize,
     ptq1: Ptq1CudaKernels,
+    tq1: Option<Tq1CudaKernels>,
     attn: BonsaiAttnCudaKernels,
+    trunk_format: TrunkLinearFormat,
+    embed_format: EmbedWeightFormat,
+    head_format: HeadWeightFormat,
+    embed_inverse_rotated: bool,
+    trunk_rotated: bool,
+    head_rotated: bool,
     // Global weights & tables
-    token_embd: DeviceSlice<u8>,   // PTQ1_0 [vocab, 5120]
+    token_embd: DeviceSlice<u8>,   // PTQ1_0 or Q2_K [vocab, 5120]
     output_norm: DeviceSlice<f32>, // F32 [5120]
-    output_w: DeviceSlice<u8>,     // PTQ1_0 [vocab, 5120]
+    output_w: DeviceSlice<u8>,     // PTQ1_0 or Q3_K [vocab, 5120]
     signs_5120: DeviceSlice<f32>,
     signs_6144: DeviceSlice<f32>,
     signs_17408: DeviceSlice<f32>,
     inv_freq_f64: DeviceSlice<u8>, // 32 * f64
-    // Trunk + MTP layers
+    // Trunk + optional MTP layers
     layers: Vec<TrunkLayer>,
-    mtp: MtpWeights,
+    mtp: Option<MtpWeights>,
     // States
     gdn_states: Vec<GdnLayerState>,
     /// Active ping-pong bank (`0` or `1`) holding committed `conv_hist` & `ssm_state`.
     gdn_bank: usize,
     attn_kv: Vec<Q4KvLayer>,
-    mtp_kv: Q4KvLayer,
+    mtp_kv: Option<Q4KvLayer>,
     mtp_pos: usize,
     scratch: Scratch,
     /// Pinned host staging buffer (64 bytes) for stream-ordered async uploads of
@@ -731,6 +812,8 @@ pub struct BonsaiCudaEngine {
     graph_prefill_wide: [Vec<Option<GraphExec>>; 2],
     /// The prefill batch in use (a multiple of [`PREFILL_STEP`]).
     prefill_batch: usize,
+    /// Maximum prefill batch supported by this engine's scratch buffers (`256` for `PTQ1_0`, `64` for `TQ1_0`).
+    max_prefill_batch: usize,
     graph_mtp_draft: Option<GraphExec>,
     graph_mtp_kv: Option<GraphExec>,
     graph_mtp_kv_wide: Vec<Option<GraphExec>>,
@@ -748,7 +831,7 @@ pub struct BonsaiCudaEngine {
     pub round_log: Option<Vec<(u8, u8)>>,
     /// The draft counts [`Self::step_mtp_auto`] picks.
     draft_policy: DraftPolicy,
-    draft_head: DraftHead,
+    draft_head: Option<DraftHead>,
     /// Optional hot-swapped LoRA adapter bound onto device VRAM without mutating base weights.
     active_lora: Option<CudaLoraGpu>,
     /// `SamePath` / `Vosti` deterministic single-token prefill invariance mode.
@@ -800,46 +883,82 @@ impl BonsaiCudaEngine {
         }
 
         let (_, before_bytes) = ctx.live_allocations();
+        let trunk_format = gguf.trunk_linear_format()?;
+        let embed_format = gguf.embed_weight_format()?;
+        let head_format = gguf.head_weight_format()?;
         let ptq1 = Ptq1CudaKernels::load(ctx)?;
+        let need_tq1 = trunk_format == TrunkLinearFormat::Tq1_0
+            || embed_format == EmbedWeightFormat::Q2K
+            || head_format == HeadWeightFormat::Q3K
+            || cfg.hadamard_sign_mode != HadamardSignMode::Explicit
+            || gguf.tensors.values().any(|t| t.ggml_type == GGML_TYPE_F16);
+        let tq1 = if need_tq1 {
+            Some(Tq1CudaKernels::load(ctx)?)
+        } else {
+            None
+        };
         let attn = BonsaiAttnCudaKernels::load(ctx)?;
 
-        let token_embd = upload_raw(ctx, &gguf, &mut f, "token_embd.weight", GGML_TYPE_PTQ1_0)?;
-        let output_norm = upload_f32(ctx, &gguf, &mut f, "output_norm.weight")?;
-        let output_raw = gguf.read_raw(&mut f, "output.weight")?;
-        let output_packed = repack_ptq1_0_pack16(&output_raw, cfg.vocab_size, cfg.hidden)?;
-        let output_w = DeviceSlice::upload(ctx, &output_packed)?;
-        let head_row_bytes = cfg.hidden / QK_PTQ1_0 * PTQ1_0_BLOCK_BYTES;
-        let head_bytes = DRAFT_HEAD_ROWS * head_row_bytes;
-        let head_packed = output_packed
-            .get(..head_bytes)
-            .ok_or_else(|| shape("bonsai_load", "vocabulary smaller than the draft head"))?;
-        let head_w = DeviceSlice::upload(ctx, head_packed)?;
-        let head_rows = DraftRows::new(cfg.vocab_size, DRAFT_HEAD_ROWS);
-        let head_ids = DeviceSlice::upload(ctx, &head_rows.tok_of)?;
-        let head_logits = DeviceSlice::scratch(ctx, DRAFT_HEAD_ROWS)?;
+        if cfg.mtp_layers > 0 && head_format != HeadWeightFormat::Ptq1_0 {
+            return Err(shape(
+                "bonsai_load",
+                "MTP draft head currently requires PTQ1_0 output.weight",
+            ));
+        }
+        if trunk_format == TrunkLinearFormat::Ptq1_0
+            && (embed_format != EmbedWeightFormat::Ptq1_0
+                || head_format != HeadWeightFormat::Ptq1_0
+                || cfg.hadamard_sign_mode != HadamardSignMode::Explicit)
+        {
+            return Err(shape(
+                "bonsai_load",
+                "PTQ1_0 trunk requires PTQ1_0 embed/head and explicit pre-Hadamard signs",
+            ));
+        }
 
-        let s5120 = cfg
-            .signs_by_width
-            .get(&5120)
-            .ok_or_else(|| shape("bonsai_load", "missing 5120 Hadamard signs"))?;
-        let s6144 = cfg
-            .signs_by_width
-            .get(&6144)
-            .ok_or_else(|| shape("bonsai_load", "missing 6144 Hadamard signs"))?;
-        let s17408 = cfg
-            .signs_by_width
-            .get(&17408)
-            .ok_or_else(|| shape("bonsai_load", "missing 17408 Hadamard signs"))?;
-        let signs_5120 = DeviceSlice::upload(ctx, s5120)?;
-        let signs_6144 = DeviceSlice::upload(ctx, s6144)?;
-        let signs_17408 = DeviceSlice::upload(ctx, s17408)?;
-
-        let inv_freq_bytes = rope_inv_freq_f64_bytes(cfg.rope_dim, f64::from(cfg.rope_freq_base));
-        let inv_freq_f64 = DeviceSlice::upload(ctx, &inv_freq_bytes)?;
-
-        let mut layers = Vec::with_capacity(cfg.trunk_layers);
-        let mut gdn_states = Vec::new();
-        let mut attn_kv = Vec::new();
+        let embed_inverse_rotated = cfg.inverse_weights.contains("token_embd.weight");
+        let head_rotated = cfg.rotated_weights.contains("output.weight");
+        let mut rotated_trunk_count = 0_usize;
+        let mut total_trunk_linear = 0_usize;
+        for il in 0..cfg.trunk_layers {
+            let is_full = (il + 1).is_multiple_of(cfg.full_attn_interval);
+            let names: &[&str] = if is_full {
+                &[
+                    "attn_q.weight",
+                    "attn_k.weight",
+                    "attn_v.weight",
+                    "attn_output.weight",
+                    "ffn_gate.weight",
+                    "ffn_up.weight",
+                    "ffn_down.weight",
+                ]
+            } else {
+                &[
+                    "attn_qkv.weight",
+                    "attn_gate.weight",
+                    "ssm_out.weight",
+                    "ffn_gate.weight",
+                    "ffn_up.weight",
+                    "ffn_down.weight",
+                ]
+            };
+            for suffix in names {
+                total_trunk_linear += 1;
+                if cfg.rotated_weights.contains(&format!("blk.{il}.{suffix}")) {
+                    rotated_trunk_count += 1;
+                }
+            }
+        }
+        let trunk_rotated = if rotated_trunk_count == total_trunk_linear {
+            true
+        } else if rotated_trunk_count == 0 {
+            false
+        } else {
+            return Err(shape(
+                "bonsai_load",
+                "mixed rotated/unrotated trunk linear projections are unsupported",
+            ));
+        };
 
         let keep = cfg.ssm_conv_kernel - 1;
         let conv_c = 2 * cfg.ssm_group_count * cfg.ssm_state_size + cfg.ssm_inner_size; // 10240
@@ -848,247 +967,579 @@ impl BonsaiCudaEngine {
             .checked_mul(max_seq)
             .and_then(|n| n.checked_mul(BONSAI_KV_Q4_ROW_BYTES))
             .ok_or(Refusal::Size)?;
+        let ssm_len = cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size;
+        let has_mtp = cfg.mtp_layers > 0;
+        let is_tq1 = trunk_format == TrunkLinearFormat::Tq1_0;
+        let pb = if is_tq1 {
+            TQ1_MAX_PREFILL_BATCH
+        } else {
+            MAX_PREFILL_BATCH
+        };
+        let gqa_partials_per_head = if is_tq1 {
+            (pb * GQA_SPLITS_PREFILL_64).max(MAX_DECODE_BATCH * GQA_SPLITS_DECODE)
+        } else {
+            GQA_PARTIALS_PER_HEAD
+        };
+        let inv_freq_bytes = rope_inv_freq_f64_bytes(cfg.rope_dim, f64::from(cfg.rope_freq_base));
 
+        // Plan exact 256-byte-aligned VRAM slabs (<= 1 GiB each) across all weights,
+        // GDN states, KV cache, and scratch so NVIDIA's 2 MiB `cuMemAlloc_v2` page
+        // granularity does not waste ~420 MiB across ~1,000 individual allocations.
+        let mut plan = DeviceArenaPlan::new(1024 * 1024 * 1024);
+        reserve_tensor(&mut plan, &gguf, "token_embd.weight", false)?;
+        reserve_tensor(&mut plan, &gguf, "output_norm.weight", true)?;
+        reserve_tensor(&mut plan, &gguf, "output.weight", false)?;
+        if head_format == HeadWeightFormat::Ptq1_0 && has_mtp {
+            let head_row_bytes = cfg.hidden / QK_PTQ1_0 * PTQ1_0_BLOCK_BYTES;
+            plan.reserve(DRAFT_HEAD_ROWS * head_row_bytes)?;
+            plan.reserve_elems::<u32>(DRAFT_HEAD_ROWS)?;
+            plan.reserve_elems::<f32>(DRAFT_HEAD_ROWS)?;
+        }
+        plan.reserve_elems::<f32>(5120)?;
+        plan.reserve_elems::<f32>(6144)?;
+        plan.reserve_elems::<f32>(17408)?;
+        plan.reserve(inv_freq_bytes.len())?;
+        for il in 0..cfg.trunk_layers {
+            let is_full = (il + 1).is_multiple_of(cfg.full_attn_interval);
+            let p = format!("blk.{il}");
+            if is_full {
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.attn_norm.weight"), true)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.attn_q.weight"), false)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.attn_k.weight"), false)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.attn_v.weight"), false)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.attn_q_norm.weight"), true)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.attn_k_norm.weight"), true)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.attn_output.weight"), false)?;
+                reserve_tensor(
+                    &mut plan,
+                    &gguf,
+                    &format!("{p}.post_attention_norm.weight"),
+                    true,
+                )?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.ffn_gate.weight"), false)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.ffn_up.weight"), false)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.ffn_down.weight"), false)?;
+                plan.reserve(kv_layer_bytes)?;
+                plan.reserve(kv_layer_bytes)?;
+            } else {
+                let a_name = format!("{p}.ssm_alpha.weight");
+                let b_name = format!("{p}.ssm_beta.weight");
+                let both_f16 = gguf
+                    .tensors
+                    .get(&a_name)
+                    .is_some_and(|e| e.ggml_type == GGML_TYPE_F16)
+                    && gguf
+                        .tensors
+                        .get(&b_name)
+                        .is_some_and(|e| e.ggml_type == GGML_TYPE_F16);
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.attn_norm.weight"), true)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.attn_qkv.weight"), false)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.attn_gate.weight"), false)?;
+                reserve_tensor(&mut plan, &gguf, &a_name, !both_f16)?;
+                reserve_tensor(&mut plan, &gguf, &b_name, !both_f16)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.ssm_a"), true)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.ssm_dt.bias"), true)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.ssm_conv1d.weight"), true)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.ssm_norm.weight"), true)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.ssm_out.weight"), false)?;
+                reserve_tensor(
+                    &mut plan,
+                    &gguf,
+                    &format!("{p}.post_attention_norm.weight"),
+                    true,
+                )?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.ffn_gate.weight"), false)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.ffn_up.weight"), false)?;
+                reserve_tensor(&mut plan, &gguf, &format!("{p}.ffn_down.weight"), false)?;
+                plan.reserve_elems::<f32>(keep * conv_c)?;
+                plan.reserve_elems::<f32>(if has_mtp { keep * conv_c } else { 1 })?;
+                plan.reserve_elems::<f32>(ssm_len)?;
+                plan.reserve_elems::<f32>(if has_mtp { ssm_len } else { 1 })?;
+                plan.reserve_elems::<f32>(if has_mtp {
+                    MAX_DECODE_BATCH * conv_c
+                } else {
+                    1
+                })?;
+                plan.reserve_elems::<f32>(if has_mtp {
+                    MAX_DECODE_BATCH * cfg.ssm_time_step_rank
+                } else {
+                    1
+                })?;
+                plan.reserve_elems::<f32>(if has_mtp {
+                    MAX_DECODE_BATCH * cfg.ssm_time_step_rank
+                } else {
+                    1
+                })?;
+            }
+        }
+        if has_mtp {
+            let mp = format!("blk.{}", cfg.trunk_layers);
+            reserve_tensor(&mut plan, &gguf, &format!("{mp}.nextn.enorm.weight"), true)?;
+            reserve_tensor(&mut plan, &gguf, &format!("{mp}.nextn.hnorm.weight"), true)?;
+            reserve_tensor(
+                &mut plan,
+                &gguf,
+                &format!("{mp}.nextn.eh_proj.weight"),
+                false,
+            )?;
+            reserve_tensor(&mut plan, &gguf, &format!("{mp}.attn_norm.weight"), true)?;
+            reserve_tensor(&mut plan, &gguf, &format!("{mp}.attn_q.weight"), false)?;
+            reserve_tensor(&mut plan, &gguf, &format!("{mp}.attn_k.weight"), false)?;
+            reserve_tensor(&mut plan, &gguf, &format!("{mp}.attn_v.weight"), false)?;
+            reserve_tensor(&mut plan, &gguf, &format!("{mp}.attn_q_norm.weight"), true)?;
+            reserve_tensor(&mut plan, &gguf, &format!("{mp}.attn_k_norm.weight"), true)?;
+            reserve_tensor(&mut plan, &gguf, &format!("{mp}.attn_output.weight"), false)?;
+            reserve_tensor(
+                &mut plan,
+                &gguf,
+                &format!("{mp}.post_attention_norm.weight"),
+                true,
+            )?;
+            reserve_tensor(&mut plan, &gguf, &format!("{mp}.ffn_gate.weight"), false)?;
+            reserve_tensor(&mut plan, &gguf, &format!("{mp}.ffn_up.weight"), false)?;
+            reserve_tensor(&mut plan, &gguf, &format!("{mp}.ffn_down.weight"), false)?;
+            reserve_tensor(
+                &mut plan,
+                &gguf,
+                &format!("{mp}.nextn.shared_head_norm.weight"),
+                true,
+            )?;
+            plan.reserve(kv_layer_bytes)?;
+            plan.reserve(kv_layer_bytes)?;
+        }
+        let rot_x_len = if is_tq1 || head_format == HeadWeightFormat::Q3K {
+            pb * cfg.ffn_dim
+        } else {
+            1
+        };
+        let x_q8_len = if is_tq1 && head_format != HeadWeightFormat::Ptq1_0 {
+            1
+        } else {
+            Ptq1CudaKernels::pack16_x_bytes(cfg.ffn_dim / QK_PTQ1_0, pb)
+        };
+        let x_q4_len = if has_mtp {
+            (cfg.ffn_dim / 32) * pb * Q8_Q4_SLOT_BYTES
+        } else {
+            1
+        };
+        let split_buf_len = if is_tq1 && !has_mtp && head_format != HeadWeightFormat::Ptq1_0 {
+            1
+        } else {
+            4 * 128 * conv_c
+        };
+        let logits_rows = MAX_DECODE_BATCH;
+        let am_len = logits_rows
+            * ARGMAX_STAGE1_BLOCKS.max(cfg.vocab_size.div_ceil(TOPK_STAGE1_ELEMS) * MAX_TOP_K);
+        plan.reserve_elems::<u32>(pb)?;
+        plan.reserve_elems::<u32>(1)?;
+        plan.reserve_elems::<u32>(1)?;
+        plan.reserve_elems::<f32>(pb * cfg.hidden)?;
+        plan.reserve_elems::<f32>(pb * cfg.hidden)?;
+        plan.reserve_elems::<f32>(rot_x_len)?;
+        plan.reserve_elems::<u8>(x_q8_len)?;
+        plan.reserve_elems::<u8>(x_q4_len)?;
+        plan.reserve_elems::<f32>(split_buf_len)?;
+        plan.reserve_elems::<u32>(MAX_DECODE_BATCH * 16)?;
+        plan.reserve_elems::<f32>(pb * cfg.hidden)?;
+        plan.reserve_elems::<f32>(pb * conv_c)?;
+        plan.reserve_elems::<f32>(pb * conv_c)?;
+        plan.reserve_elems::<f32>(
+            (if is_tq1 { 1 } else { pb }) * cfg.ssm_group_count * cfg.ssm_state_size,
+        )?;
+        plan.reserve_elems::<f32>(
+            (if is_tq1 { 1 } else { pb }) * cfg.ssm_group_count * cfg.ssm_state_size,
+        )?;
+        plan.reserve_elems::<f32>(pb * cfg.ssm_inner_size)?;
+        plan.reserve_elems::<f32>(pb * cfg.ssm_time_step_rank)?;
+        plan.reserve_elems::<f32>(pb * cfg.ssm_time_step_rank)?;
+        plan.reserve_elems::<f32>(pb * cfg.ssm_inner_size)?;
+        plan.reserve_elems::<f32>(pb * cfg.num_q_heads * 2 * cfg.head_dim)?;
+        plan.reserve_elems::<f32>(pb * cfg.num_q_heads * cfg.head_dim)?;
+        plan.reserve_elems::<f32>(pb * cfg.num_q_heads * cfg.head_dim)?;
+        plan.reserve_elems::<f32>(pb * cfg.num_kv_heads * cfg.head_dim)?;
+        plan.reserve_elems::<f32>(pb * cfg.num_kv_heads * cfg.head_dim)?;
+        plan.reserve_elems::<f32>(cfg.num_q_heads * gqa_partials_per_head)?;
+        plan.reserve_elems::<f32>(cfg.num_q_heads * gqa_partials_per_head)?;
+        plan.reserve_elems::<f32>(cfg.num_q_heads * gqa_partials_per_head * cfg.head_dim)?;
+        plan.reserve_elems::<f32>((if is_tq1 { pb } else { 16 }) * cfg.ssm_inner_size)?;
+        plan.reserve_elems::<f32>(pb * cfg.ffn_dim)?;
+        plan.reserve_elems::<f32>(pb * cfg.ffn_dim)?;
+        plan.reserve_elems::<f32>((if is_tq1 { pb } else { MAX_DECODE_BATCH }) * cfg.ffn_dim)?;
+        plan.reserve_elems::<f32>((if has_mtp { pb } else { MAX_DECODE_BATCH }) * cfg.hidden)?;
+        plan.reserve_elems::<f32>(if has_mtp { cfg.hidden } else { 1 })?;
+        plan.reserve_elems::<u32>(MAX_DECODE_BATCH)?;
+        plan.reserve_elems::<f32>(if has_mtp { pb * cfg.hidden } else { 1 })?;
+        plan.reserve_elems::<f32>(if has_mtp { pb * cfg.hidden } else { 1 })?;
+        plan.reserve_elems::<f32>(if has_mtp { pb * cfg.hidden } else { 1 })?;
+        plan.reserve_elems::<f32>(if has_mtp { cfg.hidden } else { 1 })?;
+        plan.reserve_elems::<f32>(logits_rows * cfg.vocab_size)?;
+        plan.reserve_elems::<f32>(am_len)?;
+        plan.reserve_elems::<u32>(am_len)?;
+        plan.reserve_elems::<u32>(MAX_DECODE_BATCH)?;
+        plan.reserve_elems::<f32>(MAX_DECODE_BATCH * MAX_TOP_K)?;
+        plan.reserve_elems::<u32>(MAX_DECODE_BATCH * MAX_TOP_K)?;
+        plan.reserve_elems::<u32>(2)?;
+        plan.reserve_elems::<f32>(4)?;
+        plan.reserve_elems::<f32>(MAX_DRAFT_LEN * MAX_TOP_K)?;
+        plan.reserve_elems::<u32>(MAX_DRAFT_LEN * MAX_TOP_K)?;
+        let mut arena = plan.allocate(ctx)?;
+
+        let token_embd = match embed_format {
+            EmbedWeightFormat::Ptq1_0 => {
+                upload_raw(&mut arena, &gguf, &mut f, "token_embd.weight", GGML_TYPE_PTQ1_0)?
+            }
+            EmbedWeightFormat::Q2K => {
+                upload_raw(&mut arena, &gguf, &mut f, "token_embd.weight", GGML_TYPE_Q2_K)?
+            }
+        };
+        let output_norm = upload_f32(&mut arena, &gguf, &mut f, "output_norm.weight")?;
+        let (output_w, draft_head_init) = match head_format {
+            HeadWeightFormat::Ptq1_0 => {
+                let output_raw = gguf.read_raw(&mut f, "output.weight")?;
+                let output_packed = repack_ptq1_0_pack16(&output_raw, cfg.vocab_size, cfg.hidden)?;
+                let output_w = arena.upload(&output_packed)?;
+                let dh_init = if has_mtp {
+                    let head_row_bytes = cfg.hidden / QK_PTQ1_0 * PTQ1_0_BLOCK_BYTES;
+                    let head_bytes = DRAFT_HEAD_ROWS * head_row_bytes;
+                    let head_packed = output_packed
+                        .get(..head_bytes)
+                        .ok_or_else(|| shape("bonsai_load", "vocabulary smaller than the draft head"))?
+                        .to_vec();
+                    let head_w = arena.upload(&head_packed)?;
+                    let head_rows = DraftRows::new(cfg.vocab_size, DRAFT_HEAD_ROWS);
+                    let head_ids = arena.upload(&head_rows.tok_of)?;
+                    let head_logits = arena.scratch(DRAFT_HEAD_ROWS)?;
+                    Some((
+                        head_w,
+                        head_ids,
+                        head_logits,
+                        head_packed,
+                        output_raw,
+                        head_row_bytes,
+                        head_rows,
+                    ))
+                } else {
+                    None
+                };
+                drop(output_packed);
+                (output_w, dh_init)
+            }
+            HeadWeightFormat::Q3K => {
+                let output_w =
+                    upload_raw(&mut arena, &gguf, &mut f, "output.weight", GGML_TYPE_Q3_K)?;
+                (output_w, None)
+            }
+        };
+
+        let mut load_signs =
+            |width: usize, msg: &'static str| -> Result<DeviceSlice<f32>, Refusal> {
+                if let Some(vals) = cfg.signs_by_width.get(&width) {
+                    arena.upload(vals)
+                } else if cfg.hadamard_sign_mode == HadamardSignMode::Identity {
+                    arena.upload(&vec![1.0_f32; width])
+                } else {
+                    Err(shape("bonsai_load", msg))
+                }
+            };
+        let signs_5120 = load_signs(5120, "missing 5120 Hadamard signs")?;
+        let signs_6144 = load_signs(6144, "missing 6144 Hadamard signs")?;
+        let signs_17408 = load_signs(17408, "missing 17408 Hadamard signs")?;
+
+        let inv_freq_f64 = arena.upload(&inv_freq_bytes)?;
+
+        let mut layers = Vec::with_capacity(cfg.trunk_layers);
+        let mut gdn_states = Vec::new();
+        let mut attn_kv = Vec::new();
+
+        let trunk_fmt = trunk_format;
         for il in 0..cfg.trunk_layers {
             let is_full = (il + 1).is_multiple_of(cfg.full_attn_interval);
             let p = format!("blk.{il}");
             if is_full {
                 let attn_idx = attn_kv.len();
                 let w = FullAttnLayerWeights {
-                    attn_norm: upload_f32(ctx, &gguf, &mut f, &format!("{p}.attn_norm.weight"))?,
-                    attn_q: upload_ptq1_pack16(ctx, &gguf, &mut f, &format!("{p}.attn_q.weight"))?,
-                    attn_k: upload_ptq1_pack16(ctx, &gguf, &mut f, &format!("{p}.attn_k.weight"))?,
-                    attn_v: upload_ptq1_pack16(ctx, &gguf, &mut f, &format!("{p}.attn_v.weight"))?,
+                    attn_norm: upload_f32(&mut arena, &gguf, &mut f, &format!("{p}.attn_norm.weight"))?,
+                    attn_q: upload_trunk_linear(
+                        &mut arena,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.attn_q.weight"),
+                        trunk_fmt,
+                    )?,
+                    attn_k: upload_trunk_linear(
+                        &mut arena,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.attn_k.weight"),
+                        trunk_fmt,
+                    )?,
+                    attn_v: upload_trunk_linear(
+                        &mut arena,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.attn_v.weight"),
+                        trunk_fmt,
+                    )?,
                     attn_q_norm: upload_f32(
-                        ctx,
+                        &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_q_norm.weight"),
                     )?,
                     attn_k_norm: upload_f32(
-                        ctx,
+                        &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_k_norm.weight"),
                     )?,
-                    attn_output: upload_ptq1_pack16(
-                        ctx,
+                    attn_output: upload_trunk_linear(
+                        &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_output.weight"),
+                        trunk_fmt,
                     )?,
                     post_attn_norm: upload_f32(
-                        ctx,
+                        &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.post_attention_norm.weight"),
                     )?,
-                    ffn_gate: upload_ptq1_pack16(
-                        ctx,
+                    ffn_gate: upload_trunk_linear(
+                        &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.ffn_gate.weight"),
+                        trunk_fmt,
                     )?,
-                    ffn_up: upload_ptq1_pack16(ctx, &gguf, &mut f, &format!("{p}.ffn_up.weight"))?,
-                    ffn_down: upload_ptq1_pack16(
-                        ctx,
+                    ffn_up: upload_trunk_linear(
+                        &mut arena,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.ffn_up.weight"),
+                        trunk_fmt,
+                    )?,
+                    ffn_down: upload_trunk_linear(
+                        &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.ffn_down.weight"),
+                        trunk_fmt,
                     )?,
                 };
                 attn_kv.push(Q4KvLayer {
-                    k: DeviceSlice::scratch(ctx, kv_layer_bytes)?,
-                    v: DeviceSlice::scratch(ctx, kv_layer_bytes)?,
+                    k: arena.scratch(kv_layer_bytes)?,
+                    v: arena.scratch(kv_layer_bytes)?,
                 });
                 layers.push(TrunkLayer::FullAttn { w, attn_idx });
             } else {
                 let gdn_idx = gdn_states.len();
                 let w = GdnLayerWeights {
-                    attn_norm: upload_f32(ctx, &gguf, &mut f, &format!("{p}.attn_norm.weight"))?,
-                    attn_qkv: upload_ptq1_pack16(
-                        ctx,
+                    attn_norm: upload_f32(&mut arena, &gguf, &mut f, &format!("{p}.attn_norm.weight"))?,
+                    attn_qkv: upload_trunk_linear(
+                        &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_qkv.weight"),
+                        trunk_fmt,
                     )?,
-                    attn_gate: upload_ptq1_pack16(
-                        ctx,
+                    attn_gate: upload_trunk_linear(
+                        &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_gate.weight"),
+                        trunk_fmt,
                     )?,
-                    ssm_alpha: upload_f32(ctx, &gguf, &mut f, &format!("{p}.ssm_alpha.weight"))?,
-                    ssm_beta: upload_f32(ctx, &gguf, &mut f, &format!("{p}.ssm_beta.weight"))?,
-                    ssm_a: upload_f32(ctx, &gguf, &mut f, &format!("{p}.ssm_a"))?,
-                    ssm_dt_bias: upload_f32(ctx, &gguf, &mut f, &format!("{p}.ssm_dt.bias"))?,
-                    ssm_conv1d: upload_f32(ctx, &gguf, &mut f, &format!("{p}.ssm_conv1d.weight"))?,
-                    ssm_norm: upload_f32(ctx, &gguf, &mut f, &format!("{p}.ssm_norm.weight"))?,
-                    ssm_out: upload_ptq1_pack16(
-                        ctx,
+                    ssm_gates: upload_ssm_gates(
+                        &mut arena,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.ssm_alpha.weight"),
+                        &format!("{p}.ssm_beta.weight"),
+                    )?,
+                    ssm_a: upload_f32(&mut arena, &gguf, &mut f, &format!("{p}.ssm_a"))?,
+                    ssm_dt_bias: upload_f32(&mut arena, &gguf, &mut f, &format!("{p}.ssm_dt.bias"))?,
+                    ssm_conv1d: upload_f32(&mut arena, &gguf, &mut f, &format!("{p}.ssm_conv1d.weight"))?,
+                    ssm_norm: upload_f32(&mut arena, &gguf, &mut f, &format!("{p}.ssm_norm.weight"))?,
+                    ssm_out: upload_trunk_linear(
+                        &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.ssm_out.weight"),
+                        trunk_fmt,
                     )?,
                     post_attn_norm: upload_f32(
-                        ctx,
+                        &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.post_attention_norm.weight"),
                     )?,
-                    ffn_gate: upload_ptq1_pack16(
-                        ctx,
+                    ffn_gate: upload_trunk_linear(
+                        &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.ffn_gate.weight"),
+                        trunk_fmt,
                     )?,
-                    ffn_up: upload_ptq1_pack16(ctx, &gguf, &mut f, &format!("{p}.ffn_up.weight"))?,
-                    ffn_down: upload_ptq1_pack16(
-                        ctx,
+                    ffn_up: upload_trunk_linear(
+                        &mut arena,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.ffn_up.weight"),
+                        trunk_fmt,
+                    )?,
+                    ffn_down: upload_trunk_linear(
+                        &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.ffn_down.weight"),
+                        trunk_fmt,
                     )?,
                 };
-                let ssm_len = cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size;
+                let has_spec = has_mtp;
                 gdn_states.push(GdnLayerState {
                     conv_hist: [
-                        DeviceSlice::zeroed(ctx, keep * conv_c)?,
-                        DeviceSlice::scratch(ctx, keep * conv_c)?,
+                        arena.zeroed(keep * conv_c)?,
+                        arena.scratch(if has_spec { keep * conv_c } else { 1 })?,
                     ],
                     ssm_state: [
-                        DeviceSlice::zeroed(ctx, ssm_len)?,
-                        DeviceSlice::scratch(ctx, ssm_len)?,
+                        arena.zeroed(ssm_len)?,
+                        arena.scratch(if has_spec { ssm_len } else { 1 })?,
                     ],
-                    replay_qkv: DeviceSlice::scratch(ctx, MAX_DECODE_BATCH * conv_c)?,
-                    replay_decay: DeviceSlice::scratch(
-                        ctx,
-                        MAX_DECODE_BATCH * cfg.ssm_time_step_rank,
-                    )?,
-                    replay_beta: DeviceSlice::scratch(
-                        ctx,
-                        MAX_DECODE_BATCH * cfg.ssm_time_step_rank,
-                    )?,
+                    replay_qkv: arena.scratch(if has_spec {
+                        MAX_DECODE_BATCH * conv_c
+                    } else {
+                        1
+                    })?,
+                    replay_decay: arena.scratch(if has_spec {
+                        MAX_DECODE_BATCH * cfg.ssm_time_step_rank
+                    } else {
+                        1
+                    })?,
+                    replay_beta: arena.scratch(if has_spec {
+                        MAX_DECODE_BATCH * cfg.ssm_time_step_rank
+                    } else {
+                        1
+                    })?,
                 });
                 layers.push(TrunkLayer::Gdn { w, gdn_idx });
             }
         }
 
-        // Load native blk.64 Q4_0 MTP head (repacked into coalesced Q4_PACK16 Tensor Core layout!)
-        let mp = format!("blk.{}", cfg.trunk_layers);
-        let mtp = MtpWeights {
-            enorm: upload_f32(ctx, &gguf, &mut f, &format!("{mp}.nextn.enorm.weight"))?,
-            hnorm: upload_f32(ctx, &gguf, &mut f, &format!("{mp}.nextn.hnorm.weight"))?,
-            eh_proj: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.nextn.eh_proj.weight"))?,
-            attn_norm: upload_f32(ctx, &gguf, &mut f, &format!("{mp}.attn_norm.weight"))?,
-            attn_q: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.attn_q.weight"))?,
-            attn_k: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.attn_k.weight"))?,
-            attn_v: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.attn_v.weight"))?,
-            attn_q_norm: upload_f32(ctx, &gguf, &mut f, &format!("{mp}.attn_q_norm.weight"))?,
-            attn_k_norm: upload_f32(ctx, &gguf, &mut f, &format!("{mp}.attn_k_norm.weight"))?,
-            attn_output: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.attn_output.weight"))?,
-            post_attn_norm: upload_f32(
-                ctx,
-                &gguf,
-                &mut f,
-                &format!("{mp}.post_attention_norm.weight"),
-            )?,
-            ffn_gate: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.ffn_gate.weight"))?,
-            ffn_up: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.ffn_up.weight"))?,
-            ffn_down: upload_q4_pack16(ctx, &gguf, &mut f, &format!("{mp}.ffn_down.weight"))?,
-            shared_head_norm: upload_f32(
-                ctx,
-                &gguf,
-                &mut f,
-                &format!("{mp}.nextn.shared_head_norm.weight"),
-            )?,
-        };
-        let mtp_kv = Q4KvLayer {
-            k: DeviceSlice::scratch(ctx, kv_layer_bytes)?,
-            v: DeviceSlice::scratch(ctx, kv_layer_bytes)?,
+        // Load optional native blk.64 Q4_0 MTP head when present in the GGUF.
+        let (mtp, mtp_kv) = if has_mtp {
+            let mp = format!("blk.{}", cfg.trunk_layers);
+            let mtp = MtpWeights {
+                enorm: upload_f32(&mut arena, &gguf, &mut f, &format!("{mp}.nextn.enorm.weight"))?,
+                hnorm: upload_f32(&mut arena, &gguf, &mut f, &format!("{mp}.nextn.hnorm.weight"))?,
+                eh_proj: upload_q4_pack16(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.nextn.eh_proj.weight"),
+                )?,
+                attn_norm: upload_f32(&mut arena, &gguf, &mut f, &format!("{mp}.attn_norm.weight"))?,
+                attn_q: upload_q4_pack16(&mut arena, &gguf, &mut f, &format!("{mp}.attn_q.weight"))?,
+                attn_k: upload_q4_pack16(&mut arena, &gguf, &mut f, &format!("{mp}.attn_k.weight"))?,
+                attn_v: upload_q4_pack16(&mut arena, &gguf, &mut f, &format!("{mp}.attn_v.weight"))?,
+                attn_q_norm: upload_f32(&mut arena, &gguf, &mut f, &format!("{mp}.attn_q_norm.weight"))?,
+                attn_k_norm: upload_f32(&mut arena, &gguf, &mut f, &format!("{mp}.attn_k_norm.weight"))?,
+                attn_output: upload_q4_pack16(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.attn_output.weight"),
+                )?,
+                post_attn_norm: upload_f32(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.post_attention_norm.weight"),
+                )?,
+                ffn_gate: upload_q4_pack16(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.ffn_gate.weight"),
+                )?,
+                ffn_up: upload_q4_pack16(&mut arena, &gguf, &mut f, &format!("{mp}.ffn_up.weight"))?,
+                ffn_down: upload_q4_pack16(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.ffn_down.weight"),
+                )?,
+                shared_head_norm: upload_f32(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.nextn.shared_head_norm.weight"),
+                )?,
+            };
+            let mtp_kv = Q4KvLayer {
+                k: arena.scratch(kv_layer_bytes)?,
+                v: arena.scratch(kv_layer_bytes)?,
+            };
+            (Some(mtp), Some(mtp_kv))
+        } else {
+            (None, None)
         };
 
         let scratch = Scratch {
-            tok_ids: DeviceSlice::zeroed(ctx, MAX_PREFILL_BATCH)?,
-            pos_dev: DeviceSlice::zeroed(ctx, 1)?,
-            mtp_pos_dev: DeviceSlice::zeroed(ctx, 1)?,
-            h: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
-            norm_x: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
-            x_q8: DeviceSlice::scratch(
-                ctx,
-                Ptq1CudaKernels::pack16_x_bytes(cfg.ffn_dim / QK_PTQ1_0, MAX_PREFILL_BATCH),
+            tok_ids: arena.zeroed(pb)?,
+            pos_dev: arena.zeroed(1)?,
+            mtp_pos_dev: arena.zeroed(1)?,
+            h: arena.scratch(pb * cfg.hidden)?,
+            norm_x: arena.scratch(pb * cfg.hidden)?,
+            rot_x: arena.scratch(rot_x_len)?,
+            x_q8: arena.scratch(x_q8_len)?,
+            x_q4: arena.scratch(x_q4_len)?,
+            split_buf: arena.scratch(split_buf_len)?,
+            g5_sync: arena.zeroed(MAX_DECODE_BATCH * 16)?,
+            proj_out: arena.scratch(pb * cfg.hidden)?,
+            gdn_qkv_b: arena.scratch(pb * conv_c)?,
+            gdn_conv_b: arena.scratch(pb * conv_c)?,
+            gdn_q_norm_b: arena.scratch(
+                (if is_tq1 { 1 } else { pb }) * cfg.ssm_group_count * cfg.ssm_state_size,
             )?,
-            x_q4: DeviceSlice::scratch(
-                ctx,
-                (cfg.ffn_dim / 32) * MAX_PREFILL_BATCH * Q8_Q4_SLOT_BYTES,
+            gdn_k_norm_b: arena.scratch(
+                (if is_tq1 { 1 } else { pb }) * cfg.ssm_group_count * cfg.ssm_state_size,
             )?,
-            split_buf: DeviceSlice::scratch(ctx, 4 * 128 * conv_c)?,
-            g5_sync: DeviceSlice::zeroed(ctx, MAX_DECODE_BATCH * 16)?,
-            proj_out: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
-            gdn_qkv_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * conv_c)?,
-            gdn_conv_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * conv_c)?,
-            gdn_q_norm_b: DeviceSlice::scratch(
-                ctx,
-                MAX_PREFILL_BATCH * cfg.ssm_group_count * cfg.ssm_state_size,
-            )?,
-            gdn_k_norm_b: DeviceSlice::scratch(
-                ctx,
-                MAX_PREFILL_BATCH * cfg.ssm_group_count * cfg.ssm_state_size,
-            )?,
-            gdn_z_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.ssm_inner_size)?,
-            gdn_decay_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.ssm_time_step_rank)?,
-            gdn_beta_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.ssm_time_step_rank)?,
-            gdn_y_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.ssm_inner_size)?,
-            q_full_b: DeviceSlice::scratch(
-                ctx,
-                MAX_PREFILL_BATCH * cfg.num_q_heads * 2 * cfg.head_dim,
-            )?,
-            q_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.num_q_heads * cfg.head_dim)?,
-            gate_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.num_q_heads * cfg.head_dim)?,
-            k_raw_b: DeviceSlice::scratch(
-                ctx,
-                MAX_PREFILL_BATCH * cfg.num_kv_heads * cfg.head_dim,
-            )?,
-            v_raw_b: DeviceSlice::scratch(
-                ctx,
-                MAX_PREFILL_BATCH * cfg.num_kv_heads * cfg.head_dim,
-            )?,
-            part_m: DeviceSlice::scratch(ctx, cfg.num_q_heads * GQA_PARTIALS_PER_HEAD)?,
-            part_l: DeviceSlice::scratch(ctx, cfg.num_q_heads * GQA_PARTIALS_PER_HEAD)?,
-            part_o: DeviceSlice::scratch(
-                ctx,
-                cfg.num_q_heads * GQA_PARTIALS_PER_HEAD * cfg.head_dim,
-            )?,
-            attn_out_6144: DeviceSlice::scratch(ctx, 16 * cfg.ssm_inner_size)?,
-            ffn_gate_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.ffn_dim)?,
-            ffn_up_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.ffn_dim)?,
-            ffn_mid_b: DeviceSlice::scratch(ctx, MAX_DECODE_BATCH * cfg.ffn_dim)?,
-            h_nextn_b: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
-            pending_h: DeviceSlice::zeroed(ctx, cfg.hidden)?,
-            mtp_tok: DeviceSlice::zeroed(ctx, MAX_DECODE_BATCH)?,
-            mtp_embd: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
-            mtp_h_in: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
-            mtp_h: DeviceSlice::scratch(ctx, MAX_PREFILL_BATCH * cfg.hidden)?,
-            mtp_h_out: DeviceSlice::scratch(ctx, cfg.hidden)?,
-            logits_b: DeviceSlice::scratch(ctx, MAX_DECODE_BATCH * cfg.vocab_size)?,
-            am_val: DeviceSlice::scratch(
-                ctx,
-                (MAX_DECODE_BATCH * ARGMAX_STAGE1_BLOCKS)
-                    .max(MAX_DECODE_BATCH * cfg.vocab_size.div_ceil(TOPK_STAGE1_ELEMS) * MAX_TOP_K),
-            )?,
-            am_idx: DeviceSlice::scratch(
-                ctx,
-                (MAX_DECODE_BATCH * ARGMAX_STAGE1_BLOCKS)
-                    .max(MAX_DECODE_BATCH * cfg.vocab_size.div_ceil(TOPK_STAGE1_ELEMS) * MAX_TOP_K),
-            )?,
-            am_out: DeviceSlice::scratch(ctx, MAX_DECODE_BATCH)?,
-            topk_val: DeviceSlice::scratch(ctx, MAX_DECODE_BATCH * MAX_TOP_K)?,
-            topk_id: DeviceSlice::scratch(ctx, MAX_DECODE_BATCH * MAX_TOP_K)?,
-            draft_seed_dev: DeviceSlice::zeroed(ctx, 2)?,
-            draft_params_dev: DeviceSlice::zeroed(ctx, 4)?,
-            draft_q_prob: DeviceSlice::scratch(ctx, MAX_DRAFT_LEN * MAX_TOP_K)?,
-            draft_q_id: DeviceSlice::scratch(ctx, MAX_DRAFT_LEN * MAX_TOP_K)?,
+            gdn_z_b: arena.scratch(pb * cfg.ssm_inner_size)?,
+            gdn_decay_b: arena.scratch(pb * cfg.ssm_time_step_rank)?,
+            gdn_beta_b: arena.scratch(pb * cfg.ssm_time_step_rank)?,
+            gdn_y_b: arena.scratch(pb * cfg.ssm_inner_size)?,
+            q_full_b: arena.scratch(pb * cfg.num_q_heads * 2 * cfg.head_dim)?,
+            q_b: arena.scratch(pb * cfg.num_q_heads * cfg.head_dim)?,
+            gate_b: arena.scratch(pb * cfg.num_q_heads * cfg.head_dim)?,
+            k_raw_b: arena.scratch(pb * cfg.num_kv_heads * cfg.head_dim)?,
+            v_raw_b: arena.scratch(pb * cfg.num_kv_heads * cfg.head_dim)?,
+            part_m: arena.scratch(cfg.num_q_heads * gqa_partials_per_head)?,
+            part_l: arena.scratch(cfg.num_q_heads * gqa_partials_per_head)?,
+            part_o: arena.scratch(cfg.num_q_heads * gqa_partials_per_head * cfg.head_dim)?,
+            attn_out_6144: arena.scratch((if is_tq1 { pb } else { 16 }) * cfg.ssm_inner_size)?,
+            ffn_gate_b: arena.scratch(pb * cfg.ffn_dim)?,
+            ffn_up_b: arena.scratch(pb * cfg.ffn_dim)?,
+            ffn_mid_b: arena.scratch((if is_tq1 { pb } else { MAX_DECODE_BATCH }) * cfg.ffn_dim)?,
+            h_nextn_b: arena.scratch((if has_mtp { pb } else { MAX_DECODE_BATCH }) * cfg.hidden)?,
+            pending_h: arena.zeroed(if has_mtp { cfg.hidden } else { 1 })?,
+            mtp_tok: arena.zeroed(MAX_DECODE_BATCH)?,
+            mtp_embd: arena.scratch(if has_mtp { pb * cfg.hidden } else { 1 })?,
+            mtp_h_in: arena.scratch(if has_mtp { pb * cfg.hidden } else { 1 })?,
+            mtp_h: arena.scratch(if has_mtp { pb * cfg.hidden } else { 1 })?,
+            mtp_h_out: arena.scratch(if has_mtp { cfg.hidden } else { 1 })?,
+            logits_b: arena.scratch(logits_rows * cfg.vocab_size)?,
+            am_val: arena.scratch(am_len)?,
+            am_idx: arena.scratch(am_len)?,
+            am_out: arena.scratch(MAX_DECODE_BATCH)?,
+            topk_val: arena.scratch(MAX_DECODE_BATCH * MAX_TOP_K)?,
+            topk_id: arena.scratch(MAX_DECODE_BATCH * MAX_TOP_K)?,
+            draft_seed_dev: arena.zeroed(2)?,
+            draft_params_dev: arena.zeroed(4)?,
+            draft_q_prob: arena.scratch(MAX_DRAFT_LEN * MAX_TOP_K)?,
+            draft_q_id: arena.scratch(MAX_DRAFT_LEN * MAX_TOP_K)?,
         };
+        drop(arena);
 
         // Hash the exact same open GGUF file descriptor used for header + tensor reads
         // (eliminates pathname-swap races and keeps OS page cache warm).
@@ -1098,25 +1549,38 @@ impl BonsaiCudaEngine {
         let host_stage = ctx.pinned(STAGE_BYTES)?;
         let (_, after_bytes) = ctx.live_allocations();
         let vram_bytes = after_bytes.saturating_sub(before_bytes);
-        // The draft head's host copy (page-locked, not VRAM): the packed rows, then the ids.
-        let head_stage = ctx.pinned(head_bytes + DRAFT_HEAD_ROWS * size_of::<u32>())?;
-        head_stage.write(0, head_packed)?;
-        let id_bytes: Vec<u8> = head_rows
-            .tok_of
-            .iter()
-            .flat_map(|t| t.to_ne_bytes())
-            .collect();
-        head_stage.write(head_bytes, &id_bytes)?;
-        drop(output_packed);
-        let draft_head = DraftHead {
-            w: head_w,
-            ids: head_ids,
-            logits: head_logits,
-            stage: head_stage,
-            raw: output_raw,
-            row_bytes: head_row_bytes,
-            k: cfg.hidden,
-            rows: head_rows,
+        let draft_head = if let Some((
+            head_w,
+            head_ids,
+            head_logits,
+            head_packed,
+            output_raw,
+            head_row_bytes,
+            head_rows,
+        )) = draft_head_init
+        {
+            let head_bytes = head_packed.len();
+            // The draft head's host copy (page-locked, not VRAM): the packed rows, then the ids.
+            let head_stage = ctx.pinned(head_bytes + DRAFT_HEAD_ROWS * size_of::<u32>())?;
+            head_stage.write(0, &head_packed)?;
+            let id_bytes: Vec<u8> = head_rows
+                .tok_of
+                .iter()
+                .flat_map(|t| t.to_ne_bytes())
+                .collect();
+            head_stage.write(head_bytes, &id_bytes)?;
+            Some(DraftHead {
+                w: head_w,
+                ids: head_ids,
+                logits: head_logits,
+                stage: head_stage,
+                raw: output_raw,
+                row_bytes: head_row_bytes,
+                k: cfg.hidden,
+                rows: head_rows,
+            })
+        } else {
+            None
         };
 
         Ok(Self {
@@ -1126,7 +1590,14 @@ impl BonsaiCudaEngine {
             max_seq,
             pos: 0,
             ptq1,
+            tq1,
             attn,
+            trunk_format,
+            embed_format,
+            head_format,
+            embed_inverse_rotated,
+            trunk_rotated,
+            head_rotated,
             token_embd,
             output_norm,
             output_w,
@@ -1154,16 +1625,13 @@ impl BonsaiCudaEngine {
             graph_mtp_kv_accept: core::array::from_fn(|_| None),
             graph_prefill_b4: [None, None],
             graph_prefill_wide: core::array::from_fn(|_| {
-                (0..MAX_PREFILL_BATCH / PREFILL_STEP)
-                    .map(|_| None)
-                    .collect()
+                (0..pb / PREFILL_STEP).map(|_| None).collect()
             }),
-            prefill_batch: DEFAULT_PREFILL_BATCH,
+            prefill_batch: pb,
+            max_prefill_batch: pb,
             graph_mtp_draft: None,
             graph_mtp_kv: None,
-            graph_mtp_kv_wide: (0..MAX_PREFILL_BATCH / PREFILL_STEP)
-                .map(|_| None)
-                .collect(),
+            graph_mtp_kv_wide: (0..pb / PREFILL_STEP).map(|_| None).collect(),
             graph_rollback: core::array::from_fn(|_| core::array::from_fn(|_| None)),
             vram_bytes,
             mtp_stats: MtpStats::default(),
@@ -1174,6 +1642,12 @@ impl BonsaiCudaEngine {
             active_lora: None,
             deterministic: false,
         })
+    }
+
+    /// Whether this checkpoint includes a native `blk.64` MTP draft layer.
+    #[must_use]
+    pub const fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
     }
 
     /// Enable or disable `SamePath` / `Vosti` deterministic single-token prefill invariance.
@@ -1388,7 +1862,7 @@ impl BonsaiCudaEngine {
                 "prefill batch must be a multiple of 32, up to 256",
             ));
         }
-        self.prefill_batch = batch;
+        self.prefill_batch = batch.min(self.max_prefill_batch);
         Ok(())
     }
 
@@ -1444,13 +1918,13 @@ impl BonsaiCudaEngine {
         let batch = tokens.len();
         let wide = batch >= PREFILL_STEP
             && batch.is_multiple_of(PREFILL_STEP)
-            && batch <= MAX_PREFILL_BATCH;
+            && batch <= self.max_prefill_batch;
         let valid_batch =
             (1..=MAX_DECODE_BATCH).contains(&batch) || (wide && !compute_logits && !record_spec);
         if !valid_batch {
             return Err(shape(
                 "bonsai_trunk",
-                "batch must be 1..=8, or a multiple of 32 up to 256 with no logits",
+                "batch must be 1..=8, or a multiple of 32 up to max_prefill_batch with no logits",
             ));
         }
         if self.pos + batch > self.max_seq {
@@ -1467,11 +1941,15 @@ impl BonsaiCudaEngine {
         }
         let pos_u32 = u32::try_from(self.pos).map_err(|_| Refusal::Size)?;
         // Stream-ordered async HtoD via pinned staging (ZERO race with STREAM_NON_BLOCKING!)
-        stage(&self.host_stage, 0, &padded)?;
+        stage(
+            &self.host_stage,
+            0,
+            padded.get(..self.max_prefill_batch).ok_or(Refusal::Size)?,
+        )?;
         stage(&self.host_stage, STAGE_POS, &[pos_u32])?;
         self.scratch
             .tok_ids
-            .upload_from(stream, (&self.host_stage, 0), MAX_PREFILL_BATCH)?;
+            .upload_from(stream, (&self.host_stage, 0), self.max_prefill_batch)?;
         self.scratch
             .pos_dev
             .upload_from(stream, (&self.host_stage, STAGE_POS), 1)?;
@@ -1562,6 +2040,9 @@ impl BonsaiCudaEngine {
         compute_logits: bool,
         record_spec: bool,
     ) -> Result<(), Refusal> {
+        if self.trunk_format == TrunkLinearFormat::Tq1_0 {
+            return self.enqueue_trunk_batch_tq1(stream, batch, compute_logits, record_spec);
+        }
         let hid = self.cfg.hidden;
         let ffn = self.cfg.ffn_dim;
         let eps = self.cfg.rms_norm_eps;
@@ -1712,19 +2193,39 @@ impl BonsaiCudaEngine {
                         } else {
                             (&mut self.scratch.gdn_decay_b, &mut self.scratch.gdn_beta_b)
                         };
-                        self.attn.gdn_alpha_beta_decay(
-                            stream,
-                            &w.ssm_alpha,
-                            &w.ssm_beta,
-                            &self.scratch.norm_x,
-                            &w.ssm_a,
-                            &w.ssm_dt_bias,
-                            dec_dst,
-                            beta_dst,
-                            nv,
-                            hid,
-                            batch,
-                        )?;
+                        match &w.ssm_gates {
+                            SsmGateWeights::F32 { alpha, beta } => {
+                                self.attn.gdn_alpha_beta_decay(
+                                    stream,
+                                    alpha,
+                                    beta,
+                                    &self.scratch.norm_x,
+                                    &w.ssm_a,
+                                    &w.ssm_dt_bias,
+                                    dec_dst,
+                                    beta_dst,
+                                    nv,
+                                    hid,
+                                    batch,
+                                )?;
+                            }
+                            SsmGateWeights::F16 { alpha, beta } => {
+                                let tq1 = self.tq1.as_ref().ok_or(Refusal::Size)?;
+                                tq1.gdn_alpha_beta_decay_f16(
+                                    stream,
+                                    alpha,
+                                    beta,
+                                    &self.scratch.norm_x,
+                                    &w.ssm_a,
+                                    &w.ssm_dt_bias,
+                                    dec_dst,
+                                    beta_dst,
+                                    nv,
+                                    hid,
+                                    batch,
+                                )?;
+                            }
+                        }
                     }
 
                     let [s0, s1] = &mut st.ssm_state;
@@ -2568,6 +3069,765 @@ impl BonsaiCudaEngine {
         Ok(())
     }
 
+    /// Enqueue all 64 trunk layers (+ optional `Q3_K`/`PTQ1_0` LM head + argmax/top-k)
+    /// for `TQ1_0` checkpoints (e.g. `LoyalAI/loyal-6gb` with `Q2_K` embeddings, `Q3_K`
+    /// output head, `F16 -> F32` `ssm_alpha`/`ssm_beta`, and `prism.hadamard explicit-post`).
+    /// 100% pure kernel launches so it captures cleanly into persistent CUDA graphs.
+    fn enqueue_trunk_batch_tq1(
+        &mut self,
+        stream: &Stream,
+        batch: usize,
+        compute_logits: bool,
+        record_spec: bool,
+    ) -> Result<(), Refusal> {
+        let hid = self.cfg.hidden;
+        let ffn = self.cfg.ffn_dim;
+        let eps = self.cfg.rms_norm_eps;
+        let conv_c = 10_240_usize;
+        let d_inner = self.cfg.ssm_inner_size; // 6144
+        let nk = self.cfg.ssm_group_count; // 16
+        let nv = self.cfg.ssm_time_step_rank; // 48
+        let ssm_hd = self.cfg.ssm_state_size; // 128
+        let q_scale = 1.0_f32 / (128.0_f32).sqrt();
+        let n_splits = if batch > MAX_DECODE_BATCH {
+            GQA_SPLITS_PREFILL_64
+        } else {
+            GQA_SPLITS_DECODE
+        };
+        let sign_mode = self.cfg.hadamard_sign_mode;
+        let tq1 = self.tq1.as_ref().ok_or(Refusal::Size)?;
+
+        // 1. Token embedding lookup (Q2_K unrotated for Loyal 6GB, or PTQ1_0 fallback)
+        match self.embed_format {
+            EmbedWeightFormat::Q2K => {
+                tq1.embed_lookup_q2_k(
+                    stream,
+                    &self.token_embd,
+                    &self.scratch.tok_ids,
+                    &mut self.scratch.h,
+                    self.cfg.vocab_size,
+                    hid,
+                    batch,
+                )?;
+                if self.embed_inverse_rotated {
+                    let inv_mode = match sign_mode {
+                        HadamardSignMode::Identity => HadamardSignMode::Identity,
+                        HadamardSignMode::Explicit => HadamardSignMode::ExplicitPost,
+                        HadamardSignMode::ExplicitPost => HadamardSignMode::Explicit,
+                    };
+                    tq1.fwht_1024_mode(
+                        stream,
+                        &self.scratch.h,
+                        &self.signs_5120,
+                        &mut self.scratch.rot_x,
+                        hid,
+                        batch,
+                        inv_mode,
+                        false,
+                    )?;
+                    self.attn.copy_f32(
+                        stream,
+                        &mut self.scratch.h,
+                        &self.scratch.rot_x,
+                        0,
+                        0,
+                        batch * hid,
+                    )?;
+                }
+            }
+            EmbedWeightFormat::Ptq1_0 => {
+                if self.embed_inverse_rotated && sign_mode == HadamardSignMode::Explicit {
+                    self.attn.embed_ptq1_fwht_inv(
+                        stream,
+                        &self.token_embd,
+                        &self.scratch.tok_ids,
+                        &self.signs_5120,
+                        &mut self.scratch.h,
+                        self.cfg.vocab_size,
+                        hid,
+                        batch,
+                    )?;
+                } else {
+                    self.attn.embed_ptq1(
+                        stream,
+                        &self.token_embd,
+                        &self.scratch.tok_ids,
+                        &mut self.scratch.h,
+                        self.cfg.vocab_size,
+                        hid,
+                        batch,
+                    )?;
+                    if self.embed_inverse_rotated {
+                        let inv_mode = match sign_mode {
+                            HadamardSignMode::Identity => HadamardSignMode::Identity,
+                            HadamardSignMode::Explicit => HadamardSignMode::ExplicitPost,
+                            HadamardSignMode::ExplicitPost => HadamardSignMode::Explicit,
+                        };
+                        tq1.fwht_1024_mode(
+                            stream,
+                            &self.scratch.h,
+                            &self.signs_5120,
+                            &mut self.scratch.rot_x,
+                            hid,
+                            batch,
+                            inv_mode,
+                            false,
+                        )?;
+                        self.attn.copy_f32(
+                            stream,
+                            &mut self.scratch.h,
+                            &self.scratch.rot_x,
+                            0,
+                            0,
+                            batch * hid,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        // 2. 64 trunk layers: loop invariant at every layer entry is that `norm_x` holds
+        //    `RMSNorm(h, layer.attn_norm)`. Each residual join updates `h` and populates
+        //    the next layer's `norm_x` (or `h_nextn_b` after layer 63) via `add_rmsnorm`.
+        let first_norm = self.layers.first().ok_or(Refusal::Size)?.attn_norm();
+        self.ptq1.rmsnorm(
+            stream,
+            &self.scratch.h,
+            first_norm,
+            &mut self.scratch.norm_x,
+            hid,
+            eps,
+            batch,
+        )?;
+
+        let bank = self.gdn_bank;
+        for layer_idx in 0..self.layers.len() {
+            let tq1 = self.tq1.as_ref().ok_or(Refusal::Size)?;
+            let x_in = if self.trunk_rotated {
+                tq1.fwht_1024_mode(
+                    stream,
+                    &self.scratch.norm_x,
+                    &self.signs_5120,
+                    &mut self.scratch.rot_x,
+                    hid,
+                    batch,
+                    sign_mode,
+                    false,
+                )?;
+                &self.scratch.rot_x
+            } else {
+                &self.scratch.norm_x
+            };
+
+            let layer = self.layers.get(layer_idx).ok_or(Refusal::Size)?;
+            let next_layer = self.layers.get(layer_idx + 1);
+
+            let (w_gate, w_up, w_down) = match layer {
+                TrunkLayer::Gdn { w, gdn_idx } => {
+                    let st = self.gdn_states.get_mut(*gdn_idx).ok_or(Refusal::Size)?;
+                    let [c0, c1] = &mut st.conv_hist;
+                    let (conv_cur, conv_alt) = if bank == 0 { (c0, c1) } else { (c1, c0) };
+                    let (conv_dst, conv_snap, gdn_mode) = if record_spec {
+                        (conv_alt, conv_cur, GdnRecMode::PingPong)
+                    } else {
+                        (conv_cur, conv_alt, GdnRecMode::Normal)
+                    };
+
+                    tq1.tq1_0_linear(
+                        stream,
+                        &w.attn_qkv,
+                        x_in,
+                        &mut self.scratch.gdn_qkv_b,
+                        conv_c,
+                        hid,
+                        batch,
+                    )?;
+                    Self::apply_cuda_lora(
+                        &self.ptq1,
+                        self.active_lora.as_mut(),
+                        stream,
+                        layer_idx,
+                        crate::lora::LoraTarget::InProjQkv,
+                        &self.scratch.norm_x,
+                        &mut self.scratch.gdn_qkv_b,
+                        batch,
+                    )?;
+                    self.attn.gdn_conv_silu_batch(
+                        stream,
+                        &self.scratch.gdn_qkv_b,
+                        conv_dst,
+                        &w.ssm_conv1d,
+                        &mut self.scratch.gdn_conv_b,
+                        conv_snap,
+                        &mut st.replay_qkv,
+                        conv_c,
+                        batch,
+                        gdn_mode,
+                    )?;
+
+                    {
+                        let (dec_dst, beta_dst) = if record_spec {
+                            (&mut st.replay_decay, &mut st.replay_beta)
+                        } else {
+                            (&mut self.scratch.gdn_decay_b, &mut self.scratch.gdn_beta_b)
+                        };
+                        match &w.ssm_gates {
+                            SsmGateWeights::F32 { alpha, beta } => {
+                                self.attn.gdn_alpha_beta_decay(
+                                    stream,
+                                    alpha,
+                                    beta,
+                                    &self.scratch.norm_x,
+                                    &w.ssm_a,
+                                    &w.ssm_dt_bias,
+                                    dec_dst,
+                                    beta_dst,
+                                    nv,
+                                    hid,
+                                    batch,
+                                )?;
+                            }
+                            SsmGateWeights::F16 { alpha, beta } => {
+                                let tq1 = self.tq1.as_ref().ok_or(Refusal::Size)?;
+                                tq1.gdn_alpha_beta_decay_f16(
+                                    stream,
+                                    alpha,
+                                    beta,
+                                    &self.scratch.norm_x,
+                                    &w.ssm_a,
+                                    &w.ssm_dt_bias,
+                                    dec_dst,
+                                    beta_dst,
+                                    nv,
+                                    hid,
+                                    batch,
+                                )?;
+                            }
+                        }
+                    }
+
+                    let [s0, s1] = &mut st.ssm_state;
+                    let (ssm_cur, ssm_alt) = if bank == 0 { (s0, s1) } else { (s1, s0) };
+                    if batch == 1 && !record_spec {
+                        self.attn.gdn_qk_l2norm_batch(
+                            stream,
+                            &self.scratch.gdn_conv_b,
+                            &mut self.scratch.gdn_q_norm_b,
+                            &mut self.scratch.gdn_k_norm_b,
+                            conv_c,
+                            nk,
+                            ssm_hd,
+                            eps,
+                            q_scale,
+                            batch,
+                        )?;
+                        self.attn.gdn_step_tiled_batch(
+                            stream,
+                            ssm_cur,
+                            ssm_alt,
+                            &self.scratch.gdn_q_norm_b,
+                            &self.scratch.gdn_k_norm_b,
+                            &self.scratch.gdn_conv_b,
+                            &self.scratch.gdn_decay_b,
+                            &self.scratch.gdn_beta_b,
+                            &mut self.scratch.gdn_y_b,
+                            conv_c,
+                            nk,
+                            nv,
+                            ssm_hd,
+                            batch,
+                            gdn_mode,
+                        )?;
+                    } else {
+                        let (dec_src, beta_src) = if record_spec {
+                            (&st.replay_decay, &st.replay_beta)
+                        } else {
+                            (&self.scratch.gdn_decay_b, &self.scratch.gdn_beta_b)
+                        };
+                        let (ssm_dst, ssm_snap) = if record_spec {
+                            (ssm_alt, ssm_cur)
+                        } else {
+                            (ssm_cur, ssm_alt)
+                        };
+                        self.attn.gdn_step_tiled_batch_v5(
+                            stream,
+                            ssm_dst,
+                            ssm_snap,
+                            &self.scratch.gdn_conv_b,
+                            dec_src,
+                            beta_src,
+                            &mut self.scratch.gdn_y_b,
+                            conv_c,
+                            nk,
+                            nv,
+                            ssm_hd,
+                            eps,
+                            q_scale,
+                            batch,
+                            gdn_mode,
+                        )?;
+                    }
+
+                    tq1.tq1_0_linear(
+                        stream,
+                        &w.attn_gate,
+                        x_in,
+                        &mut self.scratch.gdn_z_b,
+                        d_inner,
+                        hid,
+                        batch,
+                    )?;
+                    Self::apply_cuda_lora(
+                        &self.ptq1,
+                        self.active_lora.as_mut(),
+                        stream,
+                        layer_idx,
+                        crate::lora::LoraTarget::InProjZ,
+                        &self.scratch.norm_x,
+                        &mut self.scratch.gdn_z_b,
+                        batch,
+                    )?;
+                    self.attn.gdn_norm_gate_batch(
+                        stream,
+                        &self.scratch.gdn_y_b,
+                        &self.scratch.gdn_z_b,
+                        &w.ssm_norm,
+                        &mut self.scratch.attn_out_6144,
+                        nv,
+                        ssm_hd,
+                        eps,
+                        batch,
+                    )?;
+
+                    let ssm_in = if self.trunk_rotated {
+                        tq1.fwht_1024_mode(
+                            stream,
+                            &self.scratch.attn_out_6144,
+                            &self.signs_6144,
+                            &mut self.scratch.rot_x,
+                            d_inner,
+                            batch,
+                            sign_mode,
+                            self.cfg.gdn_v_grouped,
+                        )?;
+                        &self.scratch.rot_x
+                    } else {
+                        &self.scratch.attn_out_6144
+                    };
+                    tq1.tq1_0_linear(
+                        stream,
+                        &w.ssm_out,
+                        ssm_in,
+                        &mut self.scratch.proj_out,
+                        hid,
+                        d_inner,
+                        batch,
+                    )?;
+                    Self::apply_cuda_lora(
+                        &self.ptq1,
+                        self.active_lora.as_mut(),
+                        stream,
+                        layer_idx,
+                        crate::lora::LoraTarget::OutProj,
+                        &self.scratch.attn_out_6144,
+                        &mut self.scratch.proj_out,
+                        batch,
+                    )?;
+                    self.ptq1.add_rmsnorm(
+                        stream,
+                        &mut self.scratch.h,
+                        &self.scratch.proj_out,
+                        &w.post_attn_norm,
+                        &mut self.scratch.norm_x,
+                        hid,
+                        eps,
+                        batch,
+                    )?;
+                    (&w.ffn_gate, &w.ffn_up, &w.ffn_down)
+                }
+                TrunkLayer::FullAttn { w, attn_idx } => {
+                    let kv = self.attn_kv.get_mut(*attn_idx).ok_or(Refusal::Size)?;
+
+                    tq1.tq1_0_linear(
+                        stream,
+                        &w.attn_q,
+                        x_in,
+                        &mut self.scratch.q_full_b,
+                        12_288,
+                        hid,
+                        batch,
+                    )?;
+                    Self::apply_cuda_lora(
+                        &self.ptq1,
+                        self.active_lora.as_mut(),
+                        stream,
+                        layer_idx,
+                        crate::lora::LoraTarget::QProj,
+                        &self.scratch.norm_x,
+                        &mut self.scratch.q_full_b,
+                        batch,
+                    )?;
+                    self.attn.q_split_norm_rope(
+                        stream,
+                        &self.scratch.q_full_b,
+                        &w.attn_q_norm,
+                        &self.inv_freq_f64,
+                        &mut self.scratch.q_b,
+                        &mut self.scratch.gate_b,
+                        self.cfg.num_q_heads,
+                        self.cfg.head_dim,
+                        self.cfg.rope_dim,
+                        &self.scratch.pos_dev,
+                        eps,
+                        batch,
+                    )?;
+
+                    tq1.tq1_0_linear(
+                        stream,
+                        &w.attn_k,
+                        x_in,
+                        &mut self.scratch.k_raw_b,
+                        1024,
+                        hid,
+                        batch,
+                    )?;
+                    Self::apply_cuda_lora(
+                        &self.ptq1,
+                        self.active_lora.as_mut(),
+                        stream,
+                        layer_idx,
+                        crate::lora::LoraTarget::KProj,
+                        &self.scratch.norm_x,
+                        &mut self.scratch.k_raw_b,
+                        batch,
+                    )?;
+                    tq1.tq1_0_linear(
+                        stream,
+                        &w.attn_v,
+                        x_in,
+                        &mut self.scratch.v_raw_b,
+                        1024,
+                        hid,
+                        batch,
+                    )?;
+                    Self::apply_cuda_lora(
+                        &self.ptq1,
+                        self.active_lora.as_mut(),
+                        stream,
+                        layer_idx,
+                        crate::lora::LoraTarget::VProj,
+                        &self.scratch.norm_x,
+                        &mut self.scratch.v_raw_b,
+                        batch,
+                    )?;
+                    self.attn.kv_norm_rope_q4_write(
+                        stream,
+                        &self.scratch.k_raw_b,
+                        &self.scratch.v_raw_b,
+                        &w.attn_k_norm,
+                        &self.inv_freq_f64,
+                        &mut kv.k,
+                        &mut kv.v,
+                        self.cfg.num_kv_heads,
+                        self.cfg.head_dim,
+                        self.cfg.rope_dim,
+                        &self.scratch.pos_dev,
+                        self.max_seq,
+                        eps,
+                        batch,
+                    )?;
+
+                    self.attn.gqa_q4_gated(
+                        stream,
+                        &self.scratch.q_b,
+                        &kv.k,
+                        &kv.v,
+                        &self.scratch.gate_b,
+                        &mut self.scratch.part_m,
+                        &mut self.scratch.part_l,
+                        &mut self.scratch.part_o,
+                        &mut self.scratch.attn_out_6144,
+                        self.cfg.num_q_heads,
+                        self.cfg.num_kv_heads,
+                        self.cfg.head_dim,
+                        &self.scratch.pos_dev,
+                        self.max_seq,
+                        n_splits,
+                        batch,
+                    )?;
+
+                    let o_in = if self.trunk_rotated {
+                        tq1.fwht_1024_mode(
+                            stream,
+                            &self.scratch.attn_out_6144,
+                            &self.signs_6144,
+                            &mut self.scratch.rot_x,
+                            d_inner,
+                            batch,
+                            sign_mode,
+                            false,
+                        )?;
+                        &self.scratch.rot_x
+                    } else {
+                        &self.scratch.attn_out_6144
+                    };
+                    tq1.tq1_0_linear(
+                        stream,
+                        &w.attn_output,
+                        o_in,
+                        &mut self.scratch.proj_out,
+                        hid,
+                        d_inner,
+                        batch,
+                    )?;
+                    Self::apply_cuda_lora(
+                        &self.ptq1,
+                        self.active_lora.as_mut(),
+                        stream,
+                        layer_idx,
+                        crate::lora::LoraTarget::OProj,
+                        &self.scratch.attn_out_6144,
+                        &mut self.scratch.proj_out,
+                        batch,
+                    )?;
+                    self.ptq1.add_rmsnorm(
+                        stream,
+                        &mut self.scratch.h,
+                        &self.scratch.proj_out,
+                        &w.post_attn_norm,
+                        &mut self.scratch.norm_x,
+                        hid,
+                        eps,
+                        batch,
+                    )?;
+                    (&w.ffn_gate, &w.ffn_up, &w.ffn_down)
+                }
+            };
+
+            // Dense SwiGLU FFN
+            let ffn_in = if self.trunk_rotated {
+                tq1.fwht_1024_mode(
+                    stream,
+                    &self.scratch.norm_x,
+                    &self.signs_5120,
+                    &mut self.scratch.rot_x,
+                    hid,
+                    batch,
+                    sign_mode,
+                    false,
+                )?;
+                &self.scratch.rot_x
+            } else {
+                &self.scratch.norm_x
+            };
+            tq1.tq1_0_linear(
+                stream,
+                w_gate,
+                ffn_in,
+                &mut self.scratch.ffn_gate_b,
+                ffn,
+                hid,
+                batch,
+            )?;
+            Self::apply_cuda_lora(
+                &self.ptq1,
+                self.active_lora.as_mut(),
+                stream,
+                layer_idx,
+                crate::lora::LoraTarget::GateProj,
+                &self.scratch.norm_x,
+                &mut self.scratch.ffn_gate_b,
+                batch,
+            )?;
+            tq1.tq1_0_linear(
+                stream,
+                w_up,
+                ffn_in,
+                &mut self.scratch.ffn_up_b,
+                ffn,
+                hid,
+                batch,
+            )?;
+            Self::apply_cuda_lora(
+                &self.ptq1,
+                self.active_lora.as_mut(),
+                stream,
+                layer_idx,
+                crate::lora::LoraTarget::UpProj,
+                &self.scratch.norm_x,
+                &mut self.scratch.ffn_up_b,
+                batch,
+            )?;
+            self.ptq1.swiglu(
+                stream,
+                &self.scratch.ffn_gate_b,
+                &self.scratch.ffn_up_b,
+                &mut self.scratch.ffn_mid_b,
+                batch * ffn,
+            )?;
+            let down_in = if self.trunk_rotated {
+                tq1.fwht_1024_mode(
+                    stream,
+                    &self.scratch.ffn_mid_b,
+                    &self.signs_17408,
+                    &mut self.scratch.rot_x,
+                    ffn,
+                    batch,
+                    sign_mode,
+                    false,
+                )?;
+                &self.scratch.rot_x
+            } else {
+                &self.scratch.ffn_mid_b
+            };
+            tq1.tq1_0_linear(
+                stream,
+                w_down,
+                down_in,
+                &mut self.scratch.proj_out,
+                hid,
+                ffn,
+                batch,
+            )?;
+            Self::apply_cuda_lora(
+                &self.ptq1,
+                self.active_lora.as_mut(),
+                stream,
+                layer_idx,
+                crate::lora::LoraTarget::DownProj,
+                &self.scratch.ffn_mid_b,
+                &mut self.scratch.proj_out,
+                batch,
+            )?;
+            if let Some(next) = next_layer {
+                self.ptq1.add_rmsnorm(
+                    stream,
+                    &mut self.scratch.h,
+                    &self.scratch.proj_out,
+                    next.attn_norm(),
+                    &mut self.scratch.norm_x,
+                    hid,
+                    eps,
+                    batch,
+                )?;
+            } else if compute_logits || self.mtp.is_some() {
+                self.ptq1.add_rmsnorm(
+                    stream,
+                    &mut self.scratch.h,
+                    &self.scratch.proj_out,
+                    &self.output_norm,
+                    &mut self.scratch.h_nextn_b,
+                    hid,
+                    eps,
+                    batch,
+                )?;
+            } else {
+                self.ptq1.add_inplace(
+                    stream,
+                    &mut self.scratch.h,
+                    &self.scratch.proj_out,
+                    batch * hid,
+                )?;
+            }
+        }
+
+        if compute_logits {
+            let tq1 = self.tq1.as_ref().ok_or(Refusal::Size)?;
+            match self.head_format {
+                HeadWeightFormat::Q3K => {
+                    let head_in = if self.head_rotated {
+                        tq1.fwht_1024_mode(
+                            stream,
+                            &self.scratch.h_nextn_b,
+                            &self.signs_5120,
+                            &mut self.scratch.rot_x,
+                            hid,
+                            batch,
+                            sign_mode,
+                            false,
+                        )?;
+                        &self.scratch.rot_x
+                    } else {
+                        &self.scratch.h_nextn_b
+                    };
+                    tq1.q3_k_gemv(
+                        stream,
+                        &self.output_w,
+                        head_in,
+                        &mut self.scratch.logits_b,
+                        self.cfg.vocab_size,
+                        hid,
+                        batch,
+                    )?;
+                }
+                HeadWeightFormat::Ptq1_0 => {
+                    if self.head_rotated {
+                        tq1.fwht_1024_mode(
+                            stream,
+                            &self.scratch.h_nextn_b,
+                            &self.signs_5120,
+                            &mut self.scratch.rot_x,
+                            hid,
+                            batch,
+                            sign_mode,
+                            false,
+                        )?;
+                        self.ptq1.quantize_x_ptq1(
+                            stream,
+                            &self.scratch.rot_x,
+                            &mut self.scratch.x_q8,
+                            hid,
+                            batch,
+                        )?;
+                    } else {
+                        self.ptq1.quantize_x_ptq1(
+                            stream,
+                            &self.scratch.h_nextn_b,
+                            &mut self.scratch.x_q8,
+                            hid,
+                            batch,
+                        )?;
+                    }
+                    self.ptq1.ptq1_0_mma_pack16_auto_b(
+                        stream,
+                        &self.output_w,
+                        &self.scratch.x_q8,
+                        &mut self.scratch.logits_b,
+                        &mut self.scratch.split_buf,
+                        self.cfg.vocab_size,
+                        hid,
+                        batch,
+                    )?;
+                }
+            }
+            if self.top_k > 0 {
+                self.attn.top_k_fast(
+                    stream,
+                    &self.scratch.logits_b,
+                    &mut self.scratch.am_val,
+                    &mut self.scratch.am_idx,
+                    &mut self.scratch.topk_val,
+                    &mut self.scratch.topk_id,
+                    &mut self.scratch.am_out,
+                    self.cfg.vocab_size,
+                    batch,
+                    self.top_k,
+                )?;
+            } else {
+                self.attn.argmax(
+                    stream,
+                    &self.scratch.logits_b,
+                    &mut self.scratch.am_val,
+                    &mut self.scratch.am_idx,
+                    &mut self.scratch.am_out,
+                    self.cfg.vocab_size,
+                    batch,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Chooses tokens by a draw under `sampler` (its settings and the request's
     /// seed) from here on, or by the largest logit with `None` (the default).
     /// A draw's number comes from the seed and the token's absolute position, so
@@ -2793,6 +4053,12 @@ impl BonsaiCudaEngine {
         h_dst: MtpHDest,
         chain_slot: Option<usize>,
     ) -> Result<(), Refusal> {
+        let Some(mtp) = self.mtp.as_ref() else {
+            return Err(shape("bonsai_mtp", "model has no MTP layer"));
+        };
+        let Some(mtp_kv) = self.mtp_kv.as_mut() else {
+            return Err(shape("bonsai_mtp", "model has no MTP KV cache"));
+        };
         let hid = self.cfg.hidden;
         let ffn = self.cfg.ffn_dim;
         let d_inner = self.cfg.ssm_inner_size;
@@ -2820,8 +4086,8 @@ impl BonsaiCudaEngine {
             stream,
             &self.scratch.mtp_embd,
             h_prev,
-            &self.mtp.enorm,
-            &self.mtp.hnorm,
+            &mtp.enorm,
+            &mtp.hnorm,
             &mut self.scratch.x_q4,
             hid,
             eps,
@@ -2830,7 +4096,7 @@ impl BonsaiCudaEngine {
         // 3-4. eh_proj Split-K raw -> fused Split-K reduce + RMSNorm + Q4_0 quant (2 launches)
         let eh_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
             stream,
-            &self.mtp.eh_proj,
+            &mtp.eh_proj,
             &self.scratch.x_q4,
             &mut self.scratch.split_buf,
             hid,
@@ -2841,7 +4107,7 @@ impl BonsaiCudaEngine {
             stream,
             &mut self.scratch.mtp_h,
             &self.scratch.split_buf,
-            &self.mtp.attn_norm,
+            &mtp.attn_norm,
             &mut self.scratch.x_q4,
             hid,
             eps,
@@ -2853,7 +4119,7 @@ impl BonsaiCudaEngine {
         // 5-7. blk.64 K/V Split-K raw (V partials reuse dead ffn_gate_b) -> fused KV norm + RoPE + Q4 write
         let k_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
             stream,
-            &self.mtp.attn_k,
+            &mtp.attn_k,
             &self.scratch.x_q4,
             &mut self.scratch.split_buf,
             1024,
@@ -2862,7 +4128,7 @@ impl BonsaiCudaEngine {
         )?;
         let v_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
             stream,
-            &self.mtp.attn_v,
+            &mtp.attn_v,
             &self.scratch.x_q4,
             &mut self.scratch.ffn_gate_b,
             1024,
@@ -2874,10 +4140,10 @@ impl BonsaiCudaEngine {
             stream,
             &self.scratch.split_buf,
             &self.scratch.ffn_gate_b,
-            &self.mtp.attn_k_norm,
+            &mtp.attn_k_norm,
             &self.inv_freq_f64,
-            &mut self.mtp_kv.k,
-            &mut self.mtp_kv.v,
+            &mut mtp_kv.k,
+            &mut mtp_kv.v,
             self.cfg.num_kv_heads,
             self.cfg.head_dim,
             self.cfg.rope_dim,
@@ -2894,7 +4160,7 @@ impl BonsaiCudaEngine {
         // 8-9. Q Split-K raw -> fused Split-K reduce + Q/Gate split + Q RMSNorm + RoPE
         let q_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
             stream,
-            &self.mtp.attn_q,
+            &mtp.attn_q,
             &self.scratch.x_q4,
             &mut self.scratch.split_buf,
             12_288,
@@ -2904,7 +4170,7 @@ impl BonsaiCudaEngine {
         self.attn.splitk_q_split_norm_rope(
             stream,
             &self.scratch.split_buf,
-            &self.mtp.attn_q_norm,
+            &mtp.attn_q_norm,
             &self.inv_freq_f64,
             &mut self.scratch.q_b,
             &mut self.scratch.gate_b,
@@ -2920,8 +4186,8 @@ impl BonsaiCudaEngine {
         self.attn.gqa_q4_gated_quant_q4(
             stream,
             &self.scratch.q_b,
-            &self.mtp_kv.k,
-            &self.mtp_kv.v,
+            &mtp_kv.k,
+            &mtp_kv.v,
             &self.scratch.gate_b,
             &mut self.scratch.part_m,
             &mut self.scratch.part_l,
@@ -2938,7 +4204,7 @@ impl BonsaiCudaEngine {
         // 12-13. attn_output Split-K raw -> fused Split-K + residual add + RMSNorm + Q4_0 quant
         let o_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
             stream,
-            &self.mtp.attn_output,
+            &mtp.attn_output,
             &self.scratch.x_q4,
             &mut self.scratch.split_buf,
             hid,
@@ -2949,7 +4215,7 @@ impl BonsaiCudaEngine {
             stream,
             &mut self.scratch.mtp_h,
             &self.scratch.split_buf,
-            &self.mtp.post_attn_norm,
+            &mtp.post_attn_norm,
             &mut self.scratch.x_q4,
             hid,
             eps,
@@ -2960,8 +4226,8 @@ impl BonsaiCudaEngine {
         // 14-15. Fused Q4_0 Gate+Up+SwiGLU+Q4_0 quant (writes into dead x_q8) -> ffn_down Split-K raw
         self.ptq1.q4_0_mma_pack16_swiglu_q4_b1(
             stream,
-            &self.mtp.ffn_gate,
-            &self.mtp.ffn_up,
+            &mtp.ffn_gate,
+            &mtp.ffn_up,
             &self.scratch.x_q4,
             &mut self.scratch.x_q8,
             ffn,
@@ -2969,7 +4235,7 @@ impl BonsaiCudaEngine {
         )?;
         let d_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
             stream,
-            &self.mtp.ffn_down,
+            &mtp.ffn_down,
             &self.scratch.x_q8,
             &mut self.scratch.split_buf,
             hid,
@@ -2985,7 +4251,7 @@ impl BonsaiCudaEngine {
             stream,
             &mut self.scratch.mtp_h,
             &self.scratch.split_buf,
-            &self.mtp.shared_head_norm,
+            &mtp.shared_head_norm,
             h_out,
             &self.signs_5120,
             &mut self.scratch.x_q8,
@@ -2997,11 +4263,14 @@ impl BonsaiCudaEngine {
             true,
         )?;
         // 17. The draft's own head: the rows of the tokens seen lately, then row -> token id.
+        let Some(draft_head) = self.draft_head.as_mut() else {
+            return Err(shape("bonsai_mtp", "model has no MTP draft head"));
+        };
         self.ptq1.ptq1_0_mma_pack16_auto_b(
             stream,
-            &self.draft_head.w,
+            &draft_head.w,
             &self.scratch.x_q8,
-            &mut self.draft_head.logits,
+            &mut draft_head.logits,
             &mut self.scratch.split_buf,
             DRAFT_HEAD_ROWS,
             hid,
@@ -3011,10 +4280,10 @@ impl BonsaiCudaEngine {
             if self.sampled_draft && self.top_k > 0 {
                 self.attn.draft_topk_sample_chain(
                     stream,
-                    &self.draft_head.logits,
+                    &draft_head.logits,
                     &mut self.scratch.am_val,
                     &mut self.scratch.am_idx,
-                    &self.draft_head.ids,
+                    &draft_head.ids,
                     &mut self.scratch.draft_q_prob,
                     &mut self.scratch.draft_q_id,
                     &mut self.scratch.tok_ids,
@@ -3030,10 +4299,10 @@ impl BonsaiCudaEngine {
             } else {
                 self.attn.argmax_map_chain(
                     stream,
-                    &self.draft_head.logits,
+                    &draft_head.logits,
                     &mut self.scratch.am_val,
                     &mut self.scratch.am_idx,
-                    &self.draft_head.ids,
+                    &draft_head.ids,
                     &mut self.scratch.tok_ids,
                     slot,
                     &mut self.scratch.mtp_tok,
@@ -3046,7 +4315,7 @@ impl BonsaiCudaEngine {
         } else {
             self.attn.argmax(
                 stream,
-                &self.draft_head.logits,
+                &draft_head.logits,
                 &mut self.scratch.am_val,
                 &mut self.scratch.am_idx,
                 &mut self.scratch.am_out,
@@ -3054,7 +4323,7 @@ impl BonsaiCudaEngine {
                 1,
             )?;
             self.attn
-                .map_tok(stream, &mut self.scratch.am_out, &self.draft_head.ids)?;
+                .map_tok(stream, &mut self.scratch.am_out, &draft_head.ids)?;
         }
         Ok(())
     }
@@ -3063,7 +4332,9 @@ impl BonsaiCudaEngine {
     /// it lacks takes a row, and the changed groups of 16 rows are queued onto
     /// the device in order with the stream's launches.
     fn note_tokens(&mut self, stream: &Stream, tokens: &[u32]) -> Result<(), Refusal> {
-        let head = &mut self.draft_head;
+        let Some(head) = self.draft_head.as_mut() else {
+            return Ok(());
+        };
         let mut groups: Vec<usize> = Vec::new();
         for &tok in tokens {
             if let Some(row) = head.rows.touch(tok) {
@@ -3161,6 +4432,12 @@ impl BonsaiCudaEngine {
             .is_some_and(Option::is_none)
         {
             let g = stream.capture(|s| {
+                let Some(mtp) = self.mtp.as_ref() else {
+                    return Err(shape("bonsai_mtp_kv_accept", "model has no MTP layer"));
+                };
+                let Some(mtp_kv) = self.mtp_kv.as_mut() else {
+                    return Err(shape("bonsai_mtp_kv_accept", "model has no MTP KV cache"));
+                };
                 let hid = self.cfg.hidden;
                 let eps = self.cfg.rms_norm_eps;
                 self.attn.embed_ptq1_fwht_inv(
@@ -3177,8 +4454,8 @@ impl BonsaiCudaEngine {
                     s,
                     &self.scratch.mtp_embd,
                     &self.scratch.h_nextn_b,
-                    &self.mtp.enorm,
-                    &self.mtp.hnorm,
+                    &mtp.enorm,
+                    &mtp.hnorm,
                     &mut self.scratch.x_q4,
                     hid,
                     eps,
@@ -3186,7 +4463,7 @@ impl BonsaiCudaEngine {
                 )?;
                 let eh_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
                     s,
-                    &self.mtp.eh_proj,
+                    &mtp.eh_proj,
                     &self.scratch.x_q4,
                     &mut self.scratch.split_buf,
                     hid,
@@ -3197,7 +4474,7 @@ impl BonsaiCudaEngine {
                     s,
                     &mut self.scratch.mtp_h,
                     &self.scratch.split_buf,
-                    &self.mtp.attn_norm,
+                    &mtp.attn_norm,
                     &mut self.scratch.x_q4,
                     hid,
                     eps,
@@ -3207,7 +4484,7 @@ impl BonsaiCudaEngine {
                 )?;
                 let k_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
                     s,
-                    &self.mtp.attn_k,
+                    &mtp.attn_k,
                     &self.scratch.x_q4,
                     &mut self.scratch.split_buf,
                     1024,
@@ -3216,7 +4493,7 @@ impl BonsaiCudaEngine {
                 )?;
                 let v_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
                     s,
-                    &self.mtp.attn_v,
+                    &mtp.attn_v,
                     &self.scratch.x_q4,
                     &mut self.scratch.ffn_gate_b,
                     1024,
@@ -3228,10 +4505,10 @@ impl BonsaiCudaEngine {
                     s,
                     &self.scratch.split_buf,
                     &self.scratch.ffn_gate_b,
-                    &self.mtp.attn_k_norm,
+                    &mtp.attn_k_norm,
                     &self.inv_freq_f64,
-                    &mut self.mtp_kv.k,
-                    &mut self.mtp_kv.v,
+                    &mut mtp_kv.k,
+                    &mut mtp_kv.v,
                     self.cfg.num_kv_heads,
                     self.cfg.head_dim,
                     self.cfg.rope_dim,
@@ -3276,6 +4553,12 @@ impl BonsaiCudaEngine {
     }
 
     fn enqueue_mtp_kv_wide(&mut self, stream: &Stream, b: usize) -> Result<(), Refusal> {
+        let Some(mtp) = self.mtp.as_ref() else {
+            return Err(shape("bonsai_mtp_kv_wide", "model has no MTP layer"));
+        };
+        let Some(mtp_kv) = self.mtp_kv.as_mut() else {
+            return Err(shape("bonsai_mtp_kv_wide", "model has no MTP KV cache"));
+        };
         let hid = self.cfg.hidden;
         let eps = self.cfg.rms_norm_eps;
 
@@ -3311,8 +4594,8 @@ impl BonsaiCudaEngine {
             stream,
             &self.scratch.mtp_embd,
             &self.scratch.mtp_h_in,
-            &self.mtp.enorm,
-            &self.mtp.hnorm,
+            &mtp.enorm,
+            &mtp.hnorm,
             &mut self.scratch.x_q4,
             hid,
             eps,
@@ -3320,7 +4603,7 @@ impl BonsaiCudaEngine {
         )?;
         let eh_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
             stream,
-            &self.mtp.eh_proj,
+            &mtp.eh_proj,
             &self.scratch.x_q4,
             &mut self.scratch.split_buf,
             hid,
@@ -3331,7 +4614,7 @@ impl BonsaiCudaEngine {
             stream,
             &mut self.scratch.mtp_h,
             &self.scratch.split_buf,
-            &self.mtp.attn_norm,
+            &mtp.attn_norm,
             &mut self.scratch.x_q4,
             hid,
             eps,
@@ -3341,7 +4624,7 @@ impl BonsaiCudaEngine {
         )?;
         let k_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
             stream,
-            &self.mtp.attn_k,
+            &mtp.attn_k,
             &self.scratch.x_q4,
             &mut self.scratch.split_buf,
             1024,
@@ -3350,7 +4633,7 @@ impl BonsaiCudaEngine {
         )?;
         let v_sk = self.ptq1.q4_0_mma_pack16_splitk_raw(
             stream,
-            &self.mtp.attn_v,
+            &mtp.attn_v,
             &self.scratch.x_q4,
             &mut self.scratch.ffn_gate_b,
             1024,
@@ -3362,10 +4645,10 @@ impl BonsaiCudaEngine {
             stream,
             &self.scratch.split_buf,
             &self.scratch.ffn_gate_b,
-            &self.mtp.attn_k_norm,
+            &mtp.attn_k_norm,
             &self.inv_freq_f64,
-            &mut self.mtp_kv.k,
-            &mut self.mtp_kv.v,
+            &mut mtp_kv.k,
+            &mut mtp_kv.v,
             self.cfg.num_kv_heads,
             self.cfg.head_dim,
             self.cfg.rope_dim,
@@ -3416,7 +4699,9 @@ impl BonsaiCudaEngine {
                 while tokens.len() - idx > size {
                     let chunk = tokens.get(idx..idx + size).ok_or(Refusal::Size)?;
                     self.run_trunk_batch(stream, chunk, false, false)?;
-                    self.run_mtp_kv_wide(stream, size)?;
+                    if self.mtp.is_some() {
+                        self.run_mtp_kv_wide(stream, size)?;
+                    }
                     self.pos += size;
                     self.mtp_pos = self.pos;
                     idx += size;
@@ -3439,37 +4724,39 @@ impl BonsaiCudaEngine {
             self.run_trunk_batch(stream, chunk, is_last, false)?;
 
             // Keep blk.64 MTP KV warm via KV-only catch-up (zero Q/FFN/LM-head cost!)
-            for (k, &tok) in chunk.iter().enumerate() {
-                if k == 0 {
-                    self.attn.copy_f32(
-                        stream,
-                        &mut self.scratch.mtp_h_in,
-                        &self.scratch.pending_h,
-                        0,
-                        0,
-                        hid,
-                    )?;
-                } else {
-                    self.attn.copy_f32(
-                        stream,
-                        &mut self.scratch.mtp_h_in,
-                        &self.scratch.h_nextn_b,
-                        0,
-                        (k - 1) * hid,
-                        hid,
-                    )?;
+            if self.mtp.is_some() {
+                for (k, &tok) in chunk.iter().enumerate() {
+                    if k == 0 {
+                        self.attn.copy_f32(
+                            stream,
+                            &mut self.scratch.mtp_h_in,
+                            &self.scratch.pending_h,
+                            0,
+                            0,
+                            hid,
+                        )?;
+                    } else {
+                        self.attn.copy_f32(
+                            stream,
+                            &mut self.scratch.mtp_h_in,
+                            &self.scratch.h_nextn_b,
+                            0,
+                            (k - 1) * hid,
+                            hid,
+                        )?;
+                    }
+                    let _ = self.run_mtp_step(stream, tok, base_pos + k, false)?;
                 }
-                let _ = self.run_mtp_step(stream, tok, base_pos + k, false)?;
+                // Save last row of h_nextn_b into pending_h
+                self.attn.copy_f32(
+                    stream,
+                    &mut self.scratch.pending_h,
+                    &self.scratch.h_nextn_b,
+                    0,
+                    (chunk_len - 1) * hid,
+                    hid,
+                )?;
             }
-            // Save last row of h_nextn_b into pending_h
-            self.attn.copy_f32(
-                stream,
-                &mut self.scratch.pending_h,
-                &self.scratch.h_nextn_b,
-                0,
-                (chunk_len - 1) * hid,
-                hid,
-            )?;
             self.pos += chunk_len;
             self.mtp_pos = self.pos;
             idx += chunk_len;
@@ -3583,6 +4870,9 @@ impl BonsaiCudaEngine {
         ctx: &Context,
         by_grid: bool,
     ) -> Result<(KernelTimes, f64), Refusal> {
+        if self.mtp.is_none() {
+            return Err(shape("bonsai_mtp", "model has no MTP layer"));
+        }
         let hid = self.cfg.hidden;
         self.attn.copy_f32(
             stream,
@@ -3642,23 +4932,25 @@ impl BonsaiCudaEngine {
         let hid = self.cfg.hidden;
         let p = self.pos;
         self.run_trunk_batch(stream, &[tok], true, false)?;
-        self.attn.copy_f32(
-            stream,
-            &mut self.scratch.mtp_h_in,
-            &self.scratch.pending_h,
-            0,
-            0,
-            hid,
-        )?;
-        let _ = self.run_mtp_step(stream, tok, p, false)?;
-        self.attn.copy_f32(
-            stream,
-            &mut self.scratch.pending_h,
-            &self.scratch.h_nextn_b,
-            0,
-            0,
-            hid,
-        )?;
+        if self.mtp.is_some() {
+            self.attn.copy_f32(
+                stream,
+                &mut self.scratch.mtp_h_in,
+                &self.scratch.pending_h,
+                0,
+                0,
+                hid,
+            )?;
+            let _ = self.run_mtp_step(stream, tok, p, false)?;
+            self.attn.copy_f32(
+                stream,
+                &mut self.scratch.pending_h,
+                &self.scratch.h_nextn_b,
+                0,
+                0,
+                hid,
+            )?;
+        }
         self.pos += 1;
         self.mtp_pos = self.pos;
         let next = self
@@ -3738,9 +5030,9 @@ impl BonsaiCudaEngine {
         if avail == 0 {
             return Err(shape("bonsai_mtp", "context full"));
         }
-        // Never replay base MTP CUDA graphs while a hot-swap LoRA adapter or
-        // deterministic `SamePath` mode is active: fall back to exact `step_plain`.
-        let k_draft = if self.has_active_lora() || self.deterministic {
+        // Never replay base MTP CUDA graphs while a hot-swap LoRA adapter,
+        // deterministic `SamePath` mode, or a non-MTP checkpoint is active.
+        let k_draft = if self.mtp.is_none() || self.has_active_lora() || self.deterministic {
             0
         } else {
             n_draft.min(MAX_DRAFT_LEN).min(avail.saturating_sub(1))
@@ -4100,15 +5392,18 @@ impl BonsaiCudaEngine {
     }
 
     /// Host bytes one position's KV rows take in a snapshot: K and V of every KV
-    /// head of the 16 attention layers and the MTP layer.
+    /// head of the 16 attention layers (plus the MTP layer when present).
     #[must_use]
     pub const fn prefix_row_bytes(&self) -> usize {
-        (self.attn_kv.len() + 1) * 2 * self.cfg.num_kv_heads * BONSAI_KV_Q4_ROW_BYTES
+        (self.attn_kv.len() + if self.mtp_kv.is_some() { 1 } else { 0 })
+            * 2
+            * self.cfg.num_kv_heads
+            * BONSAI_KV_Q4_ROW_BYTES
     }
 
     /// Queue copies of the KV rows `from..to` between the device and `host`, whose
-    /// first row is position `host_start`: per layer (attention, then MTP), K then
-    /// V, per KV head.
+    /// first row is position `host_start`: per layer (attention, then optional MTP),
+    /// K then V, per KV head.
     fn copy_rows(
         &self,
         stream: &Stream,
@@ -4130,7 +5425,7 @@ impl BonsaiCudaEngine {
         }
         let len = (to - from) * row;
         let mut slot = 0_usize;
-        for kv in self.attn_kv.iter().chain(core::iter::once(&self.mtp_kv)) {
+        for kv in self.attn_kv.iter().chain(self.mtp_kv.iter()) {
             for part in [&kv.k, &kv.v] {
                 for head in 0..self.cfg.num_kv_heads {
                     let dev_off = (head * self.max_seq + from) * row;
@@ -4282,7 +5577,7 @@ impl BonsaiCudaEngine {
             num_kv_heads: u32::try_from(self.cfg.num_kv_heads).unwrap_or(u32::MAX),
             attn_head_dim: u32::try_from(self.cfg.head_dim).unwrap_or(u32::MAX),
             kv_dtype: crate::snapshot::KV_DTYPE_Q4_0,
-            has_mtp: true,
+            has_mtp: self.mtp.is_some(),
         }
     }
 
@@ -4341,10 +5636,16 @@ impl BonsaiCudaEngine {
             state_stage.read(0, &mut s)?;
             gdn_ssm.push(s);
         }
-        let pending = &self.scratch.pending_h;
-        pending.download_into(stream, (&state_stage, 0), pending.len())?;
-        let mut pending_h = vec![0_u8; ph_b];
-        state_stage.read(0, &mut pending_h)?;
+        let has_mtp = self.mtp.is_some();
+        let pending_h = if has_mtp {
+            let pending = &self.scratch.pending_h;
+            pending.download_into(stream, (&state_stage, 0), pending.len())?;
+            let mut buf = vec![0_u8; ph_b];
+            state_stage.read(0, &mut buf)?;
+            buf
+        } else {
+            Vec::new()
+        };
         drop(state_stage);
 
         let nkv = self.cfg.num_kv_heads;
@@ -4356,8 +5657,16 @@ impl BonsaiCudaEngine {
         let mut kv_v: Vec<Vec<u8>> = (0..self.attn_kv.len())
             .map(|_| vec![0_u8; layer_b])
             .collect();
-        let mut mtp_kv_k = vec![0_u8; layer_b];
-        let mut mtp_kv_v = vec![0_u8; layer_b];
+        let mut mtp_kv_k = if has_mtp {
+            vec![0_u8; layer_b]
+        } else {
+            Vec::new()
+        };
+        let mut mtp_kv_v = if has_mtp {
+            vec![0_u8; layer_b]
+        } else {
+            Vec::new()
+        };
 
         if self.pos > 0 {
             let mut start = 0_usize;
@@ -4388,21 +5697,23 @@ impl BonsaiCudaEngine {
                         slot += 1;
                     }
                 }
-                for h in 0..nkv {
-                    let dst_off = h * head_b + start * BONSAI_KV_Q4_ROW_BYTES;
-                    let dst = mtp_kv_k
-                        .get_mut(dst_off..dst_off + chunk_b)
-                        .ok_or(Refusal::Size)?;
-                    kv_stage.read(slot * chunk_b, dst)?;
-                    slot += 1;
-                }
-                for h in 0..nkv {
-                    let dst_off = h * head_b + start * BONSAI_KV_Q4_ROW_BYTES;
-                    let dst = mtp_kv_v
-                        .get_mut(dst_off..dst_off + chunk_b)
-                        .ok_or(Refusal::Size)?;
-                    kv_stage.read(slot * chunk_b, dst)?;
-                    slot += 1;
+                if has_mtp {
+                    for h in 0..nkv {
+                        let dst_off = h * head_b + start * BONSAI_KV_Q4_ROW_BYTES;
+                        let dst = mtp_kv_k
+                            .get_mut(dst_off..dst_off + chunk_b)
+                            .ok_or(Refusal::Size)?;
+                        kv_stage.read(slot * chunk_b, dst)?;
+                        slot += 1;
+                    }
+                    for h in 0..nkv {
+                        let dst_off = h * head_b + start * BONSAI_KV_Q4_ROW_BYTES;
+                        let dst = mtp_kv_v
+                            .get_mut(dst_off..dst_off + chunk_b)
+                            .ok_or(Refusal::Size)?;
+                        kv_stage.read(slot * chunk_b, dst)?;
+                        slot += 1;
+                    }
                 }
                 start = end;
             }
@@ -4469,13 +5780,8 @@ impl BonsaiCudaEngine {
                 ));
             }
         }
+        let has_mtp = self.mtp.is_some();
         let ph_b = self.scratch.pending_h.len() * size_of::<f32>();
-        if raw.pending_h.len() != ph_b {
-            return Err(shape(
-                "bonsai_restore_raw",
-                "pending_h byte length mismatch",
-            ));
-        }
         let nkv = self.cfg.num_kv_heads;
         let head_b = pos * BONSAI_KV_Q4_ROW_BYTES;
         let layer_b = nkv * head_b;
@@ -4484,8 +5790,24 @@ impl BonsaiCudaEngine {
                 return Err(shape("bonsai_restore_raw", "kv layer byte length mismatch"));
             }
         }
-        if raw.mtp_kv_k.len() != layer_b || raw.mtp_kv_v.len() != layer_b {
-            return Err(shape("bonsai_restore_raw", "mtp kv byte length mismatch"));
+        if has_mtp {
+            if raw.pending_h.len() != ph_b {
+                return Err(shape(
+                    "bonsai_restore_raw",
+                    "pending_h byte length mismatch",
+                ));
+            }
+            if raw.mtp_kv_k.len() != layer_b || raw.mtp_kv_v.len() != layer_b {
+                return Err(shape("bonsai_restore_raw", "mtp kv byte length mismatch"));
+            }
+        } else if !raw.pending_h.is_empty()
+            || !raw.mtp_kv_k.is_empty()
+            || !raw.mtp_kv_v.is_empty()
+        {
+            return Err(shape(
+                "bonsai_restore_raw",
+                "unexpected mtp payload for non-MTP engine",
+            ));
         }
 
         // All sizes validated; now stream onto GPU in bounded <= 5 MiB pinned chunks.
@@ -4513,13 +5835,15 @@ impl BonsaiCudaEngine {
             st.ssm_state[0].upload_from(stream, (&state_stage, 0), st.ssm_state[0].len())?;
             state_stage.settle()?;
         }
-        state_stage.write(0, &raw.pending_h)?;
-        self.scratch.pending_h.upload_from(
-            stream,
-            (&state_stage, 0),
-            self.scratch.pending_h.len(),
-        )?;
-        state_stage.settle()?;
+        if has_mtp {
+            state_stage.write(0, &raw.pending_h)?;
+            self.scratch.pending_h.upload_from(
+                stream,
+                (&state_stage, 0),
+                self.scratch.pending_h.len(),
+            )?;
+            state_stage.settle()?;
+        }
         drop(state_stage);
 
         if pos > 0 {
@@ -4545,23 +5869,25 @@ impl BonsaiCudaEngine {
                         slot += 1;
                     }
                 }
-                for h in 0..nkv {
-                    let src_off = h * head_b + start * BONSAI_KV_Q4_ROW_BYTES;
-                    let src = raw
-                        .mtp_kv_k
-                        .get(src_off..src_off + chunk_b)
-                        .ok_or(Refusal::Size)?;
-                    kv_stage.write(slot * chunk_b, src)?;
-                    slot += 1;
-                }
-                for h in 0..nkv {
-                    let src_off = h * head_b + start * BONSAI_KV_Q4_ROW_BYTES;
-                    let src = raw
-                        .mtp_kv_v
-                        .get(src_off..src_off + chunk_b)
-                        .ok_or(Refusal::Size)?;
-                    kv_stage.write(slot * chunk_b, src)?;
-                    slot += 1;
+                if has_mtp {
+                    for h in 0..nkv {
+                        let src_off = h * head_b + start * BONSAI_KV_Q4_ROW_BYTES;
+                        let src = raw
+                            .mtp_kv_k
+                            .get(src_off..src_off + chunk_b)
+                            .ok_or(Refusal::Size)?;
+                        kv_stage.write(slot * chunk_b, src)?;
+                        slot += 1;
+                    }
+                    for h in 0..nkv {
+                        let src_off = h * head_b + start * BONSAI_KV_Q4_ROW_BYTES;
+                        let src = raw
+                            .mtp_kv_v
+                            .get(src_off..src_off + chunk_b)
+                            .ok_or(Refusal::Size)?;
+                        kv_stage.write(slot * chunk_b, src)?;
+                        slot += 1;
+                    }
                 }
                 self.copy_rows(stream, &kv_stage, start, (start, end), false)?;
                 kv_stage.settle()?;
@@ -4930,6 +6256,120 @@ mod tests {
         assert!(
             n1_accepted >= 100 && max_err1 < 0.09,
             "slot 1 conditional distribution mismatch: N={n1_accepted}, max_err={max_err1:.4}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs an NVIDIA GPU and SLIPSTONE_TEST_LOYAL_GGUF"]
+    fn cuda_loyal_6gb_real_gguf_loads_generates_and_snapshots() {
+        use crate::ffi::cuda::Cuda;
+        use crate::snapshot::{CodecProfile, decode_slipsnap, encode_slipsnap};
+        use std::time::Instant;
+
+        let path_buf = std::env::var_os("SLIPSTONE_TEST_LOYAL_GGUF").map_or_else(
+            || std::path::PathBuf::from("/home/nate/models-scratch/loyal-6gb/loyal-6gb.gguf"),
+            std::path::PathBuf::from,
+        );
+        let path = path_buf.as_path();
+        if !path.exists() {
+            return;
+        }
+        let cuda = Cuda::load().unwrap();
+        let dev = cuda.device(0).unwrap();
+        let ctx = dev.context().unwrap();
+        let stream = ctx.stream().unwrap();
+
+        let (free_b, total_b) = ctx.memory().unwrap();
+        eprintln!(
+            "CUDA before load: free={:.0} MiB / total={:.0} MiB",
+            free_b as f64 / (1024.0 * 1024.0),
+            total_b as f64 / (1024.0 * 1024.0)
+        );
+        let ctx_len = std::env::var("SLIPSTONE_TEST_LOYAL_CTX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(640);
+        let t0 = Instant::now();
+        let mut eng = BonsaiCudaEngine::load(&ctx, path, ctx_len).unwrap();
+        let load_s = t0.elapsed().as_secs_f64();
+        let vram_gib = eng.vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+        assert!(!eng.has_mtp(), "Loyal 6GB has no MTP layer");
+        eprintln!("Loyal 6GB loaded @ {ctx_len} ctx in {load_s:.2}s, VRAM={vram_gib:.2} GiB");
+
+        let tok = super::super::bonsai_tok::BonsaiTokenizer::from_gguf(path).unwrap();
+        let prompt = tok.encode(
+            "<|im_start|>user\nWrite a concise Rust function is_prime(n: u64) -> bool.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        );
+
+        // Warm up B=1 decode graph + verify coherent generation
+        eng.reset(&stream).unwrap();
+        let first = eng.prefill(&stream, &prompt).unwrap();
+        let snap_raw = eng.snapshot_raw(&stream, &prompt, [0_u8; 32]).unwrap();
+        assert!(!snap_raw.layout.has_mtp);
+        let encoded = encode_slipsnap(&snap_raw, CodecProfile::Lossless).unwrap();
+        let (_hdr, decoded_snap) = decode_slipsnap(
+            &encoded.bytes,
+            &eng.model_fingerprint(),
+            eng.snapshot_layout(),
+            &[0_u8; 32],
+        )
+        .unwrap();
+        assert_eq!(decoded_snap.tokens, prompt);
+
+        let mut cur = first;
+        let mut toks = vec![cur];
+        let _ = eng.step_plain(&stream, cur).unwrap(); // capture B=1 decode graph
+        stream.synchronize().unwrap();
+
+        // Restore from .slipsnap and verify bit-identical greedy trajectory + measure steady-state tok/s!
+        eng.restore_raw(&stream, &decoded_snap).unwrap();
+        cur = first;
+        toks.clear();
+        toks.push(cur);
+        let td0 = Instant::now();
+        for _ in 0..63 {
+            cur = eng.step_plain(&stream, cur).unwrap();
+            toks.push(cur);
+        }
+        stream.synchronize().unwrap();
+        let decode_tps = 63.0 / td0.elapsed().as_secs_f64();
+
+        // Verify .slipsnap restore matches fresh prefill trajectory token-for-token
+        eng.reset(&stream).unwrap();
+        let first2 = eng.prefill(&stream, &prompt).unwrap();
+        let mut cur2 = first2;
+        let mut toks2 = vec![cur2];
+        for _ in 0..63 {
+            cur2 = eng.step_plain(&stream, cur2).unwrap();
+            toks2.push(cur2);
+        }
+        assert_eq!(toks, toks2, ".slipsnap restore must match fresh prefill bit-for-bit");
+
+        // Measure 512-token Tensor Core prefill speed (warm + timed)
+        let mut long_p = Vec::with_capacity(512);
+        while long_p.len() < 512 {
+            long_p.extend_from_slice(&prompt);
+        }
+        long_p.truncate(512);
+        eng.reset(&stream).unwrap();
+        let _ = eng.prefill(&stream, &long_p).unwrap();
+        stream.synchronize().unwrap();
+        eng.reset(&stream).unwrap();
+        let tp0 = Instant::now();
+        let _ = eng.prefill(&stream, &long_p).unwrap();
+        stream.synchronize().unwrap();
+        let prefill_512_tps = 512.0 / tp0.elapsed().as_secs_f64();
+
+        let text = tok.decode(&toks);
+        eprintln!(
+            "Loyal 6GB CUDA: decode={decode_tps:.1} tok/s | prefill(512)={prefill_512_tps:.1} tok/s | slipsnap={} KiB | ids={:?}",
+            encoded.bytes.len() / 1024,
+            toks.get(..toks.len().min(16)).unwrap()
+        );
+        eprintln!("Loyal 6GB output:\n{text}");
+        assert!(
+            text.contains("fn is_prime") || text.contains("is_prime"),
+            "unexpected Loyal 6GB output: {text:?}"
         );
     }
 }

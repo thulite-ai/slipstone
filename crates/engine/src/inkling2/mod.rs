@@ -675,6 +675,161 @@ impl<T: Element> DeviceSlice<T> {
     }
 }
 
+/// Byte alignment for sub-allocated [`DeviceArena`] buffers (matches CUDA's
+/// `cuMemAlloc_v2` 256-byte pointer alignment guarantee).
+const ARENA_ALIGN: usize = 256;
+
+/// Plans exact slab byte sizes for a [`DeviceArena`] so hundreds of model
+/// tensors pack at 256-byte alignment inside a handful of slabs instead of
+/// paying NVIDIA's 2 MiB per-`cuMemAlloc_v2` page rounding on every tensor.
+#[derive(Clone, Debug)]
+pub struct DeviceArenaPlan {
+    max_slab_bytes: usize,
+    slab_sizes: Vec<usize>,
+}
+
+impl DeviceArenaPlan {
+    /// Start an empty arena plan whose slabs are capped at `max_slab_bytes`
+    /// (individual tensors larger than `max_slab_bytes` receive their own exact slab).
+    #[must_use]
+    pub const fn new(max_slab_bytes: usize) -> Self {
+        Self {
+            max_slab_bytes,
+            slab_sizes: Vec::new(),
+        }
+    }
+
+    /// Reserve space for one allocation of `bytes` bytes (rounded up to 256-byte alignment).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Size`] if `bytes == 0` or alignment overflows `usize`.
+    pub fn reserve(&mut self, bytes: usize) -> Result<(), Refusal> {
+        if bytes == 0 {
+            return Err(Refusal::Size);
+        }
+        let aligned = bytes.checked_next_multiple_of(ARENA_ALIGN).ok_or(Refusal::Size)?;
+        if let Some(last) = self.slab_sizes.last_mut()
+            && let Some(next) = last.checked_add(aligned)
+            && next <= self.max_slab_bytes
+        {
+            *last = next;
+            return Ok(());
+        }
+        self.slab_sizes.push(aligned);
+        Ok(())
+    }
+
+    /// Reserve space for `len` elements of `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Size`] on zero length or overflow.
+    pub fn reserve_elems<T: Element>(&mut self, len: usize) -> Result<(), Refusal> {
+        let bytes = len.checked_mul(T::BYTES).ok_or(Refusal::Size)?;
+        self.reserve(bytes)
+    }
+
+    /// Allocate every planned slab on `ctx` and return a ready [`DeviceArena`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Context::alloc`] errors (e.g., `CUDA_ERROR_OUT_OF_MEMORY`).
+    pub fn allocate(&self, ctx: &Context) -> Result<DeviceArena, Refusal> {
+        let mut slabs = Vec::with_capacity(self.slab_sizes.len());
+        for &sz in &self.slab_sizes {
+            slabs.push(ctx.alloc(sz)?);
+        }
+        Ok(DeviceArena {
+            ctx: ctx.clone(),
+            slabs,
+            slab_idx: 0,
+            cursor: 0,
+        })
+    }
+}
+
+/// Sub-allocated CUDA VRAM arena handing out 256-byte-aligned [`DeviceSlice`]
+/// views backed by shared slabs from [`DeviceArenaPlan::allocate`].
+pub struct DeviceArena {
+    ctx: Context,
+    slabs: Vec<Buffer>,
+    slab_idx: usize,
+    cursor: usize,
+}
+
+impl core::fmt::Debug for DeviceArena {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "DeviceArena(slabs={}, slab_idx={}, cursor={})",
+            self.slabs.len(),
+            self.slab_idx,
+            self.cursor
+        )
+    }
+}
+
+impl DeviceArena {
+    fn alloc_buffer(&mut self, bytes: usize) -> Result<Buffer, Refusal> {
+        if bytes == 0 {
+            return Err(shape("device arena", "no elements"));
+        }
+        let aligned = bytes
+            .checked_next_multiple_of(ARENA_ALIGN)
+            .ok_or(Refusal::Size)?;
+        while let Some(slab) = self.slabs.get(self.slab_idx) {
+            if let Some(end) = self.cursor.checked_add(bytes)
+                && end <= slab.bytes()
+            {
+                let buf = slab.subslice(self.cursor, bytes)?;
+                self.cursor = self.cursor.saturating_add(aligned);
+                return Ok(buf);
+            }
+            self.slab_idx = self.slab_idx.saturating_add(1);
+            self.cursor = 0;
+        }
+        self.ctx.alloc(bytes)
+    }
+
+    /// Sub-allocate an uninitialized [`DeviceSlice`] of `len` elements.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` for zero elements; `Size` on overflow; as [`Context::alloc`].
+    pub fn scratch<T: Element>(&mut self, len: usize) -> Result<DeviceSlice<T>, Refusal> {
+        if len == 0 {
+            return Err(shape("device slice", "no elements"));
+        }
+        let bytes = len.checked_mul(T::BYTES).ok_or(Refusal::Size)?;
+        Ok(DeviceSlice {
+            buffer: self.alloc_buffer(bytes)?,
+            len,
+            _elem: PhantomData,
+        })
+    }
+
+    /// Sub-allocate a [`DeviceSlice`] and upload `values`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` for empty slice; as [`DeviceArena::scratch`] and [`Buffer::upload`].
+    pub fn upload<T: Element>(&mut self, values: &[T]) -> Result<DeviceSlice<T>, Refusal> {
+        let slice = self.scratch(values.len())?;
+        slice.write(values)?;
+        Ok(slice)
+    }
+
+    /// Sub-allocate a [`DeviceSlice`] of `len` zeros.
+    ///
+    /// # Errors
+    ///
+    /// As [`DeviceArena::upload`].
+    pub fn zeroed<T: Element>(&mut self, len: usize) -> Result<DeviceSlice<T>, Refusal> {
+        self.upload(&vec![T::default(); len])
+    }
+}
+
 /// Write `values` into `staging` at byte `off` (after every copy in flight
 /// from or into it), for [`DeviceSlice::upload_from`].
 ///
