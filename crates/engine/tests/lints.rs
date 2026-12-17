@@ -421,6 +421,12 @@ const FORBIDDING: &[(&str, &str)] = &[
         "recurloop/tests_metal.rs",
         include_str!("../src/recurloop/tests_metal.rs"),
     ),
+    ("embed/mod.rs", include_str!("../src/embed/mod.rs")),
+    ("embed/gemma2.rs", include_str!("../src/embed/gemma2.rs")),
+    ("embed/ptx.rs", include_str!("../src/embed/ptx.rs")),
+    ("embed/cuda.rs", include_str!("../src/embed/cuda.rs")),
+    ("embed/msl.rs", include_str!("../src/embed/msl.rs")),
+    ("embed/metal.rs", include_str!("../src/embed/metal.rs")),
 ];
 
 /// Every CUDA handle's release status reaches the fault latch, as

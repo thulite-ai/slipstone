@@ -38,6 +38,7 @@
 //! allocations and refuses what would break a stream capture.
 
 pub mod codes;
+pub mod embed;
 pub mod ffi;
 pub mod gdn;
 pub mod inkling2;

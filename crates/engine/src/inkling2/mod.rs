@@ -571,6 +571,25 @@ impl<T: Element> DeviceSlice<T> {
         Ok(out)
     }
 
+    /// Overwrite the first `values.len()` elements of this device slice directly
+    /// from host memory (no intermediate byte packing).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Shape` if `values.len() > self.len`, or CUDA error on upload failure.
+    pub fn write_prefix_words(&self, values: &[T]) -> Result<(), Refusal>
+    where
+        T: crate::ffi::cuda::HostWord,
+    {
+        if values.len() > self.len {
+            return Err(shape("device slice", "prefix write past buffer"));
+        }
+        if values.is_empty() {
+            return Ok(());
+        }
+        self.buffer.upload_words(0, values)
+    }
+
     /// Overwrite every element of this device slice with zero words (used for
     /// clearing temporary `LoRA` weights from CUDA VRAM before drop).
     ///

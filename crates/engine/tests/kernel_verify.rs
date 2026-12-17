@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use slipstone_engine::embed;
 use slipstone_engine::gdn;
 use slipstone_engine::inkling2;
 use slipstone_engine::inkling2::metal::{msl as ink_msl, msl_dflash2, msl_dspark, msl_vision};
@@ -59,6 +60,11 @@ fn all_msl_modules_pass_static_invariants_and_entry_parity() {
             msl_vision::VISION_SOURCE,
             msl_vision::VISION_ENTRIES,
         ),
+        (
+            "embed::msl::SOURCE",
+            embed::msl::SOURCE,
+            embed::msl::ENTRIES,
+        ),
         ("recurloop::msl::SOURCE", recurloop::msl::SOURCE, &rr_names),
     ];
 
@@ -84,6 +90,11 @@ fn all_ptx_modules_pass_static_invariants_and_entry_parity() {
     let ptq1_names = entry_names(&gdn::cuda_ptq1::PTQ1_ENTRIES);
     let attn_names = entry_names(&gdn::cuda_bonsai_attn::BONSAI_ATTN_ENTRIES);
     let public_ptx: &[(&str, &str, &[&str])] = &[
+        (
+            "embed::ptx::TEXT",
+            embed::ptx::TEXT.to_str().unwrap(),
+            embed::ptx::ENTRIES,
+        ),
         (
             "gdn::ptx::TEXT",
             gdn::ptx::TEXT.to_str().unwrap(),
@@ -190,6 +201,8 @@ fn kernel_manifest_covers_every_msl_and_ptx_file_in_engine() {
     collect_kernel_files(manifest, &manifest.join("src"), &mut found);
 
     let expected: BTreeSet<String> = [
+        "src/embed/msl.rs",
+        "src/embed/ptx.rs",
         "src/gdn/msl.rs",
         "src/gdn/ptx.rs",
         "src/gdn/ptx_bonsai_attn.rs",
