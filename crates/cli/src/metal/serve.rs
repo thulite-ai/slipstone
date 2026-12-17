@@ -70,9 +70,12 @@ use slipstone_engine::inkling2::metal::vision::MetalVision;
 use slipstone_engine::inkling2::schema::AnswerGuide;
 use slipstone_engine::inkling2::schema_fast::{SpeculativeGuide, VocabIndex};
 use slipstone_engine::inkling2::serve::{
-    self as wire, Control, Generated, Model, PrefixCache, ServeConfig, check_stream, fetch,
+    self as wire, Control, Generated, Model, PrefixCache, ServeConfig, StreamSinkEvent,
+    check_stream, fetch,
 };
-use slipstone_engine::sampling::{History, Sampler, SamplingOptions, sample_guided_scores};
+use slipstone_engine::sampling::{
+    History, Sampler, SamplingOptions, TokenLogprob, compute_token_logprob, sample_guided_scores,
+};
 use slipstone_text::api::ThinkBudgetFrame;
 use slipstone_text::go_json::{self, Json};
 use slipstone_text::renderers::PromptSegment;
@@ -177,6 +180,8 @@ struct Metal2<'a> {
     sampling: SamplingOptions,
     /// Requests that drew without a seed of their own (each takes a fresh one).
     unseeded: u64,
+    /// Per-request `logprobs` top-k capture (`None` disables logprobs readback).
+    logprobs_top_k: Option<usize>,
     /// Exact generated token IDs emitted by the most recent generation.
     last_tokens: Vec<u32>,
     /// Cumulative speculative decoding stats reported on `GET /v1/stats`.
@@ -449,12 +454,18 @@ impl Metal2<'_> {
     /// them), penalized by `history`, held to `guide` when given, and drawn at
     /// the token's absolute position under the request's seed; then one plain
     /// pass a token (a drafter's rounds propose greedy tokens, so they sit
-    /// out).
+    /// out). When `logprobs_top_k` is `Some(k)`, computes exact `f64`
+    /// per-token log-probabilities over the step's soft-capped logits.
     fn decode_sampled(
         &mut self,
         limit: usize,
-        (mut guide, sampler, mut history): (Option<&mut AnswerGuide>, &Sampler, History),
-        each: &mut dyn FnMut(&[u32]) -> bool,
+        (mut guide, sampler, mut history, logprobs_top_k): (
+            Option<&mut AnswerGuide>,
+            &Sampler,
+            History,
+            Option<usize>,
+        ),
+        each: &mut dyn FnMut(u32, Option<&TokenLogprob>) -> bool,
     ) -> Result<(), Refusal> {
         let tokenizer = &self.text.tokenizer;
         let eos = |t: u32| tokenizer.is_eos(t.cast_signed());
@@ -474,9 +485,14 @@ impl Metal2<'_> {
                     .ok_or_else(|| bad("no token the schema allows"))?,
                 None => sampler.pick_scores(&scores, pos),
             };
+            let lp = logprobs_top_k.filter(|_| !eos(tok)).map(|top_k| {
+                compute_token_logprob(&logits, tok, top_k, |id| {
+                    tokenizer.decode_bytes(&[id.cast_signed()])
+                })
+            });
             history.push(tok);
             count += 1;
-            if !each(&[tok]) || eos(tok) || count >= limit {
+            if !each(tok, lp.as_ref()) || eos(tok) || count >= limit {
                 break;
             }
             self.engine.forward(&[tok], false)?;
@@ -485,8 +501,8 @@ impl Metal2<'_> {
     }
 
     /// Decode an answer after `prompt` (a structured one the `way` given,
-    /// [`Guided::Steps`] or [`Guided::Speculative`]; a drawn one by host
-    /// draws under `sampled`): the wire's figures and the tokens.
+    /// [`Guided::Steps`] or [`Guided::Speculative`]; a drawn or logprobs one by
+    /// host draws under `sampled`): the wire's figures and the tokens.
     #[allow(
         clippy::too_many_lines,
         reason = "one request's decode in order with optional thinking-cap close"
@@ -495,9 +511,14 @@ impl Metal2<'_> {
         &mut self,
         prompt: &[u32],
         max: usize,
-        (mut guide, way, sampled): (Option<&mut AnswerGuide>, Guided, Option<Sampler>),
+        (mut guide, way, sampled, logprobs_top_k): (
+            Option<&mut AnswerGuide>,
+            Guided,
+            Option<Sampler>,
+            Option<usize>,
+        ),
         think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
-        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
+        emit: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
     ) -> Result<(Generated, Vec<u32>), Refusal> {
         let t0 = Instant::now();
         let from = self.restore(prompt)?;
@@ -532,41 +553,58 @@ impl Metal2<'_> {
         let mut alive = true;
         let mut guided_st: Option<GuidedStats> = None;
         {
-            let mut each = |toks: &[u32]| -> bool {
-                for &t in toks {
-                    generated.push(t);
-                    if let Some(b) = &mut budget {
-                        b.observe(t.cast_signed());
-                    }
-                    let (piece, is_special) = if tokenizer.is_eos(t.cast_signed()) {
-                        (Vec::new(), false)
-                    } else {
-                        let p = tokenizer.decode_bytes(&[t.cast_signed()]);
-                        let s = !p.is_empty() && tokenizer.is_special_id(t.cast_signed());
-                        (p, s)
-                    };
-                    alive &= emit(&piece, Some(is_special));
-                    if !alive {
-                        break;
-                    }
+            let mut emit_tok = |t: u32, lp: Option<&TokenLogprob>| -> bool {
+                generated.push(t);
+                if let Some(b) = &mut budget {
+                    b.observe(t.cast_signed());
                 }
+                let (piece, is_special) = if tokenizer.is_eos(t.cast_signed()) {
+                    (Vec::new(), false)
+                } else {
+                    let p = tokenizer.decode_bytes(&[t.cast_signed()]);
+                    let s = !p.is_empty() && tokenizer.is_special_id(t.cast_signed());
+                    (p, s)
+                };
+                alive &= match lp {
+                    Some(record) => emit(StreamSinkEvent::TokenLogprob(
+                        &piece,
+                        Some(is_special),
+                        record,
+                    )),
+                    None => emit(StreamSinkEvent::Token(&piece, Some(is_special))),
+                };
                 alive
             };
             if let Some(s) = &sampled {
                 self.decode_sampled(
                     phase1_limit,
-                    (guide.as_deref_mut(), s, History::new(prompt, &[])),
-                    &mut each,
+                    (
+                        guide.as_deref_mut(),
+                        s,
+                        History::new(prompt, &[]),
+                        logprobs_top_k,
+                    ),
+                    &mut emit_tok,
                 )?;
-            } else if let Some((st, _)) = self.decode_segment(
-                prompt,
-                first,
-                phase1_limit,
-                (guide.as_deref_mut(), way),
-                &[],
-                &mut each,
-            )? {
-                guided_st = Some(st);
+            } else {
+                let mut each = |toks: &[u32]| -> bool {
+                    for &t in toks {
+                        if !emit_tok(t, None) {
+                            return false;
+                        }
+                    }
+                    true
+                };
+                if let Some((st, _)) = self.decode_segment(
+                    prompt,
+                    first,
+                    phase1_limit,
+                    (guide.as_deref_mut(), way),
+                    &[],
+                    &mut each,
+                )? {
+                    guided_st = Some(st);
+                }
             }
         }
         let ended_eos = generated
@@ -609,7 +647,7 @@ impl Metal2<'_> {
                         let piece = tokenizer.decode_bytes(&[tok.cast_signed()]);
                         let is_special =
                             !piece.is_empty() && tokenizer.is_special_id(tok.cast_signed());
-                        alive &= emit(&piece, Some(is_special));
+                        alive &= emit(StreamSinkEvent::Token(&piece, Some(is_special)));
                         if !alive {
                             break;
                         }
@@ -638,44 +676,56 @@ impl Metal2<'_> {
                 .ok_or_else(|| bad("think-cap close with nothing to prefill"))?;
                 let prefix_snap = generated.clone();
                 let history = History::new(prompt, &generated);
-                let mut each2 = |toks: &[u32]| -> bool {
-                    for &t in toks {
-                        generated.push(t);
-                        let (piece, is_special) = if tokenizer.is_eos(t.cast_signed()) {
-                            (Vec::new(), false)
-                        } else {
-                            let p = tokenizer.decode_bytes(&[t.cast_signed()]);
-                            let s = !p.is_empty() && tokenizer.is_special_id(t.cast_signed());
-                            (p, s)
-                        };
-                        alive &= emit(&piece, Some(is_special));
-                        if !alive {
-                            break;
-                        }
-                    }
+                let mut emit_tok2 = |t: u32, lp: Option<&TokenLogprob>| -> bool {
+                    generated.push(t);
+                    let (piece, is_special) = if tokenizer.is_eos(t.cast_signed()) {
+                        (Vec::new(), false)
+                    } else {
+                        let p = tokenizer.decode_bytes(&[t.cast_signed()]);
+                        let s = !p.is_empty() && tokenizer.is_special_id(t.cast_signed());
+                        (p, s)
+                    };
+                    alive &= match lp {
+                        Some(record) => emit(StreamSinkEvent::TokenLogprob(
+                            &piece,
+                            Some(is_special),
+                            record,
+                        )),
+                        None => emit(StreamSinkEvent::Token(&piece, Some(is_special))),
+                    };
                     alive
                 };
                 if let Some(s) = &sampled {
-                    self.decode_sampled(rem, (guide, s, history), &mut each2)?;
-                } else if let Some((st2, _)) = self.decode_segment(
-                    prompt,
-                    first2,
-                    rem,
-                    (guide, way),
-                    &prefix_snap,
-                    &mut each2,
-                )? {
-                    if let Some(st) = &mut guided_st {
-                        st.rounds += st2.rounds;
-                        st.forced_rounds += st2.forced_rounds;
-                        st.plain += st2.plain;
-                        st.drafted += st2.drafted;
-                        st.accepted += st2.accepted;
-                        st.readbacks += st2.readbacks;
-                        st.draft_s += st2.draft_s;
-                        st.verify_s += st2.verify_s;
-                    } else {
-                        guided_st = Some(st2);
+                    self.decode_sampled(rem, (guide, s, history, logprobs_top_k), &mut emit_tok2)?;
+                } else {
+                    let mut each2 = |toks: &[u32]| -> bool {
+                        for &t in toks {
+                            if !emit_tok2(t, None) {
+                                return false;
+                            }
+                        }
+                        true
+                    };
+                    if let Some((st2, _)) = self.decode_segment(
+                        prompt,
+                        first2,
+                        rem,
+                        (guide, way),
+                        &prefix_snap,
+                        &mut each2,
+                    )? {
+                        if let Some(st) = &mut guided_st {
+                            st.rounds += st2.rounds;
+                            st.forced_rounds += st2.forced_rounds;
+                            st.plain += st2.plain;
+                            st.drafted += st2.drafted;
+                            st.accepted += st2.accepted;
+                            st.readbacks += st2.readbacks;
+                            st.draft_s += st2.draft_s;
+                            st.verify_s += st2.verify_s;
+                        } else {
+                            guided_st = Some(st2);
+                        }
                     }
                 }
             }
@@ -734,17 +784,23 @@ impl Metal2<'_> {
         max: usize,
         guide: &mut AnswerGuide,
         think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
-        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
+        emit: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
     ) -> Result<(Generated, Vec<u32>), Refusal> {
         let mut spec_guide = guide.clone();
         let (a, spec) = self.run(
             prompt,
             max,
-            (Some(&mut spec_guide), Guided::Speculative, None),
+            (Some(&mut spec_guide), Guided::Speculative, None, None),
             think,
-            &mut |_, _| true,
+            &mut |_| true,
         )?;
-        let (b, steps) = self.run(prompt, max, (Some(guide), Guided::Steps, None), think, emit)?;
+        let (b, steps) = self.run(
+            prompt,
+            max,
+            (Some(guide), Guided::Steps, None, None),
+            think,
+            emit,
+        )?;
         let same = spec == steps;
         self.tally.checked += 1;
         self.tally.same += usize::from(same);
@@ -863,6 +919,14 @@ impl Model for Metal2<'_> {
         self.generate_with_tokens(prompt, max, guide, think, &mut |piece, _| emit(piece))
     }
 
+    fn supports_logprobs(&self) -> bool {
+        true
+    }
+
+    fn set_logprobs_request(&mut self, top_k: Option<usize>) {
+        self.logprobs_top_k = top_k;
+    }
+
     fn generate_with_tokens(
         &mut self,
         prompt: &[u32],
@@ -871,17 +935,37 @@ impl Model for Metal2<'_> {
         think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
         emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
     ) -> Result<Generated, String> {
+        self.generate_cancellable(prompt, max, guide, think, &mut |ev| match ev {
+            StreamSinkEvent::Token(piece, is_special)
+            | StreamSinkEvent::TokenLogprob(piece, is_special, _) => emit(piece, is_special),
+            StreamSinkEvent::WrapBytes(piece) => emit(piece, Some(false)),
+            StreamSinkEvent::Poll => true,
+        })
+    }
+
+    fn generate_cancellable(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        guide: Option<&mut AnswerGuide>,
+        think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+    ) -> Result<Generated, String> {
         self.last_tokens.clear();
+        let logprobs_k = self.logprobs_top_k.take();
         // The request's sampling over this server's greedy decoding: greedy
-        // with no penalty keeps the zero-readback paths as they are.
+        // with no penalty and no logprobs keeps the zero-readback paths as they are.
         let req = self.sampling;
         let seed = req.seed.unwrap_or_else(|| {
             use std::hash::BuildHasher as _;
             self.unseeded = self.unseeded.wrapping_add(1);
             std::collections::hash_map::RandomState::new().hash_one(self.unseeded)
         });
-        let sampled = Some(req.resolve(None, seed)).filter(|s| !s.plain_greedy());
-        if let Some(s) = &sampled {
+        let resolved = req.resolve(None, seed);
+        let sampled = (!resolved.plain_greedy() || logprobs_k.is_some()).then_some(resolved);
+        if let Some(s) = &sampled
+            && !s.plain_greedy()
+        {
             eprintln!(
                 "sampled decode: temperature {}, top_k {}, top_p {}, min_p {}, penalties {}/{}/{}, seed {}",
                 s.temperature,
@@ -896,9 +980,9 @@ impl Model for Metal2<'_> {
         }
         let r = match (guide, self.guided) {
             (Some(g), Guided::Check) if sampled.is_none() => {
-                self.checked(prompt, max, g, think, emit)
+                self.checked(prompt, max, g, think, sink)
             }
-            (guide, way) => self.run(prompt, max, (guide, way, sampled), think, emit),
+            (guide, way) => self.run(prompt, max, (guide, way, sampled, logprobs_k), think, sink),
         };
         self.system_prefix_hint = None;
         match r {
@@ -1087,6 +1171,7 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
         encoded: (0, 0.0),
         sampling: SamplingOptions::default(),
         unseeded: 0,
+        logprobs_top_k: None,
         last_tokens: Vec::new(),
         spec_stats: wire::SpeculativeStats::default(),
     };
@@ -1095,8 +1180,14 @@ fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> {
     let ids = model
         .tokenize("<|message_user|><|content_text|>Say hello.<|end_message|>")
         .map_err(bad)?;
-    let mut sink = |_: &[u8], _: Option<bool>| true;
-    model.run(&ids, 16, (None, Guided::Speculative, None), None, &mut sink)?;
+    let mut sink = |_: StreamSinkEvent<'_>| true;
+    model.run(
+        &ids,
+        16,
+        (None, Guided::Speculative, None, None),
+        None,
+        &mut sink,
+    )?;
     model.cache.forget();
     model.cps.fill_with(|| None);
     model.spec_stats = wire::SpeculativeStats::default();

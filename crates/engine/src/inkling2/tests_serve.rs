@@ -8156,6 +8156,139 @@ fn logprobs_preserved_across_split_utf8_and_stop_buffering() {
     h.join().unwrap();
 }
 
+#[test]
+fn inkling2_dialect_logprobs_excludes_reasoning_and_emits_answer() {
+    struct InklingLogprobsModel;
+    impl Model for InklingLogprobsModel {
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(vec![1; text.len().max(1)])
+        }
+        fn supports_logprobs(&self) -> bool {
+            true
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!()
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            // Inkling 2 thought + visible text frames:
+            // control and thought tokens must never leak into `logprobs.content`.
+            let seq: &[(&[u8], bool, u32, f64)] = &[
+                (b"<|message_model|>", true, 99, -0.01),
+                (b"<|content_thinking|>", true, 100, -0.02),
+                (b"think", false, 101, -0.15),
+                (b"<|end_message|>", true, 102, -0.01),
+                (b"<|message_model|>", true, 103, -0.01),
+                (b"<|content_text|>", true, 104, -0.01),
+                (b"42", false, 105, -0.25),
+                (b"!", false, 106, -0.35),
+                (b"<|end_message|>", true, 107, -0.02),
+            ];
+            for &(bytes, is_special, tid, lp) in seq {
+                let rec = TokenLogprob {
+                    chosen: crate::sampling::TokenLogprobEntry {
+                        token_id: tid,
+                        bytes: bytes.to_vec(),
+                        logprob: lp,
+                    },
+                    top: vec![crate::sampling::TokenLogprobEntry {
+                        token_id: tid,
+                        bytes: bytes.to_vec(),
+                        logprob: lp,
+                    }],
+                };
+                if !sink(StreamSinkEvent::TokenLogprob(bytes, Some(is_special), &rec)) {
+                    break;
+                }
+            }
+            Ok(Generated {
+                tokens: seq.len(),
+                cached_tokens: 0,
+                first_token_ms: 1.0,
+                decode_ms: 1.0,
+                ended: true,
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let h = thread::spawn(move || {
+        let mut m = InklingLogprobsModel;
+        serve(listener, &config(), &mut m, (tx, rx)).unwrap();
+    });
+
+    // Non-streaming JSON
+    let body_json = format!(
+        r#"{{"model":"{ALIAS}","stream":false,"logprobs":true,"top_logprobs":1,"messages":[{{"role":"user","content":"answer"}}]}}"#
+    );
+    let r_json = fetch(addr, "POST", "/v1/chat/completions", Some(&body_json)).unwrap();
+    assert_eq!(r_json.status, 200);
+    let doc = go_json::parse(&String::from_utf8(r_json.body).unwrap()).unwrap();
+    assert_eq!(
+        at_str(&doc, &["choices", "0", "message", "reasoning_content"]),
+        Some("think")
+    );
+    assert_eq!(
+        at_str(&doc, &["choices", "0", "message", "content"]),
+        Some("42!")
+    );
+    let Some(Json::Array(content_lps)) = at(&doc, &["choices", "0", "logprobs", "content"]) else {
+        panic!("expected logprobs.content array");
+    };
+    assert_eq!(content_lps.len(), 2);
+    assert_eq!(at_str(&content_lps[0], &["token"]), Some("42"));
+    assert_eq!(at_str(&content_lps[1], &["token"]), Some("!"));
+
+    // Streaming SSE
+    let body_sse = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"logprobs":true,"top_logprobs":1,"messages":[{{"role":"user","content":"answer"}}]}}"#
+    );
+    let r_sse = fetch(addr, "POST", "/v1/chat/completions", Some(&body_sse)).unwrap();
+    assert_eq!(r_sse.status, 200);
+    let sse_text = String::from_utf8(r_sse.body).unwrap();
+    let mut sse_content = String::new();
+    let mut sse_tokens = Vec::new();
+    for line in sse_text.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let cdoc = go_json::parse(data).unwrap();
+        if let Some(d) = at_str(&cdoc, &["choices", "0", "delta", "content"]) {
+            sse_content.push_str(d);
+        }
+        if let Some(Json::Array(arr)) = at(&cdoc, &["choices", "0", "logprobs", "content"]) {
+            for item in arr {
+                if let Some(tok) = at_str(item, &["token"]) {
+                    sse_tokens.push(tok.to_owned());
+                }
+            }
+        }
+    }
+    assert_eq!(sse_content, "42!");
+    assert_eq!(sse_tokens, vec!["42".to_owned(), "!".to_owned()]);
+
+    stop.send(Control::Shutdown).unwrap();
+    h.join().unwrap();
+}
+
 #[derive(Debug)]
 struct MockEmbedder {
     info: crate::embed::EmbedModelInfo,

@@ -66,14 +66,16 @@ use slipstone_engine::inkling2::schema::AnswerGuide;
 use slipstone_engine::inkling2::schema_fast::select_constrained_token_fast;
 use slipstone_engine::inkling2::schema_fast::{SpeculativeGuide, VocabIndex};
 use slipstone_engine::inkling2::serve::{
-    self as wire, Control, Generated, Model, ServeConfig, check_stream, fetch,
+    self as wire, Control, Generated, Model, ServeConfig, StreamSinkEvent, check_stream, fetch,
 };
 use slipstone_engine::inkling2::vision::{
     DataUrlImage, MmprojWeights, PreprocessedImage, RgbImage, VisionSpec, adler32, crc32,
     decode_image, preprocess_image,
 };
 use slipstone_engine::inkling2::vision_cuda::VisionCuda;
-use slipstone_engine::sampling::{History, Sampler, SamplingOptions, sample_guided_scores};
+use slipstone_engine::sampling::{
+    History, Sampler, SamplingOptions, TokenLogprob, compute_token_logprob, sample_guided_scores,
+};
 use slipstone_text::api::ThinkBudgetFrame;
 use slipstone_text::go_json::{self, Json};
 use slipstone_text::think_budget::{ThinkBudgetConfig, new_think_budget_with};
@@ -309,6 +311,8 @@ struct Cuda2<'a> {
     sampling: SamplingOptions,
     /// Requests that drew without a seed of their own (each takes a fresh one).
     unseeded: u64,
+    /// Per-request `logprobs` top-k capture (`None` disables logprobs readback).
+    logprobs_top_k: Option<usize>,
     /// Exact generated token IDs emitted by the most recent generation.
     last_tokens: Vec<u32>,
     /// Cumulative speculative decoding stats reported on `GET /v1/stats`.
@@ -651,12 +655,19 @@ impl Cuda2<'_> {
     /// held to `guide` when given, and drawn at the token's absolute position
     /// under the request's seed; then one plain step a token, logits read
     /// back (a drafter's rounds propose greedy tokens, so they sit out).
+    /// When `logprobs_top_k` is `Some(k)`, computes exact `f64` per-token
+    /// log-probabilities over the step's raw logits for each non-EOS token.
     fn decode_sampled(
         &mut self,
         first_logits: &[f32],
         limit: usize,
-        (mut guide, sampler, mut history): (Option<&mut AnswerGuide>, &Sampler, History),
-        each: &mut dyn FnMut(&[u32]) -> bool,
+        (mut guide, sampler, mut history, logprobs_top_k): (
+            Option<&mut AnswerGuide>,
+            &Sampler,
+            History,
+            Option<usize>,
+        ),
+        each: &mut dyn FnMut(u32, Option<&TokenLogprob>) -> bool,
     ) -> Result<(), Refusal> {
         let tokenizer = &self.text.tokenizer;
         let eos = |t: u32| tokenizer.is_eos(t as i32);
@@ -670,9 +681,14 @@ impl Cuda2<'_> {
                     .ok_or_else(|| bad("no token the schema allows"))?,
                 None => sampler.pick_scores(&scores, pos),
             };
+            let lp = logprobs_top_k.filter(|_| !eos(tok)).map(|top_k| {
+                compute_token_logprob(&logits, tok, top_k, |id| {
+                    tokenizer.decode_bytes(&[id.cast_signed()])
+                })
+            });
             history.push(tok);
             n += 1;
-            if !each(&[tok]) || eos(tok) || n >= limit {
+            if !each(tok, lp.as_ref()) || eos(tok) || n >= limit {
                 break;
             }
             logits = self
@@ -691,9 +707,14 @@ impl Cuda2<'_> {
         &mut self,
         prompt: &[u32],
         max: usize,
-        (mut guide, mode, sampled): (Option<&mut AnswerGuide>, Structured, Option<Sampler>),
+        (mut guide, mode, sampled, logprobs_top_k): (
+            Option<&mut AnswerGuide>,
+            Structured,
+            Option<Sampler>,
+            Option<usize>,
+        ),
         think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
-        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
+        emit: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
     ) -> Result<Ran, Refusal> {
         let t0 = Instant::now();
         // The images encoded for this prompt (none for any other).
@@ -717,8 +738,8 @@ impl Cuda2<'_> {
                 .shared_kernels();
             self.engine.set_images(kernels, images)?;
         }
-        // A guided or drawn decode starts from the prompt's last logits.
-        let with_logits = guide.is_some() || sampled.is_some();
+        // A guided, drawn, or logprobs decode starts from the prompt's last logits.
+        let with_logits = guide.is_some() || sampled.is_some() || logprobs_top_k.is_some();
         let prefilled = (|| {
             let mut start = from;
             if let Some(end) = self.system_prefix_hint
@@ -753,41 +774,58 @@ impl Cuda2<'_> {
         let mut record = GuidedRecord::default();
         let mut alive = true;
         {
-            let mut each = |toks: &[u32]| -> bool {
-                for &t in toks {
-                    generated.push(t);
-                    if let Some(b) = &mut budget {
-                        b.observe(t as i32);
-                    }
-                    let (piece, is_special) = if tokenizer.is_eos(t as i32) {
-                        (Vec::new(), false)
-                    } else {
-                        let p = tokenizer.decode_bytes(&[t as i32]);
-                        let s = !p.is_empty() && tokenizer.is_special_id(t as i32);
-                        (p, s)
-                    };
-                    alive &= emit(&piece, Some(is_special));
-                    if !alive {
-                        break;
-                    }
+            let mut emit_tok = |t: u32, lp: Option<&TokenLogprob>| -> bool {
+                generated.push(t);
+                if let Some(b) = &mut budget {
+                    b.observe(t as i32);
                 }
+                let (piece, is_special) = if tokenizer.is_eos(t as i32) {
+                    (Vec::new(), false)
+                } else {
+                    let p = tokenizer.decode_bytes(&[t as i32]);
+                    let s = !p.is_empty() && tokenizer.is_special_id(t as i32);
+                    (p, s)
+                };
+                alive &= match lp {
+                    Some(record) => emit(StreamSinkEvent::TokenLogprob(
+                        &piece,
+                        Some(is_special),
+                        record,
+                    )),
+                    None => emit(StreamSinkEvent::Token(&piece, Some(is_special))),
+                };
                 alive
             };
             match &sampled {
                 Some(s) => self.decode_sampled(
                     &first_logits,
                     phase1_limit,
-                    (guide.as_deref_mut(), s, History::new(prompt, &[])),
-                    &mut each,
+                    (
+                        guide.as_deref_mut(),
+                        s,
+                        History::new(prompt, &[]),
+                        logprobs_top_k,
+                    ),
+                    &mut emit_tok,
                 )?,
-                None => self.decode_segment(
-                    anchor,
-                    &first_logits,
-                    phase1_limit,
-                    (guide.as_deref_mut(), mode),
-                    &mut record,
-                    &mut each,
-                )?,
+                None => {
+                    let mut each = |toks: &[u32]| -> bool {
+                        for &t in toks {
+                            if !emit_tok(t, None) {
+                                return false;
+                            }
+                        }
+                        true
+                    };
+                    self.decode_segment(
+                        anchor,
+                        &first_logits,
+                        phase1_limit,
+                        (guide.as_deref_mut(), mode),
+                        &mut record,
+                        &mut each,
+                    )?;
+                }
             }
         }
         let ended_eos = generated
@@ -829,7 +867,7 @@ impl Cuda2<'_> {
                         generated.push(tok);
                         let piece = tokenizer.decode_bytes(&[tok as i32]);
                         let is_special = !piece.is_empty() && tokenizer.is_special_id(tok as i32);
-                        alive &= emit(&piece, Some(is_special));
+                        alive &= emit(StreamSinkEvent::Token(&piece, Some(is_special)));
                         if !alive {
                             break;
                         }
@@ -839,7 +877,7 @@ impl Cuda2<'_> {
             let tail_tokens = generated.get(fed..).unwrap_or_default().to_vec();
             let rem = max.saturating_sub(generated.len());
             if alive && rem > 0 && !tail_tokens.is_empty() {
-                // A drawn first segment stepped the engine alone, a token at
+                // A drawn first segment ran the engine alone, a token at
                 // a time: the drafter still stands at the prompt's end, so
                 // the tail goes through the engine alone too (a flushed
                 // prefill needs the two level), and the drawn second segment
@@ -857,35 +895,52 @@ impl Cuda2<'_> {
                     self.prefill_rest(&tail_tokens, with_logits)?
                 };
                 let history = History::new(prompt, &generated);
-                let mut each2 = |toks: &[u32]| -> bool {
-                    for &t in toks {
-                        generated.push(t);
-                        let (piece, is_special) = if tokenizer.is_eos(t as i32) {
-                            (Vec::new(), false)
-                        } else {
-                            let p = tokenizer.decode_bytes(&[t as i32]);
-                            let s = !p.is_empty() && tokenizer.is_special_id(t as i32);
-                            (p, s)
-                        };
-                        alive &= emit(&piece, Some(is_special));
-                        if !alive {
-                            break;
-                        }
-                    }
+                let mut emit_tok2 = |t: u32, lp: Option<&TokenLogprob>| -> bool {
+                    generated.push(t);
+                    let (piece, is_special) = if tokenizer.is_eos(t as i32) {
+                        (Vec::new(), false)
+                    } else {
+                        let p = tokenizer.decode_bytes(&[t as i32]);
+                        let s = !p.is_empty() && tokenizer.is_special_id(t as i32);
+                        (p, s)
+                    };
+                    alive &= match lp {
+                        Some(record) => emit(StreamSinkEvent::TokenLogprob(
+                            &piece,
+                            Some(is_special),
+                            record,
+                        )),
+                        None => emit(StreamSinkEvent::Token(&piece, Some(is_special))),
+                    };
                     alive
                 };
                 match &sampled {
                     Some(s) => {
-                        self.decode_sampled(&logits2, rem, (guide, s, history), &mut each2)?;
+                        self.decode_sampled(
+                            &logits2,
+                            rem,
+                            (guide, s, history, logprobs_top_k),
+                            &mut emit_tok2,
+                        )?;
                     }
-                    None => self.decode_segment(
-                        anchor2,
-                        &logits2,
-                        rem,
-                        (guide, mode),
-                        &mut record,
-                        &mut each2,
-                    )?,
+                    None => {
+                        let mut each2 = |toks: &[u32]| -> bool {
+                            for &t in toks {
+                                if !emit_tok2(t, None) {
+                                    return false;
+                                }
+                            }
+                            true
+                        };
+                        self.decode_segment(
+                            anchor2,
+                            &logits2,
+                            rem,
+                            (guide, mode),
+                            &mut record,
+                            &mut each2,
+                        )?;
+                    }
                 }
             }
         }
@@ -921,22 +976,22 @@ impl Cuda2<'_> {
         max: usize,
         guide: &mut AnswerGuide,
         think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
-        emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
+        emit: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
     ) -> Result<(Generated, Vec<u32>), Refusal> {
         let mut reference = guide.clone();
         self.pool.invalidate_live();
         let a = self.run(
             prompt,
             max,
-            (Some(&mut reference), Structured::Reference, None),
+            (Some(&mut reference), Structured::Reference, None, None),
             think,
-            &mut |_, _| true,
+            &mut |_| true,
         )?;
         self.pool.invalidate_live();
         let b = self.run(
             prompt,
             max,
-            (Some(guide), Structured::Fast, None),
+            (Some(guide), Structured::Fast, None, None),
             think,
             emit,
         )?;
@@ -1056,6 +1111,14 @@ impl Model for Cuda2<'_> {
         self.generate_with_tokens(prompt, max, guide, think, &mut |piece, _| emit(piece))
     }
 
+    fn supports_logprobs(&self) -> bool {
+        true
+    }
+
+    fn set_logprobs_request(&mut self, top_k: Option<usize>) {
+        self.logprobs_top_k = top_k;
+    }
+
     fn generate_with_tokens(
         &mut self,
         prompt: &[u32],
@@ -1064,17 +1127,37 @@ impl Model for Cuda2<'_> {
         think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
         emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
     ) -> Result<Generated, String> {
+        self.generate_cancellable(prompt, max, guide, think, &mut |ev| match ev {
+            StreamSinkEvent::Token(piece, is_special)
+            | StreamSinkEvent::TokenLogprob(piece, is_special, _) => emit(piece, is_special),
+            StreamSinkEvent::WrapBytes(piece) => emit(piece, Some(false)),
+            StreamSinkEvent::Poll => true,
+        })
+    }
+
+    fn generate_cancellable(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        guide: Option<&mut AnswerGuide>,
+        think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+    ) -> Result<Generated, String> {
         self.last_tokens.clear();
+        let logprobs_k = self.logprobs_top_k.take();
         // The request's sampling over this server's greedy decoding: greedy
-        // with no penalty keeps the zero-readback paths as they are.
+        // with no penalty and no logprobs keeps the zero-readback paths as they are.
         let req = self.sampling;
         let seed = req.seed.unwrap_or_else(|| {
             use std::hash::BuildHasher as _;
             self.unseeded = self.unseeded.wrapping_add(1);
             std::collections::hash_map::RandomState::new().hash_one(self.unseeded)
         });
-        let sampled = Some(req.resolve(None, seed)).filter(|s| !s.plain_greedy());
-        if let Some(s) = &sampled {
+        let resolved = req.resolve(None, seed);
+        let sampled = (!resolved.plain_greedy() || logprobs_k.is_some()).then_some(resolved);
+        if let Some(s) = &sampled
+            && !s.plain_greedy()
+        {
             eprintln!(
                 "sampled decode: temperature {}, top_k {}, top_p {}, min_p {}, penalties {}/{}/{}, seed {}",
                 s.temperature,
@@ -1090,7 +1173,7 @@ impl Model for Cuda2<'_> {
         let r = match (guide, self.structured) {
             // Images are encoded for one run: an image request runs once.
             (Some(g), Structured::Ab) if self.pending.is_none() && sampled.is_none() => {
-                self.ab(prompt, max, g, think, emit)
+                self.ab(prompt, max, g, think, sink)
             }
             (guide, mode) => {
                 let structured = guide.is_some();
@@ -1099,7 +1182,7 @@ impl Model for Cuda2<'_> {
                 } else {
                     Structured::Fast
                 };
-                self.run(prompt, max, (guide, mode, sampled), think, emit)
+                self.run(prompt, max, (guide, mode, sampled, logprobs_k), think, sink)
                     .map(|r| {
                         if structured {
                             eprintln!(
@@ -1390,6 +1473,7 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
             encodes: CopyTimes::default(),
             sampling: SamplingOptions::default(),
             unseeded: 0,
+            logprobs_top_k: None,
             last_tokens: Vec::new(),
             spec_stats: wire::SpeculativeStats::default(),
         };
@@ -1399,8 +1483,14 @@ pub(crate) fn serve(a: &Args, o: &ServeOpts) -> Result<(String, bool), Refusal> 
         let ids = model
             .tokenize("<|message_user|><|content_text|>Say hello.<|end_message|>")
             .map_err(bad)?;
-        let mut sink = |_: &[u8], _: Option<bool>| true;
-        model.run(&ids, 64, (None, Structured::Fast, None), None, &mut sink)?;
+        let mut sink = |_: StreamSinkEvent<'_>| true;
+        model.run(
+            &ids,
+            64,
+            (None, Structured::Fast, None, None),
+            None,
+            &mut sink,
+        )?;
         // Every verification batch size's graph too: a structured round
         // verifies the drafts its guide allows, a batch of any size.
         if let Some(s) = &mut model.spec {

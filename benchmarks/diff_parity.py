@@ -400,6 +400,7 @@ def compare_responses(
     n_cmp = min(n_ref, n_cand)
     matches = 0
     first_div: int | None = None
+    first_div_diag: dict[str, Any] | None = None
     max_abs_lp = 0.0
     kl_vals: list[float] = []
     js_vals: list[float] = []
@@ -441,6 +442,20 @@ def compare_responses(
             matches += 1
         else:
             first_div = i
+            cm = argmax_margin(c)
+            div_skl = kl_vals[-1] if kl_vals else float("inf")
+            div_cos = cos_vals[-1] if cos_vals else 0.0
+            near_tie = (m is not None and m < 0.05) and math.isfinite(div_skl) and div_cos >= 0.99
+            first_div_diag = {
+                "step": i,
+                "ref_token": str(r.get("token", "")),
+                "cand_token": str(c.get("token", "")),
+                "ref_top1_margin": round(m, 6) if m is not None else None,
+                "cand_top1_margin": round(cm, 6) if cm is not None else None,
+                "sym_kl_nats": round(div_skl, 6) if math.isfinite(div_skl) else None,
+                "prob_cosine": round(div_cos, 6),
+                "near_tie_flip": near_tie,
+            }
             break
 
     if first_div is None and n_ref != n_cand:
@@ -474,9 +489,11 @@ def compare_responses(
         "ref_tokens": n_ref,
         "cand_tokens": n_cand,
         "scored_positions": len(kl_vals),
+        "teacher_forced_steps": len(kl_vals),
         "has_scored_tokens": has_scored_tokens,
         "exact_token_match_rate": round(exact_rate, 6),
         "first_divergence_pos": first_div,
+        "first_divergence_diagnostics": first_div_diag,
         "max_abs_chosen_logprob_diff": round(max_abs_lp, 6) if math.isfinite(max_abs_lp) else None,
         "mean_sym_kl_nats": (
             round(sum(kl_vals) / len(kl_vals), 6)
@@ -496,7 +513,65 @@ def compare_responses(
     }
 
 
-def load_prompts(path: str | None) -> list[dict[str, Any]]:
+def parse_sweep_lengths(spec: str | None) -> list[int]:
+    """Parse and fail-closed validate `--sweep-lengths` (e.g. `256,1024,4096`)."""
+    if spec is None or not spec.strip():
+        return []
+    lengths: list[int] = []
+    seen: set[int] = set()
+    for raw in spec.split(","):
+        tok = raw.strip()
+        if not tok or not tok.isdigit():
+            raise ValueError(f"invalid sweep length {raw!r}: expected positive integer")
+        n = int(tok)
+        if n < 64 or n > 262_144:
+            raise ValueError(f"sweep length {n} outside supported range 64..=262144")
+        if n in seen:
+            raise ValueError(f"duplicate sweep length {n}")
+        seen.add(n)
+        lengths.append(n)
+    return lengths
+
+
+def build_sweep_prompts(lengths: list[int]) -> list[dict[str, Any]]:
+    """Build deterministic multi-length long-context recall prompts (~N tokens each)."""
+    prompts: list[dict[str, Any]] = []
+    for target_tokens in lengths:
+        # Each reference entry is ~14 tokens (`entry_0000: code=K123, sector=4\n`).
+        n_rows = max(4, (target_tokens - 48) // 14)
+        probe_idx = n_rows // 2
+        lines = [
+            f"entry_{i:04d}: code=K{(i * 73 + 19) % 997:03d}, sector={(i % 7) + 1}"
+            for i in range(n_rows)
+        ]
+        prompts.append(
+            {
+                "id": f"sweep_len_{target_tokens}",
+                "target_tokens": target_tokens,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "You are a precise systems engineer. Reference table:\n"
+                        + "\n".join(lines),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Report the exact code and sector for entry_{probe_idx:04d} "
+                            "and entry_0000 in one concise sentence."
+                        ),
+                    },
+                ],
+            }
+        )
+    return prompts
+
+
+def load_prompts(path: str | None, sweep_lengths: list[int] | None = None) -> list[dict[str, Any]]:
+    if sweep_lengths:
+        if path:
+            raise ValueError("pass either --prompts-file OR --sweep-lengths, not both")
+        return build_sweep_prompts(sweep_lengths)
     if not path:
         return DEFAULT_PROMPTS
     with open(path, encoding="utf-8") as fh:
@@ -963,6 +1038,116 @@ def run_self_test() -> int:
             except ValueError:
                 pass
 
+        # Verify divergence diagnostics (`near_tie_flip` + teacher_forced_steps).
+        near_tie_ref = {
+            "choices": [
+                {
+                    "message": {"content": "A"},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "A",
+                                "bytes": [65],
+                                "logprob": -0.68,
+                                "top_logprobs": [
+                                    {"token": "A", "bytes": [65], "logprob": -0.68},
+                                    {"token": "B", "bytes": [66], "logprob": -0.70},
+                                ],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        near_tie_cand = {
+            "choices": [
+                {
+                    "message": {"content": "B"},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "B",
+                                "bytes": [66],
+                                "logprob": -0.69,
+                                "top_logprobs": [
+                                    {"token": "B", "bytes": [66], "logprob": -0.69},
+                                    {"token": "A", "bytes": [65], "logprob": -0.70},
+                                ],
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        nt_res = compare_responses(
+            "near_tie_probe", near_tie_ref, near_tie_cand, require_top_logprobs=True
+        )
+        nt_diag = nt_res.get("first_divergence_diagnostics")
+        if (
+            nt_res.get("teacher_forced_steps") != 1
+            or not isinstance(nt_diag, dict)
+            or nt_diag.get("near_tie_flip") is not True
+        ):
+            print(f"SELF-TEST FAIL (near_tie_flip diag): {nt_res}", file=sys.stderr)
+            return 1
+
+        # Verify sweep-length prompt generation and negative validation.
+        sweeps = parse_sweep_lengths("256,1024")
+        sweep_prompts = build_sweep_prompts(sweeps)
+        if len(sweep_prompts) != 2 or sweep_prompts[0]["id"] != "sweep_len_256":
+            print("SELF-TEST FAIL (sweep prompts)", file=sys.stderr)
+            return 1
+        for bad_sweep in ("0", "32", "256,256", "abc", "300000"):
+            try:
+                parse_sweep_lengths(bad_sweep)
+                print(f"SELF-TEST FAIL (bad sweep accepted): {bad_sweep}", file=sys.stderr)
+                return 1
+            except ValueError:
+                pass
+
+        # Verify validate_ref_doc rejects mismatched sweep_lengths.
+        try:
+            validate_ref_doc(
+                {
+                    "ref_model": "mock-a",
+                    "max_tokens": 64,
+                    "top_logprobs": 5,
+                    "temperature": 0.0,
+                    "seed": 42,
+                    "reasoning_effort": "none",
+                    "sweep_lengths": [256],
+                    "responses": rec_map,
+                },
+                prompts=prompts,
+                max_tokens=64,
+                top_logprobs=5,
+                temperature=0.0,
+                seed=42,
+                reasoning_effort="none",
+                sweep_lengths=[256, 1024],
+            )
+            print("SELF-TEST FAIL (mismatched sweep_lengths accepted)", file=sys.stderr)
+            return 1
+        except ValueError:
+            pass
+
+        # Verify repeatability check passes on deterministic mock server.
+        rep_ok, rep_summary = run_repeatability(
+            cand_url=urls[0],
+            cand_model="mock-a",
+            cand_api_key=None,
+            prompts=prompts[:1],
+            max_tokens=64,
+            top_logprobs=5,
+            temperature=0.7,
+            seed=42,
+            trials=3,
+            reasoning_effort="none",
+        )
+        if not rep_ok:
+            print(f"SELF-TEST FAIL (repeatability): {rep_summary}", file=sys.stderr)
+            return 1
+
         print(
             json.dumps(
                 {
@@ -970,6 +1155,9 @@ def run_self_test() -> int:
                     "identical_passed": ok_same,
                     "drift_detected": not ok_drift,
                     "two_pass_ref_passed": ok_rec,
+                    "near_tie_diag_passed": True,
+                    "sweep_lengths_passed": True,
+                    "repeatability_passed": rep_ok,
                     "negative_controls_rejected": True,
                     "prompts_checked": len(same_res),
                 },
@@ -983,6 +1171,101 @@ def run_self_test() -> int:
             srv.server_close()
 
 
+def run_repeatability(
+    *,
+    cand_url: str,
+    cand_model: str,
+    cand_api_key: str | None,
+    prompts: list[dict[str, Any]],
+    max_tokens: int,
+    top_logprobs: int,
+    temperature: float,
+    seed: int,
+    trials: int,
+    reasoning_effort: str,
+) -> tuple[bool, dict[str, Any]]:
+    """Verify repeated calls with identical `(temperature, seed)` produce exact
+    byte-identical token streams and finite matching logprobs, plus a contrast
+    `seed + 1` finite sanity probe."""
+    if trials < 2 or trials > 16:
+        raise ValueError(f"--trials {trials} outside supported range 2..=16")
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for idx, item in enumerate(prompts):
+        pid = str(item.get("id", f"prompt_{idx}"))
+        expect_json = "response_format" in item
+        schema = extract_schema(item)
+        pl = build_payload(
+            cand_model,
+            item,
+            max_tokens,
+            top_logprobs,
+            temperature,
+            seed,
+            reasoning_effort,
+        )
+        base = post_chat(cand_url, pl, api_key=cand_api_key)
+        trial_comparisons: list[dict[str, Any]] = []
+        for t in range(1, trials):
+            again = post_chat(cand_url, pl, api_key=cand_api_key)
+            cmp = compare_responses(
+                f"{pid}#trial{t}",
+                base,
+                again,
+                expect_json=expect_json,
+                json_schema=schema,
+                require_top_logprobs=top_logprobs > 0,
+            )
+            trial_ok = (
+                cmp["has_scored_tokens"]
+                and cmp["exact_token_match_rate"] == 1.0
+                and cmp["text_identical"]
+                and cmp["json_valid"] is not False
+            )
+            all_ok = all_ok and trial_ok
+            trial_comparisons.append(cmp)
+        # Contrast probe at seed + 1: verify finite logprobs and non-empty output.
+        pl_alt = build_payload(
+            cand_model,
+            item,
+            max_tokens,
+            top_logprobs,
+            temperature,
+            seed + 1,
+            reasoning_effort,
+        )
+        alt = post_chat(cand_url, pl_alt, api_key=cand_api_key)
+        alt_cmp = compare_responses(
+            f"{pid}#seed+1",
+            alt,
+            alt,
+            expect_json=expect_json,
+            json_schema=schema,
+            require_top_logprobs=top_logprobs > 0,
+        )
+        alt_ok = alt_cmp["has_scored_tokens"] and alt_cmp["json_valid"] is not False
+        all_ok = all_ok and alt_ok
+        results.append(
+            {
+                "id": pid,
+                "trials": trials,
+                "seed": seed,
+                "temperature": temperature,
+                "contrast_seed_ok": alt_ok,
+                "comparisons": trial_comparisons,
+            }
+        )
+    return all_ok, {
+        "passed": all_ok,
+        "mode": "repeatability",
+        "trials": trials,
+        "temperature": temperature,
+        "seed": seed,
+        "prompts": len(results),
+        "results": results,
+    }
+
+
 def validate_ref_doc(
     ref_doc: Any,
     *,
@@ -992,6 +1275,7 @@ def validate_ref_doc(
     temperature: float,
     seed: int,
     reasoning_effort: str,
+    sweep_lengths: list[int] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Fail-closed validation of a recorded `--ref-file` against compare settings."""
     if not isinstance(ref_doc, dict):
@@ -1021,6 +1305,12 @@ def validate_ref_doc(
                 raise ValueError(f"--ref-file {key}={got!r} != compare {want!r}")
         elif got != want:
             raise ValueError(f"--ref-file {key}={got!r} != compare {want!r}")
+    want_sweeps = sweep_lengths or []
+    got_sweeps = ref_doc.get("sweep_lengths", [])
+    if got_sweeps != want_sweeps:
+        raise ValueError(
+            f"--ref-file sweep_lengths={got_sweeps!r} != compare {want_sweeps!r}"
+        )
     out: dict[str, dict[str, Any]] = {}
     for idx, item in enumerate(prompts):
         pid = str(item.get("id", f"prompt_{idx}"))
@@ -1059,19 +1349,42 @@ def main() -> int:
     )
     sub = parser.add_subparsers(dest="mode")
 
-    for name in ("record", "compare", "prefix"):
+    for name in ("record", "compare", "prefix", "repeatability"):
         sp = sub.add_parser(name)
         if name == "record":
             sp.add_argument("--ref-url", required=True)
             sp.add_argument("--ref-model", required=True)
             sp.add_argument("--ref-api-key", default=None)
             sp.add_argument("--prompts-file", default=None)
+            sp.add_argument(
+                "--sweep-lengths",
+                default=None,
+                help="Comma-separated target prompt token lengths (e.g. 256,1024,4096).",
+            )
             sp.add_argument("--max-tokens", type=int, default=64)
             sp.add_argument("--top-logprobs", type=int, default=10)
             sp.add_argument("--temperature", type=float, default=0.0)
             sp.add_argument("--seed", type=int, default=42)
             sp.add_argument("--reasoning-effort", default="none")
             sp.add_argument("--out", required=True)
+            continue
+        if name == "repeatability":
+            sp.add_argument("--cand-url", required=True)
+            sp.add_argument("--cand-model", required=True)
+            sp.add_argument("--cand-api-key", default=None)
+            sp.add_argument("--prompts-file", default=None)
+            sp.add_argument(
+                "--sweep-lengths",
+                default=None,
+                help="Comma-separated target prompt token lengths (e.g. 256,1024,4096).",
+            )
+            sp.add_argument("--max-tokens", type=int, default=64)
+            sp.add_argument("--top-logprobs", type=int, default=10)
+            sp.add_argument("--temperature", type=float, default=0.7)
+            sp.add_argument("--seed", type=int, default=42)
+            sp.add_argument("--trials", type=int, default=3)
+            sp.add_argument("--reasoning-effort", default="none")
+            sp.add_argument("--out", default=None)
             continue
         if name == "compare":
             sp.add_argument("--ref-url", default=None)
@@ -1086,6 +1399,11 @@ def main() -> int:
         sp.add_argument("--cand-model", required=True)
         sp.add_argument("--cand-api-key", default=None)
         sp.add_argument("--prompts-file", default=None)
+        sp.add_argument(
+            "--sweep-lengths",
+            default=None,
+            help="Comma-separated target prompt token lengths (e.g. 256,1024,4096).",
+        )
         sp.add_argument("--max-tokens", type=int, default=64)
         sp.add_argument("--top-logprobs", type=int, default=10)
         sp.add_argument("--temperature", type=float, default=0.0)
@@ -1104,8 +1422,37 @@ def main() -> int:
         parser.print_help()
         return 2
 
-    prompts = load_prompts(args.prompts_file)
+    try:
+        sweep_lengths = parse_sweep_lengths(getattr(args, "sweep_lengths", None))
+        prompts = load_prompts(args.prompts_file, sweep_lengths=sweep_lengths)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"ERROR: invalid prompts/sweep configuration: {exc}", file=sys.stderr)
+        return 2
     results: list[dict[str, Any]] = []
+
+    if args.mode == "repeatability":
+        try:
+            ok, summary = run_repeatability(
+                cand_url=args.cand_url,
+                cand_model=args.cand_model,
+                cand_api_key=args.cand_api_key,
+                prompts=prompts,
+                max_tokens=args.max_tokens,
+                top_logprobs=args.top_logprobs,
+                temperature=args.temperature,
+                seed=args.seed,
+                trials=args.trials,
+                reasoning_effort=args.reasoning_effort,
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        rendered = json.dumps(summary, indent=2)
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                fh.write(rendered + "\n")
+        print(rendered)
+        return 0 if ok else 1
 
     if args.mode == "record":
         recorded: dict[str, Any] = {
@@ -1115,6 +1462,7 @@ def main() -> int:
             "temperature": args.temperature,
             "seed": args.seed,
             "reasoning_effort": args.reasoning_effort,
+            "sweep_lengths": sweep_lengths,
             "responses": {},
         }
         for idx, item in enumerate(prompts):
@@ -1157,6 +1505,7 @@ def main() -> int:
                     temperature=args.temperature,
                     seed=args.seed,
                     reasoning_effort=args.reasoning_effort,
+                    sweep_lengths=sweep_lengths,
                 )
             except (OSError, json.JSONDecodeError, ValueError) as exc:
                 print(f"ERROR: invalid --ref-file: {exc}", file=sys.stderr)
