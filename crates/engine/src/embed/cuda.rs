@@ -535,10 +535,9 @@ impl EmbeddingGemma2Cuda {
         reason = "sequential GPU launch schedule for the 24-layer EmbeddingGemma-2 forward pass"
     )]
     pub fn forward_sequence_raw(&mut self, token_ids: &[u32]) -> Result<Vec<f32>, String> {
-        if self.poisoned {
+        if self.poisoned || self.ctx.is_poisoned() {
             return Err(
-                "CUDA embed backend is poisoned after an unrecoverable stream synchronization failure"
-                    .to_owned(),
+                "CUDA embed backend is poisoned after an unrecoverable GPU/stream fault".to_owned(),
             );
         }
         let seq = token_ids.len();
@@ -920,6 +919,11 @@ impl EmbedModel for EmbeddingGemma2Cuda {
         inputs: &[String],
         dimensions: Option<usize>,
     ) -> Result<PreparedEmbedBatch, EmbedError> {
+        if self.poisoned || self.ctx.is_poisoned() {
+            return Err(EmbedError::Internal(
+                "CUDA embed backend is poisoned after an unrecoverable GPU/stream fault".to_owned(),
+            ));
+        }
         prepare_gemma2_batch(
             &self.tokenizer,
             &self.config,
@@ -1019,6 +1023,13 @@ mod tests {
         assert!(gpu.forward_sequence_raw(&too_long).is_err());
         let retry_v = gpu.forward_sequence_raw(&toks).unwrap();
         assert_eq!(got_v, retry_v);
+        // Once poisoned, prepare_batch must fail closed BEFORE x402 settlement can run.
+        gpu.poisoned = true;
+        assert!(matches!(
+            gpu.prepare_batch(&["hello".to_owned()], None),
+            Err(EmbedError::Internal(_))
+        ));
+        assert!(gpu.forward_sequence_raw(&toks).is_err());
         // Shared context tracks every embedding allocation and returns to zero on drop.
         assert!(ctx.live_allocations().0 > 0);
         drop(gpu);

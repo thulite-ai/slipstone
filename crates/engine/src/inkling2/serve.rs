@@ -6278,15 +6278,25 @@ fn run_embed_job(
         String::new()
     };
 
-    // 3. Execute forward pass with between-sequence disconnect/shutdown polling.
+    // 3. Execute forward pass with between-sequence disconnect polling.
+    //    Once x402 settlement has succeeded (`!payment_header.is_empty()`),
+    //    drain the paid request to completion even if graceful shutdown begins
+    //    so a connected buyer is never charged without receiving their response
+    //    and `PAYMENT-RESPONSE` receipt (matching `run_job`). Unpaid requests
+    //    still abort promptly on shutdown with `503 shutting_down`.
     //    If inference fails after settlement, attach `payment_header` to the 500
     //    response so the buyer retains the on-chain receipt for reconciliation.
+    let settled = !payment_header.is_empty();
     let out = match embedder.embed_prepared(&prepared, &|| {
-        peer_probe.disconnected(&stream) || queue.is_shutting_down()
+        peer_probe.disconnected(&stream) || (!settled && queue.is_shutting_down())
     }) {
         Ok(o) => o,
         Err(crate::embed::EmbedError::Cancelled) => {
             drop(lease);
+            if !settled && queue.is_shutting_down() && !peer_probe.disconnected(&stream) {
+                answer_error(&mut stream, &shutting_down_error());
+                return JobOutcome::Refused;
+            }
             return JobOutcome::Cancelled;
         }
         Err(e) => {
@@ -6310,8 +6320,12 @@ fn run_embed_job(
         out.embeddings.len(),
         out.embedding_dim
     );
-    let _ = write_json_with(&mut stream, 200, &body, &usage_hdr);
+    let wrote_ok = write_json_with(&mut stream, 200, &body, &usage_hdr).is_ok();
     let _ = stream.shutdown(Shutdown::Both);
+    drop(lease);
+    if !wrote_ok {
+        return JobOutcome::Cancelled;
+    }
     counts.embed_requests.fetch_add(1, Ordering::Relaxed);
     counts
         .embed_inputs
@@ -6319,7 +6333,6 @@ fn run_embed_job(
     counts
         .embed_tokens
         .fetch_add(out.prompt_tokens as u64, Ordering::Relaxed);
-    drop(lease);
     JobOutcome::Embedded
 }
 

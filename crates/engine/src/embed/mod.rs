@@ -132,6 +132,17 @@ pub struct PreparedEmbedBatch {
 }
 
 impl PreparedEmbedBatch {
+    /// Construct a validated batch for custom downstream [`EmbedModel`]
+    /// implementations.
+    #[must_use]
+    pub fn new(sequences: Vec<Vec<u32>>, prompt_tokens: usize, dimensions: Option<usize>) -> Self {
+        Self {
+            sequences,
+            prompt_tokens,
+            dimensions,
+        }
+    }
+
     /// Number of sequences in this batch.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -144,10 +155,22 @@ impl PreparedEmbedBatch {
         self.sequences.is_empty()
     }
 
+    /// Tokenized input sequences in input order.
+    #[must_use]
+    pub fn sequences(&self) -> &[Vec<u32>] {
+        &self.sequences
+    }
+
     /// Total tokenized prompt tokens across all sequences in the batch.
     #[must_use]
     pub const fn prompt_tokens(&self) -> usize {
         self.prompt_tokens
+    }
+
+    /// Optional Matryoshka output dimensionality requested for this batch.
+    #[must_use]
+    pub const fn dimensions(&self) -> Option<usize> {
+        self.dimensions
     }
 }
 
@@ -298,9 +321,20 @@ pub fn load_embedding_model_with_cuda_context(
         }
         EmbedDevice::Metal => Err("Metal embedding backend is only supported on macOS".to_owned()),
         EmbedDevice::Auto => {
-            match cuda::EmbeddingGemma2Cuda::try_from_cpu_with_context(&cpu_engine, ctx) {
+            if ctx.is_poisoned() {
+                return Err(
+                    "shared CUDA context is already poisoned; refusing CPU fallback for embeddings"
+                        .to_owned(),
+                );
+            }
+            match cuda::EmbeddingGemma2Cuda::try_from_cpu_with_context(&cpu_engine, ctx.clone()) {
                 Ok(gpu) => Ok(Box::new(gpu)),
                 Err(e) => {
+                    if ctx.is_poisoned() {
+                        return Err(format!(
+                            "CUDA embedding initialization poisoned shared GPU context: {e}"
+                        ));
+                    }
                     eprintln!(
                         "embed: CUDA unavailable ({e}); falling back to {}",
                         cpu_engine.info().backend

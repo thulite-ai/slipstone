@@ -8736,7 +8736,7 @@ fn embeddings_x402_end_to_end_challenge_settle_before_compute_replay_and_disconn
     assert_eq!(settle_calls.load(Ordering::Relaxed), 2);
     assert_eq!(compute_calls.load(Ordering::Relaxed), 1);
 
-    // 5. Over-context input (20 words > max_seq_len 16) -> 400 context_length_exceeded, ZERO /settle!
+    // 5. Over-context input (16 words = 18 tokens > max_seq_len 16) -> 400 context_length_exceeded, ZERO /settle!
     let sig_over = make_sig(&n_over_ctx);
     let body_over = r#"{"model":"embeddinggemma-2","input":"one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"}"#;
     let (s_over, _, b_over) = post_raw(&format!("PAYMENT-SIGNATURE: {sig_over}\r\n"), body_over);
@@ -8771,8 +8771,9 @@ fn embeddings_x402_end_to_end_challenge_settle_before_compute_replay_and_disconn
         drop(s);
         let _ = disc_release_tx.send(());
     }
-    // Send one free /health round-trip after shutdown synchronization to ensure the worker finished.
-    thread::sleep(Duration::from_millis(50));
+    // Wait deterministically for the server worker to finish draining the disconnected job.
+    stop.send(Control::Shutdown).unwrap();
+    let stats = server.join().unwrap();
     assert_eq!(
         verify_calls.load(Ordering::Relaxed),
         4,
@@ -8783,11 +8784,269 @@ fn embeddings_x402_end_to_end_challenge_settle_before_compute_replay_and_disconn
         2,
         "client disconnect before settlement must not settle"
     );
-
-    stop.send(Control::Shutdown).unwrap();
-    let stats = server.join().unwrap();
     assert_eq!(stats.embeddings, 1);
     assert_eq!(stats.generations, 0);
+    fac_stop.store(true, Ordering::Release);
+    let _ = fac_thread.join();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "deterministic witnesses for post-settlement shutdown drain and poisoned-backend pre-settlement refusal"
+)]
+fn embeddings_x402_drains_settled_request_on_shutdown_and_blocks_poisoned_prepare() {
+    use crate::x402::{X402Config, decode_base64_strict, encode_base64};
+
+    #[derive(Debug)]
+    struct ControlledEmbedder {
+        info: crate::embed::EmbedModelInfo,
+        poisoned: Arc<AtomicBool>,
+        entered_compute: mpsc::Sender<()>,
+        release_compute: mpsc::Receiver<()>,
+    }
+
+    impl crate::embed::EmbedModel for ControlledEmbedder {
+        fn info(&self) -> &crate::embed::EmbedModelInfo {
+            &self.info
+        }
+
+        fn prepare_batch(
+            &self,
+            inputs: &[String],
+            dimensions: Option<usize>,
+        ) -> Result<crate::embed::PreparedEmbedBatch, crate::embed::EmbedError> {
+            if self.poisoned.load(Ordering::Acquire) {
+                return Err(crate::embed::EmbedError::Internal(
+                    "backend permanently poisoned".to_owned(),
+                ));
+            }
+            let seqs = inputs.iter().map(|_| vec![1_u32, 2, 3]).collect();
+            Ok(crate::embed::PreparedEmbedBatch::new(
+                seqs,
+                inputs.len() * 3,
+                dimensions,
+            ))
+        }
+
+        fn embed_prepared(
+            &mut self,
+            batch: &crate::embed::PreparedEmbedBatch,
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<crate::embed::EmbedOutput, crate::embed::EmbedError> {
+            let dim = batch.dimensions().unwrap_or(self.info.embedding_dim);
+            let mut out = Vec::with_capacity(batch.len());
+            for (idx, _seq) in batch.sequences().iter().enumerate() {
+                if idx == 1 {
+                    let _ = self.entered_compute.send(());
+                    let _ = self.release_compute.recv_timeout(Duration::from_secs(5));
+                }
+                if cancelled() {
+                    return Err(crate::embed::EmbedError::Cancelled);
+                }
+                let raw = vec![1.0_f32; self.info.embedding_dim];
+                out.push(
+                    crate::embed::finalize_embedding(&raw, Some(dim))
+                        .map_err(crate::embed::EmbedError::Internal)?,
+                );
+            }
+            Ok(crate::embed::EmbedOutput {
+                embeddings: out,
+                prompt_tokens: batch.prompt_tokens(),
+                embedding_dim: dim,
+            })
+        }
+    }
+
+    const ASSET: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+    const PAY_TO: &str = "0x1111111111111111111111111111111111111111";
+    const PAYER: &str = "0x2222222222222222222222222222222222222222";
+    let hex32 = |tag: u8| -> String { format!("0x{tag:02x}{}", "cc".repeat(31)) };
+    let n_poison = hex32(0x01);
+    let n_drain = hex32(0x02);
+
+    let fac_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fac_addr = fac_listener.local_addr().unwrap();
+    let fac_stop = Arc::new(AtomicBool::new(false));
+    let fac_stop_srv = Arc::clone(&fac_stop);
+    let settle_calls = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&settle_calls);
+    fac_listener.set_nonblocking(true).unwrap();
+    let fac_thread = thread::spawn(move || {
+        while !fac_stop_srv.load(Ordering::Acquire) {
+            let (mut s, _) = match fac_listener.accept() {
+                Ok(p) => p,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 4096];
+            let head_end = loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break None;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(pos);
+                }
+            };
+            let Some(head_end) = head_end else {
+                continue;
+            };
+            let head_str = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+            let cl: usize = head_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let mut body_bytes = raw[head_end + 4..].to_vec();
+            while body_bytes.len() < cl {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body_bytes.extend_from_slice(&buf[..n]);
+            }
+            let req_line = head_str.lines().next().unwrap_or("");
+            let resp_body = if req_line.contains("/verify") {
+                format!(r#"{{"isValid":true,"payer":"{PAYER}"}}"#)
+            } else {
+                sc.fetch_add(1, Ordering::Relaxed);
+                let tx_hash = format!("0x{}", "77".repeat(32));
+                format!(
+                    r#"{{"success":true,"transaction":"{tx_hash}","network":"eip155:8453","payer":"{PAYER}"}}"#
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let xcfg = X402Config::new(
+        fac_addr,
+        "/v2".to_owned(),
+        "exact".to_owned(),
+        "eip155:8453".to_owned(),
+        ASSET.to_owned(),
+        PAY_TO.to_owned(),
+        100,
+        0,
+        120,
+        Duration::from_secs(5),
+    )
+    .with_settle_timeout(Duration::from_secs(5));
+
+    let poisoned = Arc::new(AtomicBool::new(true));
+    let poisoned_srv = Arc::clone(&poisoned);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let cfg = ServeConfig {
+        embed_alias: Some("embeddinggemma-2".to_owned()),
+        embed_dim: Some(4),
+        embed_backend: Some("cuda-ptx (mock)".to_owned()),
+        embed_only: true,
+        max_queue: 4,
+        x402: Some(xcfg),
+        ..ServeConfig::default()
+    };
+    let server = thread::spawn(move || {
+        let mut dummy = EmbedOnlyModel;
+        let mut emb = ControlledEmbedder {
+            info: crate::embed::EmbedModelInfo {
+                alias: "embeddinggemma-2".to_owned(),
+                arch: "embedding_gemma2_text".to_owned(),
+                embedding_dim: 4,
+                max_seq_len: 16,
+                model_digest: [0x11; 32],
+                backend: "cuda-ptx (mock)".to_owned(),
+            },
+            poisoned: poisoned_srv,
+            entered_compute: entered_tx,
+            release_compute: release_rx,
+        };
+        let queue = Arc::new(ServeQueue::new(cfg.max_queue));
+        serve_shared_with_embedder(listener, &cfg, &mut dummy, Some(&mut emb), (tx, rx), &queue)
+            .unwrap()
+    });
+
+    let make_sig = |nonce: &str| -> String {
+        let json = format!(
+            "{{\"x402Version\":2,\"accepted\":{{\"scheme\":\"exact\",\"network\":\"eip155:8453\",\"amount\":\"100\",\"asset\":\"{ASSET}\",\"payTo\":\"{PAY_TO}\",\"extra\":{{\"name\":\"USD Coin\",\"version\":\"2\"}}}},\"payload\":{{\"signature\":\"0xdeadbeef\",\"authorization\":{{\"from\":\"{PAYER}\",\"to\":\"{PAY_TO}\",\"value\":\"100\",\"validAfter\":\"0\",\"validBefore\":\"9999999999\",\"nonce\":\"{nonce}\"}}}}}}",
+        );
+        encode_base64(json.as_bytes())
+    };
+    let find_hdr = |head: &str, name: &str| -> Option<String> {
+        head.split("\r\n").find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+        })
+    };
+
+    // 1. Poisoned backend fails inside `prepare_batch` BEFORE `/settle` (zero charge!).
+    let body_two = r#"{"model":"embeddinggemma-2","input":["first","second"],"dimensions":4}"#;
+    let raw_poison = format!(
+        "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nPAYMENT-SIGNATURE: {}\r\nContent-Length: {}\r\n\r\n{body_two}",
+        make_sig(&n_poison),
+        body_two.len()
+    );
+    let (s500, _, b500) = raw_exchange(addr, raw_poison.as_bytes());
+    assert_eq!(s500, 500, "{}", String::from_utf8_lossy(&b500));
+    assert_eq!(
+        settle_calls.load(Ordering::Relaxed),
+        0,
+        "poisoned backend must refuse before /settle"
+    );
+
+    // 2. Unpoison and send a paid 2-sequence batch; trigger graceful shutdown
+    //    MID-BATCH after `/settle` succeeded -> buyer MUST still get 200 OK + PAYMENT-RESPONSE!
+    poisoned.store(false, Ordering::Release);
+    let raw_drain = format!(
+        "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nPAYMENT-SIGNATURE: {}\r\nContent-Length: {}\r\n\r\n{body_two}",
+        make_sig(&n_drain),
+        body_two.len()
+    );
+    let client = thread::spawn(move || raw_exchange(addr, raw_drain.as_bytes()));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("embed_prepared did not enter second sequence");
+    stop.send(Control::Shutdown).unwrap();
+    // Give shutdown signal a moment to flip `queue.is_shutting_down()` before releasing compute.
+    thread::sleep(Duration::from_millis(30));
+    let _ = release_tx.send(());
+
+    let (s200, h200, b200) = client.join().unwrap();
+    assert_eq!(
+        s200,
+        200,
+        "settled paid request must drain to 200 OK on shutdown, got {h200} {}",
+        String::from_utf8_lossy(&b200)
+    );
+    let pr = find_hdr(&h200, "PAYMENT-RESPONSE").expect("missing PAYMENT-RESPONSE on drain");
+    let pr_json = String::from_utf8(decode_base64_strict(&pr, 4096).unwrap()).unwrap();
+    assert!(pr_json.contains("\"success\":true"), "{pr_json}");
+    let doc = go_json::parse(&String::from_utf8(b200).unwrap()).unwrap();
+    assert!(at(&doc, &["data", "1", "embedding"]).is_some());
+    assert_eq!(settle_calls.load(Ordering::Relaxed), 1);
+
+    let stats = server.join().unwrap();
+    assert_eq!(stats.embeddings, 1);
     fac_stop.store(true, Ordering::Release);
     let _ = fac_thread.join();
 }

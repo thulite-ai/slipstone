@@ -899,7 +899,7 @@ def run_self_test() -> int:
             print("SELF-TEST FAIL (two-pass ref-file comparison failed)", file=sys.stderr)
             return 1
 
-        # Negative control: validate_ref_file rejects mismatched settings and malformed entries.
+        # Negative controls: validate_ref_doc rejects mismatched settings, non-finite floats, and malformed choices.
         bad_doc = {
             "ref_model": "mock-a",
             "max_tokens": 32,
@@ -909,43 +909,50 @@ def run_self_test() -> int:
             "reasoning_effort": "none",
             "responses": rec_map,
         }
-        try:
-            validate_ref_doc(
-                bad_doc,
-                prompts=prompts,
-                max_tokens=64,
-                top_logprobs=5,
-                temperature=0.0,
-                seed=42,
-                reasoning_effort="none",
-            )
-            print("SELF-TEST FAIL (mismatched ref-file settings accepted)", file=sys.stderr)
-            return 1
-        except ValueError:
-            pass
-        bad_entry_doc = {
-            "ref_model": "mock-a",
-            "max_tokens": 64,
-            "top_logprobs": 5,
-            "temperature": 0.0,
-            "seed": 42,
-            "reasoning_effort": "none",
-            "responses": {p["id"]: "not-a-dict" for p in prompts},
-        }
-        try:
-            validate_ref_doc(
-                bad_entry_doc,
-                prompts=prompts,
-                max_tokens=64,
-                top_logprobs=5,
-                temperature=0.0,
-                seed=42,
-                reasoning_effort="none",
-            )
-            print("SELF-TEST FAIL (malformed ref-file entry accepted)", file=sys.stderr)
-            return 1
-        except ValueError:
-            pass
+        for bad_candidate in (
+            bad_doc,
+            {
+                "ref_model": "mock-a",
+                "max_tokens": 64,
+                "top_logprobs": 5,
+                "temperature": float("nan"),
+                "seed": 42,
+                "reasoning_effort": "none",
+                "responses": rec_map,
+            },
+            {
+                "ref_model": "mock-a",
+                "max_tokens": 64,
+                "top_logprobs": 5,
+                "temperature": 0.0,
+                "seed": 42,
+                "reasoning_effort": "none",
+                "responses": {p["id"]: "not-a-dict" for p in prompts},
+            },
+            {
+                "ref_model": "mock-a",
+                "max_tokens": 64,
+                "top_logprobs": 5,
+                "temperature": 0.0,
+                "seed": 42,
+                "reasoning_effort": "none",
+                "responses": {p["id"]: {"choices": [None]} for p in prompts},
+            },
+        ):
+            try:
+                validate_ref_doc(
+                    bad_candidate,
+                    prompts=prompts,
+                    max_tokens=64,
+                    top_logprobs=5,
+                    temperature=0.0,
+                    seed=42,
+                    reasoning_effort="none",
+                )
+                print("SELF-TEST FAIL (malformed/mismatched ref-file accepted)", file=sys.stderr)
+                return 1
+            except ValueError:
+                pass
 
         print(
             json.dumps(
@@ -995,7 +1002,13 @@ def validate_ref_doc(
             raise ValueError(f"--ref-file missing required recorded setting {key!r}")
         got = ref_doc[key]
         if isinstance(want, float):
-            if not isinstance(got, (int, float)) or isinstance(got, bool) or abs(float(got) - want) > 1e-9:
+            if (
+                not isinstance(got, (int, float))
+                or isinstance(got, bool)
+                or not math.isfinite(float(got))
+                or not math.isfinite(want)
+                or abs(float(got) - want) > 1e-9
+            ):
                 raise ValueError(f"--ref-file {key}={got!r} != compare {want!r}")
         elif got != want:
             raise ValueError(f"--ref-file {key}={got!r} != compare {want!r}")
@@ -1005,8 +1018,17 @@ def validate_ref_doc(
         if pid not in responses:
             raise ValueError(f"prompt {pid!r} missing from --ref-file")
         entry = responses[pid]
-        if not isinstance(entry, dict) or not isinstance(entry.get("choices"), list):
-            raise ValueError(f"--ref-file response for {pid!r} is malformed (expected OpenAI chat object)")
+        choices = entry.get("choices") if isinstance(entry, dict) else None
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(choices, list)
+            or not choices
+            or not isinstance(choices[0], dict)
+            or not isinstance(choices[0].get("message"), dict)
+        ):
+            raise ValueError(
+                f"--ref-file response for {pid!r} is malformed (expected OpenAI chat object with choices[0].message)"
+            )
         out[pid] = entry
     return out
 
