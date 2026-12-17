@@ -469,7 +469,7 @@ fn every_cuda_release_status_reaches_the_latch() {
         .nth(1)
         .and_then(|rest| rest.split("pub fn download(").next())
         .unwrap_or("");
-    assert!(upload.contains("(self.0.ctx.table().stream_synchronize)(core::ptr::null_mut())"));
+    assert!(upload.contains("(self.alloc.ctx.table().stream_synchronize)(core::ptr::null_mut())"));
     assert!(cuda.contains("impl Drop for CaptureScope<'_>"));
 }
 
