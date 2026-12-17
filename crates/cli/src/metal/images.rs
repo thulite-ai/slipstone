@@ -1748,26 +1748,35 @@ mod tests {
             req_body.len()
         );
 
-        // 1. Immediate pre-poll disconnect: close public socket and release wire
-        //    immediately (0 ms, before relay's 50 ms poll wakes) -> 0 settlements.
+        // 1. Pre-poll disconnect: close public socket, allow loopback FIN
+        //    delivery (well under relay's 50 ms poll), and release wire -> 0 settlements.
         let mut client1 = TcpStream::connect(pub_addr).unwrap();
         client1.write_all(raw_req.as_bytes()).unwrap();
         entered1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let _ = client1.shutdown(std::net::Shutdown::Both);
         drop(client1);
+        std::thread::sleep(Duration::from_millis(10));
         release1_tx.send(()).unwrap();
 
         // 2. Post-relay-teardown disconnect: wait > 80 ms so `relay` wakes on its
         //    50 ms poll, latches `mark_disconnected`, and tears down the registration
         //    before the wire runs its final commitment check -> still 0 settlements.
-        let client2 = loop {
+        let mut client2 = None;
+        for _ in 0..40 {
             let mut c = TcpStream::connect(pub_addr).unwrap();
             c.write_all(raw_req.as_bytes()).unwrap();
             if entered2_rx.recv_timeout(Duration::from_millis(200)).is_ok() {
-                break c;
+                client2 = Some(c);
+                break;
             }
             drop(c);
-        };
+        }
+        assert!(
+            client2.is_some(),
+            "second disconnect trial did not reach tokenize (settle_calls={})",
+            settle_calls.load(Ordering::SeqCst)
+        );
+        let client2 = client2.unwrap();
         let _ = client2.shutdown(std::net::Shutdown::Both);
         drop(client2);
         std::thread::sleep(Duration::from_millis(120));
