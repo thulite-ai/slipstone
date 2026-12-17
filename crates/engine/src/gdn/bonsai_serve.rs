@@ -950,7 +950,8 @@ pub struct BonsaiServeModel<'a> {
     /// Optional fail-closed `0700` hot-swap LoRA adapter store (`--adapter-dir`).
     adapter_store: Option<crate::lora::LoraAdapterStore>,
     /// The tokens whose KV rows the device holds at positions `0..len`; empty
-    /// while unknown. Rows past a prompt's end are a reply's and count for nothing.
+    /// while unknown. Tracks both prompt tokens and committed reply tokens so
+    /// post-generation snapshots cover the entire turn.
     device_tokens: Vec<u32>,
     /// A state block from a dropped snapshot, for the next one.
     spare_state: Option<PinnedBytes>,
@@ -1255,19 +1256,46 @@ impl<'a> BonsaiServeModel<'a> {
         total
     }
 
-    /// Drop the least recently used snapshot, keeping its state block for reuse.
-    fn drop_oldest(&mut self) {
-        if let Some(old) = self.prefix_cache.pop_front()
+    /// Drop the least recently used unprotected snapshot, keeping its state block for reuse.
+    /// Returns `false` if every slot is currently protected.
+    fn drop_oldest_unprotected(
+        &mut self,
+        scope_digest: [u8; 32],
+        tokens: &[u32],
+        protect_len: Option<usize>,
+    ) -> bool {
+        let victim = self.prefix_cache.iter().position(|e| {
+            !(e.scope_digest == scope_digest
+                && protect_len
+                    .is_some_and(|plen| e.tokens.len() == plen && tokens.starts_with(&e.tokens)))
+        });
+        let Some(idx) = victim else {
+            return false;
+        };
+        if let Some(old) = self.prefix_cache.remove(idx)
             && let CachedCudaPayload::Raw(snap) = old.payload
         {
             self.spare_state = Some(snap.into_state_block());
         }
+        true
     }
 
     /// Queue a snapshot of the engine's position, which is the end of `tokens`.
     /// A failure only costs the later reuse, so it is not an error of the request.
-    fn save_prefix_snapshot(&mut self, scope_digest: [u8; 32], tokens: &[u32]) {
-        if (self.opts.prefix_slots == 0 && self.disk_store.is_none())
+    ///
+    /// Pass `allow_disk = false` for post-generation full-turn snapshots: disk
+    /// lookup only queries `system_prefix` and `<|im_start|>assistant` boundaries,
+    /// so full-turn snapshots stay RAM-only and never evict loadable `.slipsnap`
+    /// boundary files from `--snapshot-dir`.
+    fn save_prefix_snapshot(
+        &mut self,
+        scope_digest: [u8; 32],
+        tokens: &[u32],
+        protect_len: Option<usize>,
+        allow_disk: bool,
+    ) {
+        let write_disk = allow_disk && self.disk_store.is_some();
+        if (self.opts.prefix_slots == 0 && !write_disk)
             || tokens.len() < 16
             || self.engine.pos() != tokens.len()
         {
@@ -1285,12 +1313,13 @@ impl<'a> BonsaiServeModel<'a> {
         }
 
         let use_compressed_ram = self.opts.prefix_codec != crate::snapshot::SnapshotCodec::None;
-        if use_compressed_ram || self.disk_store.is_some() {
+        if use_compressed_ram || write_disk {
             if let Ok(raw) = self.engine.snapshot_raw(self.stream, tokens, scope_digest)
                 && let Ok(comp) =
                     crate::snapshot::encode_slipsnap(&raw, self.opts.prefix_codec.wire_profile())
             {
-                if let Some(store) = &mut self.disk_store
+                if write_disk
+                    && let Some(store) = &mut self.disk_store
                     && store.save(&comp).is_err()
                 {
                     store.record_write_error();
@@ -1301,10 +1330,9 @@ impl<'a> BonsaiServeModel<'a> {
                         while self.prefix_cache.len() >= self.opts.prefix_slots
                             || self.held_bytes().saturating_add(comp.bytes.len()) > budget
                         {
-                            if self.prefix_cache.is_empty() {
-                                break;
+                            if !self.drop_oldest_unprotected(scope_digest, tokens, protect_len) {
+                                return;
                             }
-                            self.drop_oldest();
                         }
                         if self.held_bytes().saturating_add(comp.bytes.len()) <= budget {
                             self.prefix_cache.push_back(CachedPrefix {
@@ -1326,7 +1354,9 @@ impl<'a> BonsaiServeModel<'a> {
             return;
         }
         while self.prefix_cache.len() >= self.opts.prefix_slots {
-            self.drop_oldest();
+            if !self.drop_oldest_unprotected(scope_digest, tokens, protect_len) {
+                return;
+            }
         }
         let budget = self.opts.prefix_ram_mib.saturating_mul(1 << 20);
         let share = self
@@ -1352,7 +1382,9 @@ impl<'a> BonsaiServeModel<'a> {
             payload: CachedCudaPayload::Raw(snap),
         });
         while self.prefix_cache.len() > 1 && self.held_bytes() > budget {
-            self.drop_oldest();
+            if !self.drop_oldest_unprotected(scope_digest, tokens, protect_len) {
+                break;
+            }
         }
         if self.held_bytes() > budget
             && let Some(only) = self.prefix_cache.back_mut()
@@ -1937,7 +1969,13 @@ impl BonsaiServeModel<'_> {
                 .engine
                 .prefill(self.stream, head)
                 .map_err(|e| format!("prefill: {e}"))?;
-            self.save_prefix_snapshot(req_scope, prompt.get(..mark).unwrap_or(prompt));
+            let protect = system_prefix.filter(|&sp_len| mark != sp_len);
+            self.save_prefix_snapshot(
+                req_scope,
+                prompt.get(..mark).unwrap_or(prompt),
+                protect,
+                true,
+            );
             from = mark;
         }
         let suffix = prompt
@@ -1950,7 +1988,7 @@ impl BonsaiServeModel<'_> {
         let track_live = policy == CachePolicy::Private;
         if track_live {
             if stable == prompt.len() {
-                self.save_prefix_snapshot(req_scope, prompt);
+                self.save_prefix_snapshot(req_scope, prompt, system_prefix, true);
             }
             self.device_tokens.extend_from_slice(prompt);
         }
@@ -2496,7 +2534,9 @@ impl BonsaiServeModel<'_> {
             && self.device_tokens.len() == self.engine.pos()
         {
             let full_tokens = self.device_tokens.clone();
-            self.save_prefix_snapshot(req_scope, &full_tokens);
+            // RAM-only (`allow_disk = false`): disk lookup queries turn boundaries,
+            // so full-turn replies must not evict loadable `.slipsnap` files on disk.
+            self.save_prefix_snapshot(req_scope, &full_tokens, system_prefix, false);
         }
         Ok(Generated {
             tokens: emitted,

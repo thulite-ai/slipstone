@@ -2512,6 +2512,8 @@ impl NanbeigeMetalEngine {
                 format!("pos {} + 2 exceeds ctx_cap {}", self.pos, self.ctx_cap),
             ));
         }
+        // Clear before encode/submit so any Metal error never leaves a stale primed marker.
+        self.early_loop_primed_pos = None;
         let pos0 = self.pos;
         self.scratch.toks.upload_at(0, &draft_token.to_le_bytes())?;
         let cs =

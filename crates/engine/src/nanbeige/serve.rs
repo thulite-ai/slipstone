@@ -1560,7 +1560,7 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
 
         // 4. Main decode loop: DFlash2 speculative rounds, zero-weight early-loop
         //    self-speculation, or exact single-token steps.
-        let mut early_loop_active = self.opts.early_loop_draft
+        let early_loop_active = self.opts.early_loop_draft
             && self.backend.supports_early_loop_spec()
             && !dflash2_active
             && !self.deterministic
@@ -1752,7 +1752,8 @@ impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
                     break;
                 }
             } else {
-                early_loop_active = false;
+                // Only clear the primed draft here (do not kill `early_loop_active`)
+                // so a transient `near_think_cap` pause resumes early-loop for the answer.
                 early_draft = None;
                 let next_greedy = self
                     .backend
@@ -1876,6 +1877,8 @@ mod tests {
         early_prime_calls: usize,
         early_step_calls: usize,
         early_primed_pos: Option<usize>,
+        /// Optional queued drafts for early-loop tests (lets tests inject mismatches).
+        early_draft_queue: VecDeque<u32>,
         next_tok: u32,
         logits: Vec<f32>,
         active_lora: Option<[u8; 32]>,
@@ -1937,6 +1940,7 @@ mod tests {
                 early_prime_calls: 0,
                 early_step_calls: 0,
                 early_primed_pos: None,
+                early_draft_queue: VecDeque::new(),
                 next_tok: 3,
                 logits,
                 active_lora: None,
@@ -1972,18 +1976,20 @@ mod tests {
         fn early_loop_prime(&mut self, _token: u32) -> Result<u32, Refusal> {
             self.early_prime_calls += 1;
             self.early_primed_pos = Some(self.pos);
-            Ok(self.next_tok)
+            Ok(self.early_draft_queue.pop_front().unwrap_or(self.next_tok))
         }
         fn early_loop_step(&mut self, draft_token: u32) -> Result<(u32, u32, bool), Refusal> {
             if self.early_primed_pos != Some(self.pos) {
                 return Err(crate::inkling2::shape("mock_early_loop", "not primed"));
             }
+            self.early_primed_pos = None;
             self.early_step_calls += 1;
             self.pos += 1;
             let verified = self.next_tok;
             let ok = verified == draft_token;
+            let next_draft = self.early_draft_queue.pop_front().unwrap_or(self.next_tok);
             self.early_primed_pos = ok.then_some(self.pos);
-            Ok((verified, self.next_tok, ok))
+            Ok((verified, next_draft, ok))
         }
         fn has_active_lora(&self) -> bool {
             self.active_lora.is_some()
@@ -2746,5 +2752,52 @@ mod tests {
             .unwrap();
         assert!(with_df.backend.inner.dflash_step_calls > 0);
         assert_eq!(with_df.backend.inner.early_step_calls, 0);
+    }
+
+    #[test]
+    fn early_loop_reject_reprime_and_committed_tokens() {
+        let prompt = vec![3_u32; 20];
+        let mut backend = CountingBackend::new(false);
+        // Step 1 prime returns wrong draft (4 != 3 -> rejected -> forces re-prime),
+        // Step 2 re-prime returns correct draft (3 == 3 -> accepted, next_draft = 4 -> rejected on step 3),
+        // Step 4 re-prime returns correct draft (3 == 3 -> accepted).
+        backend.inner.early_draft_queue.extend([4, 3, 4, 3, 3]);
+        let mut model = NanbeigeServeModel::new(
+            backend,
+            NanbeigeServeOpts {
+                prefix_slots: 2,
+                prefix_ram_mib: 64,
+                early_loop_draft: true,
+                ..NanbeigeServeOpts::default()
+            },
+        );
+        let scope = [9_u8; 32];
+        model.set_scope_digest(scope);
+        let g1 = model
+            .generate_cancellable(&prompt, 5, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(g1.tokens, 5);
+        // 4 early-loop steps after prefill's first token:
+        // step 1: prime(4) -> reject -> re-prime
+        // step 2: prime(3) -> accept (next_draft = 4)
+        // step 3: draft(4) -> reject -> re-prime
+        // step 4: prime(3) -> accept
+        assert_eq!(model.backend.inner.early_prime_calls, 3);
+        assert_eq!(model.backend.inner.early_step_calls, 4);
+        let stats = model.speculative_stats().unwrap();
+        assert_eq!(stats.rounds, 4);
+        assert_eq!(stats.drafted, 4);
+        assert_eq!(stats.accepted, 2);
+
+        // Post-generation KV snapshot must record exact `committed_tokens` (20 prompt + 4 committed).
+        let mut turn2 = prompt;
+        turn2.extend_from_slice(&[3, 3, 3, 3, 5, 6]);
+        let g2 = model
+            .generate_cancellable(&turn2, 2, None, None, &mut |_| true)
+            .unwrap();
+        assert_eq!(
+            g2.cached_tokens, 24,
+            "Turn 2 must hit ALL 20 prompt + 4 committed reply tokens after early-loop rejections"
+        );
     }
 }

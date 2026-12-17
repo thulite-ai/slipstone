@@ -6041,8 +6041,10 @@ impl BonsaiMetalServeModel {
         scope_digest: [u8; 32],
         prefix: &[u32],
         protect_len: Option<usize>,
+        allow_disk: bool,
     ) {
-        if (self.opts.prefix_slots == 0 && self.disk_store.is_none()) || prefix.len() < 16 {
+        let write_disk = allow_disk && self.disk_store.is_some();
+        if (self.opts.prefix_slots == 0 && !write_disk) || prefix.len() < 16 {
             return;
         }
         if self
@@ -6061,12 +6063,13 @@ impl BonsaiMetalServeModel {
                     .is_some_and(|plen| c.tokens.len() == plen && prefix.starts_with(&c.tokens))
         };
 
-        if use_compressed_ram || self.disk_store.is_some() {
+        if use_compressed_ram || write_disk {
             if let Ok(raw) = self.engine.snapshot_raw(prefix, scope_digest)
                 && let Ok(comp) =
                     crate::snapshot::encode_slipsnap(&raw, self.opts.prefix_codec.wire_profile())
             {
-                if let Some(store) = &mut self.disk_store
+                if write_disk
+                    && let Some(store) = &mut self.disk_store
                     && store.save(&comp).is_err()
                 {
                     store.record_write_error();
@@ -6612,7 +6615,12 @@ impl Model for BonsaiMetalServeModel {
                 self.device_tokens.extend_from_slice(head);
             }
             let protect = system_prefix.filter(|&sp_len| mark != sp_len);
-            self.save_prefix_snapshot(req_scope, prompt.get(..mark).unwrap_or(prompt), protect);
+            self.save_prefix_snapshot(
+                req_scope,
+                prompt.get(..mark).unwrap_or(prompt),
+                protect,
+                true,
+            );
             from = mark;
         }
         let sp = self.tok.special;
@@ -6675,7 +6683,7 @@ impl Model for BonsaiMetalServeModel {
         if track_live {
             self.device_tokens.extend_from_slice(suffix);
             if stable == prompt.len() {
-                self.save_prefix_snapshot(req_scope, prompt, system_prefix);
+                self.save_prefix_snapshot(req_scope, prompt, system_prefix, true);
             }
         }
         let first_token_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -7002,7 +7010,9 @@ impl Model for BonsaiMetalServeModel {
             && self.device_tokens.len() == self.engine.pos()
         {
             let full_tokens = self.device_tokens.clone();
-            self.save_prefix_snapshot(req_scope, &full_tokens, system_prefix);
+            // RAM-only (`allow_disk = false`): disk lookup queries turn boundaries,
+            // so full-turn replies must not evict loadable `.slipsnap` files on disk.
+            self.save_prefix_snapshot(req_scope, &full_tokens, system_prefix, false);
         }
         Ok(Generated {
             tokens: emitted,

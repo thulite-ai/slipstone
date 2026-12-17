@@ -3117,6 +3117,8 @@ impl NanbeigeCudaEngine {
                 format!("pos {} + 2 exceeds ctx_cap {}", self.pos, self.ctx_cap),
             ));
         }
+        // Clear before launch so any driver/graph failure never leaves a stale primed marker.
+        self.early_loop_primed_pos = None;
         if self.early_step_graph.is_none() {
             let exec = stream.capture(|s| self.encode_early_loop_step(s))?;
             self.early_step_graph = Some(exec);

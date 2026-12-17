@@ -72,7 +72,7 @@ stderr.
   --no-mtp          Bonsai (Metal): skip loading blk.64 MTP weights and KV cache
   --sample          Bonsai/Nanbeige: enable model-recommended sampling
   --sampled-draft   Bonsai (Metal) / Nanbeige: Leviathan/Chen sampled verification
-  --early-loop-draft  Nanbeige: zero-weight pipelined early-loop self-speculation (2-loop)
+  --early-loop-draft Nanbeige: zero-weight pipelined early-loop self-speculation (2-loop)
   --tree-draft      Bonsai (Metal): Twig-8A tree verification (8 nodes, depth <= 4)
   --scan-policy M   opt-in pre-flight metadata supply-chain scan (`off`, `warn`,
                     `strict`; default `off`; `strict` blocks High/Critical)
