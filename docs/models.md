@@ -95,6 +95,7 @@ slipstone serve \
 Optional Nanbeige flags (`run`, `serve`, `bench` across both CUDA and Metal 4):
 - `--kv-quant <f16|q8_0>` (default `f16`): per-32 symmetric `Q8_0` KV cache (`34 B / 32 elems`, `~47%` smaller KV cache; fits `65,536`-token context in `8.48 GiB` VRAM on 16 GB CUDA GPUs).
 - `--sampled-draft`: enables full-vocabulary `f64` Leviathan/Chen sampled `DFlash2` speculative decoding (lossless with respect to the `f64` target distribution chain).
+- `--early-loop-draft` (default off): opt-in zero-weight pipelined early-loop self-speculation (`arXiv:2612.25599`, `B = 2` Loop-1 verify + Loop-0 draft in one weight pass, compatible with `f16`/`q8_0` KV and hot-swap LoRA; intended for Loop-0 self-distilled 2-loop checkpoints with `> 65%` Loop-0->Loop-1 agreement, automatically disabled when `--draft-gguf`, `--deterministic`, `logprobs`, sampling, or JSON Schema guidance is active).
 - `--adapter-dir <dir>` and `--max-adapters <1..=64>` (`serve` only): per-request hot-swap PEFT/GGUF LoRA (`X-Slipstone-Adapter`) with strict prefix-cache isolation and automatic `DFlash2` disable while active.
 
 ---

@@ -2,6 +2,17 @@
 
 All notable changes to **slipstone** are documented in this file.
 
+## [0.11.0] - 2026-12-17
+
+### Added
+- **Prefix-preserving inline `<think>` replay & post-generation full-turn KV/GDN prefix caching (`gdn`, `nanbeige`):**
+  - Added `split_inline_think` across `Bonsai` / `Loyal 6GB` (`bonsai_serve.rs`, `bonsai_metal.rs`) and `Nanbeige4.3-3B` (`nanbeige/serve.rs`) so OpenAI clients that echo `<think>...</think>` inline inside historical assistant `content` (without a separate `reasoning_content` field) normalize identically to split `reasoning_content` turns, preserving byte-exact multi-turn KV/GDN prefixes instead of thrashing the prefix cache on every follow-up user turn.
+  - Added post-generation full-turn KV/GDN prefix snapshots in `CachePolicy::Private` mode across CUDA and Metal 4 so both single-conversation follow-ups and interleaved multi-agent swarms reuse both the prompt **and** the model's committed reply tokens (for `Nanbeige`, `should_export_prefix` / `save_prefix_slot` supersedes a shorter same-scope prefix in-place so 4 concurrent agents stay inside 4 slots without evicting sibling agents; for `Bonsai` / `Loyal 6GB`, post-generation snapshots are strictly RAM-only with `system_prefix` eviction protection so they never write un-loadable full-turn files into `--snapshot-dir` or evict loadable turn-boundary `.slipsnap` files).
+- **Zero-weight pipelined early-loop self-speculative decoding (`--early-loop-draft`) for 2-loop `Nanbeige4.3-3B` / `Thulite 3B` on NVIDIA CUDA and Apple Silicon Metal 4 (`nanbeige`, `cli`):**
+  - Implemented opt-in (`default: off`) zero-weight dual-loop (`B = 2`) pipelined self-speculation (`arXiv:2612.25599`) across `NanbeigeCudaEngine` (`early_loop_prime` + CUDA-Graph-captured `early_loop_step`) and `NanbeigeMetalEngine` (bounds-checked `Arg::BufferOffset` `*_at` dispatch, zero new PTX or MSL kernels): verifies the primed token in Loop 1 at position `pos` while simultaneously executing Loop 0 for the candidate draft token at `pos + 1` in one weight pass, advancing `self.pos += 1` and preserving Loop-1 KV writes on every committed token.
+  - Works with both `F16` and `Q8_0` KV caches and active hot-swap LoRA adapters (clearing primed state cleanly before launches and on LoRA swap/reset/truncate), automatically falls back to single-token decode when `--deterministic`, `logprobs`, non-greedy sampling, JSON Schema guidance, or `--draft-gguf` (`DFlash2`) is active, and pauses/resumes cleanly around `near_think_cap`.
+  - Verified on real `Nanbeige4.3-3B-Q4_K_M.gguf` (`ctx = 4096`, `64` tok, `0` errors under `compute-sanitizer --tool memcheck`): exact `64/64` greedy token parity against standalone decode on both RTX 5070 Ti CUDA (`f16`: `116.6` standalone vs `90.4 tok/s` early-loop, `47.6%` accept; `q8_0`: `105.5` vs `87.0 tok/s`, `47.6%` accept) and Apple M6 Metal 4 (`f16`: `28.7` vs `21.4 tok/s`, `47.6%` accept; `q8_0`: `28.0` vs `21.3 tok/s`, `49.2%` accept). Because break-even is `~65%` acceptance, `--early-loop-draft` stays opt-in for untrained base checkpoints and is ready for Loop-0 self-distilled checkpoints (`Thulite 3B`).
+
 ## [0.10.0] - 2026-12-17
 
 ### Added

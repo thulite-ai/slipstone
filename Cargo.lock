@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "slipstone"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "slipstone-engine",
  "slipstone-text",
@@ -12,11 +12,11 @@ dependencies = [
 
 [[package]]
 name = "slipstone-engine"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "slipstone-text",
 ]
 
 [[package]]
 name = "slipstone-text"
-version = "0.10.0"
+version = "0.11.0"

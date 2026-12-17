@@ -107,6 +107,8 @@ Measured on the exact `0.10.0` release binaries (`10.45 MiB` Linux x86_64 ELF PI
 
 \* Sampled `DFlash2` (`--sampled-draft`) performs exact full-vocabulary Leviathan/Chen rejection sampling and residual draws over the `f64` target distribution chain (lossless with respect to the `f64` chain; unpenalized non-speculative sampling uses the `f32` chain, differing by `~1e-7..1e-6` relative). On CUDA, `B = 1` dedicated GEMV and fused `Q4_K` SwiGLU preserve bit-exact FMA order against `B = 2..=16` GEMM while `B > 16` prefill uses `64×64` BF16 Tensor Cores (`--deterministic` forces single-token `SamePath`). Metal 4 uses vectorized `B = 1` FP32 GEMV and pure-FP32 `simdgroup_float8x8` tiled GEMM for `B = 2..=8`.
 
+In `0.11.0` (`10.48 MiB` Linux x86_64 ELF PIE and `4.74 MiB` macOS arm64 Mach-O), opt-in `--early-loop-draft` (`B = 2` zero-weight pipelined self-speculation, `0` `compute-sanitizer` errors) verified **`64/64` exact greedy token parity** against standalone decode on untrained base `Nanbeige4.3-3B-Q4_K_M.gguf` across both RTX 5070 Ti CUDA (`f16`: `116.6` vs `90.4 tok/s`, `47.6%` accept; `q8_0`: `105.5` vs `87.0 tok/s`, `47.6%` accept) and Apple M6 Metal 4 (`f16`: `28.7` vs `21.4 tok/s`, `47.6%` accept; `q8_0`: `28.0` vs `21.3 tok/s`, `49.2%` accept). Because break-even is `~65%` acceptance, `--early-loop-draft` defaults off for untrained base checkpoints and is designed for Loop-0 self-distilled 2-loop checkpoints.
+
 ---
 
 ## Inkling 2 Mini on NVIDIA RTX 5070 Ti 16 GB, CUDA, 196K ctx (`dspark Q8_0`)
