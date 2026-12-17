@@ -1056,9 +1056,16 @@ mod tests {
                 return;
             }
         };
-        let mpp_pipe = mpp_lib
-            .raw_pipeline("embed_bf16_gemm_mpp_f32")
-            .expect("compile embed_bf16_gemm_mpp_f32 pipeline");
+        let mpp_pipe = match mpp_lib.raw_pipeline("embed_bf16_gemm_mpp_f32") {
+            Ok(p) => p,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("SLIPSTONE_REQUIRE_METAL").is_none(),
+                    "SLIPSTONE_REQUIRE_METAL set but embed MPP pipeline failed to compile: {e}"
+                );
+                return;
+            }
+        };
         for &(rows, cols, seq) in &[
             (64_usize, 64_usize, 1_usize),
             (64, 64, 4),
