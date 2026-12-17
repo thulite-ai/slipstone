@@ -41,7 +41,7 @@ use super::metal::{
 use super::ptq1::{
     BonsaiConfig, BonsaiGguf, EmbedWeightFormat, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_PTQ1_0,
     GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_TQ1_0, HadamardSignMode,
-    HeadWeightFormat, PTQ1_0_BLOCK_BYTES, QK_PTQ1_0, TrunkLinearFormat,
+    HeadWeightFormat, PTQ1_0_BLOCK_BYTES, QK_PTQ1_0, TrunkLinearFormat, repack_tq1_0_to_ptq1_0,
 };
 use super::twig::{
     DEFAULT_TWIG_NODES, MAX_TWIG_LEVEL_WIDTH, NO_CHILD, TwigDraftLevel, TwigTree,
@@ -248,19 +248,51 @@ fn upload_trunk_linear(
     expected_dims: &[usize],
     total_bytes: &mut usize,
 ) -> Result<Buffer, Refusal> {
-    let expected_type = match fmt {
-        TrunkLinearFormat::Ptq1_0 => GGML_TYPE_PTQ1_0,
-        TrunkLinearFormat::Tq1_0 => GGML_TYPE_TQ1_0,
-    };
-    upload_raw(
-        dev,
-        gguf,
-        f,
-        name,
-        expected_type,
-        expected_dims,
-        total_bytes,
-    )
+    match fmt {
+        TrunkLinearFormat::Ptq1_0 => upload_raw(
+            dev,
+            gguf,
+            f,
+            name,
+            GGML_TYPE_PTQ1_0,
+            expected_dims,
+            total_bytes,
+        ),
+        TrunkLinearFormat::Tq1_0 => {
+            let entry = gguf.tensors.get(name).ok_or_else(|| {
+                shape("bonsai_metal_load", format!("missing TQ1_0 tensor {name}"))
+            })?;
+            if entry.ggml_type != GGML_TYPE_TQ1_0 {
+                return Err(shape(
+                    "bonsai_metal_load",
+                    format!("expected TQ1_0 tensor {name}"),
+                ));
+            }
+            if entry.dims != expected_dims {
+                return Err(shape(
+                    "bonsai_metal_load",
+                    format!(
+                        "tensor {name}: expected dims {expected_dims:?}, got {:?}",
+                        entry.dims
+                    ),
+                ));
+            }
+            let k = *entry
+                .dims
+                .first()
+                .ok_or_else(|| shape("bonsai_metal_load", "missing k dim"))?;
+            let rows = *entry
+                .dims
+                .get(1)
+                .ok_or_else(|| shape("bonsai_metal_load", "missing rows dim"))?;
+            let raw = gguf.read_raw(f, name)?;
+            let repacked = repack_tq1_0_to_ptq1_0(&raw, rows, k)?;
+            let buf = dev.buffer(repacked.len())?;
+            buf.upload(&repacked)?;
+            *total_bytes = total_bytes.saturating_add(buf.bytes());
+            Ok(buf)
+        }
+    }
 }
 
 struct GdnLayerWeights {
@@ -1984,6 +2016,14 @@ impl BonsaiMetalEngine {
         }
     }
 
+    /// Original trunk quantization format stored in the GGUF file (`TQ1_0` checkpoints
+    /// are losslessly bit-exact repacked into `PTQ1_0` at load time for fused SwiGLU and
+    /// Metal 4 MPP32 Tensor Core acceleration).
+    #[must_use]
+    pub const fn trunk_format(&self) -> TrunkLinearFormat {
+        self.trunk_format
+    }
+
     fn encode_trunk_linear(
         &self,
         batch: &mut CommandBatch<'_>,
@@ -1994,23 +2034,13 @@ impl BonsaiMetalEngine {
         k: usize,
         bs: usize,
     ) -> Result<(), Refusal> {
-        match self.trunk_format {
-            TrunkLinearFormat::Ptq1_0 => {
-                if bs == 1 {
-                    self.kernels.encode_ptq1_0_gemv(batch, w, x, y, rows, k)
-                } else {
-                    self.kernels
-                        .encode_ptq1_0_gemm_b(batch, w, x, y, rows, k, bs)
-                }
-            }
-            TrunkLinearFormat::Tq1_0 => {
-                if bs == 1 {
-                    self.kernels.encode_tq1_0_gemv_b(batch, w, x, y, rows, k, 1)
-                } else {
-                    self.kernels
-                        .encode_tq1_0_gemm_b(batch, w, x, y, rows, k, bs)
-                }
-            }
+        // Both native `PTQ1_0` and bit-exact repacked `TQ1_0 -> PTQ1_0` trunk weights
+        // execute the fast `PTQ1_0` GEMV / Metal 4 MPP32 GEMM pipeline.
+        if bs == 1 {
+            self.kernels.encode_ptq1_0_gemv(batch, w, x, y, rows, k)
+        } else {
+            self.kernels
+                .encode_ptq1_0_gemm_b(batch, w, x, y, rows, k, bs)
         }
     }
 
@@ -2050,54 +2080,26 @@ impl BonsaiMetalEngine {
             )?;
             self.kernels
                 .encode_swiglu(batch, g_tmp, u_tmp, &self.scratch.ffn_mid, bs * ffn)
-        } else if self.trunk_format == TrunkLinearFormat::Ptq1_0 {
-            if bs == 1 {
-                self.kernels.encode_ptq1_0_gemv_swiglu(
-                    batch,
-                    layer.ffn_gate(),
-                    layer.ffn_up(),
-                    x_in,
-                    &self.scratch.ffn_mid,
-                    ffn,
-                    hid,
-                )
-            } else {
-                self.kernels.encode_ptq1_0_gemm_swiglu_b(
-                    batch,
-                    layer.ffn_gate(),
-                    layer.ffn_up(),
-                    x_in,
-                    &self.scratch.ffn_mid,
-                    ffn,
-                    hid,
-                    bs,
-                )
-            }
-        } else {
-            self.encode_trunk_linear(
+        } else if bs == 1 {
+            self.kernels.encode_ptq1_0_gemv_swiglu(
                 batch,
                 layer.ffn_gate(),
-                x_in,
-                &self.scratch.ffn_mid,
-                ffn,
-                hid,
-                bs,
-            )?;
-            self.encode_trunk_linear(
-                batch,
                 layer.ffn_up(),
                 x_in,
-                &self.scratch.rot_17408,
+                &self.scratch.ffn_mid,
+                ffn,
+                hid,
+            )
+        } else {
+            self.kernels.encode_ptq1_0_gemm_swiglu_b(
+                batch,
+                layer.ffn_gate(),
+                layer.ffn_up(),
+                x_in,
+                &self.scratch.ffn_mid,
                 ffn,
                 hid,
                 bs,
-            )?;
-            self.kernels.encode_swiglu(
-                batch,
-                &self.scratch.ffn_mid,
-                &self.scratch.rot_17408,
-                &self.scratch.ffn_mid,
-                bs * ffn,
             )
         }
     }

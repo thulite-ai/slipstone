@@ -49,7 +49,7 @@ use super::{open_pinned_gguf, ptx_ops, ptx_quant, verify_and_fingerprint_pinned_
 use KernelParam::{F32, Pointer as P, U32};
 
 /// Maximum tokens processed per prefill chunk.
-pub const MAX_PREFILL_BATCH: usize = 64;
+pub const MAX_PREFILL_BATCH: usize = 128;
 
 /// Maximum tokens processed per verify/speculative batch.
 pub const MAX_VERIFY_BATCH: usize = 16;
@@ -57,8 +57,9 @@ pub const MAX_VERIFY_BATCH: usize = 16;
 /// Split-K partitions for `B <= 8` decode/verify GQA FlashAttention.
 const ATTN_SPLITS_DECODE: usize = 16;
 
-/// Split-K partitions for `B > 8` prefill GQA FlashAttention.
-const ATTN_SPLITS_PREFILL: usize = 4;
+/// Split-K partitions for `B > MAX_VERIFY_BATCH` prefill GQA FlashAttention
+/// (`1` writes normalized outputs directly to `out`, skipping `part_o` & combine).
+const ATTN_SPLITS_PREFILL: usize = 1;
 
 /// Maximum `batch * n_splits` partials stored in attention scratch.
 const ATTN_MAX_PARTIALS_PER_HEAD: usize = {
@@ -81,6 +82,8 @@ pub const NANBEIGE_OPS_PTX: ApprovedPtx = ApprovedPtx::new("nanbeige-ops", ptx_o
 
 const P_EMBED: &[KernelParam] = &[P, P, P, U32, U32, U32];
 const P_GEMM: &[KernelParam] = &[P, P, P, U32, U32, U32];
+const P_GEMV: &[KernelParam] = &[P, P, P, U32, U32];
+const P_GEMV_SWIGLU: &[KernelParam] = &[P, P, P, P, U32, U32];
 const P_RMS: &[KernelParam] = &[P, P, P, U32, U32, F32];
 const P_ARMS: &[KernelParam] = &[P, P, P, P, U32, U32, F32];
 const P_ADD: &[KernelParam] = &[P, P, U32];
@@ -101,7 +104,7 @@ const P_TK1: &[KernelParam] = &[P, P, P, U32, U32, U32];
 const P_TK2: &[KernelParam] = &[P, P, P, P, U32, U32, U32];
 
 /// Every `.entry` of [`NANBEIGE_QUANT_PTX`], in source order.
-pub const QUANT_ENTRIES: [EntrySpec; 12] = [
+pub const QUANT_ENTRIES: [EntrySpec; 20] = [
     EntrySpec {
         name: "nb_embed_q4k_f32",
         params: P_EMBED,
@@ -148,6 +151,38 @@ pub const QUANT_ENTRIES: [EntrySpec; 12] = [
     },
     EntrySpec {
         name: "nb_bf16_gemm_f32",
+        params: P_GEMM,
+    },
+    EntrySpec {
+        name: "nb_q4k_gemv_f32",
+        params: P_GEMV,
+    },
+    EntrySpec {
+        name: "nb_q5k_gemv_f32",
+        params: P_GEMV,
+    },
+    EntrySpec {
+        name: "nb_q6k_gemv_f32",
+        params: P_GEMV,
+    },
+    EntrySpec {
+        name: "nb_q8_0_gemv_f32",
+        params: P_GEMV,
+    },
+    EntrySpec {
+        name: "nb_q4k_gemv_swiglu_f32",
+        params: P_GEMV_SWIGLU,
+    },
+    EntrySpec {
+        name: "nb_q4k_gemm_tc_f32",
+        params: P_GEMM,
+    },
+    EntrySpec {
+        name: "nb_q5k_gemm_tc_f32",
+        params: P_GEMM,
+    },
+    EntrySpec {
+        name: "nb_q6k_gemm_tc_f32",
         params: P_GEMM,
     },
 ];
@@ -261,6 +296,14 @@ pub struct NanbeigeCudaKernels {
     gemm_q8_0: Function,
     gemm_f16: Function,
     gemm_bf16: Function,
+    gemv_q4k: Function,
+    gemv_q5k: Function,
+    gemv_q6k: Function,
+    gemv_q8_0: Function,
+    gemv_q4k_swiglu: Function,
+    gemm_tc_q4k: Function,
+    gemm_tc_q5k: Function,
+    gemm_tc_q6k: Function,
     rmsnorm: Function,
     add_rmsnorm: Function,
     add: Function,
@@ -314,6 +357,15 @@ impl NanbeigeCudaKernels {
         let gemm_q8_0 = mod_quant.function_typed("nb_q8_0_gemm_f32", P_GEMM.to_vec())?;
         let gemm_f16 = mod_quant.function_typed("nb_f16_gemm_f32", P_GEMM.to_vec())?;
         let gemm_bf16 = mod_quant.function_typed("nb_bf16_gemm_f32", P_GEMM.to_vec())?;
+        let gemv_q4k = mod_quant.function_typed("nb_q4k_gemv_f32", P_GEMV.to_vec())?;
+        let gemv_q5k = mod_quant.function_typed("nb_q5k_gemv_f32", P_GEMV.to_vec())?;
+        let gemv_q6k = mod_quant.function_typed("nb_q6k_gemv_f32", P_GEMV.to_vec())?;
+        let gemv_q8_0 = mod_quant.function_typed("nb_q8_0_gemv_f32", P_GEMV.to_vec())?;
+        let gemv_q4k_swiglu =
+            mod_quant.function_typed("nb_q4k_gemv_swiglu_f32", P_GEMV_SWIGLU.to_vec())?;
+        let gemm_tc_q4k = mod_quant.function_typed("nb_q4k_gemm_tc_f32", P_GEMM.to_vec())?;
+        let gemm_tc_q5k = mod_quant.function_typed("nb_q5k_gemm_tc_f32", P_GEMM.to_vec())?;
+        let gemm_tc_q6k = mod_quant.function_typed("nb_q6k_gemm_tc_f32", P_GEMM.to_vec())?;
 
         let rmsnorm = mod_ops.function_typed("nb_rmsnorm_f32", P_RMS.to_vec())?;
         let add_rmsnorm = mod_ops.function_typed("nb_add_rmsnorm_f32", P_ARMS.to_vec())?;
@@ -346,6 +398,14 @@ impl NanbeigeCudaKernels {
             gemm_q8_0,
             gemm_f16,
             gemm_bf16,
+            gemv_q4k,
+            gemv_q5k,
+            gemv_q6k,
+            gemv_q8_0,
+            gemv_q4k_swiglu,
+            gemm_tc_q4k,
+            gemm_tc_q5k,
+            gemm_tc_q6k,
             rmsnorm,
             add_rmsnorm,
             add,
@@ -405,7 +465,88 @@ impl NanbeigeCudaKernels {
     }
 
     /// Launch quantized batched matrix multiply `y[b, r] = dot(W[r], x[b])`.
+    ///
+    /// Dispatches to:
+    /// - Dedicated low-register `B = 1` GEMV (`nb_{q4k,q5k,q6k,q8_0}_gemv_f32`), bit-identical
+    ///   to `nb_*_gemm_f32`.
+    /// - `64×64` BF16 Tensor Core GEMM (`nb_{q4k,q5k,q6k}_gemm_tc_f32`) for wide prefill
+    ///   (`batch > MAX_VERIFY_BATCH`, `rows % 64 == 0`, `cols % 256 == 0`).
+    /// - Low-register FP32 batched GEMM (`nb_*_gemm_f32`) for verify (`B <= MAX_VERIFY_BATCH`)
+    ///   and unaligned shapes.
     pub fn gemm(
+        &self,
+        stream: &Stream,
+        w: &DevQuantMatrix,
+        x: &Buffer,
+        y: &Buffer,
+        batch: usize,
+    ) -> Result<(), Refusal> {
+        if batch == 1 {
+            let gemv_fn = match w.kind {
+                GgmlQuantKind::Q4K => Some(&self.gemv_q4k),
+                GgmlQuantKind::Q5K => Some(&self.gemv_q5k),
+                GgmlQuantKind::Q6K => Some(&self.gemv_q6k),
+                GgmlQuantKind::Q8_0 => Some(&self.gemv_q8_0),
+                GgmlQuantKind::F16 | GgmlQuantKind::Bf16 | GgmlQuantKind::F32 => None,
+            };
+            if let Some(func) = gemv_fn {
+                let gx = (w.rows as usize).div_ceil(4);
+                let dims = LaunchDims {
+                    grid: [u32_of(gx)?, 1, 1],
+                    block: [128, 1, 1],
+                    shared_mem_bytes: 0,
+                };
+                let args = [
+                    Arg::Buffer(w.bytes.buffer()),
+                    Arg::Buffer(x),
+                    Arg::Buffer(y),
+                    Arg::U32(w.rows),
+                    Arg::U32(w.cols),
+                ];
+                return func.launch_dims(Some(stream), dims, &args);
+            }
+        }
+
+        if batch > MAX_VERIFY_BATCH
+            && (w.rows as usize).is_multiple_of(64)
+            && (w.cols as usize).is_multiple_of(256)
+        {
+            let tc_fn = match w.kind {
+                GgmlQuantKind::Q4K => Some(&self.gemm_tc_q4k),
+                GgmlQuantKind::Q5K => Some(&self.gemm_tc_q5k),
+                GgmlQuantKind::Q6K => Some(&self.gemm_tc_q6k),
+                GgmlQuantKind::Q8_0
+                | GgmlQuantKind::F16
+                | GgmlQuantKind::Bf16
+                | GgmlQuantKind::F32 => None,
+            };
+            if let Some(func) = tc_fn {
+                let dims = LaunchDims {
+                    grid: [
+                        u32_of((w.rows as usize) / 64)?,
+                        u32_of(batch.div_ceil(64))?,
+                        1,
+                    ],
+                    block: [128, 1, 1],
+                    shared_mem_bytes: 0,
+                };
+                let args = [
+                    Arg::Buffer(w.bytes.buffer()),
+                    Arg::Buffer(x),
+                    Arg::Buffer(y),
+                    Arg::U32(w.rows),
+                    Arg::U32(w.cols),
+                    Arg::U32(u32_of(batch)?),
+                ];
+                return func.launch_dims(Some(stream), dims, &args);
+            }
+        }
+
+        self.gemm_fp32(stream, w, x, y, batch)
+    }
+
+    /// Launch exact FP32 batched GEMM (`nb_*_gemm_f32`) directly without `B = 1` or TC dispatch.
+    pub fn gemm_fp32(
         &self,
         stream: &Stream,
         w: &DevQuantMatrix,
@@ -443,6 +584,42 @@ impl NanbeigeCudaKernels {
             Arg::U32(u32_of(batch)?),
         ];
         func.launch_dims(Some(stream), dims, &args)
+    }
+
+    /// Launch fused `B = 1` Q4_K gate+up GEMV + `SwiGLU`: `out[r] = silu(dot(Wg[r], x)) * dot(Wu[r], x)`.
+    pub fn gemv_q4k_swiglu(
+        &self,
+        stream: &Stream,
+        w_gate: &DevQuantMatrix,
+        w_up: &DevQuantMatrix,
+        x: &Buffer,
+        out: &Buffer,
+    ) -> Result<(), Refusal> {
+        if w_gate.kind != GgmlQuantKind::Q4K
+            || w_up.kind != GgmlQuantKind::Q4K
+            || w_gate.rows != w_up.rows
+            || w_gate.cols != w_up.cols
+        {
+            return Err(shape(
+                "nanbeige gemv_q4k_swiglu",
+                "gate and up matrices must be matching Q4_K shapes",
+            ));
+        }
+        let gx = (w_gate.rows as usize).div_ceil(4);
+        let dims = LaunchDims {
+            grid: [u32_of(gx)?, 1, 1],
+            block: [128, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        let args = [
+            Arg::Buffer(w_gate.bytes.buffer()),
+            Arg::Buffer(w_up.bytes.buffer()),
+            Arg::Buffer(x),
+            Arg::Buffer(out),
+            Arg::U32(w_gate.rows),
+            Arg::U32(w_gate.cols),
+        ];
+        self.gemv_q4k_swiglu.launch_dims(Some(stream), dims, &args)
     }
 
     /// Launch `RMSNorm`.
@@ -603,17 +780,24 @@ impl NanbeigeCudaKernels {
         n_splits: usize,
         causal: bool,
     ) -> Result<(), Refusal> {
+        if head_dim == 0 || head_dim > 128 || !head_dim.is_multiple_of(4) {
+            return Err(shape(
+                "nanbeige gqa_attn",
+                format!("unsupported head_dim {head_dim}"),
+            ));
+        }
         let scale = 1.0_f32 / (head_dim as f32).sqrt();
         let dims_sk = LaunchDims {
             grid: [u32_of(n_heads)?, u32_of(n_splits)?, u32_of(batch)?],
-            block: [128, 1, 1],
+            block: [32, 1, 1],
             shared_mem_bytes: 0,
         };
+        let dst_po = if n_splits == 1 { out } else { part_o };
         let args_sk = [
             Arg::Buffer(q),
             Arg::Buffer(k_cache),
             Arg::Buffer(v_cache),
-            Arg::Buffer(part_o),
+            Arg::Buffer(dst_po),
             Arg::Buffer(part_m),
             Arg::Buffer(part_l),
             Arg::Buffer(pos_ptr),
@@ -629,6 +813,9 @@ impl NanbeigeCudaKernels {
         ];
         self.attn_splitk
             .launch_dims(Some(stream), dims_sk, &args_sk)?;
+        if n_splits == 1 {
+            return Ok(());
+        }
 
         let dims_cb = LaunchDims {
             grid: [u32_of(n_heads)?, u32_of(batch)?, 1],
@@ -1436,21 +1623,34 @@ impl NanbeigeCudaEngine {
                 eps,
             )?;
 
-            k.gemm(
-                stream,
-                &lw.ffn_gate,
-                s.normed.buffer(),
-                s.gate.buffer(),
-                batch,
-            )?;
-            k.gemm(stream, &lw.ffn_up, s.normed.buffer(), s.up.buffer(), batch)?;
-            k.swiglu(
-                stream,
-                s.gate.buffer(),
-                s.up.buffer(),
-                s.gate.buffer(),
-                batch * ffn,
-            )?;
+            if batch == 1
+                && lw.ffn_gate.kind == GgmlQuantKind::Q4K
+                && lw.ffn_up.kind == GgmlQuantKind::Q4K
+            {
+                k.gemv_q4k_swiglu(
+                    stream,
+                    &lw.ffn_gate,
+                    &lw.ffn_up,
+                    s.normed.buffer(),
+                    s.gate.buffer(),
+                )?;
+            } else {
+                k.gemm(
+                    stream,
+                    &lw.ffn_gate,
+                    s.normed.buffer(),
+                    s.gate.buffer(),
+                    batch,
+                )?;
+                k.gemm(stream, &lw.ffn_up, s.normed.buffer(), s.up.buffer(), batch)?;
+                k.swiglu(
+                    stream,
+                    s.gate.buffer(),
+                    s.up.buffer(),
+                    s.gate.buffer(),
+                    batch * ffn,
+                )?;
+            }
             k.gemm(
                 stream,
                 &lw.ffn_down,
@@ -3095,6 +3295,348 @@ mod tests {
         assert_eq!(oi[1], 100 + 18 * 17);
         assert_eq!(oi[16], 200);
         assert_eq!(oi[17], 200 + 13);
+    }
+
+    #[test]
+    fn cuda_gemv_bit_exact_fused_swiglu_and_tensor_core_prefill() {
+        let Ok(cuda) = Cuda::load() else {
+            return;
+        };
+        let Ok(ctx) = cuda.device(0).and_then(|d| d.context()) else {
+            return;
+        };
+        let kernels = NanbeigeCudaKernels::load(&ctx).unwrap();
+        let stream = ctx.stream().unwrap();
+
+        let rows = 128_usize;
+        let cols = 512_usize;
+
+        let build_mat = |kind: GgmlQuantKind, salt: u32| -> GgmlQuantMatrix {
+            let mut bytes = Vec::new();
+            let nb = cols / kind.block_elems();
+            for r in 0..rows {
+                for b in 0..nb {
+                    let seed = (r as u32)
+                        .wrapping_mul(131)
+                        .wrapping_add((b as u32).wrapping_mul(17))
+                        .wrapping_add(salt);
+                    match kind {
+                        GgmlQuantKind::Q4K => {
+                            let mut blk = [0_u8; GGML_Q4_K_BLOCK_BYTES];
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.15).to_le_bytes());
+                            blk[2..4].copy_from_slice(&f32_to_f16(0.08).to_le_bytes());
+                            for i in 4..16 {
+                                blk[i] = ((seed.wrapping_mul(29) + i as u32 * 7) & 0xFF) as u8;
+                            }
+                            for i in 16..144 {
+                                blk[i] = ((seed.wrapping_mul(13) + i as u32 * 11) & 0xFF) as u8;
+                            }
+                            bytes.extend_from_slice(&blk);
+                        }
+                        GgmlQuantKind::Q5K => {
+                            let mut blk = [0_u8; GGML_Q5_K_BLOCK_BYTES];
+                            blk[0..2].copy_from_slice(&f32_to_f16(0.12).to_le_bytes());
+                            blk[2..4].copy_from_slice(&f32_to_f16(0.06).to_le_bytes());
+                            for i in 4..176 {
+                                blk[i] = ((seed.wrapping_mul(31) + i as u32 * 5) & 0xFF) as u8;
+                            }
+                            bytes.extend_from_slice(&blk);
+                        }
+                        GgmlQuantKind::Q6K => {
+                            let mut blk = [0_u8; GGML_Q6_K_BLOCK_BYTES];
+                            for i in 0..208 {
+                                blk[i] = ((seed.wrapping_mul(19) + i as u32 * 13) & 0xFF) as u8;
+                            }
+                            blk[208..210].copy_from_slice(&f32_to_f16(0.04).to_le_bytes());
+                            bytes.extend_from_slice(&blk);
+                        }
+                        GgmlQuantKind::Q8_0 => {
+                            let mut vals = [0.0_f32; 32];
+                            for i in 0..32 {
+                                vals[i] = (((seed + i as u32 * 7) % 41) as f32 - 20.0) * 0.03;
+                            }
+                            bytes.extend_from_slice(&quantize_block_q8_0(&vals));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            GgmlQuantMatrix::from_bytes(kind, rows, cols, bytes).unwrap()
+        };
+
+        let x1: Vec<f32> = (0..cols)
+            .map(|i| ((i % 31) as f32 - 15.0) * 0.025)
+            .collect();
+        let d_x1 = DeviceSlice::<f32>::upload(&ctx, &x1).unwrap();
+        let mut x8 = Vec::with_capacity(8 * cols);
+        for b in 0..8 {
+            if b == 5 {
+                x8.extend_from_slice(&x1);
+            } else {
+                x8.extend((0..cols).map(|i| (((i + b * 7) % 29) as f32 - 14.0) * 0.02));
+            }
+        }
+        let d_x8 = DeviceSlice::<f32>::upload(&ctx, &x8).unwrap();
+
+        // 1. Verify B=1 GEMV is bit-identical to B=1 and B=8 FP32 GEMM across Q4K/Q5K/Q6K/Q8_0.
+        for kind in [
+            GgmlQuantKind::Q4K,
+            GgmlQuantKind::Q5K,
+            GgmlQuantKind::Q6K,
+            GgmlQuantKind::Q8_0,
+        ] {
+            let host = build_mat(kind, 5);
+            let mut plan = DeviceArenaPlan::new(ARENA_SLAB_BYTES);
+            plan.reserve(host.bytes.len()).unwrap();
+            let mut arena = plan.allocate(&ctx).unwrap();
+            let dev_w = DevQuantMatrix::upload(&mut arena, &host).unwrap();
+
+            let d_yv = DeviceSlice::<f32>::scratch(&ctx, rows).unwrap();
+            let d_yg1 = DeviceSlice::<f32>::scratch(&ctx, rows).unwrap();
+            let d_yg8 = DeviceSlice::<f32>::scratch(&ctx, 8 * rows).unwrap();
+            kernels
+                .gemm(&stream, &dev_w, d_x1.buffer(), d_yv.buffer(), 1)
+                .unwrap();
+            kernels
+                .gemm_fp32(&stream, &dev_w, d_x1.buffer(), d_yg1.buffer(), 1)
+                .unwrap();
+            kernels
+                .gemm_fp32(&stream, &dev_w, d_x8.buffer(), d_yg8.buffer(), 8)
+                .unwrap();
+
+            let read_f32 = |buf: &DeviceSlice<f32>, n: usize| -> Vec<f32> {
+                let mut raw = vec![0_u8; n * 4];
+                buf.buffer().download_on(&stream, &mut raw).unwrap();
+                raw.chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect()
+            };
+            let yv = read_f32(&d_yv, rows);
+            let yg1 = read_f32(&d_yg1, rows);
+            let yg8 = read_f32(&d_yg8, 8 * rows);
+            for r in 0..rows {
+                assert_eq!(
+                    yv[r].to_bits(),
+                    yg1[r].to_bits(),
+                    "{kind:?} gemv vs gemm_fp32(B=1) r={r}: {} vs {}",
+                    yv[r],
+                    yg1[r]
+                );
+                assert_eq!(
+                    yv[r].to_bits(),
+                    yg8[5 * rows + r].to_bits(),
+                    "{kind:?} gemv vs gemm_fp32(B=8)[5] r={r}: {} vs {}",
+                    yv[r],
+                    yg8[5 * rows + r]
+                );
+            }
+
+            // 2. Tensor Core prefill GEMM for Q4K/Q5K/Q6K across unaligned B=17 and full tile B=64.
+            if matches!(
+                kind,
+                GgmlQuantKind::Q4K | GgmlQuantKind::Q5K | GgmlQuantKind::Q6K
+            ) {
+                let round_bf16 = |v: f32| -> f64 {
+                    let bits = u32::from(f32_to_bf16(v)) << 16;
+                    f64::from(f32::from_bits(bits))
+                };
+                let mut w_deq = vec![0.0_f32; rows * cols];
+                for r in 0..rows {
+                    host.dequant_row_into(r, &mut w_deq[r * cols..(r + 1) * cols])
+                        .unwrap();
+                }
+                for b in [17_usize, 64] {
+                    let xb: Vec<f32> = (0..b * cols)
+                        .map(|i| (((i * 13 + 3) % 37) as f32 - 18.0) * 0.02)
+                        .collect();
+                    let d_xb = DeviceSlice::<f32>::upload(&ctx, &xb).unwrap();
+                    let d_ytc = DeviceSlice::<f32>::scratch(&ctx, b * rows).unwrap();
+                    kernels
+                        .gemm(&stream, &dev_w, d_xb.buffer(), d_ytc.buffer(), b)
+                        .unwrap();
+                    let ytc = read_f32(&d_ytc, b * rows);
+                    for bi in 0..b {
+                        let x_row = &xb[bi * cols..(bi + 1) * cols];
+                        let y_ref = host.gemv_f64(x_row).unwrap();
+                        for r in 0..rows {
+                            let w_row = &w_deq[r * cols..(r + 1) * cols];
+                            let mut bf16_acc = 0.0_f64;
+                            let mut abs_sum = 0.0_f64;
+                            for c in 0..cols {
+                                bf16_acc += round_bf16(w_row[c]) * round_bf16(x_row[c]);
+                                abs_sum += (f64::from(w_row[c]) * f64::from(x_row[c])).abs();
+                            }
+                            let got = ytc[bi * rows + r];
+                            let bf16_err = (f64::from(got) - bf16_acc).abs();
+                            assert!(
+                                bf16_err <= 2e-3 + 1e-5 * abs_sum,
+                                "{kind:?} gemm_tc BF16-oracle mismatch B={b} bi={bi} r={r} gpu={got} bf16_ref={bf16_acc} err={bf16_err}"
+                            );
+                            let fp64_err = (f64::from(got) - f64::from(y_ref[r])).abs();
+                            assert!(
+                                fp64_err <= 0.01 + 0.008 * abs_sum,
+                                "{kind:?} gemm_tc f64-bound mismatch B={b} bi={bi} r={r} gpu={got} ref={} err={fp64_err} abs_sum={abs_sum}",
+                                y_ref[r]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Fused B=1 Q4_K SwiGLU must be bit-identical to separate gemm_fp32 + gemm_fp32 + swiglu.
+        let hg = build_mat(GgmlQuantKind::Q4K, 11);
+        let hu = build_mat(GgmlQuantKind::Q4K, 23);
+        let mut plan = DeviceArenaPlan::new(ARENA_SLAB_BYTES);
+        plan.reserve(hg.bytes.len()).unwrap();
+        plan.reserve(hu.bytes.len()).unwrap();
+        let mut arena = plan.allocate(&ctx).unwrap();
+        let dg = DevQuantMatrix::upload(&mut arena, &hg).unwrap();
+        let du = DevQuantMatrix::upload(&mut arena, &hu).unwrap();
+
+        let d_fused = DeviceSlice::<f32>::scratch(&ctx, rows).unwrap();
+        let d_g = DeviceSlice::<f32>::scratch(&ctx, rows).unwrap();
+        let d_u = DeviceSlice::<f32>::scratch(&ctx, rows).unwrap();
+        let d_sep = DeviceSlice::<f32>::scratch(&ctx, rows).unwrap();
+        kernels
+            .gemv_q4k_swiglu(&stream, &dg, &du, d_x1.buffer(), d_fused.buffer())
+            .unwrap();
+        kernels
+            .gemm_fp32(&stream, &dg, d_x1.buffer(), d_g.buffer(), 1)
+            .unwrap();
+        kernels
+            .gemm_fp32(&stream, &du, d_x1.buffer(), d_u.buffer(), 1)
+            .unwrap();
+        kernels
+            .swiglu(&stream, d_g.buffer(), d_u.buffer(), d_sep.buffer(), rows)
+            .unwrap();
+
+        let mut rf = vec![0_u8; rows * 4];
+        let mut rs = vec![0_u8; rows * 4];
+        d_fused.buffer().download_on(&stream, &mut rf).unwrap();
+        d_sep.buffer().download_on(&stream, &mut rs).unwrap();
+        assert_eq!(rf, rs, "nb_q4k_gemv_swiglu_f32 diverged from unfused path");
+    }
+
+    #[test]
+    fn cuda_gqa_attn_single_and_splitk_match_f64_reference() {
+        let Ok(cuda) = Cuda::load() else {
+            return;
+        };
+        let Ok(ctx) = cuda.device(0).and_then(|d| d.context()) else {
+            return;
+        };
+        let kernels = NanbeigeCudaKernels::load(&ctx).unwrap();
+        let stream = ctx.stream().unwrap();
+
+        let n_heads = 6_usize;
+        let n_kv_heads = 2_usize;
+        let head_dim = 128_usize;
+        let ctx_cap = 64_usize;
+        let pos0 = 11_usize;
+        let batch = 5_usize;
+        let seq_total = pos0 + batch;
+
+        let mut q = vec![0.0_f32; batch * n_heads * head_dim];
+        for (i, v) in q.iter_mut().enumerate() {
+            *v = (((i * 17 + 3) % 41) as f32 - 20.0) * 0.03;
+        }
+        let mut kc_f32 = vec![0.0_f32; ctx_cap * n_kv_heads * head_dim];
+        let mut vc_f32 = vec![0.0_f32; ctx_cap * n_kv_heads * head_dim];
+        let mut kc_u8 = vec![0_u8; kc_f32.len() * 2];
+        let mut vc_u8 = vec![0_u8; vc_f32.len() * 2];
+        for i in 0..kc_f32.len() {
+            let kv = (((i * 13 + 7) % 37) as f32 - 18.0) * 0.025;
+            let vv = (((i * 19 + 5) % 43) as f32 - 21.0) * 0.025;
+            let kh = f32_to_f16(kv);
+            let vh = f32_to_f16(vv);
+            kc_u8[i * 2..i * 2 + 2].copy_from_slice(&kh.to_le_bytes());
+            vc_u8[i * 2..i * 2 + 2].copy_from_slice(&vh.to_le_bytes());
+            kc_f32[i] = crate::gdn::ptq1::f16_to_f32(kh);
+            vc_f32[i] = crate::gdn::ptq1::f16_to_f32(vh);
+        }
+
+        let d_q = DeviceSlice::<f32>::upload(&ctx, &q).unwrap();
+        let d_kc = DeviceSlice::<u8>::upload(&ctx, &kc_u8).unwrap();
+        let d_vc = DeviceSlice::<u8>::upload(&ctx, &vc_u8).unwrap();
+        let d_pos = DeviceSlice::<u32>::upload(&ctx, &[pos0 as u32]).unwrap();
+        let d_po = DeviceSlice::<f32>::scratch(&ctx, batch * n_heads * 16 * head_dim).unwrap();
+        let d_pm = DeviceSlice::<f32>::scratch(&ctx, batch * n_heads * 16).unwrap();
+        let d_pl = DeviceSlice::<f32>::scratch(&ctx, batch * n_heads * 16).unwrap();
+        let d_out = DeviceSlice::<f32>::scratch(&ctx, batch * n_heads * head_dim).unwrap();
+
+        let scale = 1.0_f64 / (head_dim as f64).sqrt();
+        for causal in [true, false] {
+            for n_splits in [1_usize, 4, 16] {
+                kernels
+                    .gqa_attn(
+                        &stream,
+                        d_q.buffer(),
+                        d_kc.buffer(),
+                        d_vc.buffer(),
+                        d_po.buffer(),
+                        d_pm.buffer(),
+                        d_pl.buffer(),
+                        d_out.buffer(),
+                        d_pos.buffer(),
+                        batch,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        0,
+                        ctx_cap,
+                        n_splits,
+                        causal,
+                    )
+                    .unwrap();
+                let mut raw = vec![0_u8; batch * n_heads * head_dim * 4];
+                d_out.buffer().download_on(&stream, &mut raw).unwrap();
+                let got: Vec<f32> = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+
+                for b in 0..batch {
+                    let kv_end = if causal { pos0 + b + 1 } else { seq_total };
+                    for qh in 0..n_heads {
+                        let kvh = qh / (n_heads / n_kv_heads);
+                        let q_off = (b * n_heads + qh) * head_dim;
+                        let mut scores = Vec::with_capacity(kv_end);
+                        let mut max_s = f64::NEG_INFINITY;
+                        for t in 0..kv_end {
+                            let kv_off = (t * n_kv_heads + kvh) * head_dim;
+                            let mut dot = 0.0_f64;
+                            for d in 0..head_dim {
+                                dot += f64::from(q[q_off + d]) * f64::from(kc_f32[kv_off + d]);
+                            }
+                            let s = dot * scale;
+                            max_s = max_s.max(s);
+                            scores.push(s);
+                        }
+                        let mut sum_e = 0.0_f64;
+                        let mut weights = Vec::with_capacity(kv_end);
+                        for s in scores {
+                            let w = (s - max_s).exp();
+                            sum_e += w;
+                            weights.push(w);
+                        }
+                        for d in 0..head_dim {
+                            let mut acc = 0.0_f64;
+                            for (t, &w) in weights.iter().enumerate() {
+                                let kv_off = (t * n_kv_heads + kvh) * head_dim;
+                                acc += (w / sum_e) * f64::from(vc_f32[kv_off + d]);
+                            }
+                            let err = (f64::from(got[q_off + d]) - acc).abs();
+                            assert!(
+                                err < 1e-4,
+                                "gqa_attn causal={causal} splits={n_splits} b={b} qh={qh} d={d} gpu={} ref={acc} err={err}",
+                                got[q_off + d]
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

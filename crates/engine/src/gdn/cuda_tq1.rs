@@ -12,8 +12,10 @@
     reason = "bounds checked explicitly before every CUDA launch"
 )]
 
+use super::cuda_ptq1::Ptq1CudaKernels;
 use super::ptq1::{
-    FWHT_BLOCK, HadamardSignMode, Q2_K_BLOCK_BYTES, Q3_K_BLOCK_BYTES, QK_K, TQ1_0_BLOCK_BYTES,
+    FWHT_BLOCK, HadamardSignMode, Q2_K_BLOCK_BYTES, Q3_K_BLOCK_BYTES, QK_K, QK_PTQ1_0,
+    TQ1_0_BLOCK_BYTES,
 };
 use super::ptx_tq1;
 use crate::Refusal;
@@ -28,7 +30,7 @@ use KernelParam::{Pointer as P, U32};
 pub const TQ1_PTX: ApprovedPtx = ApprovedPtx::new("bonsai-tq1-v1", ptx_tq1::TEXT);
 
 /// Every `.entry` of [`TQ1_PTX`], in source order.
-pub const TQ1_ENTRIES: [EntrySpec; 6] = [
+pub const TQ1_ENTRIES: [EntrySpec; 8] = [
     EntrySpec {
         name: "fwht_1024_mode_f32",
         params: &[P, P, P, U32, U32, U32],
@@ -53,6 +55,14 @@ pub const TQ1_ENTRIES: [EntrySpec; 6] = [
         name: "gdn_alpha_beta_decay_f16",
         params: &[P, P, P, P, P, P, P, U32, U32, U32],
     },
+    EntrySpec {
+        name: "fwht_1024_mode_quant_ptq1_f32",
+        params: &[P, P, P, U32, U32, U32],
+    },
+    EntrySpec {
+        name: "fwht_1024_mode_swiglu_quant_ptq1_f32",
+        params: &[P, P, P, P, U32, U32, U32],
+    },
 ];
 
 const FWHT_MODE: usize = 0;
@@ -61,6 +71,8 @@ const Q3_K_GEMV: usize = 2;
 const TQ1_GEMV: usize = 3;
 const TQ1_GEMM_TC: usize = 4;
 const GDN_ALPHA_BETA_F16: usize = 5;
+const FWHT_MODE_QUANT_PTQ1: usize = 6;
+const FWHT_MODE_SWIGLU_QUANT_PTQ1: usize = 7;
 
 /// Bitmask flags passed to `fwht_1024_mode_f32`.
 const MODE_PRE_SIGN: u32 = 1 << 0;
@@ -454,6 +466,106 @@ impl Tq1CudaKernels {
                 Arg::U32(u32_of(nv)?),
                 Arg::U32(u32_of(k)?),
                 Arg::U32(u32_of(batch)?),
+            ],
+        )
+    }
+
+    /// Launch fused normalized Sylvester `FWHT_1024` (with `Identity` / `Explicit` /
+    /// `ExplicitPost` sign mode and optional `gdn_v_grouped` permutation) + lane-packed
+    /// `Q8_PTQ` quantization directly for `PTQ1_0_PACK16` Tensor Core kernels.
+    pub fn fwht_1024_mode_quant_ptq1(
+        &self,
+        stream: &Stream,
+        x: &DeviceSlice<f32>,
+        signs: &DeviceSlice<f32>,
+        out_q8: &mut DeviceSlice<u8>,
+        k: usize,
+        batch: usize,
+        sign_mode: HadamardSignMode,
+        gdn_perm: bool,
+    ) -> Result<(), Refusal> {
+        let kn = "fwht_1024_mode_quant_ptq1";
+        if k == 0 || !k.is_multiple_of(FWHT_BLOCK) || batch == 0 {
+            return Err(shape(
+                kn,
+                "k must be a positive multiple of 1024 and batch > 0",
+            ));
+        }
+        if gdn_perm && k != 6144 {
+            return Err(shape(kn, "gdn_perm requires k == 6144"));
+        }
+        let x_elems = batch.checked_mul(k).ok_or(Refusal::Size)?;
+        let need_q8 = Ptq1CudaKernels::pack16_x_bytes(k / QK_PTQ1_0, batch);
+        if x.len() < x_elems || out_q8.len() < need_q8 {
+            return Err(shape(kn, "x or out_q8 too small"));
+        }
+        exact_len(kn, "signs", Some(k), signs.len())?;
+        let flags = hadamard_mode_flags(sign_mode, gdn_perm);
+        let dims = LaunchDims {
+            grid: [u32_of(k / FWHT_BLOCK)?, u32_of(batch)?, 1],
+            block: [256, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        self.go(
+            FWHT_MODE_QUANT_PTQ1,
+            stream,
+            dims,
+            &[
+                x.arg(),
+                signs.arg(),
+                out_q8.arg(),
+                Arg::U32(u32_of(k)?),
+                Arg::U32(u32_of(batch)?),
+                Arg::U32(flags),
+            ],
+        )
+    }
+
+    /// Launch fused `SwiGLU(gate, up)` + normalized Sylvester `FWHT_1024` (with
+    /// `Identity` / `Explicit` / `ExplicitPost` sign mode) + lane-packed `Q8_PTQ`
+    /// quantization directly for `PTQ1_0_PACK16` Tensor Core kernels.
+    pub fn fwht_1024_mode_swiglu_quant_ptq1(
+        &self,
+        stream: &Stream,
+        gate: &DeviceSlice<f32>,
+        up: &DeviceSlice<f32>,
+        signs: &DeviceSlice<f32>,
+        out_q8: &mut DeviceSlice<u8>,
+        k: usize,
+        batch: usize,
+        sign_mode: HadamardSignMode,
+    ) -> Result<(), Refusal> {
+        let kn = "fwht_1024_mode_swiglu_quant_ptq1";
+        if k == 0 || !k.is_multiple_of(FWHT_BLOCK) || batch == 0 {
+            return Err(shape(
+                kn,
+                "k must be a positive multiple of 1024 and batch > 0",
+            ));
+        }
+        let x_elems = batch.checked_mul(k).ok_or(Refusal::Size)?;
+        let need_q8 = Ptq1CudaKernels::pack16_x_bytes(k / QK_PTQ1_0, batch);
+        if gate.len() < x_elems || up.len() < x_elems || out_q8.len() < need_q8 {
+            return Err(shape(kn, "gate, up, or out_q8 too small"));
+        }
+        exact_len(kn, "signs", Some(k), signs.len())?;
+        let flags = hadamard_mode_flags(sign_mode, false);
+        let dims = LaunchDims {
+            grid: [u32_of(k / FWHT_BLOCK)?, u32_of(batch)?, 1],
+            block: [256, 1, 1],
+            shared_mem_bytes: 0,
+        };
+        self.go(
+            FWHT_MODE_SWIGLU_QUANT_PTQ1,
+            stream,
+            dims,
+            &[
+                gate.arg(),
+                up.arg(),
+                signs.arg(),
+                out_q8.arg(),
+                Arg::U32(u32_of(k)?),
+                Arg::U32(u32_of(batch)?),
+                Arg::U32(flags),
             ],
         )
     }
@@ -923,5 +1035,165 @@ mod tests {
         drop(s1);
         drop(s2);
         assert_eq!(ctx.live_allocations(), (before_cnt, before_bytes));
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end GPU test comparing fused FWHT+Q8_PTQ and fused SwiGLU+FWHT+Q8_PTQ across all 4 sign modes"
+    )]
+    fn cuda_fwht_mode_quant_ptq1_and_swiglu_match_two_stage_reference() {
+        let Some((ctx, stream)) = cuda_ctx() else {
+            return;
+        };
+        let tq1 = Tq1CudaKernels::load(&ctx).unwrap();
+        let ptq1 = Ptq1CudaKernels::load(&ctx).unwrap();
+
+        // 1. Verify fwht_1024_mode_quant_ptq1 across Identity, Explicit, ExplicitPost, and GDN_V_PERM.
+        for &(k, batch, mode, gdn_perm) in &[
+            (1024_usize, 1_usize, HadamardSignMode::Identity, false),
+            (1024_usize, 9_usize, HadamardSignMode::Explicit, false),
+            (2048_usize, 11_usize, HadamardSignMode::ExplicitPost, false),
+            (6144_usize, 3_usize, HadamardSignMode::ExplicitPost, true),
+        ] {
+            let x: Vec<f32> = (0..batch * k)
+                .map(|i| ((i as f32) * 0.017).sin() * 1.9 + ((i as f32) * 0.005).cos() * 0.4)
+                .collect();
+            let signs: Vec<f32> = (0..k)
+                .map(|i| if (i * 19 + 5) % 5 < 2 { -1.0 } else { 1.0 })
+                .collect();
+            let q8_bytes = Ptq1CudaKernels::pack16_x_bytes(k / QK_PTQ1_0, batch);
+
+            let d_x = DeviceSlice::upload(&ctx, &x).unwrap();
+            let d_s = DeviceSlice::upload(&ctx, &signs).unwrap();
+            let mut d_rot = DeviceSlice::<f32>::zeroed(&ctx, batch * k).unwrap();
+            let mut d_q8_ref = DeviceSlice::<u8>::zeroed(&ctx, q8_bytes).unwrap();
+            let mut d_q8_fused = DeviceSlice::<u8>::zeroed(&ctx, q8_bytes).unwrap();
+
+            tq1.fwht_1024_mode(&stream, &d_x, &d_s, &mut d_rot, k, batch, mode, gdn_perm)
+                .unwrap();
+            ptq1.quantize_x_ptq1(&stream, &d_rot, &mut d_q8_ref, k, batch)
+                .unwrap();
+            tq1.fwht_1024_mode_quant_ptq1(
+                &stream,
+                &d_x,
+                &d_s,
+                &mut d_q8_fused,
+                k,
+                batch,
+                mode,
+                gdn_perm,
+            )
+            .unwrap();
+
+            // Check end-to-end matmul parity against repacked TQ1_0 -> PTQ1_0_PACK16 weights!
+            let rows = 32_usize;
+            let nb_tq = k / QK_K;
+            let mut raw_tq = vec![0_u8; rows * nb_tq * TQ1_0_BLOCK_BYTES];
+            let mut seed = 0x517C_C1B7_2722_0A95_u64 ^ (k as u64);
+            for b in &mut raw_tq {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                *b = (seed >> 56) as u8;
+            }
+            // Use clean normal f16 scales (0x3800 = 0.5) so outputs stay well-conditioned.
+            for r in 0..rows {
+                for blk in 0..nb_tq {
+                    let off = (r * nb_tq + blk) * TQ1_0_BLOCK_BYTES + 52;
+                    raw_tq[off..off + 2].copy_from_slice(&0x3800_u16.to_le_bytes());
+                }
+            }
+            let packed = crate::gdn::ptq1::repack_tq1_0_to_ptq1_pack16(&raw_tq, rows, k).unwrap();
+            let d_w = DeviceSlice::upload(&ctx, &packed).unwrap();
+            let mut d_y_ref = DeviceSlice::<f32>::zeroed(&ctx, batch * rows).unwrap();
+            let mut d_y_fused = DeviceSlice::<f32>::zeroed(&ctx, batch * rows).unwrap();
+            let mut d_split = DeviceSlice::<f32>::zeroed(&ctx, 4 * 128 * rows).unwrap();
+
+            ptq1.ptq1_0_mma_pack16_auto_b(
+                &stream,
+                &d_w,
+                &d_q8_ref,
+                &mut d_y_ref,
+                &mut d_split,
+                rows,
+                k,
+                batch,
+            )
+            .unwrap();
+            ptq1.ptq1_0_mma_pack16_auto_b(
+                &stream,
+                &d_w,
+                &d_q8_fused,
+                &mut d_y_fused,
+                &mut d_split,
+                rows,
+                k,
+                batch,
+            )
+            .unwrap();
+            let y_ref = d_y_ref.read_on(&stream).unwrap();
+            let y_fused = d_y_fused.read_on(&stream).unwrap();
+            let max_diff = y_ref
+                .iter()
+                .zip(y_fused.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "fwht_mode_quant_ptq1 mismatch mode={mode:?} perm={gdn_perm} max_diff={max_diff}"
+            );
+        }
+
+        // 2. Verify fwht_1024_mode_swiglu_quant_ptq1 against bonsai_swiglu + fwht_mode_quant_ptq1.
+        let k = 2048_usize;
+        let batch = 10_usize;
+        let gate: Vec<f32> = (0..batch * k)
+            .map(|i| ((i as f32) * 0.013).sin() * 2.1)
+            .collect();
+        let up: Vec<f32> = (0..batch * k)
+            .map(|i| ((i as f32) * 0.019).cos() * 1.5)
+            .collect();
+        let signs: Vec<f32> = (0..k)
+            .map(|i| if (i * 11 + 3) % 3 == 0 { -1.0 } else { 1.0 })
+            .collect();
+        let q8_bytes = Ptq1CudaKernels::pack16_x_bytes(k / QK_PTQ1_0, batch);
+        let d_g = DeviceSlice::upload(&ctx, &gate).unwrap();
+        let d_u = DeviceSlice::upload(&ctx, &up).unwrap();
+        let d_s = DeviceSlice::upload(&ctx, &signs).unwrap();
+        let mut d_mid = DeviceSlice::<f32>::zeroed(&ctx, batch * k).unwrap();
+        let mut d_q8_ref = DeviceSlice::<u8>::zeroed(&ctx, q8_bytes).unwrap();
+        let mut d_q8_fused = DeviceSlice::<u8>::zeroed(&ctx, q8_bytes).unwrap();
+
+        ptq1.swiglu(&stream, &d_g, &d_u, &mut d_mid, batch * k)
+            .unwrap();
+        tq1.fwht_1024_mode_quant_ptq1(
+            &stream,
+            &d_mid,
+            &d_s,
+            &mut d_q8_ref,
+            k,
+            batch,
+            HadamardSignMode::ExplicitPost,
+            false,
+        )
+        .unwrap();
+        tq1.fwht_1024_mode_swiglu_quant_ptq1(
+            &stream,
+            &d_g,
+            &d_u,
+            &d_s,
+            &mut d_q8_fused,
+            k,
+            batch,
+            HadamardSignMode::ExplicitPost,
+        )
+        .unwrap();
+        let got_ref = d_q8_ref.read_on(&stream).unwrap();
+        let got_fused = d_q8_fused.read_on(&stream).unwrap();
+        assert_eq!(
+            got_ref, got_fused,
+            "swiglu+fwht+quant must be bit-identical"
+        );
     }
 }

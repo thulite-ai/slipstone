@@ -443,9 +443,11 @@ RN_EXIT:
 
 // =============================================================================
 // 6. nb_gqa_attn_splitk_f32
-//    Split-K FlashAttention over FP16 KV cache (supports causal=1 and
-//    bidirectional causal=0 for DFlash2).
-//    Grid: (n_heads, n_splits, batch), Block: (128, 1, 1)
+//    1-warp (32-thread, 4-elem/thread, zero bar.sync, zero smem) Split-K
+//    FlashAttention over FP16 KV cache (supports causal=1 and bidirectional
+//    causal=0 for DFlash2, head_dim <= 128 && head_dim % 4 == 0).
+//    When n_splits == 1, normalizes o /= l and writes directly to part_o (out).
+//    Grid: (n_heads, n_splits, batch), Block: (32, 1, 1)
 // =============================================================================
 .visible .entry nb_gqa_attn_splitk_f32(
     .param .u64 p_q,
@@ -465,12 +467,11 @@ RN_EXIT:
     .param .f32 p_scale,
     .param .u32 p_causal
 ) {
-    .shared .align 16 .f32 smem[4];
-    .reg .pred %p<7>;
-    .reg .b16 %h<2>;
-    .reg .b32 %r<22>;
+    .reg .pred %p<8>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<24>;
     .reg .u64 %rd<18>;
-    .reg .f32 %f<16>;
+    .reg .f32 %f<22>;
 
     ld.param.u64 %rd0, [p_q];
     ld.param.u64 %rd1, [p_kc];
@@ -492,7 +493,7 @@ RN_EXIT:
     mov.u32 %r8, %ctaid.x;          // qh
     mov.u32 %r9, %ctaid.y;          // split s
     mov.u32 %r10, %ctaid.z;         // b
-    mov.u32 %r11, %tid.x;           // d in 0..128
+    mov.u32 %r11, %tid.x;           // lane in 0..32
     setp.ge.u32 %p0, %r8, %r1;
     setp.ge.u32 %p1, %r9, %r6;
     or.pred %p0, %p0, %p1;
@@ -500,7 +501,10 @@ RN_EXIT:
     or.pred %p0, %p0, %p1;
     @%p0 bra ATTN_EXIT;
 
-    // kvh = qh * n_kv_heads / n_heads = qh / (n_heads / n_kv_heads)
+    shl.b32 %r18, %r11, 2;          // d0 = 4 * lane
+    setp.lt.u32 %p3, %r18, %r3;     // active lane?
+
+    // kvh = qh / (n_heads / n_kv_heads)
     div.u32 %r12, %r1, %r2;         // gqa_group
     div.u32 %r13, %r8, %r12;        // kvh
 
@@ -513,95 +517,109 @@ RN_EXIT:
     selp.u32 %r15, %r15, %r16, %p2;
     min.u32 %r15, %r15, %r5;        // kv_end
 
-    // Load q[b, qh, d] * scale
-    setp.lt.u32 %p3, %r11, %r3;
+    // Load 4 Q elements q[b, qh, d0..d0+3] * scale
     mov.f32 %f1, 0f00000000;
-    mad.lo.u32 %r17, %r10, %r1, %r8;
+    mov.f32 %f2, 0f00000000;
+    mov.f32 %f3, 0f00000000;
+    mov.f32 %f4, 0f00000000;
+    mad.lo.u32 %r17, %r10, %r1, %r8; // b * n_heads + qh
     mul.wide.u32 %rd7, %r17, %r3;
-    cvt.u64.u32 %rd8, %r11;
+    cvt.u64.u32 %rd8, %r18;         // d0
     add.u64 %rd7, %rd7, %rd8;
     shl.b64 %rd7, %rd7, 2;
     add.u64 %rd7, %rd0, %rd7;
-    @%p3 ld.global.nc.f32 %f1, [%rd7];
-    mul.f32 %f1, %f1, %f0;          // q_scaled
+    @%p3 ld.global.nc.v4.f32 {%f1, %f2, %f3, %f4}, [%rd7];
+    mul.f32 %f1, %f1, %f0;
+    mul.f32 %f2, %f2, %f0;
+    mul.f32 %f3, %f3, %f0;
+    mul.f32 %f4, %f4, %f0;
 
-    // Base offset for KV cache at (layer_slot, t=0, kvh, d) in elements
+    // Base byte offset for KV cache at (layer_slot, t=split, kvh, d0)
     mul.wide.u32 %rd9, %r4, %r5;    // layer_slot * ctx_cap
+    cvt.u64.u32 %rd10, %r9;         // split
+    add.u64 %rd9, %rd9, %rd10;
     cvt.u64.u32 %rd10, %r2;         // n_kv_heads
     mul.lo.u64 %rd9, %rd9, %rd10;
     cvt.u64.u32 %rd10, %r13;        // kvh
     add.u64 %rd9, %rd9, %rd10;
     cvt.u64.u32 %rd10, %r3;         // head_dim
     mul.lo.u64 %rd9, %rd9, %rd10;
-    add.u64 %rd9, %rd9, %rd8;       // + d
-    shl.b64 %rd9, %rd9, 1;          // * 2 bytes
-    // Stride in bytes for +1 position t: n_kv_heads * head_dim * 2
+    add.u64 %rd9, %rd9, %rd8;       // + d0
+    shl.b64 %rd9, %rd9, 1;          // * 2 bytes (fp16)
+
+    // step_stride = n_splits * n_kv_heads * head_dim * 2
     mul.wide.u32 %rd11, %r2, %r3;
+    cvt.u64.u32 %rd10, %r6;
+    mul.lo.u64 %rd11, %rd11, %rd10;
     shl.b64 %rd11, %rd11, 1;
 
-    mov.f32 %f2, 0fFF7FFFFF;        // m = -FLT_MAX
-    mov.f32 %f3, 0f00000000;        // l = 0.0
-    mov.f32 %f4, 0f00000000;        // o_acc = 0.0
+    add.u64 %rd13, %rd1, %rd9;      // k_ptr
+    add.u64 %rd14, %rd2, %rd9;      // v_ptr
 
-    shr.u32 %r18, %r11, 5;          // warp 0..3
-    and.b32 %r19, %r11, 31;         // lane 0..31
-    setp.eq.u32 %p4, %r19, 0;
-    mov.u64 %rd16, smem;
+    mov.f32 %f5, 0f00000000;        // o0
+    mov.f32 %f6, 0f00000000;        // o1
+    mov.f32 %f7, 0f00000000;        // o2
+    mov.f32 %f8, 0f00000000;        // o3
+    mov.f32 %f9,  0fFF7FFFFF;       // m = -FLT_MAX
+    mov.f32 %f10, 0f00000000;       // l = 0.0
 
     mov.u32 %r20, %r9;              // t = split
 ATTN_LOOP:
     setp.ge.u32 %p5, %r20, %r15;
     @%p5 bra ATTN_STORE;
 
-    cvt.u64.u32 %rd12, %r20;
-    mul.lo.u64 %rd12, %rd12, %rd11;
-    add.u64 %rd12, %rd9, %rd12;     // byte offset for (t, kvh, d)
-    add.u64 %rd13, %rd1, %rd12;
-    mov.f32 %f5, 0f00000000;
-    @%p3 ld.global.nc.u16 %h0, [%rd13];
-    @%p3 cvt.f32.f16 %f5, %h0;
-    mul.f32 %f6, %f1, %f5;          // q_scaled * k
+    mov.b32 %r21, 0;
+    mov.b32 %r22, 0;
+    @%p3 ld.global.nc.v2.u32 {%r21, %r22}, [%rd13];
+    mov.b32 {%h0, %h1}, %r21;
+    mov.b32 {%h2, %h3}, %r22;
+    cvt.f32.f16 %f11, %h0;
+    cvt.f32.f16 %f12, %h1;
+    cvt.f32.f16 %f13, %h2;
+    cvt.f32.f16 %f14, %h3;
 
-    // Reduce dot across 128 threads (4 warps -> smem[4])
-    shfl.sync.bfly.b32 %f7, %f6, 16, 31, 0xffffffff; add.f32 %f6, %f6, %f7;
-    shfl.sync.bfly.b32 %f7, %f6, 8,  31, 0xffffffff; add.f32 %f6, %f6, %f7;
-    shfl.sync.bfly.b32 %f7, %f6, 4,  31, 0xffffffff; add.f32 %f6, %f6, %f7;
-    shfl.sync.bfly.b32 %f7, %f6, 2,  31, 0xffffffff; add.f32 %f6, %f6, %f7;
-    shfl.sync.bfly.b32 %f7, %f6, 1,  31, 0xffffffff; add.f32 %f6, %f6, %f7;
-    mul.wide.u32 %rd17, %r18, 4;
-    add.u64 %rd17, %rd16, %rd17;
-    @%p4 st.shared.f32 [%rd17], %f6;
-    bar.sync 0;
+    mul.f32 %f15, %f1, %f11;
+    fma.rn.f32 %f15, %f2, %f12, %f15;
+    fma.rn.f32 %f15, %f3, %f13, %f15;
+    fma.rn.f32 %f15, %f4, %f14, %f15;
 
-    ld.shared.f32 %f8, [%rd16];
-    ld.shared.f32 %f9, [%rd16 + 4];
-    ld.shared.f32 %f10, [%rd16 + 8];
-    ld.shared.f32 %f11, [%rd16 + 12];
-    add.f32 %f8, %f8, %f9;
-    add.f32 %f10, %f10, %f11;
-    add.f32 %f8, %f8, %f10;         // score
+    // Warp-only dot reduction (zero shared memory, zero bar.sync)
+    shfl.sync.bfly.b32 %f16, %f15, 16, 31, 0xffffffff; add.f32 %f15, %f15, %f16;
+    shfl.sync.bfly.b32 %f16, %f15,  8, 31, 0xffffffff; add.f32 %f15, %f15, %f16;
+    shfl.sync.bfly.b32 %f16, %f15,  4, 31, 0xffffffff; add.f32 %f15, %f15, %f16;
+    shfl.sync.bfly.b32 %f16, %f15,  2, 31, 0xffffffff; add.f32 %f15, %f15, %f16;
+    shfl.sync.bfly.b32 %f16, %f15,  1, 31, 0xffffffff; add.f32 %f15, %f15, %f16;
 
     // Online softmax update
-    max.f32 %f9, %f2, %f8;          // m_new
-    sub.f32 %f10, %f2, %f9;
-    mul.f32 %f10, %f10, 0f3FB8AA3B;
-    ex2.approx.f32 %f10, %f10;      // alpha = exp(m - m_new)
-    sub.f32 %f11, %f8, %f9;
-    mul.f32 %f11, %f11, 0f3FB8AA3B;
-    ex2.approx.f32 %f11, %f11;      // p = exp(score - m_new)
+    max.f32 %f16, %f9, %f15;        // m_new
+    sub.f32 %f17, %f9, %f16;
+    mul.f32 %f17, %f17, 0f3FB8AA3B;
+    ex2.approx.f32 %f17, %f17;      // alpha = exp(m - m_new)
+    sub.f32 %f18, %f15, %f16;
+    mul.f32 %f18, %f18, 0f3FB8AA3B;
+    ex2.approx.f32 %f18, %f18;      // p = exp(score - m_new)
 
-    fma.rn.f32 %f3, %f3, %f10, %f11;// l = l * alpha + p
-    mov.f32 %f2, %f9;               // m = m_new
+    fma.rn.f32 %f10, %f10, %f17, %f18; // l = l * alpha + p
+    mov.f32 %f9, %f16;              // m = m_new
 
-    add.u64 %rd14, %rd2, %rd12;
-    mov.f32 %f12, 0f00000000;
-    @%p3 ld.global.nc.u16 %h1, [%rd14];
-    @%p3 cvt.f32.f16 %f12, %h1;
-    mul.f32 %f4, %f4, %f10;
-    fma.rn.f32 %f4, %f11, %f12, %f4;// o = o * alpha + p * v
+    mov.b32 %r21, 0;
+    mov.b32 %r22, 0;
+    @%p3 ld.global.nc.v2.u32 {%r21, %r22}, [%rd14];
+    mov.b32 {%h0, %h1}, %r21;
+    mov.b32 {%h2, %h3}, %r22;
+    cvt.f32.f16 %f11, %h0;
+    cvt.f32.f16 %f12, %h1;
+    cvt.f32.f16 %f13, %h2;
+    cvt.f32.f16 %f14, %h3;
 
-    bar.sync 0;
-    add.u32 %r20, %r20, %r6;        // t += n_splits
+    mul.f32 %f5, %f5, %f17; fma.rn.f32 %f5, %f18, %f11, %f5;
+    mul.f32 %f6, %f6, %f17; fma.rn.f32 %f6, %f18, %f12, %f6;
+    mul.f32 %f7, %f7, %f17; fma.rn.f32 %f7, %f18, %f13, %f7;
+    mul.f32 %f8, %f8, %f17; fma.rn.f32 %f8, %f18, %f14, %f8;
+
+    add.u64 %rd13, %rd13, %rd11;
+    add.u64 %rd14, %rd14, %rd11;
+    add.u32 %r20, %r20, %r6;
     bra ATTN_LOOP;
 
 ATTN_STORE:
@@ -609,19 +627,40 @@ ATTN_STORE:
     mul.wide.u32 %rd15, %r17, %r6;
     cvt.u64.u32 %rd12, %r9;
     add.u64 %rd15, %rd15, %rd12;    // meta_idx
+
+    setp.eq.u32 %p7, %r6, 1;
+    @%p7 bra ATTN_STORE_SINGLE;
+
     shl.b64 %rd12, %rd15, 2;
     setp.eq.u32 %p6, %r11, 0;
     add.u64 %rd13, %rd4, %rd12;
-    @%p6 st.global.f32 [%rd13], %f2;
+    @%p6 st.global.f32 [%rd13], %f9;
     add.u64 %rd14, %rd5, %rd12;
-    @%p6 st.global.f32 [%rd14], %f3;
+    @%p6 st.global.f32 [%rd14], %f10;
 
     cvt.u64.u32 %rd12, %r3;
     mul.lo.u64 %rd15, %rd15, %rd12;
     add.u64 %rd15, %rd15, %rd8;
     shl.b64 %rd15, %rd15, 2;
     add.u64 %rd15, %rd3, %rd15;
-    @%p3 st.global.f32 [%rd15], %f4;
+    @%p3 st.global.v4.f32 [%rd15], {%f5, %f6, %f7, %f8};
+    ret;
+
+ATTN_STORE_SINGLE:
+    setp.gt.f32 %p6, %f10, 0f00000000;
+    mov.f32 %f19, 0f00000000;
+    @%p6 rcp.rn.f32 %f19, %f10;
+    mul.f32 %f5, %f5, %f19;
+    mul.f32 %f6, %f6, %f19;
+    mul.f32 %f7, %f7, %f19;
+    mul.f32 %f8, %f8, %f19;
+
+    cvt.u64.u32 %rd12, %r3;
+    mul.lo.u64 %rd15, %rd15, %rd12;
+    add.u64 %rd15, %rd15, %rd8;
+    shl.b64 %rd15, %rd15, 2;
+    add.u64 %rd15, %rd3, %rd15;
+    @%p3 st.global.v4.f32 [%rd15], {%f5, %f6, %f7, %f8};
 ATTN_EXIT:
     ret;
 }

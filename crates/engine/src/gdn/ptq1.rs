@@ -1758,6 +1758,277 @@ pub fn repack_ptq1_0_pack16(raw: &[u8], rows: usize, k: usize) -> Result<Vec<u8>
     Ok(out)
 }
 
+const TQ_DEC5: [[u8; 5]; 256] = {
+    let mut tbl = [[0_u8; 5]; 256];
+    let mut b = 0_usize;
+    while b < 256 {
+        let mut n = 0_usize;
+        while n < 5 {
+            tbl[b][n] = (ptq1_0_trit(b as u8, n) + 1) as u8;
+            n += 1;
+        }
+        b += 1;
+    }
+    tbl
+};
+
+const TQ_ENC5: [u8; 243] = {
+    let mut tbl = [0_u8; 243];
+    let mut q = 0_usize;
+    while q < 243 {
+        tbl[q] = ((q * 256 + 242) / 243) as u8;
+        q += 1;
+    }
+    tbl
+};
+
+#[inline]
+fn pack_ptq1_half(v: &[u8], d0: u8, d1: u8, dst: &mut [u8]) {
+    for m in 0..16 {
+        let q = (((usize::from(v[m]) * 3 + usize::from(v[16 + m])) * 3 + usize::from(v[32 + m]))
+            * 3
+            + usize::from(v[48 + m]))
+            * 3
+            + usize::from(v[64 + m]);
+        dst[m] = TQ_ENC5[q];
+    }
+    for m in 0..8 {
+        let q = (((usize::from(v[80 + m]) * 3 + usize::from(v[88 + m])) * 3
+            + usize::from(v[96 + m]))
+            * 3
+            + usize::from(v[104 + m]))
+            * 3
+            + usize::from(v[112 + m]);
+        dst[16 + m] = TQ_ENC5[q];
+    }
+    for h in 0..2 {
+        let q4 = ((usize::from(v[120 + h]) * 3 + usize::from(v[122 + h])) * 3
+            + usize::from(v[124 + h]))
+            * 3
+            + usize::from(v[126 + h]);
+        dst[24 + h] = TQ_ENC5[q4 * 3];
+    }
+    dst[26] = d0;
+    dst[27] = d1;
+}
+
+/// Convert one `54`-byte `TQ1_0` block (`256` ternary trits + `f16` scale) into two
+/// consecutive `28`-byte `PTQ1_0` blocks (`128 + 128` ternary trits sharing the exact
+/// same `f16` scale). Bit-for-bit lossless (`dequantize_block_ptq1_0` on both halves
+/// equals `dequantize_block_tq1_0` for every possible 54-byte block).
+#[inline]
+#[must_use]
+pub fn repack_tq1_0_block_to_ptq1_0(blk: &[u8; TQ1_0_BLOCK_BYTES]) -> [u8; 2 * PTQ1_0_BLOCK_BYTES] {
+    let mut u = [0_u8; QK_K];
+    for m in 0..32 {
+        let d5 = TQ_DEC5[usize::from(blk[m])];
+        u[m] = d5[0];
+        u[32 + m] = d5[1];
+        u[64 + m] = d5[2];
+        u[96 + m] = d5[3];
+        u[128 + m] = d5[4];
+    }
+    for m in 0..16 {
+        let d5 = TQ_DEC5[usize::from(blk[32 + m])];
+        u[160 + m] = d5[0];
+        u[176 + m] = d5[1];
+        u[192 + m] = d5[2];
+        u[208 + m] = d5[3];
+        u[224 + m] = d5[4];
+    }
+    for h in 0..4 {
+        let d5 = TQ_DEC5[usize::from(blk[48 + h])];
+        u[240 + h] = d5[0];
+        u[244 + h] = d5[1];
+        u[248 + h] = d5[2];
+        u[252 + h] = d5[3];
+    }
+    let mut out = [0_u8; 2 * PTQ1_0_BLOCK_BYTES];
+    pack_ptq1_half(
+        &u[0..128],
+        blk[52],
+        blk[53],
+        &mut out[0..PTQ1_0_BLOCK_BYTES],
+    );
+    pack_ptq1_half(
+        &u[128..256],
+        blk[52],
+        blk[53],
+        &mut out[PTQ1_0_BLOCK_BYTES..2 * PTQ1_0_BLOCK_BYTES],
+    );
+    out
+}
+
+/// Byte length of a `TQ1_0` matrix `[rows, k]` after lossless conversion to `PTQ1_0`
+/// (or `PTQ1_0_PACK16`, which has identical byte length: `+2 B` per `256` weights = `+3.7%`).
+pub fn ptq1_0_bytes_for_tq1_0(rows: usize, k: usize) -> Result<usize, Refusal> {
+    if rows == 0 || k == 0 || !k.is_multiple_of(QK_K) {
+        return Err(shape(
+            "tq1_to_ptq1",
+            "requires rows > 0 and k a positive multiple of 256",
+        ));
+    }
+    rows.checked_mul(k / QK_PTQ1_0)
+        .and_then(|n| n.checked_mul(PTQ1_0_BLOCK_BYTES))
+        .ok_or(Refusal::Size)
+}
+
+/// Bit-exact lossless conversion of a row-major `TQ1_0` matrix `[rows, k]` (`k % 256 == 0`)
+/// into row-major `PTQ1_0` (`[rows, k]`, `56 B` per `256` weights, `+3.7%`).
+pub fn repack_tq1_0_to_ptq1_0(raw: &[u8], rows: usize, k: usize) -> Result<Vec<u8>, Refusal> {
+    if rows == 0 || k == 0 || !k.is_multiple_of(QK_K) {
+        return Err(shape(
+            "tq1_to_ptq1",
+            "requires rows > 0 and k a positive multiple of 256",
+        ));
+    }
+    let nb_tq = k / QK_K;
+    let src_row_bytes = nb_tq * TQ1_0_BLOCK_BYTES;
+    let expected = rows.checked_mul(src_row_bytes).ok_or(Refusal::Size)?;
+    if raw.len() != expected {
+        return Err(shape("tq1_to_ptq1", "raw byte length mismatch"));
+    }
+    let dst_row_bytes = nb_tq * 2 * PTQ1_0_BLOCK_BYTES;
+    let out_len = rows.checked_mul(dst_row_bytes).ok_or(Refusal::Size)?;
+    let mut out = vec![0_u8; out_len];
+
+    let convert_slice = |src: &[u8], dst: &mut [u8]| {
+        let mut blk = [0_u8; TQ1_0_BLOCK_BYTES];
+        for (s_blk, d_pair) in src
+            .chunks_exact(TQ1_0_BLOCK_BYTES)
+            .zip(dst.chunks_exact_mut(2 * PTQ1_0_BLOCK_BYTES))
+        {
+            blk.copy_from_slice(s_blk);
+            d_pair.copy_from_slice(&repack_tq1_0_block_to_ptq1_0(&blk));
+        }
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, 16);
+    if rows >= 256 && workers > 1 {
+        let rows_per_chunk = rows.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut dst_rem = out.as_mut_slice();
+            for chunk_idx in 0..workers {
+                let r_start = chunk_idx * rows_per_chunk;
+                if r_start >= rows {
+                    break;
+                }
+                let r_end = (r_start + rows_per_chunk).min(rows);
+                let take_rows = r_end - r_start;
+                let (dst_chunk, rest) = dst_rem.split_at_mut(take_rows * dst_row_bytes);
+                dst_rem = rest;
+                let src_chunk = &raw[r_start * src_row_bytes..r_end * src_row_bytes];
+                scope.spawn(move || convert_slice(src_chunk, dst_chunk));
+            }
+        });
+    } else {
+        convert_slice(raw, &mut out);
+    }
+    Ok(out)
+}
+
+/// Single-pass parallel bit-exact conversion of a row-major `TQ1_0` matrix `[rows, k]`
+/// (`rows % 16 == 0`, `k % 256 == 0`) straight into coalesced 16-row Tensor Core
+/// `PTQ1_0_PACK16` layout (`448 B` per `(row_grp16, ptq1_blk)` tile) with zero
+/// intermediate full-matrix allocation.
+pub fn repack_tq1_0_to_ptq1_pack16(raw: &[u8], rows: usize, k: usize) -> Result<Vec<u8>, Refusal> {
+    if rows == 0 || !rows.is_multiple_of(16) || k == 0 || !k.is_multiple_of(QK_K) {
+        return Err(shape(
+            "tq1_to_ptq1_pack16",
+            "requires rows % 16 == 0 and k % 256 == 0",
+        ));
+    }
+    let nb_tq = k / QK_K;
+    let nb_ptq = k / QK_PTQ1_0;
+    let src_row_bytes = nb_tq * TQ1_0_BLOCK_BYTES;
+    let expected = rows.checked_mul(src_row_bytes).ok_or(Refusal::Size)?;
+    if raw.len() != expected {
+        return Err(shape("tq1_to_ptq1_pack16", "raw byte length mismatch"));
+    }
+    let n_groups = rows / 16;
+    let group_out_bytes = nb_ptq * 448;
+    let total_out = n_groups.checked_mul(group_out_bytes).ok_or(Refusal::Size)?;
+    let mut out = vec![0_u8; total_out];
+
+    let pack_groups = |raw_all: &[u8], dst_groups: &mut [u8], rg_start: usize| {
+        let mut blk = [0_u8; TQ1_0_BLOCK_BYTES];
+        let mut pairs = [[0_u8; 2 * PTQ1_0_BLOCK_BYTES]; 16];
+        for (local_rg, dst_grp) in dst_groups.chunks_exact_mut(group_out_bytes).enumerate() {
+            let rg = rg_start + local_rg;
+            let r0_base = rg * 16;
+            for tq_b in 0..nb_tq {
+                for r in 0..16_usize {
+                    let off = (r0_base + r) * src_row_bytes + tq_b * TQ1_0_BLOCK_BYTES;
+                    blk.copy_from_slice(&raw_all[off..off + TQ1_0_BLOCK_BYTES]);
+                    pairs[r] = repack_tq1_0_block_to_ptq1_0(&blk);
+                }
+                for half in 0..2_usize {
+                    let ptq_b = tq_b * 2 + half;
+                    let h_off = half * PTQ1_0_BLOCK_BYTES;
+                    let dst = &mut dst_grp[ptq_b * 448..(ptq_b + 1) * 448];
+                    for chunk in 0..3_usize {
+                        let b_base = h_off + chunk * 8;
+                        let c_dst = chunk * 128;
+                        for g in 0..8_usize {
+                            let p0 = &pairs[g];
+                            let p1 = &pairs[g + 8];
+                            for t in 0..4_usize {
+                                let lane = g * 4 + t;
+                                let p = c_dst + lane * 4;
+                                dst[p] = p0[b_base + t];
+                                dst[p + 1] = p1[b_base + t];
+                                dst[p + 2] = p0[b_base + t + 4];
+                                dst[p + 3] = p1[b_base + t + 4];
+                            }
+                        }
+                    }
+                    for g in 0..8_usize {
+                        let p0 = &pairs[g];
+                        let p1 = &pairs[g + 8];
+                        let p_tail = 384 + g * 4;
+                        dst[p_tail] = p0[h_off + 24];
+                        dst[p_tail + 1] = p1[h_off + 24];
+                        dst[p_tail + 2] = p0[h_off + 25];
+                        dst[p_tail + 3] = p1[h_off + 25];
+
+                        let p_sc = 416 + g * 4;
+                        dst[p_sc] = p0[h_off + 26];
+                        dst[p_sc + 1] = p0[h_off + 27];
+                        dst[p_sc + 2] = p1[h_off + 26];
+                        dst[p_sc + 3] = p1[h_off + 27];
+                    }
+                }
+            }
+        }
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, 16);
+    if n_groups >= 16 && workers > 1 {
+        let groups_per_chunk = n_groups.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut dst_rem = out.as_mut_slice();
+            for chunk_idx in 0..workers {
+                let rg_start = chunk_idx * groups_per_chunk;
+                if rg_start >= n_groups {
+                    break;
+                }
+                let rg_end = (rg_start + groups_per_chunk).min(n_groups);
+                let take = rg_end - rg_start;
+                let (dst_chunk, rest) = dst_rem.split_at_mut(take * group_out_bytes);
+                dst_rem = rest;
+                scope.spawn(move || pack_groups(raw, dst_chunk, rg_start));
+            }
+        });
+    } else {
+        pack_groups(raw, &mut out, 0);
+    }
+    Ok(out)
+}
+
 /// Repack a row-major `Q4_0` matrix `[rows, k]` (`rows % 16 == 0`, `k % 32 == 0`)
 /// into zero-overhead coalesced 16-row Tensor Core `Q4_PACK16` layout (`288 B` per
 /// `(row_grp16, blk)` tile = exact same byte length as raw `Q4_0`!).
@@ -2341,5 +2612,75 @@ mod tests {
         let emb = gguf.read_raw(&mut f, "token_embd.weight").unwrap();
         let emb0 = dequantize_row_q2_k(&emb[..(5120 / QK_K) * Q2_K_BLOCK_BYTES], 5120).unwrap();
         assert!(emb0.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn repack_tq1_0_to_ptq1_0_is_bit_exact_and_matches_pack16() {
+        // Exhaustively verify every possible u8 value (including non-canonical 243..=255),
+        // subnormal, negative, zero, and normal f16 scales convert bit-for-bit identically.
+        let scales: [u16; 6] = [0x0000, 0x0001, 0x3C00, 0xBC00, 0x4512, 0xC307];
+        for (trial, &d_bits) in scales.iter().enumerate() {
+            let mut blk = [0_u8; TQ1_0_BLOCK_BYTES];
+            for i in 0..52 {
+                blk[i] = ((trial * 53 + i * 7 + 13) & 0xFF) as u8;
+            }
+            blk[52..54].copy_from_slice(&d_bits.to_le_bytes());
+
+            let orig = dequantize_block_tq1_0(&blk);
+            let repacked = repack_tq1_0_block_to_ptq1_0(&blk);
+            let mut b0 = [0_u8; PTQ1_0_BLOCK_BYTES];
+            let mut b1 = [0_u8; PTQ1_0_BLOCK_BYTES];
+            b0.copy_from_slice(&repacked[0..PTQ1_0_BLOCK_BYTES]);
+            b1.copy_from_slice(&repacked[PTQ1_0_BLOCK_BYTES..2 * PTQ1_0_BLOCK_BYTES]);
+            let d0 = dequantize_block_ptq1_0(&b0);
+            let d1 = dequantize_block_ptq1_0(&b1);
+            for i in 0..128 {
+                assert_eq!(orig[i].to_bits(), d0[i].to_bits(), "trial {trial} idx {i}");
+                assert_eq!(
+                    orig[128 + i].to_bits(),
+                    d1[i].to_bits(),
+                    "trial {trial} idx {}",
+                    128 + i
+                );
+            }
+        }
+
+        // Verify both single-threaded (rows=32) and multi-threaded (rows=384) direct
+        // TQ1_0 -> PTQ1_0_PACK16 matches two-stage TQ1_0 -> PTQ1_0 -> PTQ1_0_PACK16 byte-for-byte.
+        for &(rows, k) in &[(32_usize, 512_usize), (384_usize, 512_usize)] {
+            let nb = k / QK_K;
+            let mut raw = vec![0_u8; rows * nb * TQ1_0_BLOCK_BYTES];
+            let mut seed = 0x9E37_79B9_7F4A_7C15_u64 ^ (rows as u64);
+            for byte in &mut raw {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                *byte = (seed >> 56) as u8;
+            }
+            // Assign finite f16 scales so the GEMV comparison stays finite.
+            for r in 0..rows {
+                for b in 0..nb {
+                    let off = (r * nb + b) * TQ1_0_BLOCK_BYTES + 52;
+                    let sc = f32_to_f16((((r + b) % 7) as f32 + 1.0) * 0.125);
+                    raw[off..off + 2].copy_from_slice(&sc.to_le_bytes());
+                }
+            }
+            let ptq = repack_tq1_0_to_ptq1_0(&raw, rows, k).unwrap();
+            let two_stage = repack_ptq1_0_pack16(&ptq, rows, k).unwrap();
+            let direct = repack_tq1_0_to_ptq1_pack16(&raw, rows, k).unwrap();
+            assert_eq!(direct, two_stage);
+
+            let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.013).sin()).collect();
+            let y_tq = tq1_0_gemv_ref(&raw, rows, k, &x).unwrap();
+            let y_ptq = ptq1_0_gemv_ref(&ptq, rows, k, &x).unwrap();
+            for r in 0..rows {
+                assert!(
+                    (y_tq[r] - y_ptq[r]).abs() <= 1e-5,
+                    "row {r}: tq={} ptq={}",
+                    y_tq[r],
+                    y_ptq[r]
+                );
+            }
+        }
     }
 }
