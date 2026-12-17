@@ -52,6 +52,16 @@ EmbeddingGemma-2
   under Apache-2.0. slipstone reads its safetensors weights and tokenizer
   directly without bundling or modifying model weights.
 
+Nanbeige4.3-3B and Nanbeige4.3-3B-Dflash2
+  BOSS Zhipin's Nanbeige4.3-3B (`Nanbeige/Nanbeige4.3-3B-GGUF`) and its
+  DFlash2 drafter (`Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF`) are Apache-2.0.
+  slipstone executes their parameter-free looped Transformer and DFlash2
+  block-diffusion drafter architectures directly from official GGUF files
+  without bundling or modifying model weights.
+  crates/engine/tests/fixtures/nanbeige4.3-3b-chat-template.jinja holds the
+  verbatim Apache-2.0 chat template from Nanbeige/Nanbeige4.3-3B-GGUF as a
+  benign regression fixture for slipstone scan.
+
 
 Code and data
 -------------
@@ -77,9 +87,9 @@ Copyright © 1991-2024 Unicode, Inc.)
   copy of the source and of a binary.
 
 GGML, GGUF and llama.cpp (MIT, ggml-org)
-  slipstone reads the GGUF container and the Q4_0, Q8_0, Q2_K, Q3_K, Q4_K, Q6_K
-  and TQ1_0 block layouts for interoperability, and several tests compare its
-  output with llama.cpp's.
+  slipstone reads the GGUF container and the Q4_0, Q8_0, Q2_K, Q3_K, Q4_K,
+  Q5_K, Q6_K and TQ1_0 block layouts for interoperability, and several tests
+  compare its output with llama.cpp's.
 
 MLX (MIT, Apple)
   The q8_0 matrices use MLX's affine 8-bit layout (groups of 64 with bf16

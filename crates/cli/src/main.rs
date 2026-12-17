@@ -21,6 +21,7 @@ mod embed_cli;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "metal/run.rs"]
 mod metal;
+mod nanbeige_cli;
 mod repack;
 #[cfg_attr(
     not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
@@ -31,8 +32,8 @@ mod scan_cli;
 mod trace_cli;
 
 const HELP: &str = "\
-slipstone runs Loyal 6GB, Ternary-Bonsai-2.5-27B, Inkling 2 Mini, and
-EmbeddingGemma-2 on NVIDIA CUDA, Apple Silicon Metal 4, and CPU SIMD.
+slipstone runs Nanbeige4.3-3B (looped + DFlash2), Loyal 6GB, Ternary-Bonsai-2.5-27B,
+Inkling 2 Mini, and EmbeddingGemma-2 on NVIDIA CUDA, Apple Silicon Metal 4, and CPU SIMD.
 
 usage:
   slipstone run    --model <path> --prompt \"...\"
@@ -45,7 +46,7 @@ usage:
   slipstone scan   <path> [--expect-template-sha256 <hex>] [--strict] [--out <json>]
   slipstone trace  <record|compare|inspect> ...
 
-<path> is a Bonsai .gguf file or an Inkling 2 Mini checkpoint directory made by
+<path> is a Nanbeige/Bonsai/Loyal .gguf file or an Inkling 2 Mini checkpoint directory made by
 `slipstone repack`.
 
 `slipstone help <command>` lists a command's flags.
@@ -57,7 +58,8 @@ slipstone run --model <path> --prompt \"...\" [--max-tokens N] [--think LEVEL]
 Answers one prompt. The answer goes to stdout; thinking and timings go to
 stderr.
 
-  --model <path>    Bonsai .gguf (CUDA or Metal) or Inkling checkpoint directory
+  --model <path>    Nanbeige/Bonsai/Loyal .gguf (CUDA or Metal) or Inkling checkpoint directory
+  --draft-gguf <p>  Nanbeige: optional official DFlash2 block-diffusion drafter GGUF
   --prompt \"...\"    the user message
   --max-tokens N    longest answer, in tokens
   --think LEVEL     none, low, medium, high or xhigh (Metal Bonsai `run`
@@ -88,7 +90,7 @@ bounded FIFO for waiting requests:
   POST /v1/chat/completions    streaming SSE or one JSON reply
   POST /v1/embeddings          OpenAI-compatible text embeddings (when --embed-model is set)
 
-  --model <path>        Bonsai .gguf (CUDA or Metal) or Inkling checkpoint directory
+  --model <path>        Nanbeige/Bonsai/Loyal .gguf (CUDA or Metal) or Inkling checkpoint directory
   --embed-model <dir>   EmbeddingGemma-2 Hugging Face directory (standalone or co-hosted)
   --embed-alias <name>  public alias for /v1/embeddings (default directory name)
   --embed-device MODE   embedding device (`auto`, `cpu`, `cuda`, `metal`; default `auto`)
@@ -103,7 +105,7 @@ bounded FIFO for waiting requests:
   --ctx-size N          context window (default 262144 CUDA / Inkling Metal,
                         65536 Bonsai Metal; use 196608 for Inkling on 16 GB CUDA)
   --max-output-tokens N longest reply
-  --draft-gguf <gguf>   Inkling: the dspark speculative drafter GGUF
+  --draft-gguf <gguf>   Nanbeige: official DFlash2 drafter GGUF; Inkling: dspark drafter GGUF
   --dflash2-dir <dir>   Inkling (Metal): the DFlash2 speculative drafter folder
   --dflash2-softcap F   Inkling (Metal): DFlash2 softcap (30.0 for public build)
   --draft <mode>        Inkling (Metal): dflash2, dspark, lookup or none
@@ -200,6 +202,8 @@ Loads the model, runs the built-in prompts and prints a Markdown table of
 the timings and checks. `--out` writes the full JSON. Exit 0 when every
 check passed, 1 when one failed, 2 when the run was refused.
 
+  Nanbeige (CUDA/Metal): looped Transformer prefill/decode, KV snapshot parity,
+    and optional DFlash2 lossless speculative speedup (`--draft-gguf`).
   Bonsai (CUDA/Metal): prefill and decode speed, parity checks, and
     speculative MTP acceptance (`--sampled-draft`, and `--tree-draft` on Metal).
   Inkling (CUDA): the three-prompt suite; --speculative-suite with
@@ -271,8 +275,10 @@ fn help(topic: Option<&str>) -> ExitCode {
 /// What a `--model` path holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Model {
-    /// A Ternary-Bonsai-2.5-27B `.gguf` file.
+    /// A Ternary-Bonsai-2.5-27B or Loyal 6GB (`qwen35`) `.gguf` file.
     Bonsai,
+    /// A Nanbeige4.3-3B / Thulite 3B (`nanbeige` looped Transformer) `.gguf` file.
+    Nanbeige,
     /// An Inkling 2 Mini checkpoint directory from `slipstone repack`.
     Inkling,
 }
@@ -281,6 +287,7 @@ impl Model {
     fn alias(self) -> &'static str {
         match self {
             Model::Bonsai => "bonsai-2.5-27b",
+            Model::Nanbeige => "nanbeige4.3-3b",
             Model::Inkling => "inkling-2-mini",
         }
     }
@@ -292,6 +299,11 @@ fn model_kind(path: &Path) -> Result<Model, String> {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
         {
+            if let Ok(gguf) = slipstone_engine::inkling2::weights::GgufFile::open(path)
+                && gguf.meta_str("general.architecture") == Some("nanbeige")
+            {
+                return Ok(Model::Nanbeige);
+            }
             Ok(Model::Bonsai)
         } else {
             Err(format!(
@@ -386,7 +398,7 @@ fn rewrite(command: &str, args: &[String]) -> Result<Line, String> {
         };
     };
     let flag = match kind {
-        Model::Bonsai => "--gguf",
+        Model::Bonsai | Model::Nanbeige => "--gguf",
         Model::Inkling => "--checkpoint",
     };
     let orig_path = path.clone();
@@ -395,7 +407,7 @@ fn rewrite(command: &str, args: &[String]) -> Result<Line, String> {
         out.extend(["--alias".to_owned(), kind.alias().to_owned()]);
     }
     let mut dispatcher_out = None;
-    if kind == Model::Bonsai
+    if matches!(kind, Model::Bonsai | Model::Nanbeige)
         && command == "bench"
         && let Some(i) = out.iter().position(|a| a == "--out")
     {
@@ -561,6 +573,14 @@ fn main() -> ExitCode {
                             }
                         }
                     }
+                    if line.model == Some(Model::Nanbeige) {
+                        return nanbeige_cli::dispatch(
+                            c,
+                            &line.args,
+                            line.out.as_deref(),
+                            line.scan_policy,
+                        );
+                    }
                     backend(c, line)
                 }
                 Err(e) => {
@@ -686,5 +706,34 @@ mod tests {
         assert!(super::HELP_SERVE.contains("--scan-policy"));
         assert!(super::HELP.contains("slipstone scan"));
         assert!(super::HELP_DOCTOR.contains("SLIPSTONE_CUDA_DRIVER"));
+    }
+
+    #[test]
+    fn nanbeige_gguf_auto_detects_architecture() {
+        let root = std::env::temp_dir().join(format!("slipstone-cli-nb-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let nb = root.join("nanbeige.gguf");
+        // Minimal valid GGUF v3 header with 1 KV (`general.architecture = "nanbeige"`).
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3_u32.to_le_bytes()); // version
+        buf.extend_from_slice(&0_u64.to_le_bytes()); // n_tensors
+        buf.extend_from_slice(&1_u64.to_le_bytes()); // n_kv
+        let key = b"general.architecture";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&8_u32.to_le_bytes()); // GGUF_TYPE_STRING
+        let val = b"nanbeige";
+        buf.extend_from_slice(&(val.len() as u64).to_le_bytes());
+        buf.extend_from_slice(val);
+        std::fs::write(&nb, &buf).unwrap();
+
+        let l = rewrite("serve", &strings(&["--model", nb.to_str().unwrap()])).unwrap();
+        assert_eq!(l.model, Some(Model::Nanbeige));
+        assert_eq!(
+            l.args,
+            strings(&["--gguf", nb.to_str().unwrap(), "--alias", "nanbeige4.3-3b"])
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

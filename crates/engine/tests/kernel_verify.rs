@@ -14,6 +14,7 @@ use slipstone_engine::gdn;
 use slipstone_engine::inkling2;
 use slipstone_engine::inkling2::metal::{msl as ink_msl, msl_dflash2, msl_dspark, msl_vision};
 use slipstone_engine::kernel_audit::{audit_msl_source, audit_ptx_source};
+use slipstone_engine::nanbeige;
 use slipstone_engine::recurloop;
 
 fn entry_names(specs: &[inkling2::EntrySpec]) -> Vec<&'static str> {
@@ -71,6 +72,11 @@ fn all_msl_modules_pass_static_invariants_and_entry_parity() {
             embed::msl::MPP_ENTRIES,
         ),
         ("recurloop::msl::SOURCE", recurloop::msl::SOURCE, &rr_names),
+        (
+            "nanbeige::msl::SOURCE",
+            nanbeige::msl::SOURCE,
+            nanbeige::msl::ENTRIES,
+        ),
     ];
 
     let mut total_kernels = 0_usize;
@@ -90,6 +96,10 @@ fn all_msl_modules_pass_static_invariants_and_entry_parity() {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "lists every PTX module in the workspace"
+)]
 fn all_ptx_modules_pass_static_invariants_and_entry_parity() {
     let gdn_names = entry_names(&gdn::cuda::GDN_ENTRIES);
     let ptq1_names = entry_names(&gdn::cuda_ptq1::PTQ1_ENTRIES);
@@ -120,6 +130,16 @@ fn all_ptx_modules_pass_static_invariants_and_entry_parity() {
             "gdn::ptx_bonsai_attn::TEXT",
             gdn::ptx_bonsai_attn::TEXT.to_str().unwrap(),
             &attn_names,
+        ),
+        (
+            "nanbeige::ptx_quant::TEXT",
+            nanbeige::ptx_quant::TEXT.to_str().unwrap(),
+            nanbeige::ptx_quant::ENTRIES,
+        ),
+        (
+            "nanbeige::ptx_ops::TEXT",
+            nanbeige::ptx_ops::TEXT.to_str().unwrap(),
+            nanbeige::ptx_ops::ENTRIES,
         ),
     ];
     let mut total_kernels = 0_usize;
@@ -234,6 +254,9 @@ fn kernel_manifest_covers_every_msl_and_ptx_file_in_engine() {
         "src/inkling2/ptx10.rs",
         "src/inkling2/ptx11.rs",
         "src/inkling2/ptx12.rs",
+        "src/nanbeige/msl.rs",
+        "src/nanbeige/ptx_ops.rs",
+        "src/nanbeige/ptx_quant.rs",
         "src/recurloop/msl.rs",
         "src/recurloop/ptx.rs",
     ]

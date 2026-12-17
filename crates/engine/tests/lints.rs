@@ -431,6 +431,42 @@ const FORBIDDING: &[(&str, &str)] = &[
         "cli/embed_cli.rs",
         include_str!("../../cli/src/embed_cli.rs"),
     ),
+    ("nanbeige/mod.rs", include_str!("../src/nanbeige/mod.rs")),
+    (
+        "nanbeige/config.rs",
+        include_str!("../src/nanbeige/config.rs"),
+    ),
+    (
+        "nanbeige/quant.rs",
+        include_str!("../src/nanbeige/quant.rs"),
+    ),
+    ("nanbeige/tok.rs", include_str!("../src/nanbeige/tok.rs")),
+    (
+        "nanbeige/reference.rs",
+        include_str!("../src/nanbeige/reference.rs"),
+    ),
+    (
+        "nanbeige/ptx_quant.rs",
+        include_str!("../src/nanbeige/ptx_quant.rs"),
+    ),
+    (
+        "nanbeige/ptx_ops.rs",
+        include_str!("../src/nanbeige/ptx_ops.rs"),
+    ),
+    ("nanbeige/cuda.rs", include_str!("../src/nanbeige/cuda.rs")),
+    ("nanbeige/msl.rs", include_str!("../src/nanbeige/msl.rs")),
+    (
+        "nanbeige/metal.rs",
+        include_str!("../src/nanbeige/metal.rs"),
+    ),
+    (
+        "nanbeige/serve.rs",
+        include_str!("../src/nanbeige/serve.rs"),
+    ),
+    (
+        "cli/nanbeige_cli.rs",
+        include_str!("../../cli/src/nanbeige_cli.rs"),
+    ),
 ];
 
 /// Every CUDA handle's release status reaches the fault latch, as

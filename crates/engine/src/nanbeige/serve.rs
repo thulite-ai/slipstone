@@ -1,0 +1,1436 @@
+//! Unified HTTP serving [`Model`] adapter for **Nanbeige4.3-3B / Thulite 3B**
+//! and **`DFlash2`** across both NVIDIA CUDA PTX and Apple Silicon Metal 4 MSL.
+//!
+//! Plugs directly into [`crate::inkling2::serve::serve`], providing:
+//! - `/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, `/health`
+//! - Exact `Nanbeige4.3-3B` ChatML rendering with untrusted-text special-token isolation
+//! - `<think>...</think>` reasoning split & thinking budget cap (`reasoning_effort`)
+//! - XML `<tool_call><function=...>` tool declarations & responses
+//! - Scoped lossless KV prefix cache (`X-Slipstone-Scope`, `X-Slipstone-Cache-Policy`)
+//! - Lossless `DFlash2` block-diffusion speculative decoding (greedy fast path)
+//! - Exact `f64` `logprobs` / `top_logprobs`, host sampling, and JSON-schema `AnswerGuide`
+//! - `Vosti` / `SamePath` `--deterministic` execution mode
+//! - `/v1/responses` `store: true` / `previous_response_id` token-ID session resumption
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::doc_markdown,
+    clippy::indexing_slicing,
+    clippy::missing_errors_doc,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "chat template rendering and streaming decode over bounded token slices"
+)]
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::time::Instant;
+
+use slipstone_text::api::{Message, ThinkBudgetFrame, Tool};
+use slipstone_text::go_json::{self, Json};
+use slipstone_text::renderers::PromptSegment;
+use slipstone_text::think_budget::ThinkBudgetConfig;
+
+use super::NanbeigeKvSnapshot;
+use super::config::NanbeigeConfig;
+use super::tok::NanbeigeTokenizer;
+use crate::Refusal;
+use crate::inkling2::schema::AnswerGuide;
+use crate::inkling2::serve::{
+    CachePolicy, Generated, HttpError, Model, PromptDialect, SpeculativeStats, StreamSinkEvent,
+    Turn, effective_execution_scope, public_system_scope_digest,
+};
+use crate::sampling::{
+    History, Sampler, SamplingOptions, compute_token_logprob, sample_guided_scores,
+};
+use crate::snapshot::SnapshotCacheStats;
+
+/// Default Nanbeige system prompt (non-tool conversations), matching official GGUF template.
+const DEFAULT_SYS_CHAT: &str = "你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。";
+
+/// Default Nanbeige system prompt (tool-calling conversations), matching official GGUF template.
+const DEFAULT_SYS_TOOLS: &str = "你是一位工具函数调用专家，你会得到一个问题和一组可能的工具函数。根据问题，你需要进行一个或多个函数/工具调用以实现目的，请尽量尝试探索通过工具解决问题。\n如果没有一个函数可以使用，请直接使用自然语言回复用户。\n如果给定的问题缺少函数所需的参数，请使用自然语言进行提问，向用户询问必要信息。\n如果调用结果已经足够回答用户问题，请对历史结果进行总结，使用自然语言回复用户。";
+
+const TOOLS_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+
+const TOOLS_TAIL_XML: &str = "\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call><|im_end|>\n";
+
+/// Serving configuration options for [`NanbeigeServeModel`].
+#[derive(Clone, Debug)]
+pub struct NanbeigeServeOpts {
+    /// Optional thinking token cap (e.g. `Some(14336)`). When reached while
+    /// inside `<think>`, injects `\n</think>\n\n` so the model emits its answer.
+    pub thinking_cap: Option<usize>,
+    /// Maximum warm lossless KV prefix snapshots kept in host RAM (default `4`).
+    pub prefix_slots: usize,
+    /// Host RAM ceiling in MiB for warm KV prefix snapshots (default `1024`).
+    pub prefix_ram_mib: usize,
+    /// Allow `X-Slipstone-Cache-Policy: public-system-only` shared system tier.
+    pub public_system_cache: bool,
+    /// `Vosti` / `SamePath` single-token deterministic execution mode.
+    pub deterministic: bool,
+    /// Optional default sampling parameters (from `--sample`; `None` = greedy).
+    pub sample: Option<crate::gdn::bonsai_sample::SampleParams>,
+    /// Server-default OpenAI `presence_penalty` (`-2.0..=2.0`, default `0.0`).
+    pub presence_penalty: f32,
+    /// Optional fixed RNG seed for sampled requests.
+    pub seed: Option<u64>,
+    /// Base GGUF SHA-256 fingerprint for `X-Slipstone-Base-Digest`.
+    pub base_digest: Option<[u8; 32]>,
+    /// Total GPU VRAM / unified memory bytes reported to `/v1/stats`.
+    pub total_gpu_bytes: u64,
+}
+
+impl Default for NanbeigeServeOpts {
+    fn default() -> Self {
+        Self {
+            thinking_cap: Some(14_336),
+            prefix_slots: 4,
+            prefix_ram_mib: 1024,
+            public_system_cache: false,
+            deterministic: false,
+            sample: None,
+            presence_penalty: 0.0,
+            seed: None,
+            base_digest: None,
+            total_gpu_bytes: 0,
+        }
+    }
+}
+
+/// Platform-neutral backend trait implemented by CUDA and Metal 4 Nanbeige engines.
+pub trait NanbeigeBackend {
+    /// Model architecture config.
+    fn config(&self) -> &NanbeigeConfig;
+    /// SentencePiece GGUF tokenizer.
+    fn tokenizer(&self) -> &NanbeigeTokenizer;
+    /// Configured KV sequence capacity.
+    fn ctx_cap(&self) -> usize;
+    /// Current KV sequence position.
+    fn pos(&self) -> usize;
+    /// GPU memory used by target + drafter in bytes.
+    fn used_gpu_bytes(&self) -> u64;
+    /// Whether an official DFlash2 drafter is attached.
+    fn has_drafter(&self) -> bool;
+    /// Optional inode-pinned base GGUF SHA-256 fingerprint.
+    fn model_fingerprint(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Reset target KV position to 0.
+    fn reset(&mut self);
+    /// Truncate target KV position back to `new_pos`.
+    fn truncate(&mut self, new_pos: usize);
+    /// Prefill `tokens` (standard batched or single-token deterministic) returning greedy next token.
+    fn prefill(&mut self, tokens: &[u32], deterministic: bool) -> Result<u32, Refusal>;
+    /// Prefill `tokens` while injecting target hidden taps into the attached DFlash2 drafter.
+    fn prefill_with_dflash2(&mut self, tokens: &[u32]) -> Result<u32, Refusal>;
+    /// Single-token target decode returning greedy next token.
+    fn step_decode(&mut self, token: u32) -> Result<u32, Refusal>;
+    /// One lossless greedy DFlash2 speculative decode round -> `(emitted, drafted, accepted)`.
+    fn step_dflash2_greedy(
+        &mut self,
+        anchor_token: u32,
+    ) -> Result<(Vec<u32>, usize, usize), Refusal>;
+    /// Read the most recently computed single-token logits (`[vocab]`).
+    fn read_last_logits(&self) -> Result<Vec<f32>, Refusal>;
+    /// Export lossless FP16 KV snapshot for `0..self.pos()`.
+    fn export_kv_snapshot(&self) -> Result<NanbeigeKvSnapshot, Refusal>;
+    /// Import lossless FP16 KV snapshot into GPU KV cache.
+    fn import_kv_snapshot(&mut self, snap: &NanbeigeKvSnapshot) -> Result<(), Refusal>;
+    /// Import the first `copy_len <= snap.seq_len` positions of a lossless FP16 KV snapshot.
+    fn import_kv_snapshot_prefix(
+        &mut self,
+        snap: &NanbeigeKvSnapshot,
+        copy_len: usize,
+    ) -> Result<(), Refusal> {
+        self.import_kv_snapshot(snap)?;
+        self.truncate(copy_len);
+        Ok(())
+    }
+}
+
+/// CUDA backend wrapper implementing [`NanbeigeBackend`].
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct NanbeigeCudaBackend {
+    /// Target looped Transformer engine.
+    pub engine: super::cuda::NanbeigeCudaEngine,
+    /// Optional official DFlash2 speculative drafter.
+    pub drafter: Option<super::cuda::DFlash2CudaDrafter>,
+    /// Dedicated CUDA execution stream.
+    pub stream: crate::ffi::cuda::Stream,
+}
+
+#[cfg(target_os = "linux")]
+impl NanbeigeBackend for NanbeigeCudaBackend {
+    fn config(&self) -> &NanbeigeConfig {
+        self.engine.config()
+    }
+    fn tokenizer(&self) -> &NanbeigeTokenizer {
+        self.engine.tokenizer()
+    }
+    fn ctx_cap(&self) -> usize {
+        self.engine.ctx_cap()
+    }
+    fn pos(&self) -> usize {
+        self.engine.pos()
+    }
+    fn used_gpu_bytes(&self) -> u64 {
+        let d = self
+            .drafter
+            .as_ref()
+            .map_or(0, super::cuda::DFlash2CudaDrafter::vram_bytes);
+        self.engine.vram_bytes().saturating_add(d) as u64
+    }
+    fn has_drafter(&self) -> bool {
+        self.drafter.is_some()
+    }
+    fn model_fingerprint(&self) -> Option<[u8; 32]> {
+        self.engine.model_fingerprint()
+    }
+    fn reset(&mut self) {
+        self.engine.reset();
+    }
+    fn truncate(&mut self, new_pos: usize) {
+        self.engine.truncate(new_pos);
+    }
+    fn prefill(&mut self, tokens: &[u32], deterministic: bool) -> Result<u32, Refusal> {
+        if deterministic {
+            let mut last = 0_u32;
+            for &t in tokens {
+                last = self.engine.step_decode(t, &self.stream)?;
+            }
+            Ok(last)
+        } else {
+            self.engine.prefill(tokens, &self.stream)
+        }
+    }
+    fn prefill_with_dflash2(&mut self, tokens: &[u32]) -> Result<u32, Refusal> {
+        if let Some(ref mut d) = self.drafter {
+            self.engine.prefill_with_dflash2(tokens, d, &self.stream)
+        } else {
+            self.engine.prefill(tokens, &self.stream)
+        }
+    }
+    fn step_decode(&mut self, token: u32) -> Result<u32, Refusal> {
+        self.engine.step_decode(token, &self.stream)
+    }
+    fn step_dflash2_greedy(
+        &mut self,
+        anchor_token: u32,
+    ) -> Result<(Vec<u32>, usize, usize), Refusal> {
+        if let Some(ref mut d) = self.drafter {
+            self.engine
+                .step_dflash2_greedy(anchor_token, d, &self.stream)
+        } else {
+            let tok = self.engine.step_decode(anchor_token, &self.stream)?;
+            Ok((vec![tok], 0, 0))
+        }
+    }
+    fn read_last_logits(&self) -> Result<Vec<f32>, Refusal> {
+        self.engine.read_last_logits(&self.stream)
+    }
+    fn export_kv_snapshot(&self) -> Result<NanbeigeKvSnapshot, Refusal> {
+        self.engine.export_kv_snapshot(&self.stream)
+    }
+    fn import_kv_snapshot(&mut self, snap: &NanbeigeKvSnapshot) -> Result<(), Refusal> {
+        self.engine.import_kv_snapshot(snap, &self.stream)
+    }
+    fn import_kv_snapshot_prefix(
+        &mut self,
+        snap: &NanbeigeKvSnapshot,
+        copy_len: usize,
+    ) -> Result<(), Refusal> {
+        self.engine
+            .import_kv_snapshot_prefix(snap, copy_len, &self.stream)
+    }
+}
+
+/// Apple Silicon Metal 4 backend wrapper implementing [`NanbeigeBackend`].
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Debug)]
+pub struct NanbeigeMetalBackend {
+    /// Target looped Transformer Metal engine.
+    pub engine: super::metal::NanbeigeMetalEngine,
+    /// Optional official DFlash2 Metal drafter.
+    pub drafter: Option<super::metal::DFlash2MetalDrafter>,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl NanbeigeBackend for NanbeigeMetalBackend {
+    fn config(&self) -> &NanbeigeConfig {
+        self.engine.config()
+    }
+    fn tokenizer(&self) -> &NanbeigeTokenizer {
+        self.engine.tokenizer()
+    }
+    fn ctx_cap(&self) -> usize {
+        self.engine.ctx_cap()
+    }
+    fn pos(&self) -> usize {
+        self.engine.pos()
+    }
+    fn used_gpu_bytes(&self) -> u64 {
+        let d = self
+            .drafter
+            .as_ref()
+            .map_or(0, super::metal::DFlash2MetalDrafter::vram_bytes);
+        self.engine.vram_bytes().saturating_add(d) as u64
+    }
+    fn has_drafter(&self) -> bool {
+        self.drafter.is_some()
+    }
+    fn model_fingerprint(&self) -> Option<[u8; 32]> {
+        self.engine.model_fingerprint()
+    }
+    fn reset(&mut self) {
+        self.engine.reset();
+    }
+    fn truncate(&mut self, new_pos: usize) {
+        self.engine.truncate(new_pos);
+    }
+    fn prefill(&mut self, tokens: &[u32], deterministic: bool) -> Result<u32, Refusal> {
+        if deterministic {
+            let mut last = 0_u32;
+            for &t in tokens {
+                last = self.engine.step_decode(t)?;
+            }
+            Ok(last)
+        } else {
+            self.engine.prefill(tokens)
+        }
+    }
+    fn prefill_with_dflash2(&mut self, tokens: &[u32]) -> Result<u32, Refusal> {
+        if let Some(ref mut d) = self.drafter {
+            self.engine.prefill_with_dflash2(tokens, d)
+        } else {
+            self.engine.prefill(tokens)
+        }
+    }
+    fn step_decode(&mut self, token: u32) -> Result<u32, Refusal> {
+        self.engine.step_decode(token)
+    }
+    fn step_dflash2_greedy(
+        &mut self,
+        anchor_token: u32,
+    ) -> Result<(Vec<u32>, usize, usize), Refusal> {
+        if let Some(ref mut d) = self.drafter {
+            self.engine.step_dflash2_greedy(anchor_token, d)
+        } else {
+            let tok = self.engine.step_decode(anchor_token)?;
+            Ok((vec![tok], 0, 0))
+        }
+    }
+    fn read_last_logits(&self) -> Result<Vec<f32>, Refusal> {
+        self.engine.read_last_logits()
+    }
+    fn export_kv_snapshot(&self) -> Result<NanbeigeKvSnapshot, Refusal> {
+        self.engine.export_kv_snapshot()
+    }
+    fn import_kv_snapshot(&mut self, snap: &NanbeigeKvSnapshot) -> Result<(), Refusal> {
+        self.engine.import_kv_snapshot(snap)
+    }
+    fn import_kv_snapshot_prefix(
+        &mut self,
+        snap: &NanbeigeKvSnapshot,
+        copy_len: usize,
+    ) -> Result<(), Refusal> {
+        self.engine.import_kv_snapshot_prefix(snap, copy_len)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ChatML rendering matching Nanbeige4.3-3B's official tokenizer.chat_template
+// ---------------------------------------------------------------------------
+
+fn py_string(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if u32::from(c) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn py_json(v: &Json, out: &mut String) {
+    match v {
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Json::Number(n) => out.push_str(n),
+        Json::String(s) => py_string(s, out),
+        Json::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                py_json(item, out);
+            }
+            out.push(']');
+        }
+        Json::Object(members) => {
+            out.push('{');
+            for (i, (name, item)) in members.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                py_string(name, out);
+                out.push_str(": ");
+                py_json(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn tool_json(tool: &Tool, doc: Option<&str>, out: &mut String) {
+    if let Some(Ok(sent)) = doc.map(go_json::parse) {
+        py_json(&sent, out);
+        return;
+    }
+    out.push_str("{\"type\": \"function\", \"function\": {\"name\": ");
+    py_string(&tool.function.name, out);
+    if !tool.function.description.is_empty() {
+        out.push_str(", \"description\": ");
+        py_string(&tool.function.description, out);
+    }
+    out.push_str(", \"parameters\": ");
+    if let Ok(raw) = tool.function.parameters.marshal_json()
+        && let Ok(parsed) = go_json::parse(&raw)
+    {
+        py_json(&parsed, out);
+    } else {
+        out.push_str("{}");
+    }
+    out.push_str("}}");
+}
+
+fn render_system_segments(turn: &Turn) -> Vec<PromptSegment> {
+    let mut segs = Vec::new();
+    let first_sys = turn
+        .messages
+        .first()
+        .filter(|m| matches!(m.role.as_str(), "system" | "developer"));
+
+    segs.push(PromptSegment::Control("<|im_start|>system\n".to_owned()));
+    if !turn.tools.is_empty() {
+        if let Some(sys) = first_sys {
+            segs.push(PromptSegment::Text(format!("{}\n\n", sys.content)));
+        } else {
+            segs.push(PromptSegment::Text(DEFAULT_SYS_TOOLS.to_owned()));
+        }
+        let mut tool_block = String::from(TOOLS_HEAD);
+        for (i, t) in turn.tools.iter().enumerate() {
+            tool_block.push('\n');
+            tool_json(
+                t,
+                turn.tool_docs.get(i).map(String::as_str),
+                &mut tool_block,
+            );
+        }
+        segs.push(PromptSegment::Text(tool_block));
+        segs.push(PromptSegment::Control(TOOLS_TAIL_XML.to_owned()));
+    } else if let Some(sys) = first_sys {
+        segs.push(PromptSegment::Text(sys.content.clone()));
+        segs.push(PromptSegment::Control("<|im_end|>\n".to_owned()));
+    } else {
+        segs.push(PromptSegment::Text(DEFAULT_SYS_CHAT.to_owned()));
+        segs.push(PromptSegment::Control("<|im_end|>\n".to_owned()));
+    }
+    segs
+}
+
+fn render_message_segments(msgs: &[Message], start_idx: usize, segs: &mut Vec<PromptSegment>) {
+    let mut i = start_idx;
+    while i < msgs.len() {
+        let m = &msgs[i];
+        match m.role.as_str() {
+            "system" | "developer" => {
+                // Non-initial system/developer messages rendered as plain user-style framing
+                // or skipped if already rendered at index 0.
+                if i > 0 {
+                    segs.push(PromptSegment::Control("<|im_start|>system\n".to_owned()));
+                    segs.push(PromptSegment::Text(m.content.clone()));
+                    segs.push(PromptSegment::Control("<|im_end|>\n".to_owned()));
+                }
+            }
+            "assistant" => {
+                segs.push(PromptSegment::Control(
+                    "<|im_start|>assistant\n<think>\n".to_owned(),
+                ));
+                let think = m.thinking.trim();
+                if !think.is_empty() {
+                    segs.push(PromptSegment::Text(think.to_owned()));
+                }
+                segs.push(PromptSegment::Control("\n</think>\n\n".to_owned()));
+                let content = m.content.trim();
+                if !content.is_empty() {
+                    segs.push(PromptSegment::Text(content.to_owned()));
+                }
+                for (tc_idx, tc) in m.tool_calls.iter().enumerate() {
+                    let prefix = if tc_idx == 0 {
+                        if content.is_empty() {
+                            "<tool_call>\n<function="
+                        } else {
+                            "\n\n<tool_call>\n<function="
+                        }
+                    } else {
+                        "\n<tool_call>\n<function="
+                    };
+                    segs.push(PromptSegment::Control(prefix.to_owned()));
+                    segs.push(PromptSegment::Text(tc.function.name.clone()));
+                    segs.push(PromptSegment::Control(">\n".to_owned()));
+                    if let Ok(raw) = tc.function.arguments.marshal_json()
+                        && let Ok(Json::Object(ref entries)) = go_json::parse(&raw)
+                    {
+                        for (k, v) in entries {
+                            segs.push(PromptSegment::Control("<parameter=".to_owned()));
+                            segs.push(PromptSegment::Text(k.clone()));
+                            segs.push(PromptSegment::Control(">\n".to_owned()));
+                            let v_str = match v {
+                                Json::String(s) => s.clone(),
+                                other => {
+                                    let mut buf = String::new();
+                                    py_json(other, &mut buf);
+                                    buf
+                                }
+                            };
+                            segs.push(PromptSegment::Text(v_str));
+                            segs.push(PromptSegment::Control("\n</parameter>\n".to_owned()));
+                        }
+                    }
+                    segs.push(PromptSegment::Control(
+                        "</function>\n</tool_call>".to_owned(),
+                    ));
+                }
+                segs.push(PromptSegment::Control("<|im_end|>\n".to_owned()));
+            }
+            "tool" => {
+                // Group consecutive tool responses inside one `<|im_start|>user ... <|im_end|>\n`.
+                segs.push(PromptSegment::Control("<|im_start|>user".to_owned()));
+                while i < msgs.len() && msgs[i].role == "tool" {
+                    segs.push(PromptSegment::Control("\n<tool_response>\n".to_owned()));
+                    segs.push(PromptSegment::Text(msgs[i].content.clone()));
+                    segs.push(PromptSegment::Control("\n</tool_response>".to_owned()));
+                    i += 1;
+                }
+                segs.push(PromptSegment::Control("<|im_end|>\n".to_owned()));
+                continue;
+            }
+            other => {
+                segs.push(PromptSegment::Control(format!("<|im_start|>{other}\n")));
+                segs.push(PromptSegment::Text(m.content.clone()));
+                segs.push(PromptSegment::Control("<|im_end|>\n".to_owned()));
+            }
+        }
+        i += 1;
+    }
+}
+
+fn enable_thinking_for_turn(turn: &Turn) -> bool {
+    !matches!(turn.effort.as_deref(), Some("none"))
+}
+
+fn render_turn_segments(turn: &Turn) -> Vec<PromptSegment> {
+    let mut segs = render_system_segments(turn);
+    let skip_first = turn
+        .messages
+        .first()
+        .is_some_and(|m| matches!(m.role.as_str(), "system" | "developer"));
+    render_message_segments(&turn.messages, usize::from(skip_first), &mut segs);
+    if enable_thinking_for_turn(turn) {
+        segs.push(PromptSegment::Control(
+            "<|im_start|>assistant\n<think>\n".to_owned(),
+        ));
+    } else {
+        segs.push(PromptSegment::Control(
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n".to_owned(),
+        ));
+    }
+    segs
+}
+
+fn join_segments(segs: &[PromptSegment]) -> String {
+    let total: usize = segs.iter().map(|s| s.as_str().len()).sum();
+    let mut out = String::with_capacity(total);
+    for s in segs {
+        out.push_str(s.as_str());
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Scoped KV prefix snapshot cache entry
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct PrefixSlot {
+    scope: [u8; 32],
+    tokens: Vec<u32>,
+    snap: NanbeigeKvSnapshot,
+    bytes: usize,
+}
+
+/// Complete HTTP serving [`Model`] for Nanbeige4.3-3B + optional DFlash2 drafter.
+pub struct NanbeigeServeModel<B: NanbeigeBackend> {
+    backend: B,
+    opts: NanbeigeServeOpts,
+    prefix_cache: VecDeque<PrefixSlot>,
+    prefix_ram_bytes: usize,
+    cache_hits: u64,
+    cache_misses: u64,
+    cached_tokens_total: u64,
+    spec_drafted: u64,
+    spec_accepted: u64,
+    spec_rounds: u64,
+    scope_digest: [u8; 32],
+    cache_policy: CachePolicy,
+    system_prefix_hint: Option<usize>,
+    deterministic: bool,
+    sampling: SamplingOptions,
+    logprobs_top_k: Option<usize>,
+    next_seed: u64,
+    last_generated: Vec<u32>,
+    last_generated_valid: bool,
+    /// Tracks exact committed tokens in the live DFlash2 drafter KV cache (when valid).
+    drafter_live_tokens: Vec<u32>,
+    /// Cached vocabulary byte pieces for JSON-schema guided decoding.
+    vocab_pieces: Vec<Vec<u8>>,
+}
+
+impl<B: NanbeigeBackend> core::fmt::Debug for NanbeigeServeModel<B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NanbeigeServeModel")
+            .field("ctx_cap", &self.backend.ctx_cap())
+            .field("pos", &self.backend.pos())
+            .field("has_drafter", &self.backend.has_drafter())
+            .field("prefix_entries", &self.prefix_cache.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: NanbeigeBackend> NanbeigeServeModel<B> {
+    /// Construct a new serving wrapper around `backend`.
+    #[must_use]
+    pub fn new(backend: B, opts: NanbeigeServeOpts) -> Self {
+        let deterministic = opts.deterministic;
+        let vocab_pieces = backend.tokenizer().vocab_piece_bytes();
+        Self {
+            backend,
+            opts,
+            prefix_cache: VecDeque::new(),
+            prefix_ram_bytes: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            cached_tokens_total: 0,
+            spec_drafted: 0,
+            spec_accepted: 0,
+            spec_rounds: 0,
+            scope_digest: [0_u8; 32],
+            cache_policy: CachePolicy::Private,
+            system_prefix_hint: None,
+            deterministic,
+            sampling: SamplingOptions::default(),
+            logprobs_top_k: None,
+            next_seed: 0x9E37_79B9_7F4A_7C15,
+            last_generated: Vec::new(),
+            last_generated_valid: false,
+            drafter_live_tokens: Vec::new(),
+            vocab_pieces,
+        }
+    }
+
+    fn effective_scope(&self) -> Option<[u8; 32]> {
+        match self.cache_policy {
+            CachePolicy::Bypass => None,
+            CachePolicy::PublicSystemOnly => {
+                if self.opts.public_system_cache {
+                    Some(public_system_scope_digest())
+                } else {
+                    None
+                }
+            }
+            CachePolicy::Private => Some(effective_execution_scope(
+                self.scope_digest,
+                self.deterministic,
+            )),
+        }
+    }
+
+    fn find_best_prefix(
+        &mut self,
+        scope: [u8; 32],
+        prompt: &[u32],
+        max_len: usize,
+    ) -> Option<(usize, usize)> {
+        let mut best_idx = None;
+        let mut best_len = 0_usize;
+        for (idx, slot) in self.prefix_cache.iter().enumerate() {
+            if slot.scope != scope {
+                continue;
+            }
+            let cap = slot.tokens.len().min(max_len);
+            let lcp = slot.tokens[..cap]
+                .iter()
+                .zip(prompt[..cap].iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if lcp >= 16 && lcp > best_len {
+                best_len = lcp;
+                best_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = best_idx {
+            // Move to back (MRU).
+            if let Some(slot) = self.prefix_cache.remove(idx) {
+                self.prefix_cache.push_back(slot);
+                return Some((self.prefix_cache.len() - 1, best_len));
+            }
+        }
+        None
+    }
+
+    fn save_prefix_slot(&mut self, scope: [u8; 32], tokens: Vec<u32>, snap: NanbeigeKvSnapshot) {
+        if self.opts.prefix_slots == 0 || self.opts.prefix_ram_mib == 0 || tokens.len() < 16 {
+            return;
+        }
+        let cap_bytes = self.opts.prefix_ram_mib.saturating_mul(1024 * 1024);
+        let bytes = snap.k_bytes.len().saturating_add(snap.v_bytes.len());
+        if bytes > cap_bytes {
+            return;
+        }
+        // Replace existing identical `(scope, tokens)` if present.
+        if let Some(pos) = self
+            .prefix_cache
+            .iter()
+            .position(|s| s.scope == scope && s.tokens == tokens)
+            && let Some(old) = self.prefix_cache.remove(pos)
+        {
+            self.prefix_ram_bytes = self.prefix_ram_bytes.saturating_sub(old.bytes);
+        }
+        while self.prefix_cache.len() >= self.opts.prefix_slots
+            || self.prefix_ram_bytes.saturating_add(bytes) > cap_bytes
+        {
+            let Some(evicted) = self.prefix_cache.pop_front() else {
+                break;
+            };
+            self.prefix_ram_bytes = self.prefix_ram_bytes.saturating_sub(evicted.bytes);
+        }
+        self.prefix_ram_bytes = self.prefix_ram_bytes.saturating_add(bytes);
+        self.prefix_cache.push_back(PrefixSlot {
+            scope,
+            tokens,
+            snap,
+            bytes,
+        });
+    }
+
+    fn resolve_sampler(&mut self) -> Sampler {
+        let seed = self.opts.seed.unwrap_or_else(|| {
+            if self.deterministic {
+                0x517C_C1B7_2722_0A95
+            } else {
+                // Deterministic SplitMix64 counter increment per request when unseeded.
+                let z = self.next_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                self.next_seed = z;
+                let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+        });
+        let mut req = self.sampling;
+        if req.presence_penalty.is_none() && self.opts.presence_penalty != 0.0 {
+            req.presence_penalty = Some(self.opts.presence_penalty);
+        }
+        req.resolve(self.opts.sample, seed)
+    }
+
+    fn pick_token(
+        &self,
+        logits: &[f32],
+        sampler: &Sampler,
+        history: &History,
+        guide: Option<&mut AnswerGuide>,
+    ) -> Result<u32, String> {
+        let scores = history.penalize(sampler, logits);
+        let pos = u64::try_from(self.backend.pos()).map_err(|_| "position past u64".to_owned())?;
+        let tok = self.backend.tokenizer();
+        if let Some(g) = guide {
+            let is_eos = |id: u32| tok.is_stop(id);
+            return sample_guided_scores(g, &scores, &self.vocab_pieces, is_eos, sampler, pos)
+                .ok_or_else(|| "JSON schema guide allows zero vocabulary tokens".to_owned());
+        }
+        Ok(sampler.pick_scores(&scores, pos))
+    }
+
+    fn emit_one_tok(
+        tok: &NanbeigeTokenizer,
+        logprobs_top_k: Option<usize>,
+        tok_id: u32,
+        is_first_piece: bool,
+        logits: Option<&[f32]>,
+        sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+    ) -> bool {
+        let is_stop = tok.is_stop(tok_id);
+        let is_special = Some(tok.is_special(tok_id));
+        let bytes = if is_stop {
+            Vec::new()
+        } else {
+            tok.decode_token_bytes(tok_id, false, is_first_piece)
+        };
+        if let Some(top_k) = logprobs_top_k
+            && let Some(ls) = logits
+        {
+            let lp = compute_token_logprob(ls, tok_id, top_k, |id| {
+                tok.decode_token_bytes(id, false, false)
+            });
+            return sink(StreamSinkEvent::TokenLogprob(&bytes, is_special, &lp));
+        }
+        sink(StreamSinkEvent::Token(&bytes, is_special))
+    }
+}
+
+impl<B: NanbeigeBackend> Model for NanbeigeServeModel<B> {
+    fn dialect(&self) -> PromptDialect {
+        PromptDialect::Qwen35
+    }
+
+    fn render_turn(&self, turn: &Turn) -> Result<String, HttpError> {
+        Ok(join_segments(&render_turn_segments(turn)))
+    }
+
+    fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+        Ok(self.backend.tokenizer().encode(text, true))
+    }
+
+    fn tokenize_turn(&self, turn: &Turn, _rendered: &str) -> Result<Vec<u32>, String> {
+        Ok(self
+            .backend
+            .tokenizer()
+            .encode_segments(&render_turn_segments(turn)))
+    }
+
+    fn system_prefix_len(&self, turn: &Turn, prompt_tokens: &[u32]) -> Option<usize> {
+        let sys_toks = self
+            .backend
+            .tokenizer()
+            .encode_segments(&render_system_segments(turn));
+        if sys_toks.len() >= 16 && prompt_tokens.starts_with(&sys_toks) {
+            Some(sys_toks.len())
+        } else {
+            None
+        }
+    }
+
+    fn session_prefix_len(&self, turn: &Turn, prompt_tokens: &[u32]) -> Option<usize> {
+        let sys_toks = self
+            .backend
+            .tokenizer()
+            .encode_segments(&render_system_segments(turn));
+        if prompt_tokens.starts_with(&sys_toks) {
+            Some(sys_toks.len())
+        } else {
+            None
+        }
+    }
+
+    fn set_system_prefix_hint(&mut self, prefix_len: Option<usize>) {
+        self.system_prefix_hint = prefix_len;
+    }
+
+    fn supports_scope_isolation(&self) -> bool {
+        true
+    }
+
+    fn set_scope_digest(&mut self, scope_digest: [u8; 32]) {
+        self.scope_digest = scope_digest;
+    }
+
+    fn supports_cache_policy(&self) -> bool {
+        true
+    }
+
+    fn set_cache_policy(&mut self, policy: CachePolicy) {
+        self.cache_policy = policy;
+    }
+
+    fn base_digest(&self) -> Option<[u8; 32]> {
+        self.opts
+            .base_digest
+            .or_else(|| self.backend.model_fingerprint())
+    }
+
+    fn supports_deterministic(&self) -> bool {
+        true
+    }
+
+    fn set_deterministic(&mut self, enabled: bool) {
+        self.deterministic = enabled;
+    }
+
+    fn supports_logprobs(&self) -> bool {
+        true
+    }
+
+    fn set_logprobs_request(&mut self, top_k: Option<usize>) {
+        self.logprobs_top_k = top_k;
+    }
+
+    fn set_sampling(&mut self, sampling: &SamplingOptions) {
+        self.sampling = *sampling;
+    }
+
+    fn supports_token_sessions(&self) -> bool {
+        true
+    }
+
+    fn last_generated_tokens(&self) -> Option<&[u32]> {
+        self.last_generated_valid
+            .then_some(self.last_generated.as_slice())
+    }
+
+    fn tokenize_delta(
+        &self,
+        need_end_sampling: bool,
+        turn: &Turn,
+    ) -> Result<(String, Vec<u32>), HttpError> {
+        let mut segs = Vec::new();
+        if need_end_sampling {
+            segs.push(PromptSegment::Control("<|im_end|>\n".to_owned()));
+        }
+        render_message_segments(&turn.messages, 0, &mut segs);
+        if enable_thinking_for_turn(turn) {
+            segs.push(PromptSegment::Control(
+                "<|im_start|>assistant\n<think>\n".to_owned(),
+            ));
+        } else {
+            segs.push(PromptSegment::Control(
+                "<|im_start|>assistant\n<think>\n\n</think>\n\n".to_owned(),
+            ));
+        }
+        let text = join_segments(&segs);
+        let toks = self.backend.tokenizer().encode_segments(&segs);
+        Ok((text, toks))
+    }
+
+    fn tokenize_delta_for_session(
+        &self,
+        _need_end_sampling: bool,
+        after_system_only: bool,
+        turn: &Turn,
+    ) -> Result<(String, Vec<u32>, Option<usize>), HttpError> {
+        // `last_generated` never includes the EOS stop token (`<|im_end|>`), so
+        // every follow-up turn after an assistant reply closes that turn with
+        // `<|im_end|>\n` unless soft context rollover reset directly to the
+        // already-closed system prefix (`after_system_only == true`).
+        let close = !after_system_only;
+        let (text, toks) = self.tokenize_delta(close, turn)?;
+        if !close {
+            return Ok((text, toks, Some(0)));
+        }
+        let close_toks = self.backend.tokenizer().encode("<|im_end|>\n", true);
+        let offset = crate::inkling2::serve::exact_prefix_len(&close_toks, &toks);
+        Ok((text, toks, offset))
+    }
+
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        guide: Option<&mut AnswerGuide>,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<Generated, String> {
+        self.generate_cancellable(prompt, max, guide, None, &mut |ev| match ev {
+            StreamSinkEvent::Poll => true,
+            StreamSinkEvent::Token(b, _)
+            | StreamSinkEvent::TokenLogprob(b, _, _)
+            | StreamSinkEvent::WrapBytes(b) => emit(b),
+        })
+    }
+
+    fn generate_cancellable(
+        &mut self,
+        prompt: &[u32],
+        max: usize,
+        mut guide: Option<&mut AnswerGuide>,
+        think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+        sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+    ) -> Result<Generated, String> {
+        if prompt.is_empty() {
+            return Err("empty prompt".to_owned());
+        }
+        let ctx_cap = self.backend.ctx_cap();
+        if prompt.len() >= ctx_cap {
+            return Err(format!(
+                "prompt length {} exceeds context capacity {ctx_cap}",
+                prompt.len()
+            ));
+        }
+
+        self.last_generated.clear();
+        self.last_generated_valid = false;
+        let t_start = Instant::now();
+        let sampler = self.resolve_sampler();
+        let want_dflash2 = self.backend.has_drafter()
+            && !self.deterministic
+            && guide.is_none()
+            && sampler.greedy()
+            && self.logprobs_top_k.is_none();
+
+        // 1. Scoped prefix-cache lookup (leave >= 1 tail token to compute next logits).
+        let eff_scope = self.effective_scope();
+        let max_cached = match self.cache_policy {
+            CachePolicy::PublicSystemOnly => self
+                .system_prefix_hint
+                .unwrap_or(0)
+                .min(prompt.len().saturating_sub(1)),
+            CachePolicy::Private => prompt.len().saturating_sub(1),
+            CachePolicy::Bypass => 0,
+        };
+        let mut cached_tokens = 0_usize;
+        self.backend.reset();
+        if let Some(scope) = eff_scope
+            && max_cached >= 16
+            && let Some((slot_idx, matched_len)) = self.find_best_prefix(scope, prompt, max_cached)
+        {
+            let snap = self.prefix_cache[slot_idx].snap.clone();
+            self.backend
+                .import_kv_snapshot_prefix(&snap, matched_len)
+                .map_err(|e| format!("prefix snapshot restore failed: {e}"))?;
+            cached_tokens = matched_len;
+            self.cache_hits = self.cache_hits.saturating_add(1);
+            self.cached_tokens_total = self
+                .cached_tokens_total
+                .saturating_add(cached_tokens as u64);
+        } else {
+            self.cache_misses = self.cache_misses.saturating_add(1);
+        }
+
+        if !sink(StreamSinkEvent::Poll) {
+            return Ok(Generated {
+                cached_tokens,
+                first_token_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                tokens: 0,
+                decode_ms: 0.0,
+                ended: false,
+            });
+        }
+
+        // Check whether live DFlash2 drafter KV still matches `prompt[..cached_tokens]`.
+        let mut dflash2_active = want_dflash2
+            && (cached_tokens == 0
+                || (self.drafter_live_tokens.len() >= cached_tokens
+                    && self.drafter_live_tokens[..cached_tokens] == prompt[..cached_tokens]));
+
+        // 2. Prefill uncached prompt tail. When `PublicSystemOnly` is active and
+        // the system prefix extends past `cached_tokens`, split prefill at
+        // `sys_len` so the shared system prefix slot is populated without ever
+        // caching tenant user tokens.
+        let sys_split = match self.cache_policy {
+            CachePolicy::PublicSystemOnly if eff_scope.is_some() && self.opts.prefix_slots > 0 => {
+                self.system_prefix_hint
+                    .filter(|&n| n >= 16 && n > cached_tokens && n < prompt.len())
+            }
+            _ => None,
+        };
+        let mut prefill_pos = cached_tokens;
+        if let Some(split_at) = sys_split {
+            let sys_chunk = &prompt[prefill_pos..split_at];
+            if dflash2_active {
+                let prev_prefix = self.drafter_live_tokens[..prefill_pos].to_vec();
+                self.drafter_live_tokens.clear();
+                let _ = self
+                    .backend
+                    .prefill_with_dflash2(sys_chunk)
+                    .map_err(|e| format!("nanbeige prefill_with_dflash2 failed: {e}"))?;
+                self.drafter_live_tokens = prev_prefix;
+                self.drafter_live_tokens.extend_from_slice(sys_chunk);
+            } else {
+                self.drafter_live_tokens.clear();
+                let _ = self
+                    .backend
+                    .prefill(sys_chunk, self.deterministic)
+                    .map_err(|e| format!("nanbeige prefill failed: {e}"))?;
+            }
+            if let Some(scope) = eff_scope
+                && let Ok(snap) = self.backend.export_kv_snapshot()
+            {
+                self.save_prefix_slot(scope, prompt[..split_at].to_vec(), snap);
+            }
+            prefill_pos = split_at;
+        }
+
+        let tail = &prompt[prefill_pos..];
+        let first_greedy = if dflash2_active {
+            let prev_prefix = self.drafter_live_tokens[..prefill_pos].to_vec();
+            self.drafter_live_tokens.clear();
+            let res = self
+                .backend
+                .prefill_with_dflash2(tail)
+                .map_err(|e| format!("nanbeige prefill_with_dflash2 failed: {e}"))?;
+            self.drafter_live_tokens = prev_prefix;
+            self.drafter_live_tokens.extend_from_slice(tail);
+            res
+        } else {
+            self.drafter_live_tokens.clear();
+            self.backend
+                .prefill(tail, self.deterministic)
+                .map_err(|e| format!("nanbeige prefill failed: {e}"))?
+        };
+
+        // Optionally save warm private prefix snapshot at full prompt boundary.
+        if self.cache_policy == CachePolicy::Private
+            && let Some(scope) = eff_scope
+            && self.opts.prefix_slots > 0
+            && prompt.len() >= 16
+            && let Ok(snap) = self.backend.export_kv_snapshot()
+        {
+            self.save_prefix_slot(scope, prompt.to_vec(), snap);
+        }
+
+        if max == 0 {
+            self.last_generated_valid = true;
+            return Ok(Generated {
+                cached_tokens,
+                first_token_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+                tokens: 0,
+                decode_ms: 0.0,
+                ended: false,
+            });
+        }
+
+        let think_open_id = self.backend.tokenizer().special.think_open;
+        let think_close_id = self.backend.tokenizer().special.think_close;
+        // Detect if prompt ended inside `<think>` (without a matching `</think>` after it).
+        let mut in_think = prompt
+            .iter()
+            .rposition(|&t| t == think_open_id || t == think_close_id)
+            .is_some_and(|idx| prompt[idx] == think_open_id);
+        let effective_think_cap = think
+            .and_then(|(_, c)| {
+                if !c.enabled {
+                    return None;
+                }
+                let reserve = usize::try_from(c.reserve_tokens).unwrap_or(0);
+                let by_reserve = max.saturating_sub(reserve);
+                let cap = if c.has_fraction {
+                    let by_frac = ((max as f64) * c.max_fraction).floor().max(0.0) as usize;
+                    by_frac.min(by_reserve)
+                } else {
+                    by_reserve
+                };
+                Some(cap)
+            })
+            .or(self.opts.thinking_cap);
+
+        // 3. Pick first token (greedy fast path or host sampling / guide / logprobs).
+        let need_logits = !sampler.greedy() || guide.is_some() || self.logprobs_top_k.is_some();
+        let mut history = History::new(prompt, &[]);
+        let first_logits = if need_logits {
+            Some(
+                self.backend
+                    .read_last_logits()
+                    .map_err(|e| format!("read_last_logits failed: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let mut cur_tok = if let Some(ref ls) = first_logits {
+            let active_guide = if in_think { None } else { guide.as_deref_mut() };
+            self.pick_token(ls, &sampler, &history, active_guide)?
+        } else {
+            first_greedy
+        };
+
+        let first_token_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        let t_decode = Instant::now();
+        let mut think_tokens_used = 0_usize;
+
+        let mut emitted_count = 0_usize;
+        let mut ended = false;
+
+        // Helper closure to record & emit one token without borrowing `self`.
+        let tok_ref = self.backend.tokenizer().clone();
+        let lp_k = self.logprobs_top_k;
+        let mut push_and_emit = |tid: u32,
+                                 logits_opt: Option<&[f32]>,
+                                 in_think_ref: &mut bool,
+                                 think_used: &mut usize,
+                                 emitted_ref: &mut usize,
+                                 ended_ref: &mut bool,
+                                 hist: &mut History,
+                                 last_gen: &mut Vec<u32>|
+         -> bool {
+            if tok_ref.is_stop(tid) {
+                *ended_ref = true;
+                return false;
+            }
+            if tid == think_close_id {
+                *in_think_ref = false;
+            } else if *in_think_ref {
+                *think_used = think_used.saturating_add(1);
+            }
+            let is_first = *emitted_ref == 0;
+            *emitted_ref = emitted_ref.saturating_add(1);
+            hist.push(tid);
+            last_gen.push(tid);
+            Self::emit_one_tok(&tok_ref, lp_k, tid, is_first, logits_opt, sink)
+        };
+
+        // Emit first token.
+        let keep_going = push_and_emit(
+            cur_tok,
+            first_logits.as_deref(),
+            &mut in_think,
+            &mut think_tokens_used,
+            &mut emitted_count,
+            &mut ended,
+            &mut history,
+            &mut self.last_generated,
+        );
+        if !keep_going || emitted_count >= max || self.backend.pos() + 1 >= ctx_cap {
+            self.last_generated_valid = keep_going || ended;
+            return Ok(Generated {
+                cached_tokens,
+                first_token_ms,
+                tokens: emitted_count,
+                decode_ms: t_decode.elapsed().as_secs_f64() * 1000.0,
+                ended,
+            });
+        }
+
+        let think_close_text = think
+            .map(|(f, _)| f.force_close.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("\n</think>\n\n");
+
+        // 4. Main decode loop: DFlash2 speculative rounds or exact single-token steps.
+        let mut sink_alive = true;
+        while emitted_count < max && self.backend.pos() + 1 < ctx_cap {
+            // Check thinking cap enforcement.
+            if in_think
+                && let Some(cap) = effective_think_cap
+                && think_tokens_used >= cap
+            {
+                let close_seq = self.backend.tokenizer().encode(think_close_text, true);
+                in_think = false;
+                dflash2_active = false;
+                self.drafter_live_tokens.clear();
+                // Feed `cur_tok` + closing tokens sequentially.
+                let mut feed = Vec::with_capacity(1 + close_seq.len());
+                feed.push(cur_tok);
+                feed.extend_from_slice(&close_seq);
+                for &ct in &close_seq {
+                    if emitted_count >= max {
+                        break;
+                    }
+                    let cont = push_and_emit(
+                        ct,
+                        None,
+                        &mut in_think,
+                        &mut think_tokens_used,
+                        &mut emitted_count,
+                        &mut ended,
+                        &mut history,
+                        &mut self.last_generated,
+                    );
+                    if !cont {
+                        sink_alive = ended;
+                        self.last_generated_valid = sink_alive;
+                        return Ok(Generated {
+                            cached_tokens,
+                            first_token_ms,
+                            tokens: emitted_count,
+                            decode_ms: t_decode.elapsed().as_secs_f64() * 1000.0,
+                            ended,
+                        });
+                    }
+                }
+                if emitted_count >= max || self.backend.pos() + feed.len() >= ctx_cap {
+                    break;
+                }
+                let next_greedy = self
+                    .backend
+                    .prefill(&feed, self.deterministic)
+                    .map_err(|e| format!("think-close prefill failed: {e}"))?;
+                let next_logits = if need_logits {
+                    Some(
+                        self.backend
+                            .read_last_logits()
+                            .map_err(|e| format!("read_last_logits failed: {e}"))?,
+                    )
+                } else {
+                    None
+                };
+                cur_tok = if let Some(ref ls) = next_logits {
+                    let active_guide = if in_think { None } else { guide.as_deref_mut() };
+                    self.pick_token(ls, &sampler, &history, active_guide)?
+                } else {
+                    next_greedy
+                };
+                let cont = push_and_emit(
+                    cur_tok,
+                    next_logits.as_deref(),
+                    &mut in_think,
+                    &mut think_tokens_used,
+                    &mut emitted_count,
+                    &mut ended,
+                    &mut history,
+                    &mut self.last_generated,
+                );
+                if !cont {
+                    sink_alive = ended;
+                    break;
+                }
+                continue;
+            }
+
+            // Step down from DFlash2 to single-token exact control in the last 16
+            // tokens before an active thinking cap so the cap is never overshot.
+            let near_think_cap = in_think
+                && effective_think_cap
+                    .is_some_and(|cap| think_tokens_used.saturating_add(16) > cap);
+            if dflash2_active && !near_think_cap && max.saturating_sub(emitted_count) >= 2 {
+                let (round_toks, nd, na) = match self.backend.step_dflash2_greedy(cur_tok) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.drafter_live_tokens.clear();
+                        return Err(format!("dflash2 decode failed: {e}"));
+                    }
+                };
+                if nd > 0 {
+                    self.spec_rounds = self.spec_rounds.saturating_add(1);
+                    self.spec_drafted = self.spec_drafted.saturating_add(nd as u64);
+                    self.spec_accepted = self.spec_accepted.saturating_add(na as u64);
+                    // Sync live drafter token record (`cur_tok` + accepted draft prefix).
+                    self.drafter_live_tokens.push(cur_tok);
+                    for &t in &round_toks[..na] {
+                        self.drafter_live_tokens.push(t);
+                    }
+                } else {
+                    // Drafter fell back to single-token decode (near ctx_cap).
+                    dflash2_active = false;
+                    self.drafter_live_tokens.clear();
+                }
+
+                let mut stopped = false;
+                for &nt in &round_toks {
+                    cur_tok = nt;
+                    let cont = push_and_emit(
+                        nt,
+                        None,
+                        &mut in_think,
+                        &mut think_tokens_used,
+                        &mut emitted_count,
+                        &mut ended,
+                        &mut history,
+                        &mut self.last_generated,
+                    );
+                    if !cont {
+                        sink_alive = ended;
+                        stopped = true;
+                        break;
+                    }
+                    if emitted_count >= max {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+            } else {
+                let next_greedy = self
+                    .backend
+                    .step_decode(cur_tok)
+                    .map_err(|e| format!("nanbeige step_decode failed: {e}"))?;
+                self.drafter_live_tokens.clear();
+                let next_logits = if need_logits {
+                    Some(
+                        self.backend
+                            .read_last_logits()
+                            .map_err(|e| format!("read_last_logits failed: {e}"))?,
+                    )
+                } else {
+                    None
+                };
+                cur_tok = if let Some(ref ls) = next_logits {
+                    let active_guide = if in_think { None } else { guide.as_deref_mut() };
+                    self.pick_token(ls, &sampler, &history, active_guide)?
+                } else {
+                    next_greedy
+                };
+                let cont = push_and_emit(
+                    cur_tok,
+                    next_logits.as_deref(),
+                    &mut in_think,
+                    &mut think_tokens_used,
+                    &mut emitted_count,
+                    &mut ended,
+                    &mut history,
+                    &mut self.last_generated,
+                );
+                if !cont {
+                    sink_alive = ended;
+                    break;
+                }
+            }
+        }
+
+        self.last_generated_valid = sink_alive;
+        Ok(Generated {
+            cached_tokens,
+            first_token_ms,
+            tokens: emitted_count,
+            decode_ms: t_decode.elapsed().as_secs_f64() * 1000.0,
+            ended,
+        })
+    }
+
+    fn speculative_stats(&self) -> Option<SpeculativeStats> {
+        if self.backend.has_drafter() {
+            Some(SpeculativeStats {
+                drafted: self.spec_drafted,
+                accepted: self.spec_accepted,
+                rounds: self.spec_rounds,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn gpu_memory(&self) -> Option<(u64, u64)> {
+        let used = self.backend.used_gpu_bytes();
+        let total = self.opts.total_gpu_bytes.max(used);
+        Some((used, total))
+    }
+
+    fn snapshot_stats(&self) -> Option<SnapshotCacheStats> {
+        let bytes = u64::try_from(self.prefix_ram_bytes).unwrap_or(u64::MAX);
+        Some(SnapshotCacheStats {
+            codec: crate::snapshot::SnapshotCodec::Lossless,
+            ram_entries: self.prefix_cache.len(),
+            ram_bytes: bytes,
+            ram_uncompressed_bytes: bytes,
+            disk_entries: 0,
+            disk_bytes: 0,
+            ram_hits: self.cache_hits,
+            disk_hits: 0,
+            disk_write_errors: 0,
+        })
+    }
+}

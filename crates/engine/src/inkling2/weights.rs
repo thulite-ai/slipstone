@@ -765,6 +765,13 @@ fn align_up(v: u64, alignment: u64) -> Option<u64> {
 }
 
 impl<R: Read + Seek> GgufFile<R> {
+    /// Consume the parsed header and return the underlying reader positioned on
+    /// the exact same file descriptor.
+    #[must_use]
+    pub fn into_reader(self) -> R {
+        self.reader
+    }
+
     /// Parse a GGUF header from `reader`, held to
     /// [`GGUF_HEADER_BYTES_DEFAULT`].
     ///
