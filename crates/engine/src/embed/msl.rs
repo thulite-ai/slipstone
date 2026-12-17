@@ -12,14 +12,18 @@ pub const ENTRIES: &[&str] = &[
     "embed_bf16_gemm_f32",
     "embed_rmsnorm_f32",
     "embed_scale_f32",
-    "embed_rope_f32",
-    "embed_bidir_sdpa_f32",
+    "embed_rope_varlen_f32",
+    "embed_bidir_sdpa_varlen_f32",
     "embed_geglu_mul_f32",
     "embed_ple_gate_mul_f32",
     "embed_add_scaled_f32",
-    "embed_mean_pool_f32",
+    "embed_mean_pool_varlen_f32",
     "embed_rmsnorm_inplace_f32",
 ];
+
+/// Optional Metal 4 (`MSL 4.0`) Neural Accelerator matrix-unit entry point names
+/// exported by [`MPP_SOURCE`].
+pub const MPP_ENTRIES: &[&str] = &["embed_bf16_gemm_mpp_f32"];
 
 /// Metal Shading Language source compiled by the Metal driver at load time.
 pub const SOURCE: &str = r"
@@ -66,7 +70,7 @@ struct EmbedPleParams {
 };
 
 struct EmbedPoolParams {
-    uint seq;
+    uint batch;
     uint dim;
 };
 
@@ -203,25 +207,27 @@ kernel void embed_scale_f32(
     }
 }
 
-// 4. embed_rope_f32: in-place rotate_half RoPE on [seq, n_heads, head_dim]
-//    Grid: (n_heads, seq, 1), Threadgroup: (256, 1, 1).
-kernel void embed_rope_f32(
-    device float* x             [[buffer(0)]],
-    device const float* cos_tbl [[buffer(1)]],
-    device const float* sin_tbl [[buffer(2)]],
-    constant EmbedRopeParams& p [[buffer(3)]],
-    uint2 tgid                  [[threadgroup_position_in_grid]],
-    uint tid                    [[thread_index_in_threadgroup]]
+// 4. embed_rope_varlen_f32: in-place rotate_half RoPE on packed [total, n_heads, head_dim]
+//    Grid: (n_heads, total_tokens, 1), Threadgroup: (256, 1, 1).
+kernel void embed_rope_varlen_f32(
+    device float* x               [[buffer(0)]],
+    device const float* cos_tbl   [[buffer(1)]],
+    device const float* sin_tbl   [[buffer(2)]],
+    device const uint* token_pos  [[buffer(3)]],
+    constant EmbedRopeParams& p   [[buffer(4)]],
+    uint2 tgid                    [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]]
 ) {
     const uint h = tgid.x;
     const uint t = tgid.y;
     if (h >= p.n_heads || t >= p.seq) {
         return;
     }
+    const uint pos = token_pos[ulong(t)];
     const uint half_d = p.head_dim >> 1u;
     device float* head = x + (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(p.head_dim);
-    device const float* c_row = cos_tbl + ulong(t) * ulong(half_d);
-    device const float* s_row = sin_tbl + ulong(t) * ulong(half_d);
+    device const float* c_row = cos_tbl + ulong(pos) * ulong(half_d);
+    device const float* s_row = sin_tbl + ulong(pos) * ulong(half_d);
     for (uint j = tid; j < half_d; j += 256u) {
         const float x0 = head[j];
         const float x1 = head[j + half_d];
@@ -232,22 +238,24 @@ kernel void embed_rope_f32(
     }
 }
 
-// 5. embed_bidir_sdpa_f32: bidirectional GQA attention (scaling = 1.0)
-//    p.window == 0 -> full; p.window > 0 -> |q_pos - kv_pos| <= p.window.
-//    Grid: (n_heads, seq, 1), Threadgroup: (256, 1, 1).
-kernel void embed_bidir_sdpa_f32(
-    device const float* q       [[buffer(0)]],
-    device const float* k       [[buffer(1)]],
-    device const float* v       [[buffer(2)]],
-    device float* out           [[buffer(3)]],
-    constant EmbedSdpaParams& p [[buffer(4)]],
-    uint2 tgid                  [[threadgroup_position_in_grid]],
-    uint tid                    [[thread_index_in_threadgroup]],
-    uint lane                   [[thread_index_in_simdgroup]],
-    uint sg                     [[simdgroup_index_in_threadgroup]]
+// 5. embed_bidir_sdpa_varlen_f32: packed varlen bidirectional GQA attention
+//    (scaling = 1.0, register-resident Q & O for head_dim <= 512, 2-barrier loop).
+//    Restricts attention strictly to token's own sequence [seg_start, seg_end),
+//    and when p.window > 0 further restricts |q_pos - kv_pos| <= p.window.
+//    Grid: (n_heads, total_tokens, 1), Threadgroup: (256, 1, 1).
+kernel void embed_bidir_sdpa_varlen_f32(
+    device const float* q             [[buffer(0)]],
+    device const float* k             [[buffer(1)]],
+    device const float* v             [[buffer(2)]],
+    device float* out                 [[buffer(3)]],
+    device const uint* seq_offsets    [[buffer(4)]],
+    device const uint* token_seq_idx  [[buffer(5)]],
+    constant EmbedSdpaParams& p       [[buffer(6)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]],
+    uint sg                           [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float sm_q[512];
-    threadgroup float sm_o[512];
     threadgroup float sm_red[8];
     threadgroup float sm_ab[2];
 
@@ -256,6 +264,10 @@ kernel void embed_bidir_sdpa_f32(
     if (qh >= p.n_heads || q_pos >= p.seq) {
         return;
     }
+    const uint seq_idx = token_seq_idx[ulong(q_pos)];
+    const uint seg_start = seq_offsets[ulong(seq_idx)];
+    const uint seg_end = seq_offsets[ulong(seq_idx) + 1ul];
+
     const uint group = p.n_heads / p.n_kv_heads;
     const uint kvh = qh / group;
     const ulong q_stride = ulong(p.n_heads) * ulong(p.head_dim);
@@ -263,18 +275,22 @@ kernel void embed_bidir_sdpa_f32(
     device const float* q_ptr = q + ulong(q_pos) * q_stride + ulong(qh) * ulong(p.head_dim);
     device float* o_ptr = out + ulong(q_pos) * q_stride + ulong(qh) * ulong(p.head_dim);
 
-    for (uint d = tid; d < p.head_dim; d += 256u) {
-        sm_q[d] = q_ptr[d];
-        sm_o[d] = 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint d0 = tid;
+    const uint d1 = tid + 256u;
+    const bool live0 = d0 < p.head_dim;
+    const bool live1 = d1 < p.head_dim;
+    const float q0 = live0 ? q_ptr[d0] : 0.0f;
+    const float q1 = live1 ? q_ptr[d1] : 0.0f;
+    float o0 = 0.0f;
+    float o1 = 0.0f;
 
-    uint kv_lo = 0u;
-    uint kv_hi = p.seq;
+    uint kv_lo = seg_start;
+    uint kv_hi = seg_end;
     if (p.window != 0u) {
-        kv_lo = (q_pos > p.window) ? (q_pos - p.window) : 0u;
+        const ulong lo_thresh = ulong(seg_start) + ulong(p.window);
+        kv_lo = (ulong(q_pos) > lo_thresh) ? (q_pos - p.window) : seg_start;
         const ulong hi_cand = ulong(q_pos) + ulong(p.window) + 1ul;
-        kv_hi = (hi_cand < ulong(p.seq)) ? uint(hi_cand) : p.seq;
+        kv_hi = (hi_cand < ulong(seg_end)) ? uint(hi_cand) : seg_end;
     }
 
     float run_m = -INFINITY;
@@ -287,9 +303,9 @@ kernel void embed_bidir_sdpa_f32(
         device const float* v_ptr = v + kv_base;
 
         float partial = 0.0f;
-        for (uint d = tid; d < p.head_dim; d += 256u) {
-            partial = fma(sm_q[d], k_ptr[d], partial);
-        }
+        if (live0) { partial = fma(q0, k_ptr[d0], partial); }
+        if (live1) { partial = fma(q1, k_ptr[d1], partial); }
+
         const float sg_dot = simd_sum(partial);
         if (lane == 0u && sg < 8u) {
             sm_red[sg] = sg_dot;
@@ -313,20 +329,18 @@ kernel void embed_bidir_sdpa_f32(
 
         const float alpha = sm_ab[0];
         const float beta = sm_ab[1];
-        for (uint d = tid; d < p.head_dim; d += 256u) {
-            sm_o[d] = fma(v_ptr[d], beta, sm_o[d] * alpha);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (live0) { o0 = fma(v_ptr[d0], beta, o0 * alpha); }
+        if (live1) { o1 = fma(v_ptr[d1], beta, o1 * alpha); }
     }
 
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         sm_ab[0] = (run_l > 0.0f) ? (1.0f / run_l) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv_l = sm_ab[0];
-    for (uint d = tid; d < p.head_dim; d += 256u) {
-        o_ptr[d] = sm_o[d] * inv_l;
-    }
+    if (live0) { o_ptr[d0] = o0 * inv_l; }
+    if (live1) { o_ptr[d1] = o1 * inv_l; }
 }
 
 // 6. embed_geglu_mul_f32: gate[i] = gelu_pytorch_tanh(gate[i]) * up[i] (in-place on gate)
@@ -372,19 +386,28 @@ kernel void embed_add_scaled_f32(
     }
 }
 
-// 9. embed_mean_pool_f32: out[d] = (1 / seq) * sum_{t=0..seq} x[t, d]
-kernel void embed_mean_pool_f32(
-    device const float* x       [[buffer(0)]],
-    device float* out           [[buffer(1)]],
-    constant EmbedPoolParams& p [[buffer(2)]],
-    uint gid                    [[thread_position_in_grid]]
+// 9. embed_mean_pool_varlen_f32:
+//    out[s, d] = (1 / len_s) * sum_{t = seg_start..seg_end} x[t, d]
+//    Grid: (ceil(dim / 256), batch, 1), Threadgroup: (256, 1, 1).
+kernel void embed_mean_pool_varlen_f32(
+    device const float* x          [[buffer(0)]],
+    device float* out              [[buffer(1)]],
+    device const uint* seq_offsets [[buffer(2)]],
+    constant EmbedPoolParams& p    [[buffer(3)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]]
 ) {
-    if (gid < p.dim) {
+    const uint d = tgid.x * 256u + tid;
+    const uint s = tgid.y;
+    if (d < p.dim && s < p.batch) {
+        const uint seg_start = seq_offsets[ulong(s)];
+        const uint seg_end = seq_offsets[ulong(s) + 1ul];
+        const uint len = seg_end - seg_start;
         float acc = 0.0f;
-        for (uint t = 0u; t < p.seq; ++t) {
-            acc += x[ulong(t) * ulong(p.dim) + ulong(gid)];
+        for (uint t = seg_start; t < seg_end; ++t) {
+            acc += x[ulong(t) * ulong(p.dim) + ulong(d)];
         }
-        out[ulong(gid)] = acc / float(p.seq);
+        out[ulong(s) * ulong(p.dim) + ulong(d)] = (len > 0u) ? (acc / float(len)) : 0.0f;
     }
 }
 
@@ -433,6 +456,144 @@ kernel void embed_rmsnorm_inplace_f32(
                 v *= w[i];
             }
             x_row[i] = v;
+        }
+    }
+}
+";
+
+/// Metal 4 (`MSL 4.0`) Neural Accelerator `mpp::tensor_ops::matmul2d` BF16 GEMM
+/// kernel for `EmbeddingGemma-2`.
+///
+/// Compiled opportunistically at runtime on Metal 4 devices (Apple10+); older
+/// Metal 3.2 devices automatically fall back to [`SOURCE`]'s
+/// `embed_bf16_gemm_f32`.
+///
+/// Uses native `bfloat` threadgroup tiles (`BM=32, BN=64, BK=64`, 4 simdgroups,
+/// 12 KiB SRAM) with FP32 cooperative accumulation so full FP32 dynamic range is
+/// preserved with zero FP16 overflow risk.
+pub const MPP_SOURCE: &str = r"
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+
+struct EmbedGemmParams {
+    uint rows;
+    uint cols;
+    uint seq;
+};
+
+using embed_mpp_dims = dextents<int32_t, 2>;
+using embed_mpp_strides = array<int32_t, 2>;
+using embed_mpp_tile = tensor<threadgroup bfloat, embed_mpp_dims, tensor_inline>;
+using embed_mpp_out = tensor<threadgroup float, embed_mpp_dims, tensor_inline>;
+
+constexpr constant auto embed_mpp_shape64 = mpp::tensor_ops::matmul2d_descriptor(
+    16, 32, 64, false, true, false,
+    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+);
+
+// IEEE round-to-nearest-even f32 -> bfloat (matching CUDA cvt.rn.bf16x2.f32),
+// canonicalizing NaN to quiet NaN 0x7fc0.
+static inline bfloat embed_f32_to_bf16_rtne(float x) {
+    uint bits = as_type<uint>(x);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return as_type<bfloat>(ushort(0x7fc0u));
+    }
+    bits += 0x7fffu + ((bits >> 16u) & 1u);
+    return as_type<bfloat>(ushort(bits >> 16u));
+}
+
+// BM=32, BN=64, BK=64 (12 KiB SRAM, 4 simdgroups = 128 threads).
+// Preconditions: cols > 0 && (cols % 64 == 0), rows > 0, seq > 0.
+// Grid: (ceil(rows / 64), ceil(seq / 32), 1), Threadgroup: (128, 1, 1).
+kernel void embed_bf16_gemm_mpp_f32(
+    device const ushort* w      [[buffer(0)]],
+    device const float* x       [[buffer(1)]],
+    device float* y             [[buffer(2)]],
+    constant EmbedGemmParams& p [[buffer(3)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint sg                     [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float tgm[32 * 96]; // 12 KiB
+    threadgroup bfloat* xs = reinterpret_cast<threadgroup bfloat*>(tgm);
+    threadgroup bfloat* wsm = xs + 32 * 64;
+    threadgroup float* cs = tgm;
+
+    const uint n0 = tgid.x * 64u;
+    const uint m0 = tgid.y * 32u;
+    if (n0 >= p.rows || m0 >= p.seq) {
+        return;
+    }
+
+    const uint sm = (sg >> 1u) * 16u;
+    const uint sn = (sg & 1u) * 32u;
+    mpp::tensor_ops::matmul2d<embed_mpp_shape64, execution_simdgroup> product;
+    auto acc = product.template get_destination_cooperative_tensor<
+        embed_mpp_tile, embed_mpp_tile, float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        acc[i] = 0.0f;
+    }
+
+    const uint n = tid >> 1u;
+    const uint kh = (tid & 1u) * 32u;
+    const ulong r = ulong(n0) + ulong(n);
+    const ulong cols_u = ulong(p.cols);
+
+    for (uint k0 = 0u; k0 < p.cols; k0 += 64u) {
+        for (uint i = tid; i < 32u * 16u; i += 128u) {
+            const uint m = i >> 4u;
+            const uint c4 = i & 15u;
+            const uint kk = k0 + (c4 << 2u);
+            float4 v = float4(0.0f);
+            if (m0 + m < p.seq && kk < p.cols) {
+                v = *reinterpret_cast<device const float4*>(
+                    x + ulong(m0 + m) * cols_u + ulong(kk));
+            }
+            *reinterpret_cast<threadgroup bfloat4*>(
+                xs + m * 64u + (c4 << 2u)) = bfloat4(
+                    embed_f32_to_bf16_rtne(v.x),
+                    embed_f32_to_bf16_rtne(v.y),
+                    embed_f32_to_bf16_rtne(v.z),
+                    embed_f32_to_bf16_rtne(v.w)
+                );
+        }
+
+        threadgroup bfloat4* d4 = reinterpret_cast<threadgroup bfloat4*>(
+            wsm + n * 64u + kh);
+        if (r < ulong(p.rows) && k0 + kh < p.cols) {
+            device const bfloat4* wr = reinterpret_cast<device const bfloat4*>(
+                w + r * cols_u + ulong(k0 + kh));
+            #pragma unroll
+            for (uint q = 0u; q < 8u; ++q) {
+                d4[q] = wr[q];
+            }
+        } else {
+            #pragma unroll
+            for (uint q = 0u; q < 8u; ++q) {
+                d4[q] = bfloat4(0.0bf);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            embed_mpp_tile lhs(xs + sm * 64u, embed_mpp_dims(64, 16), embed_mpp_strides{1, 64});
+            embed_mpp_tile rhs(wsm + sn * 64u, embed_mpp_dims(64, 32), embed_mpp_strides{1, 64});
+            product.run(lhs, rhs, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    acc.store(embed_mpp_out(cs + sm * 64u + sn, embed_mpp_dims(32, 16), embed_mpp_strides{1, 64}));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < 32u * 64u; i += 128u) {
+        const uint m = i >> 6u;
+        const uint nn = i & 63u;
+        if (m0 + m < p.seq && n0 + nn < p.rows) {
+            y[ulong(m0 + m) * ulong(p.rows) + ulong(n0 + nn)] = cs[i];
         }
     }
 }

@@ -32,6 +32,15 @@ pub const HARD_EMBED_MAX_SEQ_LEN: usize = 32_768;
 /// Maximum total tokens across all inputs in a single batch request.
 pub const MAX_EMBED_BATCH_TOKENS: usize = 32_768;
 
+/// Maximum packed varlen tokens dispatched together in a single GPU forward pass.
+///
+/// Multiple shorter sequences in one `/v1/embeddings` batch are packed
+/// contiguously without padding up to this ceiling (bounded by `max_seq_len`)
+/// so weight matrices are read once across the batch while peak activation
+/// memory stays bounded and between-chunk cancellation stays responsive.
+/// A single sequence longer than this ceiling still runs alone up to `max_seq_len`.
+pub const MAX_PACKED_CHUNK_TOKENS: usize = 4096;
+
 /// Requested output encoding for `/v1/embeddings`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EmbedEncodingFormat {
@@ -235,6 +244,39 @@ pub trait EmbedModel: fmt::Debug {
         let prepared = self.prepare_batch(inputs, dimensions)?;
         self.embed_prepared(&prepared, &|| false)
     }
+}
+
+/// Partition tokenized sequences into contiguous packed-varlen chunk ranges.
+///
+/// Consecutive sequences are packed into one chunk while their combined token
+/// count stays `<= chunk_token_cap` and sequence count stays `<= max_batch`.
+/// Any single sequence longer than `chunk_token_cap` occupies its own 1-element
+/// chunk (still subject to `max_seq_len` validation).
+#[must_use]
+pub(crate) fn pack_varlen_chunks(
+    sequences: &[Vec<u32>],
+    chunk_token_cap: usize,
+    max_batch: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let cap_tok = chunk_token_cap.max(1);
+    let cap_seq = max_batch.max(1);
+    let mut chunks = Vec::new();
+    let mut i = 0_usize;
+    while i < sequences.len() {
+        let start = i;
+        let mut tok_sum = sequences.get(i).map_or(0, Vec::len);
+        i = i.saturating_add(1);
+        while i < sequences.len() && i.saturating_sub(start) < cap_seq {
+            let next_len = sequences.get(i).map_or(0, Vec::len);
+            if tok_sum.saturating_add(next_len) > cap_tok {
+                break;
+            }
+            tok_sum = tok_sum.saturating_add(next_len);
+            i = i.saturating_add(1);
+        }
+        chunks.push(start..i);
+    }
+    chunks
 }
 
 /// Load an `EmbeddingGemma-2` text embedding model from a local Hugging Face
@@ -567,5 +609,30 @@ mod tests {
         assert_eq!(EmbedDevice::parse("cuda").unwrap(), EmbedDevice::Cuda);
         assert_eq!(EmbedDevice::parse("metal").unwrap(), EmbedDevice::Metal);
         assert!(EmbedDevice::parse("vulkan").is_err());
+    }
+
+    #[test]
+    fn pack_varlen_chunks_respects_token_and_batch_ceilings() {
+        let seqs = vec![
+            vec![1_u32; 100],
+            vec![1_u32; 150],
+            vec![1_u32; 200],
+            vec![1_u32; 600],
+            vec![1_u32; 50],
+            vec![1_u32; 50],
+            vec![1_u32; 50],
+        ];
+        assert_eq!(
+            pack_varlen_chunks(&seqs, 300, 64),
+            vec![0..2, 2..3, 3..4, 4..7]
+        );
+        assert_eq!(
+            pack_varlen_chunks(&seqs, 10_000, 2),
+            vec![0..2, 2..4, 4..6, 6..7]
+        );
+        assert_eq!(
+            pack_varlen_chunks(&[], 4096, 64),
+            Vec::<std::ops::Range<usize>>::new()
+        );
     }
 }

@@ -14,8 +14,8 @@ use super::gemma2::{
     embed_scale_bf16, prepare_gemma2_batch,
 };
 use super::{
-    EmbedError, EmbedModel, EmbedModelInfo, EmbedOutput, PreparedEmbedBatch, finalize_embedding,
-    ptx,
+    EmbedError, EmbedModel, EmbedModelInfo, EmbedOutput, MAX_EMBED_BATCH, MAX_PACKED_CHUNK_TOKENS,
+    PreparedEmbedBatch, finalize_embedding, pack_varlen_chunks, ptx,
 };
 use crate::Refusal;
 use crate::ffi::cuda::{
@@ -28,12 +28,16 @@ const U32: KernelParam = KernelParam::U32;
 const F32: KernelParam = KernelParam::F32;
 
 /// Approved PTX module for `EmbeddingGemma-2`.
-pub const EMBED_PTX: ApprovedPtx = ApprovedPtx::new("embed-gemma2-v1", ptx::TEXT);
+pub const EMBED_PTX: ApprovedPtx = ApprovedPtx::new("embed-gemma2-v2", ptx::TEXT);
 
 /// Typed entry specifications matching [`ptx::ENTRIES`] one-for-one.
 pub const EMBED_ENTRIES: &[EntrySpec] = &[
     EntrySpec {
         name: "embed_bf16_gemm_f32",
+        params: &[P, P, P, U32, U32, U32],
+    },
+    EntrySpec {
+        name: "embed_bf16_gemm_tc_f32",
         params: &[P, P, P, U32, U32, U32],
     },
     EntrySpec {
@@ -45,12 +49,12 @@ pub const EMBED_ENTRIES: &[EntrySpec] = &[
         params: &[P, F32, U32],
     },
     EntrySpec {
-        name: "embed_rope_f32",
-        params: &[P, P, P, U32, U32, U32],
+        name: "embed_rope_varlen_f32",
+        params: &[P, P, P, P, U32, U32, U32],
     },
     EntrySpec {
-        name: "embed_bidir_sdpa_f32",
-        params: &[P, P, P, P, U32, U32, U32, U32, U32],
+        name: "embed_bidir_sdpa_varlen_f32",
+        params: &[P, P, P, P, P, P, U32, U32, U32, U32, U32],
     },
     EntrySpec {
         name: "embed_geglu_mul_f32",
@@ -65,20 +69,24 @@ pub const EMBED_ENTRIES: &[EntrySpec] = &[
         params: &[P, P, F32, U32],
     },
     EntrySpec {
-        name: "embed_mean_pool_f32",
-        params: &[P, P, U32, U32],
+        name: "embed_mean_pool_varlen_f32",
+        params: &[P, P, P, U32, U32],
     },
 ];
 
 const K_BF16_GEMM: usize = 0;
-const K_RMSNORM: usize = 1;
-const K_SCALE: usize = 2;
-const K_ROPE: usize = 3;
-const K_SDPA: usize = 4;
-const K_GEGLU: usize = 5;
-const K_PLE_GATE: usize = 6;
-const K_ADD_SCALED: usize = 7;
-const K_MEAN_POOL: usize = 8;
+const K_BF16_GEMM_TC: usize = 1;
+const K_RMSNORM: usize = 2;
+const K_SCALE: usize = 3;
+const K_ROPE_VARLEN: usize = 4;
+const K_SDPA_VARLEN: usize = 5;
+const K_GEGLU: usize = 6;
+const K_PLE_GATE: usize = 7;
+const K_ADD_SCALED: usize = 8;
+const K_MEAN_POOL_VARLEN: usize = 9;
+
+/// Minimum packed token count to engage the 64×64 Tensor Core `mma.sync` GEMM.
+const TC_MIN_TOKENS: usize = 4;
 
 fn u32_of(v: usize) -> Result<u32, String> {
     u32::try_from(v).map_err(|_| format!("dimension {v} exceeds u32"))
@@ -171,6 +179,9 @@ struct CudaScratch {
     ple_gate: DeviceSlice<f32>,
     proj: DeviceSlice<f32>,
     pooled: DeviceSlice<f32>,
+    seq_offsets: DeviceSlice<u32>,
+    token_pos: DeviceSlice<u32>,
+    token_seq_idx: DeviceSlice<u32>,
     dummy_weight: DeviceSlice<f32>,
     ropes: Vec<RopeTables>,
 }
@@ -381,7 +392,7 @@ impl EmbeddingGemma2Cuda {
                 .map_err(|r| ref_err("sync before scratch grow", &r))?;
             self.scratch = None;
         }
-        let cap_seq = seq_len.max(64).min(self.info.max_seq_len);
+        let cap_seq = seq_len.max(64.min(self.info.max_seq_len));
         let h = self.config.hidden_size;
         let ple_h = self.config.hidden_size_per_layer_input;
         let inter = self.config.intermediate_size;
@@ -407,6 +418,9 @@ impl EmbeddingGemma2Cuda {
         let alloc = |n: usize, label: &str| {
             DeviceSlice::<f32>::scratch(&self.ctx, n.max(1)).map_err(|r| ref_err(label, &r))
         };
+        let alloc_u32 = |n: usize, label: &str| {
+            DeviceSlice::<u32>::scratch(&self.ctx, n.max(1)).map_err(|r| ref_err(label, &r))
+        };
         let scratch = CudaScratch {
             cap_seq,
             hidden: alloc(cap_seq.saturating_mul(h), "scratch hidden")?,
@@ -424,7 +438,10 @@ impl EmbeddingGemma2Cuda {
             up: alloc(cap_seq.saturating_mul(inter), "scratch up")?,
             ple_gate: alloc(cap_seq.saturating_mul(ple_h), "scratch ple_gate")?,
             proj: alloc(cap_seq.saturating_mul(dim), "scratch proj")?,
-            pooled: alloc(dim, "scratch pooled")?,
+            pooled: alloc(MAX_EMBED_BATCH.saturating_mul(dim), "scratch pooled")?,
+            seq_offsets: alloc_u32(MAX_EMBED_BATCH.saturating_add(1), "scratch seq_offsets")?,
+            token_pos: alloc_u32(cap_seq, "scratch token_pos")?,
+            token_seq_idx: alloc_u32(cap_seq, "scratch token_seq_idx")?,
             dummy_weight: DeviceSlice::<f32>::zeroed(&self.ctx, 1)
                 .map_err(|r| ref_err("scratch dummy", &r))?,
             ropes,
@@ -454,19 +471,24 @@ impl EmbeddingGemma2Cuda {
     /// Validate all launch grid/parameter dimensions before any CUDA upload or
     /// kernel submission so recoverable dimension errors never leave kernels
     /// queued in flight.
-    fn validate_launch_bounds(&self, seq: usize) -> Result<(), String> {
+    fn validate_launch_bounds(&self, seq: usize, batch_size: usize) -> Result<(), String> {
         let h = self.config.hidden_size;
         let ple_h = self.config.hidden_size_per_layer_input;
         let inter = self.config.intermediate_size;
         let n_layers = self.config.layers.len();
         let dim = self.config.embedding_dim;
         let _ = u32_of(seq)?;
+        let _ = u32_of(seq.div_ceil(64))?;
+        let _ = u32_of(batch_size)?;
         let _ = u32_of(h)?;
         let _ = u32_of(ple_h)?;
         let _ = u32_of(inter)?;
         let _ = u32_of(n_layers)?;
         let _ = u32_of(dim)?;
         let _ = u32_of(dim.div_ceil(256))?;
+        let _ = batch_size
+            .checked_mul(dim)
+            .ok_or_else(|| "batch*dim overflow".to_owned())?;
         let ple_rows = n_layers
             .checked_mul(ple_h)
             .ok_or_else(|| "ple_rows overflow".to_owned())?;
@@ -529,32 +551,81 @@ impl EmbeddingGemma2Cuda {
     ///
     /// Returns an error if `token_ids` is empty, exceeds `max_seq_len`, the
     /// backend is poisoned, or any CUDA upload/launch/read fails.
+    pub fn forward_sequence_raw(&mut self, token_ids: &[u32]) -> Result<Vec<f32>, String> {
+        let mut out = self.forward_batch_raw(&[token_ids])?;
+        out.pop()
+            .ok_or_else(|| "CUDA embed returned empty batch".to_owned())
+    }
+
+    /// Run a packed varlen batch of tokenized sequences in one CUDA forward pass
+    /// (with zero padding tokens and `sm_80` Tensor Core BF16 `mma.sync` GEMM)
+    /// and return one unnormalized mean-pooled `[embedding_dim]` vector per
+    /// sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `sequences` is empty, exceeds [`MAX_EMBED_BATCH`],
+    /// contains an empty sequence, exceeds `max_seq_len` total tokens, the
+    /// backend is poisoned, or any CUDA upload/launch/read fails.
     #[allow(
         clippy::too_many_lines,
         clippy::cast_precision_loss,
-        reason = "sequential GPU launch schedule for the 24-layer EmbeddingGemma-2 forward pass"
+        reason = "packed varlen GPU launch schedule for the 24-layer EmbeddingGemma-2 forward pass"
     )]
-    pub fn forward_sequence_raw(&mut self, token_ids: &[u32]) -> Result<Vec<f32>, String> {
+    pub fn forward_batch_raw(&mut self, sequences: &[&[u32]]) -> Result<Vec<Vec<f32>>, String> {
         if self.poisoned || self.ctx.is_poisoned() {
             return Err(
                 "CUDA embed backend is poisoned after an unrecoverable GPU/stream fault".to_owned(),
             );
         }
-        let seq = token_ids.len();
-        if seq == 0 {
-            return Err("cannot embed empty token sequence".to_owned());
+        let batch_size = sequences.len();
+        if batch_size == 0 {
+            return Err("cannot embed empty sequence batch".to_owned());
         }
-        if seq > self.info.max_seq_len {
+        if batch_size > MAX_EMBED_BATCH {
             return Err(format!(
-                "token sequence length {seq} exceeds max_seq_len {}",
+                "packed batch size {batch_size} exceeds maximum {MAX_EMBED_BATCH}"
+            ));
+        }
+
+        let mut total_tokens = 0_usize;
+        for (idx, seq) in sequences.iter().enumerate() {
+            if seq.is_empty() {
+                return Err(format!("cannot embed empty token sequence at index {idx}"));
+            }
+            total_tokens = total_tokens
+                .checked_add(seq.len())
+                .ok_or_else(|| "packed batch token count overflow".to_owned())?;
+        }
+        if total_tokens > self.info.max_seq_len {
+            return Err(format!(
+                "packed token count {total_tokens} exceeds max_seq_len {}",
                 self.info.max_seq_len
             ));
         }
-        self.validate_launch_bounds(seq)?;
-        let host_emb = self.lookup_embeddings_f32(token_ids)?;
-        self.ensure_scratch(seq)?;
+        self.validate_launch_bounds(total_tokens, batch_size)?;
 
-        let result: Result<Vec<f32>, String> = (|| {
+        // Build packed token embeddings and varlen metadata on host before any GPU work.
+        let mut flat_tokens = Vec::with_capacity(total_tokens);
+        let mut seq_offsets = Vec::with_capacity(batch_size.saturating_add(1));
+        let mut token_pos = Vec::with_capacity(total_tokens);
+        let mut token_seq_idx = Vec::with_capacity(total_tokens);
+        seq_offsets.push(0_u32);
+        let mut cursor = 0_usize;
+        for (si, seq) in sequences.iter().enumerate() {
+            let si_u = u32_of(si)?;
+            for (pos, &tok) in seq.iter().enumerate() {
+                flat_tokens.push(tok);
+                token_pos.push(u32_of(pos)?);
+                token_seq_idx.push(si_u);
+            }
+            cursor = cursor.saturating_add(seq.len());
+            seq_offsets.push(u32_of(cursor)?);
+        }
+        let host_emb = self.lookup_embeddings_f32(&flat_tokens)?;
+        self.ensure_scratch(total_tokens)?;
+
+        let result: Result<Vec<Vec<f32>>, String> = (|| {
             let sc = self
                 .scratch
                 .as_ref()
@@ -569,13 +640,24 @@ impl EmbeddingGemma2Cuda {
             sc.hidden
                 .write_prefix_words(&host_emb)
                 .map_err(|r| ref_err("upload embeddings", &r))?;
+            sc.seq_offsets
+                .write_prefix_words(&seq_offsets)
+                .map_err(|r| ref_err("upload seq_offsets", &r))?;
+            sc.token_pos
+                .write_prefix_words(&token_pos)
+                .map_err(|r| ref_err("upload token_pos", &r))?;
+            sc.token_seq_idx
+                .write_prefix_words(&token_seq_idx)
+                .map_err(|r| ref_err("upload token_seq_idx", &r))?;
 
+            let seq = total_tokens;
             let h = self.config.hidden_size;
             let ple_h = self.config.hidden_size_per_layer_input;
             let inter = self.config.intermediate_size;
             let n_layers = self.config.layers.len();
             let eps = self.config.rms_norm_eps;
             let seq_u = u32_of(seq)?;
+            let batch_u = u32_of(batch_size)?;
             let ple_h_u = u32_of(ple_h)?;
             let n_layers_u = u32_of(n_layers)?;
             let seq_h_u = u32_of(seq.saturating_mul(h))?;
@@ -586,23 +668,48 @@ impl EmbeddingGemma2Cuda {
                         rows: usize,
                         cols: usize|
              -> Result<(), String> {
-                self.kernels.go(
-                    K_BF16_GEMM,
-                    &self.stream,
-                    LaunchDims {
-                        grid: [u32_of(rows)?, seq_u, 1],
-                        block: [256, 1, 1],
-                        shared_mem_bytes: 0,
-                    },
-                    &[
-                        w.arg(),
-                        x.arg(),
-                        y.arg(),
-                        Arg::U32(u32_of(rows)?),
-                        Arg::U32(u32_of(cols)?),
-                        Arg::U32(seq_u),
-                    ],
-                )
+                if seq >= TC_MIN_TOKENS
+                    && rows > 0
+                    && rows.is_multiple_of(64)
+                    && cols > 0
+                    && cols.is_multiple_of(16)
+                {
+                    self.kernels.go(
+                        K_BF16_GEMM_TC,
+                        &self.stream,
+                        LaunchDims {
+                            grid: [u32_of(rows >> 6)?, u32_of(seq.div_ceil(64))?, 1],
+                            block: [128, 1, 1],
+                            shared_mem_bytes: 0,
+                        },
+                        &[
+                            w.arg(),
+                            x.arg(),
+                            y.arg(),
+                            Arg::U32(u32_of(rows)?),
+                            Arg::U32(u32_of(cols)?),
+                            Arg::U32(seq_u),
+                        ],
+                    )
+                } else {
+                    self.kernels.go(
+                        K_BF16_GEMM,
+                        &self.stream,
+                        LaunchDims {
+                            grid: [u32_of(rows)?, seq_u, 1],
+                            block: [256, 1, 1],
+                            shared_mem_bytes: 0,
+                        },
+                        &[
+                            w.arg(),
+                            x.arg(),
+                            y.arg(),
+                            Arg::U32(u32_of(rows)?),
+                            Arg::U32(u32_of(cols)?),
+                            Arg::U32(seq_u),
+                        ],
+                    )
+                }
             };
             let rmsnorm = |x: &DeviceSlice<f32>,
                            w: Option<&DeviceSlice<f32>>,
@@ -705,7 +812,7 @@ impl EmbeddingGemma2Cuda {
                     lc.head_dim,
                 )?;
                 self.kernels.go(
-                    K_ROPE,
+                    K_ROPE_VARLEN,
                     &self.stream,
                     LaunchDims {
                         grid: [u32_of(lc.num_heads)?, seq_u, 1],
@@ -716,13 +823,14 @@ impl EmbeddingGemma2Cuda {
                         sc.q.arg(),
                         rope.cos.arg(),
                         rope.sin.arg(),
+                        sc.token_pos.arg(),
                         Arg::U32(seq_u),
                         Arg::U32(u32_of(lc.num_heads)?),
                         Arg::U32(u32_of(lc.head_dim)?),
                     ],
                 )?;
                 self.kernels.go(
-                    K_ROPE,
+                    K_ROPE_VARLEN,
                     &self.stream,
                     LaunchDims {
                         grid: [u32_of(lc.num_kv_heads)?, seq_u, 1],
@@ -733,6 +841,7 @@ impl EmbeddingGemma2Cuda {
                         sc.k.arg(),
                         rope.cos.arg(),
                         rope.sin.arg(),
+                        sc.token_pos.arg(),
                         Arg::U32(seq_u),
                         Arg::U32(u32_of(lc.num_kv_heads)?),
                         Arg::U32(u32_of(lc.head_dim)?),
@@ -743,7 +852,7 @@ impl EmbeddingGemma2Cuda {
                     LayerAttentionKind::Sliding => u32_of(self.config.sliding_window)?,
                 };
                 self.kernels.go(
-                    K_SDPA,
+                    K_SDPA_VARLEN,
                     &self.stream,
                     LaunchDims {
                         grid: [u32_of(lc.num_heads)?, seq_u, 1],
@@ -755,6 +864,8 @@ impl EmbeddingGemma2Cuda {
                         sc.k.arg(),
                         sc.v.arg(),
                         sc.attn.arg(),
+                        sc.seq_offsets.arg(),
+                        sc.token_seq_idx.arg(),
                         Arg::U32(seq_u),
                         Arg::U32(u32_of(lc.num_heads)?),
                         Arg::U32(u32_of(lc.num_kv_heads)?),
@@ -875,28 +986,31 @@ impl EmbeddingGemma2Cuda {
                 )?;
             }
 
-            // 3. Final RMSNorm -> embedding_projection -> mean pool.
+            // 3. Final RMSNorm -> embedding_projection -> varlen mean pool.
             rmsnorm(&sc.hidden, Some(&self.final_norm), &sc.normed, seq, h)?;
             let dim = self.config.embedding_dim;
             gemm(&self.embedding_projection, &sc.normed, &sc.proj, dim, h)?;
             self.kernels.go(
-                K_MEAN_POOL,
+                K_MEAN_POOL_VARLEN,
                 &self.stream,
                 LaunchDims {
-                    grid: [u32_of(dim.div_ceil(256))?, 1, 1],
+                    grid: [u32_of(dim.div_ceil(256))?, batch_u, 1],
                     block: [256, 1, 1],
                     shared_mem_bytes: 0,
                 },
                 &[
                     sc.proj.arg(),
                     sc.pooled.arg(),
-                    Arg::U32(seq_u),
+                    sc.seq_offsets.arg(),
+                    Arg::U32(batch_u),
                     Arg::U32(u32_of(dim)?),
                 ],
             )?;
-            sc.pooled
-                .read_on(&self.stream)
-                .map_err(|r| ref_err("read pooled", &r))
+            let flat_pooled = sc
+                .pooled
+                .read_words_range_on(&self.stream, 0, batch_size.saturating_mul(dim))
+                .map_err(|r| ref_err("read pooled", &r))?;
+            Ok(flat_pooled.chunks_exact(dim).map(<[f32]>::to_vec).collect())
         })();
 
         // Drain the nonblocking compute stream on any post-submission error so
@@ -948,16 +1062,27 @@ impl EmbedModel for EmbeddingGemma2Cuda {
             Some(d) => d,
             None => self.config.embedding_dim,
         };
+        let chunk_cap = MAX_PACKED_CHUNK_TOKENS.min(self.info.max_seq_len);
+        let chunks = pack_varlen_chunks(&batch.sequences, chunk_cap, MAX_EMBED_BATCH);
         let mut embeddings = Vec::with_capacity(batch.sequences.len());
-        for seq in &batch.sequences {
+        for range in chunks {
             if cancelled() {
                 return Err(EmbedError::Cancelled);
             }
-            let raw = self
-                .forward_sequence_raw(seq)
+            let seq_refs: Vec<&[u32]> = batch
+                .sequences
+                .get(range)
+                .ok_or_else(|| EmbedError::Internal("packed chunk range out of bounds".to_owned()))?
+                .iter()
+                .map(Vec::as_slice)
+                .collect();
+            let raw_batch = self
+                .forward_batch_raw(&seq_refs)
                 .map_err(EmbedError::Internal)?;
-            let normed = finalize_embedding(&raw, Some(dim)).map_err(EmbedError::Internal)?;
-            embeddings.push(normed);
+            for raw in raw_batch {
+                let normed = finalize_embedding(&raw, Some(dim)).map_err(EmbedError::Internal)?;
+                embeddings.push(normed);
+            }
         }
         Ok(EmbedOutput {
             embeddings,
@@ -973,6 +1098,9 @@ mod tests {
         clippy::unwrap_used,
         clippy::expect_used,
         clippy::indexing_slicing,
+        clippy::too_many_lines,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
         reason = "CUDA unit tests"
     )]
     use std::path::Path;
@@ -1010,14 +1138,14 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(
-            max_err < 1e-4,
+            max_err < 1e-3,
             "CUDA embed diverged from CPU SIMD: max_err={max_err}"
         );
         let cos = cosine_similarity(
             &finalize_embedding(&got_v, None).unwrap(),
             &finalize_embedding(&ref_v, None).unwrap(),
         );
-        assert!(cos > 0.999_999, "cosine={cos}");
+        assert!(cos > 0.999_99, "cosine={cos}");
         // Raw forward enforces max_seq_len and recovers cleanly for a subsequent call.
         let too_long = vec![1_u32; gpu.info().max_seq_len + 1];
         assert!(gpu.forward_sequence_raw(&too_long).is_err());
@@ -1034,6 +1162,178 @@ mod tests {
         assert!(ctx.live_allocations().0 > 0);
         drop(gpu);
         assert_eq!(ctx.live_allocations(), (0, 0));
+    }
+
+    #[test]
+    fn cuda_bf16_gemm_tc_matches_scalar_and_f64_oracle() {
+        let Ok(cuda) = Cuda::load() else {
+            assert!(
+                std::env::var_os("SLIPSTONE_REQUIRE_CUDA").is_none(),
+                "SLIPSTONE_REQUIRE_CUDA set but CUDA driver failed to open"
+            );
+            return;
+        };
+        let Ok(dev) = cuda.device(0) else {
+            return;
+        };
+        let ctx = dev.context().expect("CUDA context");
+        let stream = ctx.stream().expect("CUDA stream");
+        let kernels = EmbedCudaKernels::load(&ctx).expect("load embed PTX");
+
+        for &(rows, cols, seq) in &[
+            (64_usize, 16_usize, 1_usize),
+            (64, 16, 4),
+            (64, 16, 15),
+            (64, 16, 16),
+            (64, 16, 17),
+            (64, 32, 33),
+            (64, 64, 63),
+            (64, 64, 64),
+            (128, 64, 65),
+            (128, 80, 130),
+        ] {
+            let mut w_bf16 = Vec::with_capacity(rows * cols);
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ ((rows as u64) << 16) ^ (seq as u64);
+            let mut next_f = || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let u = ((state >> 40) as f32) / ((1_u32 << 24) as f32);
+                (u - 0.5_f32) * 2.0_f32
+            };
+            for _ in 0..(rows * cols) {
+                let v = next_f();
+                // Round to nearest BF16.
+                let bits = v.to_bits();
+                let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+                w_bf16.push((rounded >> 16) as u16);
+            }
+            // Use exact BF16-representable values in X so TC and scalar must agree to FP32 rounding.
+            let mut x_f32 = Vec::with_capacity(seq * cols);
+            for _ in 0..(seq * cols) {
+                let v = next_f();
+                let bits = v.to_bits();
+                let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+                x_f32.push(f32::from_bits(rounded & 0xffff_0000));
+            }
+            let d_w = DeviceSlice::upload(&ctx, &w_bf16).unwrap();
+            let d_x = DeviceSlice::upload(&ctx, &x_f32).unwrap();
+            let d_y_scalar = DeviceSlice::<f32>::zeroed(&ctx, seq * rows).unwrap();
+            let d_y_tc = DeviceSlice::<f32>::zeroed(&ctx, seq * rows).unwrap();
+
+            kernels
+                .go(
+                    K_BF16_GEMM,
+                    &stream,
+                    LaunchDims {
+                        grid: [rows as u32, seq as u32, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        d_w.arg(),
+                        d_x.arg(),
+                        d_y_scalar.arg(),
+                        Arg::U32(rows as u32),
+                        Arg::U32(cols as u32),
+                        Arg::U32(seq as u32),
+                    ],
+                )
+                .unwrap();
+            kernels
+                .go(
+                    K_BF16_GEMM_TC,
+                    &stream,
+                    LaunchDims {
+                        grid: [(rows >> 6) as u32, seq.div_ceil(64) as u32, 1],
+                        block: [128, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        d_w.arg(),
+                        d_x.arg(),
+                        d_y_tc.arg(),
+                        Arg::U32(rows as u32),
+                        Arg::U32(cols as u32),
+                        Arg::U32(seq as u32),
+                    ],
+                )
+                .unwrap();
+            let y_scalar = d_y_scalar.read_on(&stream).unwrap();
+            let y_tc = d_y_tc.read_on(&stream).unwrap();
+            for t in 0..seq {
+                for r in 0..rows {
+                    let mut ref64 = 0.0_f64;
+                    for k in 0..cols {
+                        ref64 += f64::from(bf16_to_f32(w_bf16[r * cols + k]))
+                            * f64::from(x_f32[t * cols + k]);
+                    }
+                    let got = y_tc[t * rows + r];
+                    let sc = y_scalar[t * rows + r];
+                    assert!(
+                        (f64::from(got) - ref64).abs() < 1e-4,
+                        "TC vs f64 mismatch at ({rows},{cols},{seq}) [{t},{r}]: got={got} ref={ref64} scalar={sc}"
+                    );
+                    assert!(
+                        (got - sc).abs() < 1e-4,
+                        "TC vs scalar mismatch at ({rows},{cols},{seq}) [{t},{r}]: got={got} scalar={sc}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_packed_varlen_batch_matches_single_sequence_with_zero_bleed() {
+        let cpu = EmbeddingGemma2Cpu::load_synthetic_for_test();
+        let Ok(cuda) = Cuda::load() else {
+            assert!(
+                std::env::var_os("SLIPSTONE_REQUIRE_CUDA").is_none(),
+                "SLIPSTONE_REQUIRE_CUDA set but CUDA driver failed to open"
+            );
+            return;
+        };
+        let Ok(dev) = cuda.device(0) else {
+            return;
+        };
+        let ctx = dev.context().expect("CUDA context");
+        let mut gpu = EmbeddingGemma2Cuda::try_from_cpu_with_context(&cpu, ctx).unwrap();
+
+        let s0 = [2_u32, 5, 11, 1];
+        let s1 = [2_u32, 29, 13, 19, 7, 3, 23, 17, 31, 9, 1];
+        let s2 = [2_u32, 8, 1];
+        let s3 = [2_u32, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 1];
+        let seqs: [&[u32]; 4] = [&s0, &s1, &s2, &s3];
+
+        let packed = gpu.forward_batch_raw(&seqs).unwrap();
+        assert_eq!(packed.len(), seqs.len());
+        for (i, seq) in seqs.iter().enumerate() {
+            let single = gpu.forward_sequence_raw(seq).unwrap();
+            let cpu_ref = cpu.forward_sequence_raw(seq).unwrap();
+            let max_vs_single = packed[i]
+                .iter()
+                .zip(single.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            // Sequences with len >= TC_MIN_TOKENS execute the exact same Tensor Core
+            // GEMM in both single and packed mode and must match to FP32 noise;
+            // shorter sequences compare TC (BF16-activation) vs scalar (FP32-activation).
+            let tol = if seq.len() >= TC_MIN_TOKENS {
+                1e-5
+            } else {
+                1e-3
+            };
+            assert!(
+                max_vs_single < tol,
+                "packed[{i}] (len={}) diverged from single-seq CUDA: max_err={max_vs_single} (tol={tol})",
+                seq.len()
+            );
+            let cos = cosine_similarity(
+                &finalize_embedding(&packed[i], None).unwrap(),
+                &finalize_embedding(&cpu_ref, None).unwrap(),
+            );
+            assert!(cos > 0.999_99, "packed[{i}] vs CPU cosine={cos}");
+        }
     }
 
     #[test]

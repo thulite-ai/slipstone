@@ -14,8 +14,8 @@ use super::gemma2::{
     embed_scale_bf16, prepare_gemma2_batch,
 };
 use super::{
-    EmbedError, EmbedModel, EmbedModelInfo, EmbedOutput, PreparedEmbedBatch, finalize_embedding,
-    msl,
+    EmbedError, EmbedModel, EmbedModelInfo, EmbedOutput, MAX_EMBED_BATCH, MAX_PACKED_CHUNK_TOKENS,
+    PreparedEmbedBatch, finalize_embedding, msl, pack_varlen_chunks,
 };
 use crate::Refusal;
 use crate::ffi::metal::{Arg, Buffer, CommandBatch, Device, Pipeline, RawDispatch};
@@ -23,13 +23,16 @@ use crate::ffi::metal::{Arg, Buffer, CommandBatch, Device, Pipeline, RawDispatch
 const K_BF16_GEMM: usize = 0;
 const K_RMSNORM: usize = 1;
 const K_SCALE: usize = 2;
-const K_ROPE: usize = 3;
-const K_SDPA: usize = 4;
+const K_ROPE_VARLEN: usize = 3;
+const K_SDPA_VARLEN: usize = 4;
 const K_GEGLU: usize = 5;
 const K_PLE_GATE: usize = 6;
 const K_ADD_SCALED: usize = 7;
-const K_MEAN_POOL: usize = 8;
+const K_MEAN_POOL_VARLEN: usize = 8;
 const K_RMSNORM_INPLACE: usize = 9;
+
+/// Minimum packed token count to engage the Metal 4 MPP BF16 matrix-unit GEMM.
+const MPP_MIN_TOKENS: usize = 4;
 
 /// Enforce Metal Shading Language's mandatory non-aliasing rule on device-buffer
 /// kernel arguments: no two bound buffer slots in one dispatch may alias the
@@ -134,6 +137,9 @@ struct MetalScratch {
     ple_gate: Buffer,
     proj: Buffer,
     pooled: Buffer,
+    seq_offsets: Buffer,
+    token_pos: Buffer,
+    token_seq_idx: Buffer,
     dummy_weight: Buffer,
     ropes: Vec<MetalRopeTables>,
 }
@@ -146,6 +152,7 @@ pub struct EmbeddingGemma2Metal {
     embed_tokens: Bf16Matrix,
     device: Device,
     pipes: Vec<Pipeline>,
+    mpp_gemm: Option<Pipeline>,
     ple_model_projection: Buffer,
     ple_projection_norm: Buffer,
     layers: Vec<MetalLayerWeights>,
@@ -207,6 +214,10 @@ impl EmbeddingGemma2Metal {
     ///
     /// Fails closed if Metal is unavailable, any layer has `head_dim > 512`,
     /// MSL compilation fails, or buffer allocation fails.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "compiles Metal 3.2/4.0 libraries and uploads all transformer/PLE weight tensors"
+    )]
     pub fn try_from_cpu(cpu: &EmbeddingGemma2Cpu) -> Result<Self, String> {
         let cfg = cpu.config();
         for (i, lc) in cfg.layers.iter().enumerate() {
@@ -238,6 +249,14 @@ impl EmbeddingGemma2Metal {
             }
             pipes.push(p);
         }
+
+        // Compile optional Metal 4 (MSL 4.0) MPP matrix-unit BF16 GEMM; older
+        // GPUs fall back transparently to MSL 3.2 `embed_bf16_gemm_f32`.
+        let mpp_gemm = device
+            .library(msl::MPP_SOURCE, (4, 0))
+            .ok()
+            .and_then(|mpp_lib| mpp_lib.raw_pipeline("embed_bf16_gemm_mpp_f32").ok())
+            .filter(|p| p.execution_width == 32 && p.max_threads >= 128);
 
         let w = cpu.weights();
         let ple_model_projection = upload_u16(&device, &w.ple_model_projection.data, "ple_proj")?;
@@ -302,6 +321,7 @@ impl EmbeddingGemma2Metal {
             embed_tokens: w.embed_tokens.clone(),
             device,
             pipes,
+            mpp_gemm,
             ple_model_projection,
             ple_projection_norm,
             layers,
@@ -326,7 +346,7 @@ impl EmbeddingGemma2Metal {
         // Release previous scratch before allocating larger buffers so unified
         // memory never briefly holds two full scratch sets simultaneously.
         self.scratch = None;
-        let cap_seq = seq_len.max(64).min(self.info.max_seq_len);
+        let cap_seq = seq_len.max(64.min(self.info.max_seq_len));
         let h = self.config.hidden_size;
         let ple_h = self.config.hidden_size_per_layer_input;
         let inter = self.config.intermediate_size;
@@ -369,7 +389,10 @@ impl EmbeddingGemma2Metal {
             up: alloc(cap_seq.saturating_mul(inter), "scratch up")?,
             ple_gate: alloc(cap_seq.saturating_mul(ple_h), "scratch ple_gate")?,
             proj: alloc(cap_seq.saturating_mul(dim), "scratch proj")?,
-            pooled: alloc(dim, "scratch pooled")?,
+            pooled: alloc(MAX_EMBED_BATCH.saturating_mul(dim), "scratch pooled")?,
+            seq_offsets: alloc(MAX_EMBED_BATCH.saturating_add(1), "scratch seq_offsets")?,
+            token_pos: alloc(cap_seq, "scratch token_pos")?,
+            token_seq_idx: alloc(cap_seq, "scratch token_seq_idx")?,
             dummy_weight: alloc(1, "scratch dummy")?,
             ropes,
         };
@@ -403,24 +426,72 @@ impl EmbeddingGemma2Metal {
     ///
     /// Returns an error if `token_ids` is empty, exceeds `max_seq_len`, or
     /// Metal encoding/submission fails.
+    pub fn forward_sequence_raw(&mut self, token_ids: &[u32]) -> Result<Vec<f32>, String> {
+        let mut out = self.forward_batch_raw(&[token_ids])?;
+        out.pop()
+            .ok_or_else(|| "Metal embed returned empty batch".to_owned())
+    }
+
+    /// Run a packed varlen batch of tokenized sequences in one Metal command
+    /// buffer (with zero padding tokens and Metal 4 MPP BF16 matrix-unit GEMM
+    /// when available) and return one unnormalized mean-pooled `[embedding_dim]`
+    /// vector per sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `sequences` is empty, exceeds [`MAX_EMBED_BATCH`],
+    /// contains an empty sequence, exceeds `max_seq_len` total tokens, or
+    /// Metal encoding/submission fails.
     #[allow(
         clippy::too_many_lines,
         clippy::cast_precision_loss,
-        reason = "single command-buffer encoding of the 24-layer EmbeddingGemma-2 forward pass"
+        reason = "single command-buffer encoding of the 24-layer packed varlen EmbeddingGemma-2 forward pass"
     )]
-    pub fn forward_sequence_raw(&mut self, token_ids: &[u32]) -> Result<Vec<f32>, String> {
-        let seq = token_ids.len();
-        if seq == 0 {
-            return Err("cannot embed empty token sequence".to_owned());
+    pub fn forward_batch_raw(&mut self, sequences: &[&[u32]]) -> Result<Vec<Vec<f32>>, String> {
+        let batch_size = sequences.len();
+        if batch_size == 0 {
+            return Err("cannot embed empty sequence batch".to_owned());
         }
-        if seq > self.info.max_seq_len {
+        if batch_size > MAX_EMBED_BATCH {
             return Err(format!(
-                "token sequence length {seq} exceeds max_seq_len {}",
+                "packed batch size {batch_size} exceeds maximum {MAX_EMBED_BATCH}"
+            ));
+        }
+        let mut total_tokens = 0_usize;
+        for (idx, seq) in sequences.iter().enumerate() {
+            if seq.is_empty() {
+                return Err(format!("cannot embed empty token sequence at index {idx}"));
+            }
+            total_tokens = total_tokens
+                .checked_add(seq.len())
+                .ok_or_else(|| "packed batch token count overflow".to_owned())?;
+        }
+        if total_tokens > self.info.max_seq_len {
+            return Err(format!(
+                "packed token count {total_tokens} exceeds max_seq_len {}",
                 self.info.max_seq_len
             ));
         }
-        self.ensure_scratch(seq)?;
-        let emb_bytes = self.lookup_embeddings_bytes(token_ids)?;
+
+        let mut flat_tokens = Vec::with_capacity(total_tokens);
+        let mut seq_offsets = Vec::with_capacity(batch_size.saturating_add(1));
+        let mut token_pos = Vec::with_capacity(total_tokens);
+        let mut token_seq_idx = Vec::with_capacity(total_tokens);
+        seq_offsets.push(0_u32);
+        let mut cursor = 0_usize;
+        for (si, seq) in sequences.iter().enumerate() {
+            let si_u = u32_of(si)?;
+            for (pos, &tok) in seq.iter().enumerate() {
+                flat_tokens.push(tok);
+                token_pos.push(u32_of(pos)?);
+                token_seq_idx.push(si_u);
+            }
+            cursor = cursor.saturating_add(seq.len());
+            seq_offsets.push(u32_of(cursor)?);
+        }
+
+        self.ensure_scratch(total_tokens)?;
+        let emb_bytes = self.lookup_embeddings_bytes(&flat_tokens)?;
         let sc = self
             .scratch
             .as_ref()
@@ -428,13 +499,24 @@ impl EmbeddingGemma2Metal {
         sc.hidden
             .upload(&emb_bytes)
             .map_err(|r| ref_err("write embeddings", &r))?;
+        sc.seq_offsets
+            .upload(&pack_u32s(&seq_offsets))
+            .map_err(|r| ref_err("write seq_offsets", &r))?;
+        sc.token_pos
+            .upload(&pack_u32s(&token_pos))
+            .map_err(|r| ref_err("write token_pos", &r))?;
+        sc.token_seq_idx
+            .upload(&pack_u32s(&token_seq_idx))
+            .map_err(|r| ref_err("write token_seq_idx", &r))?;
 
+        let seq = total_tokens;
         let h = self.config.hidden_size;
         let ple_h = self.config.hidden_size_per_layer_input;
         let inter = self.config.intermediate_size;
         let n_layers = self.config.layers.len();
         let eps = self.config.rms_norm_eps;
         let seq_u = u32_of(seq)?;
+        let batch_u = u32_of(batch_size)?;
         let ple_h_u = u32_of(ple_h)?;
         let n_layers_u = u32_of(n_layers)?;
         let seq_h = seq.saturating_mul(h);
@@ -450,20 +532,42 @@ impl EmbeddingGemma2Metal {
          -> Result<(), String> {
             ensure_distinct_buffers("bf16_gemm", &[w, x, y])?;
             let p = pack_u32s(&[u32_of(rows)?, u32_of(cols)?, seq_u]);
-            batch
-                .dispatch(&RawDispatch {
-                    pipeline: self.pipe(K_BF16_GEMM)?,
-                    grid: [u32_of(rows)?, seq_u, 1],
-                    block: [256, 1, 1],
-                    args: &[
-                        Arg::Buffer(w),
-                        Arg::Buffer(x),
-                        Arg::Buffer(y),
-                        Arg::Bytes(&p),
-                    ],
-                    threadgroup_mem: &[],
-                })
-                .map_err(|r| ref_err("bf16_gemm", &r))
+            if let Some(mpp_pipe) = self.mpp_gemm.as_ref()
+                && seq >= MPP_MIN_TOKENS
+                && rows > 0
+                && cols > 0
+                && cols.is_multiple_of(64)
+            {
+                batch
+                    .dispatch(&RawDispatch {
+                        pipeline: mpp_pipe,
+                        grid: [u32_of(rows.div_ceil(64))?, u32_of(seq.div_ceil(32))?, 1],
+                        block: [128, 1, 1],
+                        args: &[
+                            Arg::Buffer(w),
+                            Arg::Buffer(x),
+                            Arg::Buffer(y),
+                            Arg::Bytes(&p),
+                        ],
+                        threadgroup_mem: &[],
+                    })
+                    .map_err(|r| ref_err("bf16_gemm_mpp", &r))
+            } else {
+                batch
+                    .dispatch(&RawDispatch {
+                        pipeline: self.pipe(K_BF16_GEMM)?,
+                        grid: [u32_of(rows)?, seq_u, 1],
+                        block: [256, 1, 1],
+                        args: &[
+                            Arg::Buffer(w),
+                            Arg::Buffer(x),
+                            Arg::Buffer(y),
+                            Arg::Bytes(&p),
+                        ],
+                        threadgroup_mem: &[],
+                    })
+                    .map_err(|r| ref_err("bf16_gemm", &r))
+            }
         };
         let encode_rms = |batch: &mut CommandBatch<'_>,
                           x: &Buffer,
@@ -612,33 +716,35 @@ impl EmbeddingGemma2Metal {
                 lc.head_dim,
             )?;
 
-            ensure_distinct_buffers("rope_q", &[&sc.q, &rope.cos, &rope.sin])?;
+            ensure_distinct_buffers("rope_q", &[&sc.q, &rope.cos, &rope.sin, &sc.token_pos])?;
             let q_rope_params = pack_u32s(&[seq_u, u32_of(lc.num_heads)?, u32_of(lc.head_dim)?]);
             cmd.dispatch(&RawDispatch {
-                pipeline: self.pipe(K_ROPE)?,
+                pipeline: self.pipe(K_ROPE_VARLEN)?,
                 grid: [u32_of(lc.num_heads)?, seq_u, 1],
                 block: [256, 1, 1],
                 args: &[
                     Arg::Buffer(&sc.q),
                     Arg::Buffer(&rope.cos),
                     Arg::Buffer(&rope.sin),
+                    Arg::Buffer(&sc.token_pos),
                     Arg::Bytes(&q_rope_params),
                 ],
                 threadgroup_mem: &[],
             })
             .map_err(|r| ref_err("rope_q", &r))?;
 
-            ensure_distinct_buffers("rope_k", &[&sc.k, &rope.cos, &rope.sin])?;
+            ensure_distinct_buffers("rope_k", &[&sc.k, &rope.cos, &rope.sin, &sc.token_pos])?;
             let kv_rope_params =
                 pack_u32s(&[seq_u, u32_of(lc.num_kv_heads)?, u32_of(lc.head_dim)?]);
             cmd.dispatch(&RawDispatch {
-                pipeline: self.pipe(K_ROPE)?,
+                pipeline: self.pipe(K_ROPE_VARLEN)?,
                 grid: [u32_of(lc.num_kv_heads)?, seq_u, 1],
                 block: [256, 1, 1],
                 args: &[
                     Arg::Buffer(&sc.k),
                     Arg::Buffer(&rope.cos),
                     Arg::Buffer(&rope.sin),
+                    Arg::Buffer(&sc.token_pos),
                     Arg::Bytes(&kv_rope_params),
                 ],
                 threadgroup_mem: &[],
@@ -649,7 +755,17 @@ impl EmbeddingGemma2Metal {
                 LayerAttentionKind::Full => 0_u32,
                 LayerAttentionKind::Sliding => u32_of(self.config.sliding_window)?,
             };
-            ensure_distinct_buffers("sdpa", &[&sc.q, &sc.k, &sc.v, &sc.attn])?;
+            ensure_distinct_buffers(
+                "sdpa",
+                &[
+                    &sc.q,
+                    &sc.k,
+                    &sc.v,
+                    &sc.attn,
+                    &sc.seq_offsets,
+                    &sc.token_seq_idx,
+                ],
+            )?;
             let sdpa_p = pack_u32s(&[
                 seq_u,
                 u32_of(lc.num_heads)?,
@@ -658,7 +774,7 @@ impl EmbeddingGemma2Metal {
                 window_u,
             ]);
             cmd.dispatch(&RawDispatch {
-                pipeline: self.pipe(K_SDPA)?,
+                pipeline: self.pipe(K_SDPA_VARLEN)?,
                 grid: [u32_of(lc.num_heads)?, seq_u, 1],
                 block: [256, 1, 1],
                 args: &[
@@ -666,6 +782,8 @@ impl EmbeddingGemma2Metal {
                     Arg::Buffer(&sc.k),
                     Arg::Buffer(&sc.v),
                     Arg::Buffer(&sc.attn),
+                    Arg::Buffer(&sc.seq_offsets),
+                    Arg::Buffer(&sc.token_seq_idx),
                     Arg::Bytes(&sdpa_p),
                 ],
                 threadgroup_mem: &[],
@@ -754,7 +872,7 @@ impl EmbeddingGemma2Metal {
             encode_add_scaled(&mut cmd, &sc.hidden, &sc.sub_out, lw.layer_scalar, seq_h)?;
         }
 
-        // 3. Final RMSNorm -> embedding_projection -> mean pool.
+        // 3. Final RMSNorm -> embedding_projection -> varlen mean pool.
         encode_rms(
             &mut cmd,
             &sc.hidden,
@@ -772,15 +890,16 @@ impl EmbeddingGemma2Metal {
             dim,
             h,
         )?;
-        let pool_p = pack_u32s(&[seq_u, u32_of(dim)?]);
-        ensure_distinct_buffers("mean_pool", &[&sc.proj, &sc.pooled])?;
+        let pool_p = pack_u32s(&[batch_u, u32_of(dim)?]);
+        ensure_distinct_buffers("mean_pool", &[&sc.proj, &sc.pooled, &sc.seq_offsets])?;
         cmd.dispatch(&RawDispatch {
-            pipeline: self.pipe(K_MEAN_POOL)?,
-            grid: [u32_of(dim.div_ceil(256))?, 1, 1],
+            pipeline: self.pipe(K_MEAN_POOL_VARLEN)?,
+            grid: [u32_of(dim.div_ceil(256))?, batch_u, 1],
             block: [256, 1, 1],
             args: &[
                 Arg::Buffer(&sc.proj),
                 Arg::Buffer(&sc.pooled),
+                Arg::Buffer(&sc.seq_offsets),
                 Arg::Bytes(&pool_p),
             ],
             threadgroup_mem: &[],
@@ -788,7 +907,8 @@ impl EmbeddingGemma2Metal {
         .map_err(|r| ref_err("mean_pool", &r))?;
 
         cmd.finish().map_err(|r| ref_err("finish", &r))?;
-        download_f32(&sc.pooled, dim, "read pooled")
+        let flat_pooled = download_f32(&sc.pooled, batch_size.saturating_mul(dim), "read pooled")?;
+        Ok(flat_pooled.chunks_exact(dim).map(<[f32]>::to_vec).collect())
     }
 }
 
@@ -826,16 +946,27 @@ impl EmbedModel for EmbeddingGemma2Metal {
             Some(d) => d,
             None => self.config.embedding_dim,
         };
+        let chunk_cap = MAX_PACKED_CHUNK_TOKENS.min(self.info.max_seq_len);
+        let chunks = pack_varlen_chunks(&batch.sequences, chunk_cap, MAX_EMBED_BATCH);
         let mut embeddings = Vec::with_capacity(batch.sequences.len());
-        for seq in &batch.sequences {
+        for range in chunks {
             if cancelled() {
                 return Err(EmbedError::Cancelled);
             }
-            let raw = self
-                .forward_sequence_raw(seq)
+            let seq_refs: Vec<&[u32]> = batch
+                .sequences
+                .get(range)
+                .ok_or_else(|| EmbedError::Internal("packed chunk range out of bounds".to_owned()))?
+                .iter()
+                .map(Vec::as_slice)
+                .collect();
+            let raw_batch = self
+                .forward_batch_raw(&seq_refs)
                 .map_err(EmbedError::Internal)?;
-            let normed = finalize_embedding(&raw, Some(dim)).map_err(EmbedError::Internal)?;
-            embeddings.push(normed);
+            for raw in raw_batch {
+                let normed = finalize_embedding(&raw, Some(dim)).map_err(EmbedError::Internal)?;
+                embeddings.push(normed);
+            }
         }
         Ok(EmbedOutput {
             embeddings,
@@ -852,6 +983,9 @@ mod tests {
         clippy::expect_used,
         clippy::indexing_slicing,
         clippy::panic,
+        clippy::too_many_lines,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
         reason = "Metal unit tests"
     )]
     use std::path::Path;
@@ -882,14 +1016,14 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(
-            max_err < 1e-4,
+            max_err < 5e-3,
             "Metal embed diverged from CPU SIMD: max_err={max_err}"
         );
         let cos = cosine_similarity(
             &finalize_embedding(&got_v, None).unwrap(),
             &finalize_embedding(&ref_v, None).unwrap(),
         );
-        assert!(cos > 0.999_999, "cosine={cos}");
+        assert!(cos > 0.999_99, "cosine={cos}");
         // Raw forward enforces max_seq_len.
         let too_long = vec![1_u32; gpu.info().max_seq_len + 1];
         assert!(gpu.forward_sequence_raw(&too_long).is_err());
@@ -897,6 +1031,158 @@ mod tests {
         let sc = gpu.scratch.as_ref().unwrap();
         assert!(ensure_distinct_buffers("test", &[&sc.q, &sc.k]).is_ok());
         assert!(ensure_distinct_buffers("test", &[&sc.q, &sc.q]).is_err());
+    }
+
+    #[test]
+    fn metal_bf16_gemm_mpp_matches_scalar_and_f64_oracle() {
+        let Ok(dev) = Device::open() else {
+            assert!(
+                std::env::var_os("SLIPSTONE_REQUIRE_METAL").is_none(),
+                "SLIPSTONE_REQUIRE_METAL set but Metal device failed to open"
+            );
+            return;
+        };
+        let lib = dev
+            .library(msl::SOURCE, (3, 2))
+            .expect("compile embed MSL 3.2");
+        let scalar_pipe = lib.raw_pipeline("embed_bf16_gemm_f32").unwrap();
+        let Ok(mpp_lib) = dev.library(msl::MPP_SOURCE, (4, 0)) else {
+            return;
+        };
+        let Ok(mpp_pipe) = mpp_lib.raw_pipeline("embed_bf16_gemm_mpp_f32") else {
+            return;
+        };
+        for &(rows, cols, seq) in &[
+            (64_usize, 64_usize, 1_usize),
+            (64, 64, 4),
+            (64, 64, 17),
+            (64, 64, 33),
+            (128, 128, 65),
+            (96, 64, 37),
+        ] {
+            let mut w_bf16 = Vec::with_capacity(rows * cols);
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ ((rows as u64) << 16) ^ (seq as u64);
+            let mut next_f = || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let u = ((state >> 40) as f32) / ((1_u32 << 24) as f32);
+                (u - 0.5_f32) * 2.0_f32
+            };
+            for _ in 0..(rows * cols) {
+                let bits = next_f().to_bits();
+                let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+                w_bf16.push((rounded >> 16) as u16);
+            }
+            let mut x_f32 = Vec::with_capacity(seq * cols);
+            for _ in 0..(seq * cols) {
+                let bits = next_f().to_bits();
+                let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+                x_f32.push(f32::from_bits(rounded & 0xffff_0000));
+            }
+            let d_w = upload_u16(&dev, &w_bf16, "test w").unwrap();
+            let d_x = upload_f32(&dev, &x_f32, "test x").unwrap();
+            let d_y_sc = dev.buffer(seq * rows * 4).unwrap();
+            let d_y_mpp = dev.buffer(seq * rows * 4).unwrap();
+            let p = pack_u32s(&[rows as u32, cols as u32, seq as u32]);
+            let mut cmd = dev.batch().unwrap();
+            cmd.dispatch(&RawDispatch {
+                pipeline: &scalar_pipe,
+                grid: [rows as u32, seq as u32, 1],
+                block: [256, 1, 1],
+                args: &[
+                    Arg::Buffer(&d_w),
+                    Arg::Buffer(&d_x),
+                    Arg::Buffer(&d_y_sc),
+                    Arg::Bytes(&p),
+                ],
+                threadgroup_mem: &[],
+            })
+            .unwrap();
+            cmd.dispatch(&RawDispatch {
+                pipeline: &mpp_pipe,
+                grid: [rows.div_ceil(64) as u32, seq.div_ceil(32) as u32, 1],
+                block: [128, 1, 1],
+                args: &[
+                    Arg::Buffer(&d_w),
+                    Arg::Buffer(&d_x),
+                    Arg::Buffer(&d_y_mpp),
+                    Arg::Bytes(&p),
+                ],
+                threadgroup_mem: &[],
+            })
+            .unwrap();
+            cmd.finish().unwrap();
+            let y_sc = download_f32(&d_y_sc, seq * rows, "sc").unwrap();
+            let y_mpp = download_f32(&d_y_mpp, seq * rows, "mpp").unwrap();
+            for t in 0..seq {
+                for r in 0..rows {
+                    let mut ref64 = 0.0_f64;
+                    for k in 0..cols {
+                        ref64 += f64::from(bf16_to_f32(w_bf16[r * cols + k]))
+                            * f64::from(x_f32[t * cols + k]);
+                    }
+                    let got = y_mpp[t * rows + r];
+                    let sc = y_sc[t * rows + r];
+                    assert!(
+                        (f64::from(got) - ref64).abs() < 1e-4,
+                        "MPP vs f64 mismatch at ({rows},{cols},{seq}) [{t},{r}]: got={got} ref={ref64} sc={sc}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn metal_packed_varlen_batch_matches_single_sequence_with_zero_bleed() {
+        let cpu = EmbeddingGemma2Cpu::load_synthetic_for_test();
+        let Ok(mut gpu) = EmbeddingGemma2Metal::try_from_cpu(&cpu) else {
+            assert!(
+                std::env::var_os("SLIPSTONE_REQUIRE_METAL").is_none(),
+                "SLIPSTONE_REQUIRE_METAL set but Metal embed failed to open"
+            );
+            return;
+        };
+        let s0 = [2_u32, 5, 11, 1];
+        let s1 = [2_u32, 29, 13, 19, 7, 3, 23, 17, 31, 9, 1];
+        let s2 = [2_u32, 8, 1];
+        let s3 = [2_u32, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 1];
+        let seqs: [&[u32]; 4] = [&s0, &s1, &s2, &s3];
+
+        let packed = gpu.forward_batch_raw(&seqs).unwrap();
+        assert_eq!(packed.len(), seqs.len());
+        for (i, seq) in seqs.iter().enumerate() {
+            let single = gpu.forward_sequence_raw(seq).unwrap();
+            let cpu_ref = cpu.forward_sequence_raw(seq).unwrap();
+            let max_vs_single = packed[i]
+                .iter()
+                .zip(single.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let tol = if seq.len() >= MPP_MIN_TOKENS {
+                1e-5
+            } else {
+                5e-3
+            };
+            assert!(
+                max_vs_single < tol,
+                "packed[{i}] (len={}) diverged from single-seq Metal: max_err={max_vs_single}",
+                seq.len()
+            );
+            let cos_vs_single = cosine_similarity(
+                &finalize_embedding(&packed[i], None).unwrap(),
+                &finalize_embedding(&single, None).unwrap(),
+            );
+            assert!(
+                cos_vs_single > 0.999_99,
+                "packed[{i}] vs single-seq Metal cosine={cos_vs_single}"
+            );
+            let cos = cosine_similarity(
+                &finalize_embedding(&packed[i], None).unwrap(),
+                &finalize_embedding(&cpu_ref, None).unwrap(),
+            );
+            assert!(cos > 0.999_99, "packed[{i}] vs CPU cosine={cos}");
+        }
     }
 
     #[test]

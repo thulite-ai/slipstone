@@ -65,6 +65,11 @@ fn all_msl_modules_pass_static_invariants_and_entry_parity() {
             embed::msl::SOURCE,
             embed::msl::ENTRIES,
         ),
+        (
+            "embed::msl::MPP_SOURCE",
+            embed::msl::MPP_SOURCE,
+            embed::msl::MPP_ENTRIES,
+        ),
         ("recurloop::msl::SOURCE", recurloop::msl::SOURCE, &rr_names),
     ];
 
