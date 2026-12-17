@@ -8966,6 +8966,8 @@ fn embeddings_x402_drains_settled_request_on_shutdown_and_blocks_poisoned_prepar
         x402: Some(xcfg),
         ..ServeConfig::default()
     };
+    let queue = Arc::new(ServeQueue::new(cfg.max_queue));
+    let queue_srv = Arc::clone(&queue);
     let server = thread::spawn(move || {
         let mut dummy = EmbedOnlyModel;
         let mut emb = ControlledEmbedder {
@@ -8981,9 +8983,15 @@ fn embeddings_x402_drains_settled_request_on_shutdown_and_blocks_poisoned_prepar
             entered_compute: entered_tx,
             release_compute: release_rx,
         };
-        let queue = Arc::new(ServeQueue::new(cfg.max_queue));
-        serve_shared_with_embedder(listener, &cfg, &mut dummy, Some(&mut emb), (tx, rx), &queue)
-            .unwrap()
+        serve_shared_with_embedder(
+            listener,
+            &cfg,
+            &mut dummy,
+            Some(&mut emb),
+            (tx, rx),
+            &queue_srv,
+        )
+        .unwrap()
     });
 
     let make_sig = |nonce: &str| -> String {
@@ -9027,8 +9035,16 @@ fn embeddings_x402_drains_settled_request_on_shutdown_and_blocks_poisoned_prepar
         .recv_timeout(Duration::from_secs(5))
         .expect("embed_prepared did not enter second sequence");
     stop.send(Control::Shutdown).unwrap();
-    // Give shutdown signal a moment to flip `queue.is_shutting_down()` before releasing compute.
-    thread::sleep(Duration::from_millis(30));
+    // Wait deterministically until the control thread has flipped `queue.is_shutting_down()`
+    // before releasing compute, guaranteeing `embed_prepared`'s cancellation callback observes shutdown.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !queue.is_shutting_down() {
+        assert!(
+            Instant::now() < deadline,
+            "control thread did not enter shutdown within 5s"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
     let _ = release_tx.send(());
 
     let (s200, h200, b200) = client.join().unwrap();

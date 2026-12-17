@@ -938,6 +938,15 @@ def run_self_test() -> int:
                 "reasoning_effort": "none",
                 "responses": {p["id"]: {"choices": [None]} for p in prompts},
             },
+            {
+                "ref_model": "mock-a",
+                "max_tokens": 64,
+                "top_logprobs": 5,
+                "temperature": 0.0,
+                "seed": 42,
+                "reasoning_effort": "none",
+                "responses": {p["id"]: {"choices": [{"message": {}}]} for p in prompts},
+            },
         ):
             try:
                 validate_ref_doc(
@@ -1019,15 +1028,21 @@ def validate_ref_doc(
             raise ValueError(f"prompt {pid!r} missing from --ref-file")
         entry = responses[pid]
         choices = entry.get("choices") if isinstance(entry, dict) else None
+        msg = choices[0].get("message") if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else None
+        lp = choices[0].get("logprobs") if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else None
+        usage = entry.get("usage") if isinstance(entry, dict) else None
         if (
             not isinstance(entry, dict)
             or not isinstance(choices, list)
             or not choices
             or not isinstance(choices[0], dict)
-            or not isinstance(choices[0].get("message"), dict)
+            or not isinstance(msg, dict)
+            or not isinstance(msg.get("content"), str)
+            or (lp is not None and not isinstance(lp, dict))
+            or (usage is not None and not isinstance(usage, dict))
         ):
             raise ValueError(
-                f"--ref-file response for {pid!r} is malformed (expected OpenAI chat object with choices[0].message)"
+                f"--ref-file response for {pid!r} is malformed (expected OpenAI chat object with string choices[0].message.content)"
             )
         out[pid] = entry
     return out
