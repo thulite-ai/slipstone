@@ -44,7 +44,7 @@ Measured on the `8,909,832`-byte (`8.50 MiB`) Linux x86_64 release binary (drive
 Notes on the Bonsai comparison:
 - Stock `llama.cpp` does not yet load `PTQ1_0`, so the comparison uses Prism ML's fork (`prism-b12232`), which does not draft with Bonsai's `blk.64` MTP head. The **slipstone plain (`--draft-len 0`)** column isolates non-speculative engine speed (`103.2` vs `99.1 tok/s` decode, `1.39x-1.46x` faster prefill).
 - `json_schema_extract` (`57` tokens) is the slowest prompt on slipstone Bonsai (`34.3` MTP / `39.6` plain vs `86.8 tok/s` on `llama-server`) because grammar-guided JSON masking evaluates the vocabulary mask on CPU per token.
-- Under `--draft-len 0`, `seed` is strictly deterministic across repeated requests (`seed42_deterministic: true`). Under `--draft-adapt --sampled-draft`, adaptive draft-length updates persist across requests and shift per-step rejection-sampling RNG draws, so repeat requests preserve the exact target distribution without guaranteeing identical token sequences across requests.
+- Under `--draft-len 0`, `seed` is strictly deterministic across repeated requests (`seed42_deterministic: true`); in `0.5.0`, `--deterministic` (`SamePath`) additionally enforces batch-size-invariant single-token prefill, disables speculation, fixes default `seed = 0`, and emits `X-Slipstone-Deterministic: tier=family`. Under `--draft-adapt --sampled-draft`, adaptive draft-length updates persist across requests and shift per-step rejection-sampling RNG draws, so repeat requests preserve the exact target distribution without guaranteeing identical token sequences across requests.
 - Sampled MTP preserves the exact target distribution (1,000-seed audit on the real model: chi-squared = 5.73, df = 4, p approx 0.22).
 
 ---
@@ -71,7 +71,7 @@ Built-in 64K `slipstone bench` (`slipstone bench --model Ternary-Bonsai-2.5-27B-
 - **Greedy MTP (`d=7`):** **`50.18 tok/s`** (`6.58 tok/rd`, `79.70%` accept, `123/123` empirical greedy parity) vs **`16.38 tok/s`** plain (**`3.06x`**).
 - **Sampled MTP (`T=1.0`, Leviathan/Chen 24-bit integer CDF):** **`44.59 tok/s`** (`5.77 tok/rd`, `69.54%` accept, **`2.72x`**).
 - **Plain `--no-mtp` (`--ctx-size 65536 --max-tokens 32 --no-mtp`):** **`16.49 tok/s`**, `gpu_bytes = 7,556,568,640` (`7.04 GiB`).
-- Note: on Metal 4, the batched MPP verification pass stages activations in FP16 whereas plain single-token decode accumulates in FP32, so greedy MTP matches plain decode empirically on the 123-token benchmark while sampled MTP preserves the batched verifier's target distribution (and like CUDA, `--draft-adapt --sampled-draft` updates adaptive draft depth across requests, so strict per-seed replay determinism requires `--no-mtp`).
+- Note: on Metal 4, the batched MPP verification pass stages activations in FP16 whereas plain single-token decode accumulates in FP32, so greedy MTP matches plain decode empirically on the 123-token benchmark while sampled MTP preserves the batched verifier's target distribution (and like CUDA, `--draft-adapt --sampled-draft` updates adaptive draft depth across requests, so strict per-seed replay determinism requires `--no-mtp` or `0.5.0`'s `--deterministic` `SamePath` mode).
 
 `0.4.0` Metal 4 follow-up measurements on the same Apple M6 (32 GiB, `64K` ctx, `Q4_0` KV):
 - **Fused compressed-domain `Q4_0` GQA & Metal 4 MPP Flash-SDPA (`0` extra GPU bytes):** 16K needle prefill improved from `36.0 tok/s` (`459.0 s`) to **`158.3 tok/s` (`104.2 s`, `4.40x` faster)**, and 4K needle prefill from `85.5 tok/s` (`47.7 s`) to **`167.2 tok/s` (`24.4 s`, `1.96x` faster)** with `2/2` needle recall and `64/64` greedy MTP parity (`55.70 tok/s` on 64K `slipstone bench`).
@@ -112,3 +112,5 @@ Measured on exact `0.2.1` release binaries (`--abs 1e-4 --rel 1e-3 --min-cosine 
 | RTX 5070 Ti CUDA <-> Apple M6 Metal 4 | `0.2.1` LoopCD + Prompt-Split (`bf16`) | 60 | **0** | `1.192e-6` | `1.000000` |
 
 With deliberate zero tolerance (`--abs 0 --rel 0`) comparing Linux `x86_64` CPU against Apple `arm64` CPU, `slipstone trace compare` exits `1` and pinpoints the exact first 1-ULP rounding difference (`token_pos 1`, `stage "core_drive_s0"`, `coords [18]`, `abs_err = 1.86e-9`).
+
+In `0.5.0`, `benchmarks/diff_parity.py` adds HTTP-level `logprobs` (`top_logprobs: 0..=20`), schema, and prefix-cache differential verification; on real Ternary-Bonsai-2.5-27B (`--deterministic` on RTX 5070 Ti), `diff_parity.py prefix --max-tokens 64 --top-logprobs 5` passes `3/3` prompts (up to `1,129` cached tokens) with `worst_mean_sym_kl_nats = 0.0`, `worst_max_abs_chosen_logprob_diff = 0.0`, `worst_min_prob_cosine = 1.0`, and `100%` exact token match.

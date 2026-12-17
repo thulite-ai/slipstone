@@ -99,10 +99,25 @@ Set `"model"` to the exact alias returned by `GET /v1/models` (`bonsai-2.5-27b` 
 Scope-isolated prefix caching and session partitioning are implemented on Ternary-Bonsai-2.5-27B (CUDA and Metal 4). Non-zero `X-Slipstone-Scope` headers fail closed with `501 scope_unsupported` on Inkling 2 Mini servers so scopes are never silently merged.
 
 ### `x402` startup refusal, `402 payment_required`, `502 x402_facilitator_error`, or `503 x402_verify_busy`
-- `--x402-facilitator` accepts loopback URLs only (`http://127.0.0.1:<port>[/base]` or `http://[::1]:<port>[/base]`; put a local loopback TLS/Portage adapter in front of remote facilitators).
+- `--x402-facilitator` accepts loopback URLs only (`http://127.0.0.1:<port>[/base]` or `http://[::1]:<port>[/base]`; put a local loopback TLS proxy in front of remote facilitators).
 - `--x402-max-timeout-s` must be at least `queue_timeout + verify_timeout + settle_timeout + 10s` so payment authorizations do not expire while queued.
 - `402` indicates a missing, malformed, out-of-window, replayed, or rejected `PAYMENT-SIGNATURE` header (decode `PAYMENT-REQUIRED` for the exact requirement).
 - `502 x402_facilitator_error` means the local facilitator was unreachable, timed out, or returned a malformed/mismatched response; `503 x402_verify_busy` (`Retry-After: 1`) means all 16 concurrent `/verify` slots or 128 in-flight payment reservations are saturated. See [docs/api.md](api.md).
+
+### `--scan-policy strict` refuses to load a model
+Pre-flight scanning detected at least one High or Critical finding (or failed to parse a container/template). Run `slipstone scan --json <path>` to inspect every finding and rule ID, or pass `--expect-template-sha256 <64-hex>` to verify chat-template integrity explicitly.
+
+### `--adapter-dir` refused at startup, `404 adapter_not_found`, or `400 bad_adapter`
+- `--adapter-dir` enforces owner-only `0700` permissions (`mode & 0o077 == 0`) and refuses symlinks (`install -d -m 700 /path/to/adapters`).
+- `404 adapter_not_found` means the requested `X-Slipstone-Adapter` name or 64-hex digest was not found in `--adapter-dir` (restart or wait for refresh if newly added).
+- `400 bad_adapter` means the adapter failed validation (rank outside `1..=64`, non-finite weights, unsupported PEFT options such as Activated LoRA `aLoRA`, `use_dora`, `fan_in_fan_out`, non-`none` `bias`, `rank_pattern`/`alpha_pattern`, `modules_to_save`, duplicate JSON keys, or unrecognized/`mtp`/`visual` tensors). Combining `X-Slipstone-Cache-Policy: public-system-only` with `X-Slipstone-Adapter` also returns `400`.
+
+### `403 public_system_cache_disabled` or `501 *_unsupported`
+- `403 public_system_cache_disabled`: start Bonsai `serve` with `--public-system-cache` to opt into `X-Slipstone-Cache-Policy: public-system-only`.
+- `501 logprobs_unsupported` / `cache_policy_unsupported` / `adapter_unsupported` / `scope_unsupported`: these features are implemented on Ternary-Bonsai-2.5-27B (CUDA and Metal 4) and fail closed on Inkling 2 Mini servers.
+
+### `--deterministic` refused at startup
+`--deterministic` (`SamePath`) is supported on Ternary-Bonsai-2.5-27B (CUDA and Metal 4) and refused at startup on Inkling 2 Mini or when combined with lossy `--prefix-codec balanced` or `compact` (use `none` or `lossless`).
 
 ### Collecting a safe bug report
 Run `slipstone doctor --out doctor.json` and review `doctor.json` before attaching it to an issue. Never include `SLIPSTONE_API_KEY`, private prompts, or local credentials.

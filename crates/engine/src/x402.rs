@@ -22,7 +22,7 @@
 //!     in-flight reservations and terminal (`Settled` / `Ambiguous`) records so
 //!     rejected `/verify` probes can never evict settled or ambiguous entries.
 //!   - Loopback-only (`127.0.0.1` or `[::1]`, port `1..=65535`) HTTP/1.1 client
-//!     for external local facilitator / Portage adapters (`POST /verify` and
+//!     for external local facilitator adapters (`POST /verify` and
 //!     `POST /settle`, with independent wall-clock timeouts) with shutdown and
 //!     client-disconnect polling, bounded response reads, and HTTP
 //!     response-smuggling refusal (no redirects, no DNS, no remote plaintext
@@ -301,7 +301,7 @@ impl X402Config {
     pub fn validate(&self) -> Result<(), String> {
         if !is_loopback(self.facilitator.ip()) {
             return Err(format!(
-                "--x402-facilitator {}: only loopback 127.0.0.1 or [::1] is allowed (use a local TLS/Portage sidecar proxy for remote facilitators)",
+                "--x402-facilitator {}: only loopback 127.0.0.1 or [::1] is allowed (use a local TLS sidecar proxy for remote facilitators)",
                 self.facilitator
             ));
         }
@@ -594,7 +594,7 @@ impl X402CliBuilder {
 pub fn parse_facilitator_url(raw: &str) -> Result<(SocketAddr, String), String> {
     let rest = raw.strip_prefix("http://").ok_or_else(|| {
         format!(
-            "--x402-facilitator {raw:?}: must start with http://127.0.0.1:<port> or http://[::1]:<port> (for remote HTTPS facilitators, run a local loopback Portage/TLS sidecar proxy)"
+            "--x402-facilitator {raw:?}: must start with http://127.0.0.1:<port> or http://[::1]:<port> (for remote HTTPS facilitators, run a local loopback TLS sidecar proxy)"
         )
     })?;
     if rest.is_empty() || rest.contains('@') || rest.contains('?') || rest.contains('#') {
@@ -2497,7 +2497,7 @@ mod tests {
 
         let mut b = X402CliBuilder::default();
         let pairs = [
-            ("--x402-facilitator", "http://127.0.0.1:4020/portage"),
+            ("--x402-facilitator", "http://127.0.0.1:4020/proxy"),
             ("--x402-network", "eip155:8453"),
             ("--x402-asset", TEST_ASSET),
             ("--x402-asset-name", "USD Coin"),
@@ -2517,7 +2517,7 @@ mod tests {
             );
         }
         let cfg = b.build(Some("0123456789abcdef")).unwrap().unwrap();
-        assert_eq!(cfg.facilitator_base_path, "/portage");
+        assert_eq!(cfg.facilitator_base_path, "/proxy");
         assert_eq!(cfg.asset_name, "USD Coin");
         assert_eq!(cfg.asset_version, "2");
         assert_eq!(cfg.facilitator_timeout, Duration::from_secs(7));

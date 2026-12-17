@@ -189,7 +189,7 @@ All throughput numbers use the identical client wall clock via [benchmarks/run_p
 - **Two open models only:** Ternary-Bonsai-2.5-27B (CUDA and Metal 4) and Inkling 2 Mini (Metal 4 and CUDA). Adding a new architecture means writing its PTX/MSL kernels and forward pass in Rust; there is no generic graph interpreter.
 - **Platforms:** Linux x86_64 with NVIDIA `sm_80+` and macOS arm64 with Apple Silicon Metal 4. No native Windows, AMD ROCm, Intel, Vulkan, or multi-GPU tensor parallelism.
 - **Concurrency:** one generation runs on the GPU at a time (no continuous batching); concurrent requests wait in the bounded FIFO queue.
-- **Parsers & network:** HTTP, JSON, GGUF, safetensors, PNG, JPEG, `.sliptrace`, and `.slipsnap` readers are safe Rust and fail closed with unit tests, but have not been continuously fuzz-tested. Plain HTTP only; put TLS in front off loopback ([docs/deploy.md](docs/deploy.md)).
+- **Parsers & network:** HTTP, JSON, GGUF, safetensors, `Modelfile`, LoRA, PNG, JPEG, `.sliptrace`, and `.slipsnap` readers are safe Rust and fail closed with unit tests, but have not been continuously fuzz-tested. Plain HTTP only; put TLS in front off loopback ([docs/deploy.md](docs/deploy.md)).
 
 ## Repository layout
 

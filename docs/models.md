@@ -65,6 +65,10 @@ slipstone serve \
 Optional Bonsai `serve` flags (CUDA and Metal 4):
 - `--prefix-codec <none|lossless|balanced|compact>` compresses RAM and disk prefix snapshots with `.slipsnap` (`SinkState` + `KVTC`, `3.91x`–`4.29x` on long prefixes; `none` keeps raw uncompressed RAM snapshots).
 - `--snapshot-dir <dir>` (and `--snapshot-dir-mib <N>`) persists `.slipsnap` prefix snapshots across restarts in an owner-only `0700` directory (`0600` atomic files, full-file GGUF SHA-256 bound, scope-isolated via `X-Slipstone-Scope`).
+- `--public-system-cache` and `--prefix-timing-floor-ms <0..=60000>` enable `SafeKV` (`X-Slipstone-Cache-Policy: public-system-only`) and uniform TTFT floor padding (redacting client-visible `cached_tokens` to `0` while active).
+- `--adapter-dir <dir>` (owner-only `0700`, PEFT safetensors and GGUF LoRA, rank `1..=64`) and `--max-adapters <1..=64>` enable per-request hot-swap LoRA via `X-Slipstone-Adapter`.
+- `--deterministic` enables single-token `SamePath` batch-invariant prefill, disables speculation, fixes default `seed = 0`, and emits `X-Slipstone-Deterministic: tier=family` (incompatible with lossy `--prefix-codec balanced|compact`).
+- `--scan-policy <off|warn|strict>` runs `slipstone scan` pre-flight metadata auditing before loading weights (`strict` blocks High/Critical; default `off`).
 - `--tree-draft` (Metal 4 only, default off) enables `Twig` factorized token-level tree speculation over Gated DeltaNet (`0` extra GPU bytes); prefer `--tree-draft` for lower-acceptance reasoning and `T=1.0` sampled decode, and default linear `d=7` for high-acceptance boilerplate.
 
 ---

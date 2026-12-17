@@ -14,7 +14,8 @@ Thanks for looking. Before starting a large change or a new model architecture, 
    aside, and fails on an `unsafe` or a loosened `unsafe_code` lint outside
    `src/ffi`, or on a file it can't read.
 3. **Kernels are authored directly as PTX and MSL text.** No `nvcc`, no build
-   scripts, no generated binaries in the tree.
+   scripts, no generated binaries in the tree. `crates/engine/tests/kernel_verify.rs`
+   statically audits every PTX and MSL module in `crates/engine` during `cargo test`.
 4. **Fail closed.** Code that reads a file, a request or a model refuses
    what it doesn't understand instead of guessing.
 5. **Every change keeps `cargo fmt`, `cargo clippy -D warnings` and the
@@ -29,6 +30,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 sh scripts/check-zero-deps.sh
 sh scripts/leak-scan.sh
+python3 benchmarks/diff_parity.py --self-test
 sh scripts/build-release.sh
 sh scripts/smoke.sh ./target/release/slipstone
 ```

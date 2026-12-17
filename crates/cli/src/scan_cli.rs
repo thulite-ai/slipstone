@@ -22,7 +22,7 @@ without loading model weights or needing a GPU:
   - Hugging Face `auto_map`, bundled `.py` / pickle files, and template SHA-256 drift
 
 Flags:
-  --expect-template-sha256 <64-hex>  fail if primary chat_template SHA-256 differs
+  --expect-template-sha256 <64-hex>  fail if any canonical chat_template SHA-256 differs
   --strict                           treat Medium findings (auto_map, .py, pickle, SYSTEM) as blocking
   --json                             print machine-readable JSON report to stdout
   --out <json>                       write machine-readable JSON report to file

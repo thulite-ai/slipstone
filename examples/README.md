@@ -27,4 +27,4 @@ Example targeting an Inkling server on another port:
 SLIPSTONE_URL=http://127.0.0.1:8080 SLIPSTONE_MODEL=inkling-2-mini sh examples/stream.sh
 ```
 
-See [docs/api.md](../docs/api.md) for the full parameter reference, `GET /v1/stats` telemetry, `X-Slipstone-Usage` response metering, `X-Slipstone-Scope` cache/session isolation, optional `x402` v2 payment headers, opt-in `--max-sessions` (`store: true` / `previous_response_id`) session resume, and the OpenAI Python SDK snippet.
+See [docs/api.md](../docs/api.md) for the full parameter reference, bounded `logprobs` (`top_logprobs: 0..=20`), `GET /v1/stats` telemetry, `X-Slipstone-Usage` response metering, `X-Slipstone-Scope` cache/session isolation, `X-Slipstone-Cache-Policy` (`SafeKV`), `X-Slipstone-Adapter` hot-swap LoRA, `--deterministic`, optional `x402` v2 payment headers, opt-in `--max-sessions` (`store: true` / `previous_response_id`) session resume, and the OpenAI Python SDK snippet.

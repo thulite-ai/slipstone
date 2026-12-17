@@ -68,6 +68,8 @@ stderr.
   --sample          Bonsai: enable model-recommended sampling
   --sampled-draft   Bonsai (Metal): Leviathan/Chen sampled MTP verification
   --tree-draft      Bonsai (Metal): Twig-8A tree verification (8 nodes, depth <= 4)
+  --scan-policy M   opt-in pre-flight metadata supply-chain scan (`off`, `warn`,
+                    `strict`; default `off`; `strict` blocks High/Critical)
   --out <json>      Inkling: also write the result as JSON
 ";
 
@@ -146,7 +148,7 @@ bounded FIFO for waiting requests:
   --scan-policy MODE    opt-in pre-flight metadata supply-chain scan (`off`, `warn`,
                         `strict`; default `off`; `strict` blocks High/Critical)
 
-Reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`) is set per request
+Reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`) is set per request
 in the HTTP JSON body (`reasoning_effort` on chat, `reasoning.effort` on
 responses). Speculative drafters preserve the verifier's target distribution
 (with `--sampled-draft`, the realized sequence for a fixed seed depends on draft
@@ -171,6 +173,7 @@ check passed, 1 when one failed, 2 when the run was refused.
     --draft-gguf for the drafter.
   Inkling (Metal): prompts, long-prompt prefill and needle recall; --profile
     times one forward pass, --vision runs the image prompts.
+  --scan-policy MODE: opt-in pre-flight metadata scan (`off`, `warn`, `strict`).
 ";
 
 const HELP_CHECK: &str = "\

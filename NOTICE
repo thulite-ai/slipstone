@@ -45,7 +45,8 @@ Code and data
 Ollama (MIT, Copyright (c) Ollama)
   crates/text ports parts of Ollama's Go code: the API types, the Inkling 2
   renderer and output parser, the tokenizer, the thinking budget and the
-  UTF-8 buffer. See crates/text/LICENSE-ollama.
+  UTF-8 buffer. crates/engine/src/scan.rs also follows Ollama's Modelfile
+  parser quoting and line-ending semantics. See crates/text/LICENSE-ollama.
 
 The Go standard library (BSD-3-Clause, Copyright 2009 The Go Authors)
   crates/text/src/go_json follows encoding/json's behaviour, and
@@ -124,3 +125,12 @@ compression in crates/engine/src/snapshot/kvtc.rs.)
 
 x402 v2 and EIP-3009 (Transfer With Authorization). (Optional HTTP payment
 protocol wire contract in crates/engine/src/x402.rs.)
+
+Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li,
+Shean Wang, Lu Wang, Weizhu Chen. LoRA: Low-Rank Adaptation of Large Language
+Models. ICLR 2022. (PEFT / GGUF LoRA adapter loading and execution in
+crates/engine/src/lora.rs.)
+
+Damjan Kalajdzievski. A Rank Stabilization Scaling Factor for Fine-Tuning with
+LoRA. 2023. (rsLoRA `alpha / sqrt(rank)` scaling support in
+crates/engine/src/lora.rs.)

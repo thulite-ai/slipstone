@@ -125,3 +125,27 @@ slipstone bench \
 To compare opt-in `Twig` tree speculation on Metal 4, add `--tree-draft` to `slipstone bench` or `slipstone serve`. To test `.slipsnap` (`SinkState` + `KVTC`) prefix compression and disk hibernation on Bonsai (Metal 4 or CUDA), add `--prefix-codec balanced --snapshot-dir /tmp/slipstone-snaps` (after `mkdir -m 700 /tmp/slipstone-snaps`) and inspect `"snapshot_cache"` in `GET /v1/stats`.
 
 If your server uses `--api-key`, set `SLIPSTONE_API_KEY` in your environment before running `run_public_bench.py`.
+
+---
+
+## Differential parity harness (`diff_parity.py`)
+
+`diff_parity.py` is a zero-dependency Python 3 stdlib tool for checking token-by-token logprob, JSON Schema, and warm prefix-cache parity across OpenAI-compatible servers (such as Slipstone vs vLLM or `llama-server`):
+
+```sh
+# 1. Offline self-test (in-process loopback mocks; no GPU needed)
+python3 benchmarks/diff_parity.py --self-test
+
+# 2. Cold vs warm prefix-cache parity on a running Slipstone server
+python3 benchmarks/diff_parity.py prefix \
+  --cand-url http://127.0.0.1:8080 --cand-model bonsai-2.5-27b \
+  --max-tokens 64 --top-logprobs 10
+
+# 3. Cross-engine parity against a reference OpenAI-compatible endpoint
+python3 benchmarks/diff_parity.py compare \
+  --ref-url http://127.0.0.1:8000 --ref-model bonsai-2.5-27b \
+  --cand-url http://127.0.0.1:8080 --cand-model bonsai-2.5-27b \
+  --max-tokens 64 --top-logprobs 10
+```
+
+Exits `0` when every prompt passes exact token-match, symmetric KL, chosen-logprob drift, probability cosine, strict JSON Schema, and (in `prefix` mode) warm cache-hit thresholds, and `1` on any divergence or missing logprob/schema violation.
