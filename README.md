@@ -2,7 +2,7 @@
 
 **slipstone** is a standalone GPU inference engine written in pure Rust for **NVIDIA CUDA** (Linux x86_64, `sm_80+`, driver CUDA 11.8+) and **Apple Silicon Metal 4** (macOS arm64). One `cargo build --release` produces a single binary with zero crates.io dependencies, zero `build.rs` scripts, no Python runtime, no C/C++ wrapper, and no CUDA toolkit or Xcode project.
 
-`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health`) with per-request sampling, token-ID control framing, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, a bounded FIFO queue with client disconnect cancellation (between prefill chunks on Metal and between decode steps), independent-turn system-prompt KV prefix caching with optional `.slipsnap` (`SinkState` + `KVTC`) compression, disk hibernation (`--snapshot-dir`), and `X-Slipstone-Scope` isolation, opt-in token-ID session resume (`--max-sessions`), `X-Slipstone-Usage` metering headers, optional off-by-default `x402` v2 payment middleware (`--x402-*`), and graceful `SIGINT`/`SIGTERM` shutdown.
+`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health`) with per-request sampling, bounded `logprobs` (`top_logprobs: 0..=20`), token-ID control framing, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, a bounded FIFO queue with client disconnect cancellation (between prefill chunks on Metal and between decode steps), independent-turn system-prompt KV prefix caching with optional `.slipsnap` (`SinkState` + `KVTC`) compression, disk hibernation (`--snapshot-dir`), `X-Slipstone-Scope` isolation, SafeKV cache policies (`X-Slipstone-Cache-Policy`, `--public-system-cache`, `--prefix-timing-floor-ms`), per-request hot-swap LoRA adapters (`X-Slipstone-Adapter`, `--adapter-dir`), `--deterministic` (`SamePath`) serving on Bonsai, opt-in supply-chain metadata scanning (`slipstone scan`, `--scan-policy`), opt-in token-ID session resume (`--max-sessions`), `X-Slipstone-Usage` metering headers, optional off-by-default `x402` v2 payment middleware (`--x402-*`), and graceful `SIGINT`/`SIGTERM` shutdown.
 
 ## 1. Install and verify (no GPU required)
 
@@ -12,15 +12,15 @@ Download the Linux x86_64 (`glibc 2.35+`) or Apple Silicon macOS arm64 archive a
 
 ```sh
 # Example (Linux x86_64; substitute aarch64-macos on Apple Silicon)
-curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.4.0/slipstone-v0.4.0-x86_64-linux.tar.gz
-curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.4.0/SHA256SUMS
+curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.5.0/slipstone-v0.5.0-x86_64-linux.tar.gz
+curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.5.0/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf slipstone-v0.4.0-x86_64-linux.tar.gz
-cd slipstone-v0.4.0-x86_64-linux
+tar -xzf slipstone-v0.5.0-x86_64-linux.tar.gz
+cd slipstone-v0.5.0-x86_64-linux
 ./slipstone --version
 ```
 
-On macOS, verify with `shasum -a 256 --ignore-missing -c SHA256SUMS`, `cd slipstone-v0.4.0-aarch64-macos`, and clear Gatekeeper quarantine on the extracted binary (`xattr -dr com.apple.quarantine ./slipstone`).
+On macOS, verify with `shasum -a 256 --ignore-missing -c SHA256SUMS`, `cd slipstone-v0.5.0-aarch64-macos`, and clear Gatekeeper quarantine on the extracted binary (`xattr -dr com.apple.quarantine ./slipstone`).
 
 ### Or build from source
 
@@ -122,24 +122,24 @@ Runnable scripts for **streaming**, **`/v1/responses`**, **tool calling**, **JSO
 |---|---|
 | [docs/models.md](docs/models.md) | Model, `dspark`, `DFlash2`, and `mmproj` download URLs, disk budgets, and repack options |
 | [docs/hardware.md](docs/hardware.md) | Minimum GPU/driver/Metal 4 specs, measured memory footprints, and `--ctx-size` table |
-| [docs/api.md](docs/api.md) | Strict `/v1/responses` vs lenient `/v1/chat/completions`, sampling, `X-Slipstone-Scope`, `X-Slipstone-Usage`, optional `x402` v2, errors, and OpenAI SDK snippet |
+| [docs/api.md](docs/api.md) | Strict `/v1/responses` vs lenient `/v1/chat/completions`, sampling, `logprobs`, `SafeKV`, hot-swap LoRA, `--deterministic`, `X-Slipstone-Scope`, `X-Slipstone-Usage`, optional `x402` v2, errors, and OpenAI SDK snippet |
 | [examples/](examples/) | Six zero-dependency runnable `curl` scripts covering every server feature |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptom-to-fix table keyed to `slipstone doctor`, repack, auth, `.slipsnap`, `x402`, OOM, and API errors |
 | [docs/deploy.md](docs/deploy.md) | Loopback TLS proxy ([contrib/Caddyfile](contrib/Caddyfile)), `systemd`, `launchd`, `.slipsnap` / `x402` ops, and `--stdin-shutdown` |
-| [docs/benchmarks.md](docs/benchmarks.md) | Full equal-client-clock benchmark tables and [reproduction guide](benchmarks/README.md) |
-| [SECURITY.md](SECURITY.md) | Threat model, hardened `libcuda.so.1` loader, fail-closed readers, vulnerability reporting |
+| [docs/benchmarks.md](docs/benchmarks.md) | Full equal-client-clock benchmark tables, `diff_parity.py`, and [reproduction guide](benchmarks/README.md) |
+| [SECURITY.md](SECURITY.md) | Threat model, `slipstone scan`, SafeKV timing floor, hardened `libcuda.so.1` loader, fail-closed readers, vulnerability reporting |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Zero-dep rules, `unsafe` boundary lint, cross-platform checks, and GPU test env vars |
 
 ---
 
 ## Architecture
 
-<p align="center"><img src="docs/assets/architecture-schematic-1600x1080.png" alt="slipstone 0.4.0 single-binary Rust architecture: safe Rust HTTP/FIFO/metering/optional x402, text/sampling/.slipsnap prefix cache/vision, direct PTX and Metal 4 MSL engines (Bonsai, Inkling, Recurloop), isolated ffi/ unsafe boundary, runtime GPU drivers, and offline slipstone trace channel" width="800"></p>
+<p align="center"><img src="docs/assets/architecture-schematic-1600x1080.png" alt="slipstone 0.5.0 single-binary Rust architecture: safe Rust HTTP/FIFO/SafeKV/metering/optional x402, text/f64 sampling/.slipsnap/hot-swap LoRA/supply-chain scan/vision, direct PTX and Metal 4 MSL engines (Bonsai, Inkling, Recurloop), isolated ffi/ unsafe boundary with static kernel verifier, runtime GPU drivers, and offline slipstone trace channel" width="800"></p>
 
 | Property | How it is enforced |
 |---|---|
-| **No vendor SDK at build time** | Kernels are authored directly as PTX (ISA 7.8, `sm_80`) and Metal Shading Language text in `.rs` files and compiled by the vendor driver at load (`0` `build.rs`, no `nvcc`, no Xcode). |
-| **Minimal link surface (`0.4.0`)** | macOS arm64 binary (`3.82 MiB` Mach-O) links only `/usr/lib/libSystem.B.dylib`; Linux x86_64 (`9.02 MiB` unstripped ELF PIE) links only `libc`, `libm`, and `libgcc_s`. `libcuda.so.1` and `Metal.framework` are opened at run time. |
+| **No vendor SDK at build time** | Kernels are authored directly as PTX (ISA 7.8, `sm_80`) and Metal Shading Language text in `.rs` files and compiled by the vendor driver at load (`0` `build.rs`, no `nvcc`, no Xcode). Every PTX and MSL module is statically checked by `crates/engine/src/kernel_audit.rs` (`tests/kernel_verify.rs`). |
+| **Minimal link surface (`0.5.0`)** | macOS arm64 binary (`4.06 MiB` Mach-O) links only `/usr/lib/libSystem.B.dylib`; Linux x86_64 (`9.31 MiB` unstripped ELF PIE) links only `libc`, `libm`, and `libgcc_s`. `libcuda.so.1` and `Metal.framework` are opened at run time. |
 | **Zero external dependencies** | Three workspace crates (`slipstone`, `slipstone-engine`, `slipstone-text`), verified by `sh scripts/check-zero-deps.sh`. |
 | **Isolated `unsafe` boundary** | Workspace lints set `unsafe_code = "forbid"`; `crates/engine/Cargo.toml` sets `unsafe_code = "deny"` so `crates/engine/src/ffi/mod.rs` holds the sole `#[allow(unsafe_code)]`, with `// SAFETY:` comments on every block, verified across all `.rs` files by `crates/engine/tests/lints.rs`. |
 | **Hardened driver load & fail-closed readers** | `crates/engine/src/loader.rs` refuses `LD_PRELOAD`/`LD_LIBRARY_PATH`/`LD_AUDIT`, refuses group- or world-writable paths (`mode & 0o022 != 0`), checks `/proc/self/maps`, and records the driver SHA-256 (does not pin it). All file/HTTP/image/trace readers check bounds before allocating ([SECURITY.md](SECURITY.md)). |
@@ -148,7 +148,8 @@ Runnable scripts for **streaming**, **`/v1/responses`**, **tool calling**, **JSO
 
 | Command | Purpose |
 |---|---|
-| `slipstone serve --model <path>` | Serve `/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health` with bounded FIFO queueing, `.slipsnap` prefix compression/hibernation (`--prefix-codec`, `--snapshot-dir`), `--tree-draft` (Metal Bonsai), `--max-sessions`, `X-Slipstone-Scope`, `X-Slipstone-Usage`, optional `--x402-*`, `--bind`, `--allow-remote`, and `--api-key` (`SLIPSTONE_API_KEY`). |
+| `slipstone serve --model <path>` | Serve `/v1/chat/completions` (with `logprobs`), `/v1/responses`, `/v1/models`, `/v1/stats`, and `/health` with bounded FIFO queueing, `.slipsnap` prefix compression/hibernation (`--prefix-codec`, `--snapshot-dir`), SafeKV (`X-Slipstone-Cache-Policy`, `--public-system-cache`, `--prefix-timing-floor-ms`), per-request hot-swap LoRA (`--adapter-dir`, `X-Slipstone-Adapter`), `--deterministic`, `--scan-policy`, `--tree-draft` (Metal Bonsai), `--max-sessions`, `X-Slipstone-Scope`, `X-Slipstone-Usage`, optional `--x402-*`, `--bind`, `--allow-remote`, and `--api-key` (`SLIPSTONE_API_KEY`). |
+| `slipstone scan <path>` | Audit `.gguf`, `.safetensors`, `tokenizer_config.json`, `chat_template.jinja`, `additional_chat_templates/`, Ollama `Modelfile`, or model directories for prompt-injection, SSTI, NUL-key smuggling, Unicode spoofing, and unexpected code artifacts (`--json`, `--out`, `--strict`, `--expect-template-sha256`). |
 | `slipstone run --model <path> --prompt "..."` | Single-shot inference; answer to stdout, thinking and timings to stderr. |
 | `slipstone bench --model <path> [--out r.json]` | Built-in prefill, decode, speculative parity, and needle recall benchmark. |
 | `slipstone check --model <dir>` | End-to-end HTTP, streaming, tool-call, structured-output, and needle check against an unauthenticated local Inkling server. |
@@ -200,20 +201,23 @@ crates/
     ffi/         dlopen, CUDA driver API, Metal ObjC runtime, POSIX socket/signal helpers
                  (sole #[allow(unsafe_code)] module in the workspace)
     loader.rs    hardened libcuda.so.1 opener (refuses 0o022 paths, records SHA-256)
-    sampling.rs  f64-validated sampling, penalties, and guided draw
+    scan.rs      zero-dep supply-chain metadata scanner (GGUF, safetensors, Jinja, Modelfile)
+    lora.rs      dual-format PEFT / GGUF LoRA loader, canonical SHA-256 digests, f64 oracle
+    kernel_audit.rs  static PTX & MSL kernel invariant verifier (100% engine manifest coverage)
+    sampling.rs  f64-validated sampling, penalties, logprobs, and guided draw
     trace.rs     streaming .sliptrace (SLIPTRC1) writer, reader, and CPU comparator
     snapshot/    .slipsnap (SLIPSNP1) SinkState + KVTC prefix codec and 0600 disk store
     x402.rs      optional x402 v2 ERC-3009 payment middleware and X-Slipstone-Usage metering
-    gdn/         Ternary-Bonsai-2.5-27B (GGUF/PTQ1_0, Gated DeltaNet, CUDA graphs + MTP,
-                 parallel BPE, native Metal 4 engine, Twig tree speculation, 51 base + 6 optional MPP MSL kernels)
+    gdn/         Ternary-Bonsai-2.5-27B (GGUF/PTQ1_0, Gated DeltaNet, CUDA graphs + MTP + LoRA,
+                 parallel BPE, native Metal 4 engine, Twig tree speculation, 53 base + 6 optional MPP MSL kernels)
     inkling2/    Inkling 2 Mini (CUDA + metal/ Metal 4, PNG/JPEG vision, dspark/DFlash2,
-                 repacker, JSON-schema grammar guide, shared HTTP/FIFO/stop server)
+                 repacker, JSON-schema grammar guide, shared HTTP/FIFO/SafeKV/stop server)
     recurloop/   Synthetic-weight two-stream recurrent reference (CPU FP32, CUDA PTX, Metal 4 MSL)
-  cli/           slipstone: serve, run, bench, check, repack, trace, doctor
+  cli/           slipstone: serve, run, bench, scan, check, repack, trace, doctor
 docs/            models, hardware, API, troubleshooting, deploy, benchmarks, and assets
 examples/        runnable zero-dependency curl scripts for every HTTP feature
 contrib/         Caddy TLS proxy, systemd service, and macOS launchd plist templates
-benchmarks/      stdlib-only benchmark harness, guide, and sanitized JSON reports
+benchmarks/      stdlib-only benchmark harness, diff_parity.py, guide, and sanitized JSON reports
 scripts/         smoke.sh, check-zero-deps.sh, leak-scan.sh, build-release.sh
 ```
 

@@ -92,7 +92,7 @@ Returns a JSON operational snapshot without acquiring the generation lock (prote
 
 ```json
 {
-  "version": "0.4.0",
+  "version": "0.5.0",
   "model": "bonsai-2.5-27b",
   "ctx_size": 262144,
   "speculative": true,
