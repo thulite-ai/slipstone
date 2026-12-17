@@ -123,19 +123,49 @@ enum MtpHDest {
     MtpHIn,
 }
 
+/// Number of rows allocated for `scratch.h_nextn_b`.
+///
+/// The `PTQ1_0` wide-prefill trunk always writes `batch <= pb` rows into
+/// `h_nextn_b` on layer 63 even when `has_mtp == false` and
+/// `compute_logits == false`, whereas non-MTP `TQ1_0` wide prefill skips
+/// `h_nextn_b` unless logits are requested (`batch <= MAX_DECODE_BATCH`).
+const fn h_nextn_scratch_rows(has_mtp: bool, is_tq1: bool, pb: usize) -> usize {
+    if has_mtp || !is_tq1 {
+        pb
+    } else {
+        MAX_DECODE_BATCH
+    }
+}
+
 fn upload_raw(
     arena: &mut DeviceArena,
     gguf: &BonsaiGguf,
     f: &mut File,
     name: &str,
     expected_type: u32,
+    expected_dims: &[usize],
 ) -> Result<DeviceSlice<u8>, Refusal> {
     let entry = gguf
         .tensors
         .get(name)
-        .ok_or_else(|| shape("bonsai_load", "missing tensor"))?;
+        .ok_or_else(|| shape("bonsai_load", format!("missing tensor {name}")))?;
     if entry.ggml_type != expected_type {
-        return Err(shape("bonsai_load", "unexpected GGML tensor type"));
+        return Err(shape(
+            "bonsai_load",
+            format!(
+                "tensor {name}: expected ggml_type {expected_type}, got {}",
+                entry.ggml_type
+            ),
+        ));
+    }
+    if entry.dims != expected_dims {
+        return Err(shape(
+            "bonsai_load",
+            format!(
+                "tensor {name}: expected dims {expected_dims:?}, got {:?}",
+                entry.dims
+            ),
+        ));
     }
     let bytes = gguf.read_raw(f, name)?;
     arena.upload(&bytes)
@@ -148,13 +178,23 @@ fn upload_ptq1_pack16(
     gguf: &BonsaiGguf,
     f: &mut File,
     name: &str,
+    expected_dims: &[usize],
 ) -> Result<DeviceSlice<u8>, Refusal> {
     let entry = gguf
         .tensors
         .get(name)
-        .ok_or_else(|| shape("bonsai_load", "missing PTQ1_0 tensor"))?;
+        .ok_or_else(|| shape("bonsai_load", format!("missing PTQ1_0 tensor {name}")))?;
     if entry.ggml_type != GGML_TYPE_PTQ1_0 {
-        return Err(shape("bonsai_load", "expected PTQ1_0 tensor"));
+        return Err(shape("bonsai_load", format!("expected PTQ1_0 tensor {name}")));
+    }
+    if entry.dims != expected_dims {
+        return Err(shape(
+            "bonsai_load",
+            format!(
+                "tensor {name}: expected dims {expected_dims:?}, got {:?}",
+                entry.dims
+            ),
+        ));
     }
     let k = *entry
         .dims
@@ -176,13 +216,23 @@ fn upload_q4_pack16(
     gguf: &BonsaiGguf,
     f: &mut File,
     name: &str,
+    expected_dims: &[usize],
 ) -> Result<DeviceSlice<u8>, Refusal> {
     let entry = gguf
         .tensors
         .get(name)
-        .ok_or_else(|| shape("bonsai_load", "missing Q4_0 tensor"))?;
+        .ok_or_else(|| shape("bonsai_load", format!("missing Q4_0 tensor {name}")))?;
     if entry.ggml_type != GGML_TYPE_Q4_0 {
-        return Err(shape("bonsai_load", "expected Q4_0 tensor"));
+        return Err(shape("bonsai_load", format!("expected Q4_0 tensor {name}")));
+    }
+    if entry.dims != expected_dims {
+        return Err(shape(
+            "bonsai_load",
+            format!(
+                "tensor {name}: expected dims {expected_dims:?}, got {:?}",
+                entry.dims
+            ),
+        ));
     }
     let k = *entry
         .dims
@@ -215,21 +265,38 @@ fn upload_ssm_gates(
     f: &mut File,
     alpha_name: &str,
     beta_name: &str,
+    expected_dims: &[usize],
 ) -> Result<SsmGateWeights, Refusal> {
-    let a_ty = gguf
+    let a_entry = gguf
         .tensors
         .get(alpha_name)
-        .ok_or_else(|| shape("bonsai_load", "missing ssm_alpha tensor"))?
-        .ggml_type;
-    let b_ty = gguf
+        .ok_or_else(|| shape("bonsai_load", format!("missing tensor {alpha_name}")))?;
+    let b_entry = gguf
         .tensors
         .get(beta_name)
-        .ok_or_else(|| shape("bonsai_load", "missing ssm_beta tensor"))?
-        .ggml_type;
-    if a_ty == GGML_TYPE_F16 && b_ty == GGML_TYPE_F16 {
+        .ok_or_else(|| shape("bonsai_load", format!("missing tensor {beta_name}")))?;
+    if a_entry.dims != expected_dims {
+        return Err(shape(
+            "bonsai_load",
+            format!(
+                "tensor {alpha_name}: expected dims {expected_dims:?}, got {:?}",
+                a_entry.dims
+            ),
+        ));
+    }
+    if b_entry.dims != expected_dims {
+        return Err(shape(
+            "bonsai_load",
+            format!(
+                "tensor {beta_name}: expected dims {expected_dims:?}, got {:?}",
+                b_entry.dims
+            ),
+        ));
+    }
+    if a_entry.ggml_type == GGML_TYPE_F16 && b_entry.ggml_type == GGML_TYPE_F16 {
         Ok(SsmGateWeights::F16 {
-            alpha: upload_raw(arena, gguf, f, alpha_name, GGML_TYPE_F16)?,
-            beta: upload_raw(arena, gguf, f, beta_name, GGML_TYPE_F16)?,
+            alpha: upload_raw(arena, gguf, f, alpha_name, GGML_TYPE_F16, expected_dims)?,
+            beta: upload_raw(arena, gguf, f, beta_name, GGML_TYPE_F16, expected_dims)?,
         })
     } else {
         Ok(SsmGateWeights::F32 {
@@ -245,10 +312,11 @@ fn upload_trunk_linear(
     f: &mut File,
     name: &str,
     fmt: TrunkLinearFormat,
+    expected_dims: &[usize],
 ) -> Result<DeviceSlice<u8>, Refusal> {
     match fmt {
-        TrunkLinearFormat::Ptq1_0 => upload_ptq1_pack16(arena, gguf, f, name),
-        TrunkLinearFormat::Tq1_0 => upload_raw(arena, gguf, f, name, GGML_TYPE_TQ1_0),
+        TrunkLinearFormat::Ptq1_0 => upload_ptq1_pack16(arena, gguf, f, name, expected_dims),
+        TrunkLinearFormat::Tq1_0 => upload_raw(arena, gguf, f, name, GGML_TYPE_TQ1_0, expected_dims),
     }
 }
 
@@ -257,7 +325,21 @@ fn upload_f32(
     gguf: &BonsaiGguf,
     f: &mut File,
     name: &str,
+    expected_dims: &[usize],
 ) -> Result<DeviceSlice<f32>, Refusal> {
+    let entry = gguf
+        .tensors
+        .get(name)
+        .ok_or_else(|| shape("bonsai_load", format!("missing tensor {name}")))?;
+    if entry.dims != expected_dims {
+        return Err(shape(
+            "bonsai_load",
+            format!(
+                "tensor {name}: expected dims {expected_dims:?}, got {:?}",
+                entry.dims
+            ),
+        ));
+    }
     let vals = gguf.read_f32_or_f16(f, name)?;
     arena.upload(&vals)
 }
@@ -984,7 +1066,7 @@ impl BonsaiCudaEngine {
 
         // Plan exact 256-byte-aligned VRAM slabs (<= 1 GiB each) across all weights,
         // GDN states, KV cache, and scratch so NVIDIA's 2 MiB `cuMemAlloc_v2` page
-        // granularity does not waste ~420 MiB across ~1,000 individual allocations.
+        // granularity does not waste ~440 MiB across ~1,000 individual allocations.
         let mut plan = DeviceArenaPlan::new(1024 * 1024 * 1024);
         reserve_tensor(&mut plan, &gguf, "token_embd.weight", false)?;
         reserve_tensor(&mut plan, &gguf, "output_norm.weight", true)?;
@@ -1165,7 +1247,7 @@ impl BonsaiCudaEngine {
         plan.reserve_elems::<f32>(pb * cfg.ffn_dim)?;
         plan.reserve_elems::<f32>(pb * cfg.ffn_dim)?;
         plan.reserve_elems::<f32>((if is_tq1 { pb } else { MAX_DECODE_BATCH }) * cfg.ffn_dim)?;
-        plan.reserve_elems::<f32>((if has_mtp { pb } else { MAX_DECODE_BATCH }) * cfg.hidden)?;
+        plan.reserve_elems::<f32>(h_nextn_scratch_rows(has_mtp, is_tq1, pb) * cfg.hidden)?;
         plan.reserve_elems::<f32>(if has_mtp { cfg.hidden } else { 1 })?;
         plan.reserve_elems::<u32>(MAX_DECODE_BATCH)?;
         plan.reserve_elems::<f32>(if has_mtp { pb * cfg.hidden } else { 1 })?;
@@ -1184,17 +1266,47 @@ impl BonsaiCudaEngine {
         plan.reserve_elems::<u32>(MAX_DRAFT_LEN * MAX_TOP_K)?;
         let mut arena = plan.allocate(ctx)?;
 
+        let hid = cfg.hidden;
+        let vocab = cfg.vocab_size;
+        let ffn = cfg.ffn_dim;
+        let d_inner = cfg.ssm_inner_size;
+        let q_full_dim = cfg.num_q_heads * 2 * cfg.head_dim;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+
         let token_embd = match embed_format {
-            EmbedWeightFormat::Ptq1_0 => {
-                upload_raw(&mut arena, &gguf, &mut f, "token_embd.weight", GGML_TYPE_PTQ1_0)?
-            }
-            EmbedWeightFormat::Q2K => {
-                upload_raw(&mut arena, &gguf, &mut f, "token_embd.weight", GGML_TYPE_Q2_K)?
-            }
+            EmbedWeightFormat::Ptq1_0 => upload_raw(
+                &mut arena,
+                &gguf,
+                &mut f,
+                "token_embd.weight",
+                GGML_TYPE_PTQ1_0,
+                &[hid, vocab],
+            )?,
+            EmbedWeightFormat::Q2K => upload_raw(
+                &mut arena,
+                &gguf,
+                &mut f,
+                "token_embd.weight",
+                GGML_TYPE_Q2_K,
+                &[hid, vocab],
+            )?,
         };
-        let output_norm = upload_f32(&mut arena, &gguf, &mut f, "output_norm.weight")?;
+        let output_norm = upload_f32(&mut arena, &gguf, &mut f, "output_norm.weight", &[hid])?;
         let (output_w, draft_head_init) = match head_format {
             HeadWeightFormat::Ptq1_0 => {
+                let out_entry = gguf
+                    .tensors
+                    .get("output.weight")
+                    .ok_or_else(|| shape("bonsai_load", "missing tensor output.weight"))?;
+                if out_entry.ggml_type != GGML_TYPE_PTQ1_0 || out_entry.dims != [hid, vocab] {
+                    return Err(shape(
+                        "bonsai_load",
+                        format!(
+                            "tensor output.weight: expected PTQ1_0 [{hid}, {vocab}], got type {} dims {:?}",
+                            out_entry.ggml_type, out_entry.dims
+                        ),
+                    ));
+                }
                 let output_raw = gguf.read_raw(&mut f, "output.weight")?;
                 let output_packed = repack_ptq1_0_pack16(&output_raw, cfg.vocab_size, cfg.hidden)?;
                 let output_w = arena.upload(&output_packed)?;
@@ -1225,8 +1337,14 @@ impl BonsaiCudaEngine {
                 (output_w, dh_init)
             }
             HeadWeightFormat::Q3K => {
-                let output_w =
-                    upload_raw(&mut arena, &gguf, &mut f, "output.weight", GGML_TYPE_Q3_K)?;
+                let output_w = upload_raw(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    "output.weight",
+                    GGML_TYPE_Q3_K,
+                    &[hid, vocab],
+                )?;
                 (output_w, None)
             }
         };
@@ -1258,13 +1376,20 @@ impl BonsaiCudaEngine {
             if is_full {
                 let attn_idx = attn_kv.len();
                 let w = FullAttnLayerWeights {
-                    attn_norm: upload_f32(&mut arena, &gguf, &mut f, &format!("{p}.attn_norm.weight"))?,
+                    attn_norm: upload_f32(
+                        &mut arena,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.attn_norm.weight"),
+                        &[hid],
+                    )?,
                     attn_q: upload_trunk_linear(
                         &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_q.weight"),
                         trunk_fmt,
+                        &[hid, q_full_dim],
                     )?,
                     attn_k: upload_trunk_linear(
                         &mut arena,
@@ -1272,6 +1397,7 @@ impl BonsaiCudaEngine {
                         &mut f,
                         &format!("{p}.attn_k.weight"),
                         trunk_fmt,
+                        &[hid, kv_dim],
                     )?,
                     attn_v: upload_trunk_linear(
                         &mut arena,
@@ -1279,18 +1405,21 @@ impl BonsaiCudaEngine {
                         &mut f,
                         &format!("{p}.attn_v.weight"),
                         trunk_fmt,
+                        &[hid, kv_dim],
                     )?,
                     attn_q_norm: upload_f32(
                         &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_q_norm.weight"),
+                        &[cfg.head_dim],
                     )?,
                     attn_k_norm: upload_f32(
                         &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_k_norm.weight"),
+                        &[cfg.head_dim],
                     )?,
                     attn_output: upload_trunk_linear(
                         &mut arena,
@@ -1298,12 +1427,14 @@ impl BonsaiCudaEngine {
                         &mut f,
                         &format!("{p}.attn_output.weight"),
                         trunk_fmt,
+                        &[d_inner, hid],
                     )?,
                     post_attn_norm: upload_f32(
                         &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.post_attention_norm.weight"),
+                        &[hid],
                     )?,
                     ffn_gate: upload_trunk_linear(
                         &mut arena,
@@ -1311,6 +1442,7 @@ impl BonsaiCudaEngine {
                         &mut f,
                         &format!("{p}.ffn_gate.weight"),
                         trunk_fmt,
+                        &[hid, ffn],
                     )?,
                     ffn_up: upload_trunk_linear(
                         &mut arena,
@@ -1318,6 +1450,7 @@ impl BonsaiCudaEngine {
                         &mut f,
                         &format!("{p}.ffn_up.weight"),
                         trunk_fmt,
+                        &[hid, ffn],
                     )?,
                     ffn_down: upload_trunk_linear(
                         &mut arena,
@@ -1325,6 +1458,7 @@ impl BonsaiCudaEngine {
                         &mut f,
                         &format!("{p}.ffn_down.weight"),
                         trunk_fmt,
+                        &[ffn, hid],
                     )?,
                 };
                 attn_kv.push(Q4KvLayer {
@@ -1335,13 +1469,20 @@ impl BonsaiCudaEngine {
             } else {
                 let gdn_idx = gdn_states.len();
                 let w = GdnLayerWeights {
-                    attn_norm: upload_f32(&mut arena, &gguf, &mut f, &format!("{p}.attn_norm.weight"))?,
+                    attn_norm: upload_f32(
+                        &mut arena,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.attn_norm.weight"),
+                        &[hid],
+                    )?,
                     attn_qkv: upload_trunk_linear(
                         &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_qkv.weight"),
                         trunk_fmt,
+                        &[hid, conv_c],
                     )?,
                     attn_gate: upload_trunk_linear(
                         &mut arena,
@@ -1349,6 +1490,7 @@ impl BonsaiCudaEngine {
                         &mut f,
                         &format!("{p}.attn_gate.weight"),
                         trunk_fmt,
+                        &[hid, d_inner],
                     )?,
                     ssm_gates: upload_ssm_gates(
                         &mut arena,
@@ -1356,23 +1498,50 @@ impl BonsaiCudaEngine {
                         &mut f,
                         &format!("{p}.ssm_alpha.weight"),
                         &format!("{p}.ssm_beta.weight"),
+                        &[hid, cfg.ssm_time_step_rank],
                     )?,
-                    ssm_a: upload_f32(&mut arena, &gguf, &mut f, &format!("{p}.ssm_a"))?,
-                    ssm_dt_bias: upload_f32(&mut arena, &gguf, &mut f, &format!("{p}.ssm_dt.bias"))?,
-                    ssm_conv1d: upload_f32(&mut arena, &gguf, &mut f, &format!("{p}.ssm_conv1d.weight"))?,
-                    ssm_norm: upload_f32(&mut arena, &gguf, &mut f, &format!("{p}.ssm_norm.weight"))?,
+                    ssm_a: upload_f32(
+                        &mut arena,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.ssm_a"),
+                        &[cfg.ssm_time_step_rank],
+                    )?,
+                    ssm_dt_bias: upload_f32(
+                        &mut arena,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.ssm_dt.bias"),
+                        &[cfg.ssm_time_step_rank],
+                    )?,
+                    ssm_conv1d: upload_f32(
+                        &mut arena,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.ssm_conv1d.weight"),
+                        &[cfg.ssm_conv_kernel, conv_c],
+                    )?,
+                    ssm_norm: upload_f32(
+                        &mut arena,
+                        &gguf,
+                        &mut f,
+                        &format!("{p}.ssm_norm.weight"),
+                        &[cfg.ssm_state_size],
+                    )?,
                     ssm_out: upload_trunk_linear(
                         &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.ssm_out.weight"),
                         trunk_fmt,
+                        &[d_inner, hid],
                     )?,
                     post_attn_norm: upload_f32(
                         &mut arena,
                         &gguf,
                         &mut f,
                         &format!("{p}.post_attention_norm.weight"),
+                        &[hid],
                     )?,
                     ffn_gate: upload_trunk_linear(
                         &mut arena,
@@ -1380,6 +1549,7 @@ impl BonsaiCudaEngine {
                         &mut f,
                         &format!("{p}.ffn_gate.weight"),
                         trunk_fmt,
+                        &[hid, ffn],
                     )?,
                     ffn_up: upload_trunk_linear(
                         &mut arena,
@@ -1387,6 +1557,7 @@ impl BonsaiCudaEngine {
                         &mut f,
                         &format!("{p}.ffn_up.weight"),
                         trunk_fmt,
+                        &[hid, ffn],
                     )?,
                     ffn_down: upload_trunk_linear(
                         &mut arena,
@@ -1394,6 +1565,7 @@ impl BonsaiCudaEngine {
                         &mut f,
                         &format!("{p}.ffn_down.weight"),
                         trunk_fmt,
+                        &[ffn, hid],
                     )?,
                 };
                 let has_spec = has_mtp;
@@ -1430,50 +1602,110 @@ impl BonsaiCudaEngine {
         let (mtp, mtp_kv) = if has_mtp {
             let mp = format!("blk.{}", cfg.trunk_layers);
             let mtp = MtpWeights {
-                enorm: upload_f32(&mut arena, &gguf, &mut f, &format!("{mp}.nextn.enorm.weight"))?,
-                hnorm: upload_f32(&mut arena, &gguf, &mut f, &format!("{mp}.nextn.hnorm.weight"))?,
+                enorm: upload_f32(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.nextn.enorm.weight"),
+                    &[hid],
+                )?,
+                hnorm: upload_f32(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.nextn.hnorm.weight"),
+                    &[hid],
+                )?,
                 eh_proj: upload_q4_pack16(
                     &mut arena,
                     &gguf,
                     &mut f,
                     &format!("{mp}.nextn.eh_proj.weight"),
+                    &[2 * hid, hid],
                 )?,
-                attn_norm: upload_f32(&mut arena, &gguf, &mut f, &format!("{mp}.attn_norm.weight"))?,
-                attn_q: upload_q4_pack16(&mut arena, &gguf, &mut f, &format!("{mp}.attn_q.weight"))?,
-                attn_k: upload_q4_pack16(&mut arena, &gguf, &mut f, &format!("{mp}.attn_k.weight"))?,
-                attn_v: upload_q4_pack16(&mut arena, &gguf, &mut f, &format!("{mp}.attn_v.weight"))?,
-                attn_q_norm: upload_f32(&mut arena, &gguf, &mut f, &format!("{mp}.attn_q_norm.weight"))?,
-                attn_k_norm: upload_f32(&mut arena, &gguf, &mut f, &format!("{mp}.attn_k_norm.weight"))?,
+                attn_norm: upload_f32(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.attn_norm.weight"),
+                    &[hid],
+                )?,
+                attn_q: upload_q4_pack16(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.attn_q.weight"),
+                    &[hid, q_full_dim],
+                )?,
+                attn_k: upload_q4_pack16(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.attn_k.weight"),
+                    &[hid, kv_dim],
+                )?,
+                attn_v: upload_q4_pack16(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.attn_v.weight"),
+                    &[hid, kv_dim],
+                )?,
+                attn_q_norm: upload_f32(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.attn_q_norm.weight"),
+                    &[cfg.head_dim],
+                )?,
+                attn_k_norm: upload_f32(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.attn_k_norm.weight"),
+                    &[cfg.head_dim],
+                )?,
                 attn_output: upload_q4_pack16(
                     &mut arena,
                     &gguf,
                     &mut f,
                     &format!("{mp}.attn_output.weight"),
+                    &[d_inner, hid],
                 )?,
                 post_attn_norm: upload_f32(
                     &mut arena,
                     &gguf,
                     &mut f,
                     &format!("{mp}.post_attention_norm.weight"),
+                    &[hid],
                 )?,
                 ffn_gate: upload_q4_pack16(
                     &mut arena,
                     &gguf,
                     &mut f,
                     &format!("{mp}.ffn_gate.weight"),
+                    &[hid, ffn],
                 )?,
-                ffn_up: upload_q4_pack16(&mut arena, &gguf, &mut f, &format!("{mp}.ffn_up.weight"))?,
+                ffn_up: upload_q4_pack16(
+                    &mut arena,
+                    &gguf,
+                    &mut f,
+                    &format!("{mp}.ffn_up.weight"),
+                    &[hid, ffn],
+                )?,
                 ffn_down: upload_q4_pack16(
                     &mut arena,
                     &gguf,
                     &mut f,
                     &format!("{mp}.ffn_down.weight"),
+                    &[ffn, hid],
                 )?,
                 shared_head_norm: upload_f32(
                     &mut arena,
                     &gguf,
                     &mut f,
                     &format!("{mp}.nextn.shared_head_norm.weight"),
+                    &[hid],
                 )?,
             };
             let mtp_kv = Q4KvLayer {
@@ -1521,7 +1753,7 @@ impl BonsaiCudaEngine {
             ffn_gate_b: arena.scratch(pb * cfg.ffn_dim)?,
             ffn_up_b: arena.scratch(pb * cfg.ffn_dim)?,
             ffn_mid_b: arena.scratch((if is_tq1 { pb } else { MAX_DECODE_BATCH }) * cfg.ffn_dim)?,
-            h_nextn_b: arena.scratch((if has_mtp { pb } else { MAX_DECODE_BATCH }) * cfg.hidden)?,
+            h_nextn_b: arena.scratch(h_nextn_scratch_rows(has_mtp, is_tq1, pb) * cfg.hidden)?,
             pending_h: arena.zeroed(if has_mtp { cfg.hidden } else { 1 })?,
             mtp_tok: arena.zeroed(MAX_DECODE_BATCH)?,
             mtp_embd: arena.scratch(if has_mtp { pb * cfg.hidden } else { 1 })?,
@@ -1849,6 +2081,12 @@ impl BonsaiCudaEngine {
         self.prefill_batch
     }
 
+    /// Maximum prefill batch supported by this engine's scratch buffers (`256` for `PTQ1_0`, `64` for `TQ1_0`).
+    #[must_use]
+    pub const fn max_prefill_batch(&self) -> usize {
+        self.max_prefill_batch
+    }
+
     /// Choose how many tokens a prefill pass takes: a multiple of [`PREFILL_STEP`]
     /// up to [`MAX_PREFILL_BATCH`].
     ///
@@ -2040,6 +2278,9 @@ impl BonsaiCudaEngine {
         compute_logits: bool,
         record_spec: bool,
     ) -> Result<(), Refusal> {
+        if record_spec && self.mtp.is_none() {
+            return Err(Refusal::Size);
+        }
         if self.trunk_format == TrunkLinearFormat::Tq1_0 {
             return self.enqueue_trunk_batch_tq1(stream, batch, compute_logits, record_spec);
         }
@@ -4786,13 +5027,17 @@ impl BonsaiCudaEngine {
         batch: usize,
         by_grid: bool,
     ) -> Result<(KernelTimes, f64), Refusal> {
+        if batch == 0 || batch > self.max_prefill_batch {
+            return Err(Refusal::Size);
+        }
         let start = ctx.event()?;
         stream.synchronize()?;
         start.record_on(stream)?;
         crate::ffi::cuda::launch_profile_begin();
         // Prefill-sized batches take no logits and record no draft state, as in prefill.
         let decode = batch <= MAX_DECODE_BATCH;
-        let r = self.enqueue_trunk_batch(stream, batch, decode, batch > 1 && decode);
+        let record_spec = self.mtp.is_some() && batch > 1 && decode;
+        let r = self.enqueue_trunk_batch(stream, batch, decode, record_spec);
         let evs = crate::ffi::cuda::launch_profile_take();
         r?;
         stream.synchronize()?;
@@ -6033,11 +6278,15 @@ mod tests {
         let ctx = dev.context().unwrap();
         let stream = ctx.stream().unwrap();
 
+        let ctx_len = std::env::var("SLIPSTONE_TEST_BONSAI_CTX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(262_144);
         let t0 = Instant::now();
-        let mut eng = BonsaiCudaEngine::load(&ctx, path, 262_144).unwrap();
+        let mut eng = BonsaiCudaEngine::load(&ctx, path, ctx_len).unwrap();
         let load_s = t0.elapsed().as_secs_f64();
         let vram_gib = eng.vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
-        eprintln!("Bonsai 2.5 27B loaded @ 262144 ctx in {load_s:.2}s, VRAM={vram_gib:.2} GiB");
+        eprintln!("Bonsai 2.5 27B loaded @ {ctx_len} ctx in {load_s:.2}s, VRAM={vram_gib:.2} GiB");
 
         let tok = super::super::bonsai_tok::BonsaiTokenizer::from_gguf(path).unwrap();
         let prompt = tok.encode(
@@ -6369,5 +6618,83 @@ mod tests {
             text.contains("fn is_prime") || text.contains("is_prime"),
             "unexpected Loyal 6GB output: {text:?}"
         );
+    }
+
+    #[test]
+    fn cuda_non_mtp_ptq1_h_nextn_scratch_fits_wide_prefill_batch() {
+        // Non-MTP PTQ1_0 wide prefill (>= 33 tokens -> batch >= 32) writes `batch` rows
+        // into `scratch.h_nextn_b` on layer 63; ensure both plan and allocation reserve `pb` rows
+        // while non-MTP TQ1_0 keeps the compact `MAX_DECODE_BATCH` sizing.
+        assert_eq!(
+            h_nextn_scratch_rows(false, false, MAX_PREFILL_BATCH),
+            MAX_PREFILL_BATCH
+        );
+        assert_eq!(
+            h_nextn_scratch_rows(true, false, MAX_PREFILL_BATCH),
+            MAX_PREFILL_BATCH
+        );
+        assert_eq!(
+            h_nextn_scratch_rows(false, true, TQ1_MAX_PREFILL_BATCH),
+            MAX_DECODE_BATCH
+        );
+
+        let Ok(cuda) = crate::ffi::cuda::Cuda::load() else {
+            assert!(
+                std::env::var_os("SLIPSTONE_REQUIRE_CUDA").is_none(),
+                "SLIPSTONE_REQUIRE_CUDA set but CUDA failed to load"
+            );
+            return;
+        };
+        let dev = cuda.device(0).unwrap();
+        let ctx = dev.context().unwrap();
+        let stream = ctx.stream().unwrap();
+        let ptq1 = Ptq1CudaKernels::load(&ctx).unwrap();
+
+        // Exercise the exact layer-63 non-MTP PTQ1_0 wide-prefill kernel at batch=32
+        // (matching a 33+ token prompt) on a DeviceArena-allocated `h_nextn_b`.
+        let hid = 128_usize;
+        let ffn = 256_usize;
+        let batch = PREFILL_STEP;
+        let pb = MAX_PREFILL_BATCH;
+        let h_nextn_rows = h_nextn_scratch_rows(false, false, pb);
+        let w_raw = vec![0_u8; hid * (ffn / QK_PTQ1_0) * PTQ1_0_BLOCK_BYTES];
+        let w_pack = repack_ptq1_0_pack16(&w_raw, hid, ffn).unwrap();
+        let x_q8_bytes = Ptq1CudaKernels::pack16_x_bytes(ffn / QK_PTQ1_0, pb);
+
+        let mut plan = DeviceArenaPlan::new(64 * 1024 * 1024);
+        plan.reserve(w_pack.len()).unwrap();
+        plan.reserve_elems::<u8>(x_q8_bytes).unwrap();
+        plan.reserve_elems::<f32>(pb * hid).unwrap();
+        plan.reserve_elems::<f32>(4 * 128 * 10_240).unwrap();
+        plan.reserve_elems::<f32>(pb * hid).unwrap();
+        plan.reserve_elems::<f32>(hid).unwrap();
+        plan.reserve_elems::<f32>(h_nextn_rows * hid).unwrap();
+        let mut arena = plan.allocate(&ctx).unwrap();
+
+        let w_dev: DeviceSlice<u8> = arena.upload(&w_pack).unwrap();
+        let x_q8: DeviceSlice<u8> = arena.zeroed(x_q8_bytes).unwrap();
+        let mut proj_out: DeviceSlice<f32> = arena.zeroed(pb * hid).unwrap();
+        let mut split_buf: DeviceSlice<f32> = arena.zeroed(4 * 128 * 10_240).unwrap();
+        let mut h: DeviceSlice<f32> = arena.upload(&vec![1.0_f32; pb * hid]).unwrap();
+        let norm_w: DeviceSlice<f32> = arena.upload(&vec![1.0_f32; hid]).unwrap();
+        let mut h_nextn_b: DeviceSlice<f32> = arena.zeroed(h_nextn_rows * hid).unwrap();
+
+        ptq1.ptq1_0_mma_pack16_add_rmsnorm_b(
+            &stream,
+            &w_dev,
+            &x_q8,
+            &mut proj_out,
+            &mut split_buf,
+            &mut h,
+            &norm_w,
+            &mut h_nextn_b,
+            hid,
+            ffn,
+            1e-6,
+            batch,
+        )
+        .unwrap();
+        let out = h_nextn_b.read_on(&stream).unwrap();
+        assert!(out[..batch * hid].iter().all(|v| (*v - 1.0).abs() < 1e-3));
     }
 }

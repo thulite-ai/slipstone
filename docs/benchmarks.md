@@ -86,10 +86,12 @@ Measured directly on the upstream Apache-2.0 `LoyalAI/loyal-6gb` GGUF (`loyal-6g
 
 | Backend & Hardware | `--ctx-size` | Load memory | 512-tok prefill | Greedy decode | Lossless `.slipsnap` (64-tok replay) | Cross-backend parity |
 |---|---:|---:|---:|---:|---|---|
-| **NVIDIA CUDA PTX** (RTX 5070 Ti 16 GB, BF16 Tensor Core `tq1_0_gemm_tc_f32` + `DeviceArena`) | `640` | **`5.94 GiB`** VRAM (`9.54 s` load) | **`204.1 tok/s`**\* | **`36.5 tok/s`**\* | **`142.0 MiB`** (`145,370 KiB`), bit-exact `64/64` | **16/16 exact greedy token match** vs Metal 4 |
-| **Apple Silicon Metal 4** (Apple M6 32 GiB, MPP `tq1_0_gemm_mpp32`) | `4,096` | **`5.98 GiB`** GPU buffers | **`151.2 tok/s`** | **`10.66 tok/s`** | **`142.16 MiB`**, bit-exact | **16/16 exact greedy token match** vs CUDA PTX |
+| **NVIDIA CUDA PTX** (RTX 5070 Ti 16 GB, BF16 Tensor Core `tq1_0_gemm_tc_f32` + `DeviceArena`) | `640` | **`5.94 GiB`** VRAM (`9.54 s` load) | **`204.1 tok/s`**\* | **`36.5 tok/s`**\* (`greedy`, `presence_penalty=0`) | **`142.0 MiB`** (`145,370 KiB`), bit-exact `64/64` | **16/16 exact greedy token match** vs Metal 4\*\* |
+| **Apple Silicon Metal 4** (Apple M6 32 GiB, MPP `tq1_0_gemm_mpp32`) | `4,096` | **`5.98 GiB`** GPU buffers | **`151.3 tok/s`** | **`10.67 tok/s`** (`greedy`, `presence_penalty=0`) | **`142.16 MiB`**, bit-exact full-vocab FP32 logits | **16/16 exact greedy token match** vs CUDA PTX\*\* |
 
-\* Note on CUDA RTX 5070 Ti numbers: the live RTX 5070 Ti measurement above ran while the GPU was simultaneously occupied by an unrelated `9.4 GiB` (`~88%` utilization) BF16 training workload; dedicated idle RTX 5070 Ti throughput will be higher, and `DeviceArena` slab packing saved `~440 MiB` of NVIDIA `2 MiB` `cuMemAlloc_v2` page-rounding overhead so the full 27B checkpoint fit inside the remaining `~6.4 GiB` free VRAM.
+\* Note on CUDA RTX 5070 Ti numbers: the live RTX 5070 Ti measurement above ran while the GPU was simultaneously occupied by an unrelated `9.4 GiB` (`~88%` utilization) BF16 training workload; dedicated idle RTX 5070 Ti throughput will be higher, and `DeviceArena` slab packing saved `~440 MiB` of NVIDIA `2 MiB` `cuMemAlloc_v2` page-rounding overhead so the full 27B checkpoint fit inside the remaining `~6.4 GiB` free VRAM. Both quoted decode speeds are greedy with `presence_penalty = 0` (enabling `--presence-penalty` uses host-side logit readback/sampling).
+
+\*\* Note on cross-backend prefill vs decode numerics: wide prefill rounds activations to BF16 (CUDA Tensor Core `tq1_0_gemm_tc_f32`) or FP16 (Metal 4 MPP `tq1_0_gemm_mpp32`) while single-token decode accumulates in FP32, so cold vs warm-cache runs outside `--deterministic` can differ slightly even when greedy trajectories match.
 
 ---
 

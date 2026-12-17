@@ -892,7 +892,8 @@ impl Context {
             .is_some();
         if !end_ok {
             // SAFETY: free the just-allocated pointer whose end address overflows u64.
-            let _ = unsafe { (self.table().mem_free)(ptr) };
+            let status = unsafe { (self.table().mem_free)(ptr) };
+            let _ = self.latch().check("cuMemFree_v2", status);
             return Err(Refusal::Size);
         }
         self.latch().allocated(bytes);
@@ -1194,6 +1195,40 @@ impl Buffer {
         Rc::ptr_eq(&self.alloc, &other.alloc)
             && self.offset < other.offset.saturating_add(other.bytes)
             && other.offset < self.offset.saturating_add(self.bytes)
+    }
+
+    /// Whether byte range `self_off..self_off + self_len` in `self` overlaps
+    /// `other_off..other_off + other_len` in `other` inside the underlying
+    /// `cuMemAlloc_v2` allocation (using absolute allocation offsets so
+    /// sub-slices with different base offsets are checked accurately).
+    ///
+    /// Empty ranges (`len == 0`) never overlap; arithmetic overflow on two
+    /// views sharing an allocation fails closed (`true`).
+    #[must_use]
+    pub fn overlaps(
+        &self,
+        self_off: usize,
+        self_len: usize,
+        other: &Buffer,
+        other_off: usize,
+        other_len: usize,
+    ) -> bool {
+        if self_len == 0 || other_len == 0 || !Rc::ptr_eq(&self.alloc, &other.alloc) {
+            return false;
+        }
+        let Some(a_start) = self.offset.checked_add(self_off) else {
+            return true;
+        };
+        let Some(a_end) = a_start.checked_add(self_len) else {
+            return true;
+        };
+        let Some(b_start) = other.offset.checked_add(other_off) else {
+            return true;
+        };
+        let Some(b_end) = b_start.checked_add(other_len) else {
+            return true;
+        };
+        a_start < b_end && b_start < a_end
     }
 
     /// Copy `source` to the buffer's start, and wait until the bytes are in

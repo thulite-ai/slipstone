@@ -10557,7 +10557,9 @@ fn chat_template_kwargs_enable_thinking_maps_and_fails_closed() {
     // 5. Contradictory pairs, duplicate keys, and malformed payloads fail closed with 400.
     for extra in [
         r#","reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":false}"#,
+        r#","reasoning_effort":"minimal","chat_template_kwargs":{"enable_thinking":false}"#,
         r#","reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":true}"#,
+        r#","reasoning_effort":"minimal","chat_template_kwargs":{"enable_thinking":true}"#,
         r#","chat_template_kwargs":"no""#,
         r#","chat_template_kwargs":{"enable_thinking":"false"}"#,
         r#","chat_template_kwargs":{"unknown_kwarg":true}"#,
@@ -10567,4 +10569,129 @@ fn chat_template_kwargs_enable_thinking_maps_and_fails_closed() {
         let err = chat::parse_chat(body.as_bytes(), &cfg).unwrap_err();
         assert_eq!(err.status, 400, "body={body}");
     }
+}
+
+#[test]
+fn chat_stream_logprobs_counts_raw_consumed_bytes_across_lossy_utf8() {
+    struct BufferedLossyModel;
+    impl Model for BufferedLossyModel {
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok(vec![1; text.len().max(1)])
+        }
+        fn supports_logprobs(&self) -> bool {
+            true
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!()
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            sink: &mut dyn FnMut(StreamSinkEvent<'_>) -> bool,
+        ) -> Result<Generated, String> {
+            // Token 1: `[0xC2]` (incomplete 2-byte lead, buffered -> no chunk emitted).
+            // Token 2: `[0xFF, 0xF0]` (2 raw bytes): `a.bytes` = `[0xC2, 0xFF, 0xF0]`.
+            //   `flush_valid_utf8_prefix` consumes `[0xC2, 0xFF]` (2 raw bytes) producing
+            //   `"\u{FFFD}\u{FFFD}"` (6 UTF-8 bytes!) and leaves `[0xF0]` (1 raw byte) buffered.
+            //   Consumed raw bytes = 2 -> releases token 1 (1 byte) and decrements token 2 from 2 -> 1
+            //   so token 2 stays pending until `[0x9F, 0x98, 0x80]` completes `😀`!
+            let seq: &[(&[u8], u32, f64)] = &[
+                (&[0xC2], 201, -0.10),
+                (&[0xFF, 0xF0], 202, -0.20),
+                (&[0x9F, 0x98, 0x80], 203, -0.30),
+            ];
+            for &(bytes, tid, lp) in seq {
+                let rec = TokenLogprob {
+                    chosen: crate::sampling::TokenLogprobEntry {
+                        token_id: tid,
+                        bytes: bytes.to_vec(),
+                        logprob: lp,
+                    },
+                    top: Vec::new(),
+                };
+                if !sink(StreamSinkEvent::TokenLogprob(bytes, Some(false), &rec)) {
+                    break;
+                }
+            }
+            Ok(Generated {
+                tokens: seq.len(),
+                cached_tokens: 0,
+                first_token_ms: 1.0,
+                decode_ms: 1.0,
+                ended: true,
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let h = thread::spawn(move || {
+        let mut m = BufferedLossyModel;
+        serve(listener, &config(), &mut m, (tx, rx)).unwrap();
+    });
+
+    let body = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"logprobs":true,"messages":[{{"role":"user","content":"go"}}]}}"#
+    );
+    let resp = fetch(addr, "POST", "/v1/chat/completions", Some(&body)).unwrap();
+    assert_eq!(resp.status, 200);
+    let sse = String::from_utf8(resp.body).unwrap();
+    let mut chunks: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
+    for line in sse.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            break;
+        }
+        let doc = go_json::parse(data).unwrap();
+        let Some(content) = at_str(&doc, &["choices", "0", "delta", "content"]) else {
+            continue;
+        };
+        if content.is_empty() {
+            continue;
+        }
+        let mut lps = Vec::new();
+        if let Some(Json::Array(arr)) = at(&doc, &["choices", "0", "logprobs", "content"]) {
+            for item in arr {
+                if let Some(Json::Array(bs)) = at(item, &["bytes"]) {
+                    let raw: Vec<u8> = bs
+                        .iter()
+                        .map(|v| match v {
+                            Json::Number(s) => s.parse::<u8>().unwrap(),
+                            _ => panic!("expected byte number"),
+                        })
+                        .collect();
+                    lps.push(raw);
+                }
+            }
+        }
+        chunks.push((content.to_owned(), lps));
+    }
+    assert_eq!(chunks.len(), 2, "expected 2 content SSE chunks: {chunks:?}");
+    assert_eq!(chunks[0].0, "\u{FFFD}\u{FFFD}");
+    assert_eq!(
+        chunks[0].1,
+        vec![vec![0xC2]],
+        "chunk 0 must attach ONLY fully-consumed token 1 ([0xC2]), holding token 2 ([0xFF, 0xF0]) until 0xF0 finishes"
+    );
+    assert_eq!(chunks[1].0, "😀");
+    assert_eq!(
+        chunks[1].1,
+        vec![vec![0xFF, 0xF0], vec![0x9F, 0x98, 0x80]],
+        "chunk 1 must attach both token 2 and token 3 once 0xF0 completes"
+    );
+    let _ = stop.send(Control::Shutdown);
+    h.join().unwrap();
 }

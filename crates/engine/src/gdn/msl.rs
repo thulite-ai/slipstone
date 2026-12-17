@@ -5108,7 +5108,8 @@ kernel void tq1_0_gemm_mpp32(
                     const float4 xv = (m < m_cur && kk < p.k)
                         ? *reinterpret_cast<device const float4*>(x + ulong(b0 + m) * ulong(p.k) + ulong(kk))
                         : float4(0.0f);
-                    *reinterpret_cast<threadgroup half4*>(xs + m * STRIDE + c4 * 4u) = half4(xv);
+                    *reinterpret_cast<threadgroup half4*>(xs + m * STRIDE + c4 * 4u) =
+                        half4(clamp(xv, float4(-65504.0f), float4(65504.0f)));
                 }
                 threadgroup half* dst = wsm + r_loc * STRIDE;
                 if (valid_r) {

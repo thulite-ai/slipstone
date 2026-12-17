@@ -45,7 +45,7 @@ Optional isolation, cache-policy, adapter, and determinism headers (Ternary-Bons
 | `stream_options` | Optional `{"include_usage": true}` to include token usage and cached-token counts before `[DONE]`. |
 | `max_completion_tokens` / `max_tokens` | Optional integer `1..=ceiling` (defaults to server ceiling fitted to remaining context). |
 | `reasoning_effort` | Optional: `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`. |
-| `chat_template_kwargs` | Optional object with only `"enable_thinking"` (`bool` or `null`). `false` disables thinking (equivalent to `reasoning_effort: "none"`); `true` keeps thinking enabled. Duplicate keys, unknown keys, non-booleans, and contradictory pairs with `reasoning_effort` return `400 bad_request`. |
+| `chat_template_kwargs` | Optional object with only `"enable_thinking"` (`bool` or `null`). `false` disables thinking (equivalent to `reasoning_effort: "none"`); `true` keeps thinking enabled. Duplicate keys, unknown keys, non-booleans, and contradictory pairs with `reasoning_effort` (including pairing `"minimal"` with either `true` or `false`, since `"minimal"` enables minimal thinking on Inkling 2 and disables thinking on Bonsai/Loyal) return `400 bad_request`. |
 | `tools`, `tool_choice` | Function tools (up to `128`), `tool_choice: "auto"`. |
 | `response_format` | `{"type": "text"}` or `{"type": "json_schema", "json_schema": {"name": "...", "strict": true, "schema": {...}}}` (decoded under a compiled grammar mask). |
 | `temperature` | `0..=2` (`0` = greedy), validated in `f64`. |

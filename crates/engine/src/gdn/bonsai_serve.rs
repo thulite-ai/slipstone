@@ -1011,25 +1011,29 @@ impl<'a> BonsaiServeModel<'a> {
             ),
             None => None,
         };
-        Ok(Self::build(
+        Self::build(
             engine,
             stream,
             tok,
             opts,
             disk_store,
             adapter_store,
-        ))
+        )
     }
 
     /// Wrap a loaded [`BonsaiCudaEngine`] and [`BonsaiTokenizer`] for serving
     /// without disk persistence (for in-process callers; CLI `serve` uses [`Self::try_new`]).
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason if `opts.presence_penalty` is not finite
+    /// or outside `-2.0..=2.0`.
     pub fn new(
         engine: BonsaiCudaEngine,
         stream: &'a Stream,
         tok: BonsaiTokenizer,
         opts: BonsaiServeOpts,
-    ) -> Self {
+    ) -> Result<Self, String> {
         Self::build(engine, stream, tok, opts, None, None)
     }
 
@@ -1040,7 +1044,10 @@ impl<'a> BonsaiServeModel<'a> {
         mut opts: BonsaiServeOpts,
         disk_store: Option<crate::snapshot::SnapshotDiskStore>,
         adapter_store: Option<crate::lora::LoraAdapterStore>,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        if !opts.presence_penalty.is_finite() || !(-2.0..=2.0).contains(&opts.presence_penalty) {
+            return Err("--presence-penalty: number in -2.0..=2.0".to_owned());
+        }
         if !engine.has_mtp() {
             opts.draft_len = 0;
             opts.tree_draft = false;
@@ -1070,7 +1077,7 @@ impl<'a> BonsaiServeModel<'a> {
             .filter_map(|(id, _)| u32::try_from(id).ok())
             .collect();
         let turn_open = tok.encode("<|im_start|>assistant");
-        Self {
+        Ok(Self {
             engine,
             stream,
             tok,
@@ -1099,7 +1106,7 @@ impl<'a> BonsaiServeModel<'a> {
             logprobs_k: None,
             last_tokens: Vec::new(),
             last_tokens_valid: false,
-        }
+        })
     }
 
     /// Borrow the underlying CUDA engine (e.g. to inspect `mtp_stats` or `vram_bytes`).

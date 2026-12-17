@@ -5870,13 +5870,21 @@ impl BonsaiMetalServeModel {
             ),
             None => None,
         };
-        Ok(Self::build(engine, tok, opts, disk_store, adapter_store))
+        Self::build(engine, tok, opts, disk_store, adapter_store)
     }
 
     /// Wrap a loaded [`BonsaiMetalEngine`] and [`BonsaiTokenizer`] for HTTP serving
     /// without disk persistence (for in-process callers; CLI `serve` uses [`Self::try_new`]).
-    #[must_use]
-    pub fn new(engine: BonsaiMetalEngine, tok: BonsaiTokenizer, opts: BonsaiServeOpts) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason if `opts.presence_penalty` is not finite
+    /// or outside `-2.0..=2.0`.
+    pub fn new(
+        engine: BonsaiMetalEngine,
+        tok: BonsaiTokenizer,
+        opts: BonsaiServeOpts,
+    ) -> Result<Self, String> {
         Self::build(engine, tok, opts, None, None)
     }
 
@@ -5886,7 +5894,10 @@ impl BonsaiMetalServeModel {
         opts: BonsaiServeOpts,
         disk_store: Option<crate::snapshot::SnapshotDiskStore>,
         adapter_store: Option<crate::lora::LoraAdapterStore>,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        if !opts.presence_penalty.is_finite() || !(-2.0..=2.0).contains(&opts.presence_penalty) {
+            return Err("--presence-penalty: number in -2.0..=2.0".to_owned());
+        }
         let vocab_size = tok.vocab_size();
         let vocab_pieces: Vec<Vec<u8>> = (0..vocab_size)
             .map(|id| tok.decode_bytes(&[id as u32]))
@@ -5909,7 +5920,7 @@ impl BonsaiMetalServeModel {
             .filter_map(|(id, _)| u32::try_from(id).ok())
             .collect();
         let turn_open = tok.encode("<|im_start|>assistant");
-        Self {
+        Ok(Self {
             logits_buf: vec![0.0_f32; engine.config().vocab_size],
             engine,
             tok,
@@ -5933,7 +5944,7 @@ impl BonsaiMetalServeModel {
             logprobs_k: None,
             last_tokens: Vec::new(),
             last_tokens_valid: false,
-        }
+        })
     }
 
     /// Borrow the underlying Metal engine.

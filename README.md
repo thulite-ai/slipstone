@@ -50,7 +50,7 @@ Exits `0` when a supported NVIDIA (`sm_80+`) or Apple Metal 4 GPU is usable, or 
 | Model | Backends | Download | Disk | Recommended `--ctx-size` | Measured memory |
 |---|---|---:|---:|---:|---:|
 | **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.8 GiB` GGUF | `5.8 GiB` | `262144` CUDA / `65536` Metal | `13.46 GiB` CUDA (262K) / `7.36 GiB` Metal GPU buffers (64K, MTP) |
-| **Loyal 6GB** (LoyalAI, `TQ1_0` + `explicit-post` Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.74 GiB` GGUF (`6.16 GB`) | `5.74 GiB` | `65536`–`262144` CUDA / `65536` Metal | `5.94 GiB` CUDA (640 ctx, arena-packed) / `5.98 GiB` Metal GPU buffers (4K ctx) |
+| **Loyal 6GB** (LoyalAI, `TQ1_0` + `explicit-post` Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.74 GiB` GGUF (`6.16 GB`) | `5.74 GiB` | `640` CUDA measured (`~19.1 KiB/tok` KV) / `4096` Metal measured | `5.94 GiB` CUDA (640 ctx, arena-packed) / `5.98 GiB` Metal GPU buffers (4K ctx) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | NVIDIA CUDA (`sm_80+`) | `18.8 GiB` raw | `~12 GiB` repacked | `196608` on 16 GB GPU | `15.02 GiB` peak VRAM (with `dspark`) |
 | **Inkling 2 Mini** (Thinking Machines, 26B-A5B MoE) | Apple Silicon Metal 4 | `18.8 GiB` raw | `~12 GiB` repacked | `262144` default / `1048576` on 32 GiB | `~21 GiB` GPU buffers, no swap growth |
 | **EmbeddingGemma-2** (Google DeepMind, 768-D text encoder) | NVIDIA CUDA (`sm_80+`), Apple Metal (MSL 3.2), & CPU SIMD (`AVX-512` / `AVX2` / `NEON`) | `~1.5 GiB` HF | `~1.5 GiB` (direct) | `--embed-max-tokens 8192` (`<=32768`) | `~265 MiB` GPU weights + `256 MiB` host table + lazy scratch (`~0.7 GiB` @ `8K` tok) |
@@ -83,7 +83,9 @@ hf download prism-ml/Ternary-Bonsai-2.5-27B-GGUF \
 ```sh
 hf download LoyalAI/loyal-6gb loyal-6gb.gguf --local-dir models
 
-# Works identically on NVIDIA CUDA and Apple Silicon Metal 4 (no runtime patches needed)
+# Works identically on NVIDIA CUDA and Apple Silicon Metal 4 (no runtime patches needed;
+# --presence-penalty 1.5 uses host-side penalty sampling and --sample applies Bonsai's default
+# sampling profile including min_p=0.05 — pass per-request sampling fields or omit either flag)
 ./target/release/slipstone serve \
   --model models/loyal-6gb.gguf \
   --alias loyal-6gb \
@@ -201,7 +203,7 @@ All throughput numbers use the identical client wall clock via [benchmarks/run_p
 
 <p align="center"><img src="docs/assets/bench-bonsai-metal-1600x900.png" alt="slipstone Bonsai-2.5-27B on Apple M6 Metal 4: 30.3 tok/s MTP median vs 16.3 plain (1.86x) on 12-prompt suite, plus 0.4.0 158.3 tok/s 16K MPP Flash-SDPA prefill (4.40x), 3.91x-4.29x .slipsnap compression, and Twig +8.3% greedy / +5.3% sampled reasoning" width="760"></p>
 
-- **Loyal 6GB (`LoyalAI/loyal-6gb`, native `TQ1_0` + `Q2_K` + `Q3_K` + `explicit-post` Hadamard):** Runs out of the box with zero runtime patches on both **NVIDIA CUDA** (**`5.94 GiB`** arena-packed VRAM at `ctx = 640`, `36.5 tok/s` decode and `204.1 tok/s` 512-tok BF16 Tensor Core prefill measured under active `9.4 GiB` shared GPU training load) and **Apple M6 Metal 4** (**`5.98 GiB`** GPU buffers at `4K` ctx, `10.66 tok/s` decode, `151.2 tok/s` 512-tok Metal 4 MPP prefill), with **16/16 exact greedy token-for-token cross-backend parity** and bit-exact `142 MiB` lossless `.slipsnap` prefix round-trips.
+- **Loyal 6GB (`LoyalAI/loyal-6gb`, native `TQ1_0` + `Q2_K` + `Q3_K` + `explicit-post` Hadamard):** Runs out of the box with zero runtime patches on both **NVIDIA CUDA** (**`5.94 GiB`** arena-packed VRAM at `ctx = 640`, greedy `presence_penalty = 0` decode `36.5 tok/s` and `204.1 tok/s` 512-tok BF16 Tensor Core prefill measured under active `9.4 GiB` shared GPU training load) and **Apple M6 Metal 4** (**`5.98 GiB`** GPU buffers at `4K` ctx, greedy `presence_penalty = 0` decode `10.67 tok/s`, `151.3 tok/s` 512-tok Metal 4 MPP prefill), with **16/16 exact greedy token-for-token cross-backend parity** on the `is_prime` prompt (note: wide prefill rounds activations to BF16 on CUDA Tensor Cores and FP16 on Metal 4 MPP while single-token decode accumulates in FP32, so cold vs warm-cache trajectories can differ slightly outside `--deterministic`) and bit-exact `142 MiB` lossless `.slipsnap` prefix round-trips.
 
 - **Inkling 2 Mini on Apple M6 32 GiB (Metal 4, 1M window allocated, needles tested to 67K):** **56.1 tok/s** median decode with DFlash2 (peak `68.8`) vs **34.6 tok/s** plain (`1.62x`); **12/12 identical `output_sha256`**; `53.5x` system-prompt KV prefix cache speedup (`13.58 s -> 254 ms`); no swap growth.
 - **Inkling 2 Mini on RTX 5070 Ti 16 GB (CUDA, 196K ctx, `dspark Q8_0`):** **165.4 tok/s** median decode (peak `194.6`), `3/3` needles to 67K (`1,971–2,231 tok/s` prefill), `24.1x` prefix cache speedup, `15.02 GiB` peak VRAM.

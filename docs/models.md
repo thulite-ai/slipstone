@@ -59,7 +59,7 @@ slipstone serve \
 
 (`--draft-len 7` and `--draft-adapt` are already on by default for Bonsai on both CUDA and Metal 4.)
 
-Or serve **Loyal 6GB** on CUDA or Apple Silicon Metal 4 (matching its model-card `presence_penalty = 1.5` default):
+Or serve **Loyal 6GB** on CUDA or Apple Silicon Metal 4 (matching its model-card `presence_penalty = 1.5` default; note that setting a non-zero `--presence-penalty` reads logits back for host-side penalty sampling instead of device-only argmax/top-k, and `--sample` applies Bonsai's default sampling profile including `min_p = 0.05` which `loyal-6gb.gguf` does not specify, so pass explicit per-request sampling fields or omit either flag as needed):
 
 ```sh
 slipstone serve \
@@ -69,7 +69,7 @@ slipstone serve \
 ```
 
 Optional Bonsai / Loyal `serve` flags (CUDA and Metal 4):
-- `--presence-penalty <f32>` (`-2.0..=2.0`, default `0.0`) sets a server-default `presence_penalty` for requests that omit `presence_penalty` (explicit per-request `presence_penalty: 0.0` still overrides it).
+- `--presence-penalty <f32>` (`-2.0..=2.0`, default `0.0`) sets a server-default `presence_penalty` for requests that omit `presence_penalty` (explicit per-request `presence_penalty: 0.0` still overrides it; non-zero penalties run on the host sampler rather than the device sampler).
 - `--prefix-codec <none|lossless|balanced|compact>` compresses RAM and disk prefix snapshots with `.slipsnap` (`SinkState` + `KVTC`, `3.91x`–`4.29x` on long prefixes; `none` keeps raw uncompressed RAM snapshots).
 - `--snapshot-dir <dir>` (and `--snapshot-dir-mib <N>`) persists `.slipsnap` prefix snapshots across restarts in an owner-only `0700` directory (`0600` atomic files, full-file GGUF SHA-256 bound, scope-isolated via `X-Slipstone-Scope`).
 - `--public-system-cache` and `--prefix-timing-floor-ms <0..=60000>` enable `SafeKV` (`X-Slipstone-Cache-Policy: public-system-only`) and uniform TTFT floor padding (redacting client-visible `cached_tokens` to `0` while active).

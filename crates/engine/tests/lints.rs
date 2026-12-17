@@ -440,20 +440,24 @@ const FORBIDDING: &[(&str, &str)] = &[
 #[test]
 fn every_cuda_release_status_reaches_the_latch() {
     let cuda = include_str!("../src/ffi/cuda.rs");
-    for call in [
-        "cuMemFree_v2",
-        "cuDevicePrimaryCtxRelease_v2",
-        "cuModuleUnload",
-        "cuEventDestroy_v2",
-        "cuStreamDestroy_v2",
-        "cuGraphDestroy",
-        "cuGraphExecDestroy",
-        "cuMemFreeHost",
+    let compact: String = cuda.chars().filter(|c| !c.is_whitespace()).collect();
+    for (call, invoke_pat) in [
+        ("cuMemFree_v2", ".mem_free)("),
+        ("cuDevicePrimaryCtxRelease_v2", ".primary_ctx_release)("),
+        ("cuModuleUnload", ".module_unload)("),
+        ("cuEventDestroy_v2", ".event_destroy)("),
+        ("cuStreamDestroy_v2", ".stream_destroy)("),
+        ("cuGraphDestroy", ".graph_destroy)("),
+        ("cuGraphExecDestroy", ".graph_exec_destroy)("),
+        ("cuMemFreeHost", "free(self.ptr)"),
     ] {
-        let checked = format!("check(\"{call}\", status)");
-        let compact: String = cuda.chars().filter(|c| !c.is_whitespace()).collect();
-        let wanted: String = checked.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(compact.contains(&wanted), "{call} status unchecked");
+        let wanted = format!("check(\"{call}\",status)");
+        let calls = compact.matches(invoke_pat).count();
+        let checks = compact.matches(&wanted).count();
+        assert!(
+            calls >= 1 && checks >= calls,
+            "{call} status unchecked: {calls} call site(s) ({invoke_pat}) vs {checks} latch check(s)"
+        );
     }
     for call in ["cuEventCreate", "cuStreamCreate", "cuModuleLoadDataEx"] {
         assert!(

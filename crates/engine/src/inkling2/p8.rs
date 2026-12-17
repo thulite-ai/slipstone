@@ -574,7 +574,10 @@ impl Inkling2P8Kernels {
         };
         need(k, "src", fits(src, src_off))?;
         need(k, "dst", fits(dst, dst_off))?;
-        if src.is_same(dst) && src_off < dst_off + n && dst_off < src_off + n {
+        let bytes = n.checked_mul(4).ok_or(Refusal::Size)?;
+        let src_byte_off = src_off.checked_mul(4).ok_or(Refusal::Size)?;
+        let dst_byte_off = dst_off.checked_mul(4).ok_or(Refusal::Size)?;
+        if src.overlaps(src_byte_off, bytes, dst, dst_byte_off, bytes) {
             return Err(shape(k, "overlapping ranges"));
         }
         let blocks = u32_of(n.div_ceil(BLOCK_THREADS as usize))?.min(COPY_BLOCKS);

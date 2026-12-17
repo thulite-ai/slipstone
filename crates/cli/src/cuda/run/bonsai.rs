@@ -1004,7 +1004,11 @@ pub(crate) fn check(o: &BonsaiCheckOpts) -> Result<(String, bool), Refusal> {
             }
         }
         let batches: &[usize] = if o.profile_grid {
-            &[1, 5, 8, 32, 128, 256]
+            if eng.max_prefill_batch() < 128 {
+                &[1, 5, 8, 32, 64]
+            } else {
+                &[1, 5, 8, 32, 128, 256]
+            }
         } else {
             &[1, 5, 8]
         };
@@ -1338,7 +1342,7 @@ pub(crate) fn serve(o: &BonsaiServerOpts) -> Result<(String, bool), Refusal> {
         mib(free_b),
         serve_opts.draft_len,
         serve_opts.draft_adapt,
-        serve_opts.prefill_batch,
+        eng.prefill_batch(),
         serve_opts.thinking_cap
     );
     eprintln!(

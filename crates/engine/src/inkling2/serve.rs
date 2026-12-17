@@ -8266,7 +8266,9 @@ fn stream_generation<M: Model>(
                 if let Some(lp) = logprob {
                     a.pending_utf8_lps.push_back((piece.len(), lp));
                 }
+                let before_len = a.bytes.len();
                 let chunk = slipstone_text::tokenizer::flush_valid_utf8_prefix(&mut a.bytes);
+                let consumed_raw = before_len.saturating_sub(a.bytes.len());
                 if chunk.is_empty() {
                     true
                 } else {
@@ -8274,7 +8276,7 @@ fn stream_generation<M: Model>(
                     if a.bytes.is_empty() {
                         ready_lps.extend(a.pending_utf8_lps.drain(..).map(|(_, lp)| lp));
                     } else {
-                        let mut rem = chunk.len();
+                        let mut rem = consumed_raw;
                         while rem > 0 {
                             let Some(&(n, _)) = a.pending_utf8_lps.front() else {
                                 break;

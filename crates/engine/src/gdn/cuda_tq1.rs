@@ -838,6 +838,25 @@ mod tests {
         assert!(!a.is_same(&b), "disjoint subslices must not report aliasing");
         assert!(a.is_same(&overlap) && b.is_same(&overlap));
         assert!(a.is_same(&parent));
+        // Absolute-offset range overlap across sub-views with different base offsets:
+        // `a` is [0..200), `b` is [256..456), `overlap` is [0..512).
+        assert!(!a.overlaps(0, 64, &overlap, 256, 64));
+        assert!(b.overlaps(0, 64, &overlap, 256, 64));
+        assert!(!b.overlaps(0, 64, &overlap, 0, 64));
+        assert!(!b.overlaps(0, 0, &overlap, 256, 64));
+        assert!(b.overlaps(usize::MAX, 4, &overlap, 0, 4));
+        // `P8::copy_words` rejects overlapping sub-views with different base offsets and
+        // accepts disjoint sub-views inside the same parent allocation.
+        let p8 = crate::inkling2::p8::Inkling2P8Kernels::load(&ctx).unwrap();
+        assert!(
+            p8.copy_words(&stream, (&b, 0), (&overlap, 64), 16).is_err(),
+            "b[0..16 words] = parent[256..320) overlaps overlap[64..80 words] = parent[256..320)"
+        );
+        assert!(
+            p8.copy_words(&stream, (&b, 0), (&overlap, 0), 16).is_ok(),
+            "b[0..16 words] = parent[256..320) is disjoint from overlap[0..16 words] = parent[0..64)"
+        );
+        stream.synchronize().unwrap();
         let data_a = vec![0xA5_u8; 200];
         let data_b = vec![0x5A_u8; 200];
         a.upload(&data_a).unwrap();

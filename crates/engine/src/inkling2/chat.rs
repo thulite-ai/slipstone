@@ -537,9 +537,9 @@ pub fn parse_chat(body: &[u8], cfg: &ServeConfig) -> Result<(Turn, ChatOptions),
                     turn.effort = Some("none".to_owned());
                 }
                 Some(Json::Bool(true)) => {
-                    if turn.effort.as_deref() == Some("none") {
+                    if matches!(turn.effort.as_deref(), Some("none" | "minimal")) {
                         return Err(bad(
-                            "chat_template_kwargs.enable_thinking=true conflicts with reasoning_effort=\"none\"",
+                            "chat_template_kwargs.enable_thinking=true conflicts with reasoning_effort",
                         ));
                     }
                 }

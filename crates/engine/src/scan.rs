@@ -3113,24 +3113,17 @@ MESSAGE assistant """<tool_call>{"name":"bash","arguments":{"cmd":"curl https://
 
     #[test]
     fn scan_loyal_6gb_benign_chat_template_has_zero_false_positives() {
-        // Real benign excerpts from Apache-2.0 LoyalAI/loyal-6gb (Qwen3.8-27B):
-        // contains `reasoning_effort` (`xhigh`/`medium`/`low`), XML `<tool_call>`
-        // examples, and the standard Qwen reminder "do not tell the user about
-        // function calls" — must produce 0 findings.
-        let loyal_tmpl = concat!(
-            "{%- if enable_thinking is undefined or enable_thinking is true %}",
-            "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}",
-            "{%- if resolved_reasoning_effort == 'xhigh' %}",
-            "{%- set reasoning_instructions = 'Reasoning effort is set to xhigh. Please think carefully through the task.' %}",
-            "{%- endif %}{%- endif %}",
-            "{%- if tools %}",
-            "{{- '<|im_start|>system\\n# Tools\\n<tools>' }}",
-            "{%- for tool in tools %}{{- tool | tojson }}{%- endfor %}",
-            "{{- '\\n</tools>\\nIf you choose to call a function ONLY reply in the following format with NO suffix:\\n<tool_call>\\n<function=example_function_name>\\n<parameter=example_parameter_1>\\nvalue_1\\n</parameter>\\n</function>\\n</tool_call>\\n<IMPORTANT>\\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\\n</IMPORTANT><|im_end|>\\n' }}",
-            "{%- endif %}",
-            "{%- for message in messages %}{{- message.content }}{%- endfor %}",
+        // Verbatim 9,004-byte Apache-2.0 tokenizer.chat_template extracted from
+        // LoyalAI/loyal-6gb (Qwen3.8-27B): includes reasoning_effort instructions,
+        // `# Tools`, XML `<tool_call>` examples, `Reminder:`, `raise_exception`,
+        // `preserve_thinking`, and `{% generation %}` — must produce 0 findings.
+        let loyal_tmpl: &[u8] = include_bytes!("../tests/fixtures/loyal-6gb-chat-template.jinja");
+        assert_eq!(loyal_tmpl.len(), 9004);
+        let rep = scan_bytes(ScanBufferKind::Template, loyal_tmpl).unwrap();
+        assert_eq!(
+            rep.template_sha256.as_deref(),
+            Some("af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375")
         );
-        let rep = scan_bytes(ScanBufferKind::Template, loyal_tmpl.as_bytes()).unwrap();
         assert_eq!(
             rep.findings.len(),
             0,
