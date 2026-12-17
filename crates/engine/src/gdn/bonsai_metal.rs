@@ -39,8 +39,9 @@ use super::metal::{
     TOPK_STAGE1_ELEMS, rope_cos_sin_batch_bytes, rope_cos_sin_bytes, rope_cos_sin_positions_bytes,
 };
 use super::ptq1::{
-    BonsaiConfig, BonsaiGguf, GGML_TYPE_F32, GGML_TYPE_PTQ1_0, GGML_TYPE_Q4_0, PTQ1_0_BLOCK_BYTES,
-    QK_PTQ1_0,
+    BonsaiConfig, BonsaiGguf, EmbedWeightFormat, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_PTQ1_0,
+    GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_TQ1_0, HadamardSignMode,
+    HeadWeightFormat, PTQ1_0_BLOCK_BYTES, QK_PTQ1_0, TrunkLinearFormat,
 };
 use super::twig::{
     DEFAULT_TWIG_NODES, MAX_TWIG_LEVEL_WIDTH, NO_CHILD, TwigDraftLevel, TwigTree,
@@ -142,12 +143,123 @@ fn alloc_zeroed(dev: &Device, bytes: usize, total_bytes: &mut usize) -> Result<B
     Ok(buf)
 }
 
+fn upload_f32_or_f16(
+    dev: &Device,
+    gguf: &BonsaiGguf,
+    f: &mut File,
+    name: &str,
+    expected_dims: &[usize],
+    total_bytes: &mut usize,
+) -> Result<Buffer, Refusal> {
+    let entry = gguf
+        .tensors
+        .get(name)
+        .ok_or_else(|| shape("bonsai_metal_load", format!("missing tensor {name}")))?;
+    if entry.dims != expected_dims {
+        return Err(shape(
+            "bonsai_metal_load",
+            format!(
+                "tensor {name}: expected dims {expected_dims:?}, got {:?}",
+                entry.dims
+            ),
+        ));
+    }
+    match entry.ggml_type {
+        GGML_TYPE_F32 => upload_raw(
+            dev,
+            gguf,
+            f,
+            name,
+            GGML_TYPE_F32,
+            expected_dims,
+            total_bytes,
+        ),
+        GGML_TYPE_F16 => {
+            let vals = gguf.read_f32_or_f16(f, name)?;
+            upload_f32_slice(dev, &vals, total_bytes)
+        }
+        other => Err(shape(
+            "bonsai_metal_load",
+            format!("tensor {name}: expected F32 or F16, got ggml_type {other}"),
+        )),
+    }
+}
+
+/// Native F32 or F16 storage for GDN `ssm_alpha`/`ssm_beta` projections.
+enum SsmGateWeights {
+    F32 { alpha: Buffer, beta: Buffer },
+    F16 { alpha: Buffer, beta: Buffer },
+}
+
+fn upload_ssm_gates(
+    dev: &Device,
+    gguf: &BonsaiGguf,
+    f: &mut File,
+    alpha_name: &str,
+    beta_name: &str,
+    expected_dims: &[usize],
+    total_bytes: &mut usize,
+) -> Result<SsmGateWeights, Refusal> {
+    let a_ty = gguf
+        .tensors
+        .get(alpha_name)
+        .ok_or_else(|| shape("bonsai_metal_load", format!("missing tensor {alpha_name}")))?
+        .ggml_type;
+    let b_ty = gguf
+        .tensors
+        .get(beta_name)
+        .ok_or_else(|| shape("bonsai_metal_load", format!("missing tensor {beta_name}")))?
+        .ggml_type;
+    if a_ty == GGML_TYPE_F16 && b_ty == GGML_TYPE_F16 {
+        Ok(SsmGateWeights::F16 {
+            alpha: upload_raw(
+                dev,
+                gguf,
+                f,
+                alpha_name,
+                GGML_TYPE_F16,
+                expected_dims,
+                total_bytes,
+            )?,
+            beta: upload_raw(
+                dev,
+                gguf,
+                f,
+                beta_name,
+                GGML_TYPE_F16,
+                expected_dims,
+                total_bytes,
+            )?,
+        })
+    } else {
+        Ok(SsmGateWeights::F32 {
+            alpha: upload_f32_or_f16(dev, gguf, f, alpha_name, expected_dims, total_bytes)?,
+            beta: upload_f32_or_f16(dev, gguf, f, beta_name, expected_dims, total_bytes)?,
+        })
+    }
+}
+
+fn upload_trunk_linear(
+    dev: &Device,
+    gguf: &BonsaiGguf,
+    f: &mut File,
+    name: &str,
+    fmt: TrunkLinearFormat,
+    expected_dims: &[usize],
+    total_bytes: &mut usize,
+) -> Result<Buffer, Refusal> {
+    let expected_type = match fmt {
+        TrunkLinearFormat::Ptq1_0 => GGML_TYPE_PTQ1_0,
+        TrunkLinearFormat::Tq1_0 => GGML_TYPE_TQ1_0,
+    };
+    upload_raw(dev, gguf, f, name, expected_type, expected_dims, total_bytes)
+}
+
 struct GdnLayerWeights {
     attn_norm: Buffer,
     attn_qkv: Buffer,
     attn_gate: Buffer,
-    ssm_alpha: Buffer,
-    ssm_beta: Buffer,
+    ssm_gates: SsmGateWeights,
     ssm_a: Buffer,
     ssm_dt_bias: Buffer,
     ssm_conv1d: Buffer,
@@ -362,22 +474,52 @@ impl Default for MetalDraftPolicy {
 }
 
 struct GdnLayerState {
-    conv_hist: [Buffer; 2],
-    ssm_state: [Buffer; 2],
-    replay_qkv: Buffer,
-    replay_decay: Buffer,
-    replay_beta: Buffer,
+    conv_hist0: Buffer,
+    conv_hist1: Option<Buffer>,
+    ssm_state0: Buffer,
+    ssm_state1: Option<Buffer>,
+    replay_qkv: Option<Buffer>,
+    replay_decay: Option<Buffer>,
+    replay_beta: Option<Buffer>,
 }
 
 impl GdnLayerState {
-    const fn conv(&self, bank: usize) -> &Buffer {
-        let [b0, b1] = &self.conv_hist;
-        if bank == 0 { b0 } else { b1 }
+    fn conv(&self, bank: usize) -> Result<&Buffer, Refusal> {
+        if bank == 0 {
+            Ok(&self.conv_hist0)
+        } else {
+            self.conv_hist1.as_ref().ok_or_else(|| {
+                shape("bonsai_metal_gdn", "secondary GDN conv bank requires MTP")
+            })
+        }
     }
 
-    const fn ssm(&self, bank: usize) -> &Buffer {
-        let [b0, b1] = &self.ssm_state;
-        if bank == 0 { b0 } else { b1 }
+    fn ssm(&self, bank: usize) -> Result<&Buffer, Refusal> {
+        if bank == 0 {
+            Ok(&self.ssm_state0)
+        } else {
+            self.ssm_state1.as_ref().ok_or_else(|| {
+                shape("bonsai_metal_gdn", "secondary GDN ssm bank requires MTP")
+            })
+        }
+    }
+
+    fn replay_qkv(&self) -> Result<&Buffer, Refusal> {
+        self.replay_qkv
+            .as_ref()
+            .ok_or_else(|| shape("bonsai_metal_gdn", "GDN replay_qkv requires MTP"))
+    }
+
+    fn replay_decay(&self) -> Result<&Buffer, Refusal> {
+        self.replay_decay
+            .as_ref()
+            .ok_or_else(|| shape("bonsai_metal_gdn", "GDN replay_decay requires MTP"))
+    }
+
+    fn replay_beta(&self) -> Result<&Buffer, Refusal> {
+        self.replay_beta
+            .as_ref()
+            .ok_or_else(|| shape("bonsai_metal_gdn", "GDN replay_beta requires MTP"))
     }
 }
 
@@ -523,15 +665,22 @@ impl MetalLoraGpu {
     }
 }
 
-/// Pure-Rust Apple Silicon Metal 4 engine for `Ternary-Bonsai-2.5-27B`.
+/// Pure-Rust Apple Silicon Metal 4 engine for `qwen35` 27B ternary models
+/// (`Ternary-Bonsai-2.5-27B` `PTQ1_0` and `LoyalAI/loyal-6gb` `TQ1_0`/`Q2_K`/`Q3_K`).
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "independent runtime engine toggles (state, MTP, tree-draft, deterministic)"
+    reason = "independent runtime engine toggles and GGUF rotation metadata flags"
 )]
 pub struct BonsaiMetalEngine {
     device: Device,
     kernels: GdnMetalKernels,
     cfg: BonsaiConfig,
+    trunk_format: TrunkLinearFormat,
+    embed_format: EmbedWeightFormat,
+    head_format: HeadWeightFormat,
+    embed_inverse_rotated: bool,
+    trunk_rotated: bool,
+    head_rotated: bool,
     model_tag: u64,
     model_fingerprint: [u8; 32],
     max_seq: usize,
@@ -643,6 +792,77 @@ impl BonsaiMetalEngine {
         let kernels = GdnMetalKernels::compile(&device)?;
         let mut gpu_bytes = 0_usize;
 
+        let trunk_format = gguf.trunk_linear_format()?;
+        let embed_format = gguf.embed_weight_format()?;
+        let head_format = gguf.head_weight_format()?;
+        let mp = format!("blk.{}", cfg.trunk_layers);
+        let will_load_mtp = enable_mtp
+            && cfg.mtp_layers > 0
+            && gguf
+                .tensors
+                .contains_key(&format!("{mp}.nextn.eh_proj.weight"));
+        if will_load_mtp
+            && (embed_format != EmbedWeightFormat::Ptq1_0
+                || head_format != HeadWeightFormat::Ptq1_0)
+        {
+            return Err(shape(
+                "bonsai_metal_load",
+                "MTP speculative head currently requires PTQ1_0 token_embd.weight and output.weight",
+            ));
+        }
+
+        let embed_inverse_rotated = cfg.inverse_weights.contains("token_embd.weight");
+        let head_rotated = cfg.rotated_weights.contains("output.weight");
+        if embed_format == EmbedWeightFormat::Ptq1_0
+            && (!embed_inverse_rotated || cfg.hadamard_sign_mode != HadamardSignMode::Explicit)
+        {
+            return Err(shape(
+                "bonsai_metal_load",
+                "PTQ1_0 embeddings require inverse-rotated weights with explicit pre-Hadamard signs",
+            ));
+        }
+        let mut rotated_trunk_count = 0_usize;
+        let mut total_trunk_linear = 0_usize;
+        for il in 0..cfg.trunk_layers {
+            let is_full = (il + 1).is_multiple_of(cfg.full_attn_interval);
+            let names: &[&str] = if is_full {
+                &[
+                    "attn_q.weight",
+                    "attn_k.weight",
+                    "attn_v.weight",
+                    "attn_output.weight",
+                    "ffn_gate.weight",
+                    "ffn_up.weight",
+                    "ffn_down.weight",
+                ]
+            } else {
+                &[
+                    "attn_qkv.weight",
+                    "attn_gate.weight",
+                    "ssm_out.weight",
+                    "ffn_gate.weight",
+                    "ffn_up.weight",
+                    "ffn_down.weight",
+                ]
+            };
+            for suffix in names {
+                total_trunk_linear += 1;
+                if cfg.rotated_weights.contains(&format!("blk.{il}.{suffix}")) {
+                    rotated_trunk_count += 1;
+                }
+            }
+        }
+        let trunk_rotated = if rotated_trunk_count == total_trunk_linear {
+            true
+        } else if rotated_trunk_count == 0 {
+            false
+        } else {
+            return Err(shape(
+                "bonsai_metal_load",
+                "mixed rotated/unrotated trunk linear projections are unsupported",
+            ));
+        };
+
         let hid = cfg.hidden;
         let ffn = cfg.ffn_dim;
         let vocab = cfg.vocab_size;
@@ -656,16 +876,18 @@ impl BonsaiMetalEngine {
             &gguf,
             &mut f,
             "token_embd.weight",
-            GGML_TYPE_PTQ1_0,
+            match embed_format {
+                EmbedWeightFormat::Ptq1_0 => GGML_TYPE_PTQ1_0,
+                EmbedWeightFormat::Q2K => GGML_TYPE_Q2_K,
+            },
             &[hid, vocab],
             &mut gpu_bytes,
         )?;
-        let output_norm = upload_raw(
+        let output_norm = upload_f32_or_f16(
             &device,
             &gguf,
             &mut f,
             "output_norm.weight",
-            GGML_TYPE_F32,
             &[hid],
             &mut gpu_bytes,
         )?;
@@ -674,48 +896,44 @@ impl BonsaiMetalEngine {
             &gguf,
             &mut f,
             "output.weight",
-            GGML_TYPE_PTQ1_0,
+            match head_format {
+                HeadWeightFormat::Ptq1_0 => GGML_TYPE_PTQ1_0,
+                HeadWeightFormat::Q3K => GGML_TYPE_Q3_K,
+            },
             &[hid, vocab],
             &mut gpu_bytes,
         )?;
 
-        let s5120 = cfg
-            .signs_by_width
-            .get(&5120)
-            .filter(|v| v.len() == 5120)
-            .ok_or_else(|| {
-                shape(
-                    "bonsai_metal_load",
-                    "missing or invalid 5120 Hadamard signs",
-                )
-            })?;
-        let s6144 = cfg
-            .signs_by_width
-            .get(&6144)
-            .filter(|v| v.len() == 6144)
-            .ok_or_else(|| {
-                shape(
-                    "bonsai_metal_load",
-                    "missing or invalid 6144 Hadamard signs",
-                )
-            })?;
-        let s17408 = cfg
-            .signs_by_width
-            .get(&17408)
-            .filter(|v| v.len() == 17408)
-            .ok_or_else(|| {
-                shape(
-                    "bonsai_metal_load",
-                    "missing or invalid 17408 Hadamard signs",
-                )
-            })?;
-        let signs_5120 = upload_f32_slice(&device, s5120, &mut gpu_bytes)?;
-        let signs_6144 = upload_f32_slice(&device, s6144, &mut gpu_bytes)?;
-        let signs_17408 = upload_f32_slice(&device, s17408, &mut gpu_bytes)?;
+        let need_signs = cfg.hadamard_sign_mode != HadamardSignMode::Identity
+            && (trunk_rotated || head_rotated || embed_inverse_rotated);
+        let load_signs = |width: usize,
+                          msg: &'static str,
+                          bytes: &mut usize|
+         -> Result<(Vec<f32>, Buffer), Refusal> {
+            if let Some(vals) = cfg.signs_by_width.get(&width).filter(|v| v.len() == width) {
+                let buf = upload_f32_slice(&device, vals, bytes)?;
+                Ok((vals.clone(), buf))
+            } else if !need_signs {
+                let ones = vec![1.0_f32; width];
+                let buf = upload_f32_slice(&device, &ones, bytes)?;
+                Ok((ones, buf))
+            } else {
+                Err(shape("bonsai_metal_load", msg))
+            }
+        };
+        let (s5120_vec, signs_5120) =
+            load_signs(5120, "missing or invalid 5120 Hadamard signs", &mut gpu_bytes)?;
+        let (_s6144_vec, signs_6144) =
+            load_signs(6144, "missing or invalid 6144 Hadamard signs", &mut gpu_bytes)?;
+        let (_s17408_vec, signs_17408) = load_signs(
+            17408,
+            "missing or invalid 17408 Hadamard signs",
+            &mut gpu_bytes,
+        )?;
 
         // Compute a lightweight FNV-1a model identity tag over architecture, RoPE/norm
-        // hyperparameters, Hadamard signs, and a slice of `output_norm` weights so
-        // `restore_prefix` refuses snapshots taken from different checkpoints.
+        // hyperparameters, weight formats, Hadamard signs, and a slice of `output_norm`
+        // weights so `restore_prefix` refuses snapshots taken from different checkpoints.
         let mut model_tag = 0xcbf2_9ce4_8422_2325_u64;
         let mut mix = |bytes: &[u8]| {
             for &b in bytes {
@@ -729,7 +947,29 @@ impl BonsaiMetalEngine {
         mix(&(cfg.rope_dim as u64).to_le_bytes());
         mix(&cfg.rope_freq_base.to_bits().to_le_bytes());
         mix(&cfg.rms_norm_eps.to_bits().to_le_bytes());
-        for &v in s5120.iter().take(64) {
+        mix(&[
+            match trunk_format {
+                TrunkLinearFormat::Ptq1_0 => 1,
+                TrunkLinearFormat::Tq1_0 => 2,
+            },
+            match embed_format {
+                EmbedWeightFormat::Ptq1_0 => 1,
+                EmbedWeightFormat::Q2K => 2,
+            },
+            match head_format {
+                HeadWeightFormat::Ptq1_0 => 1,
+                HeadWeightFormat::Q3K => 2,
+            },
+            match cfg.hadamard_sign_mode {
+                HadamardSignMode::Identity => 0,
+                HadamardSignMode::Explicit => 1,
+                HadamardSignMode::ExplicitPost => 2,
+            },
+            u8::from(embed_inverse_rotated),
+            u8::from(trunk_rotated),
+            u8::from(head_rotated),
+        ]);
+        for &v in s5120_vec.iter().take(64) {
             mix(&v.to_bits().to_le_bytes());
         }
         let mut norm_head = [0_u8; 64];
@@ -753,102 +993,98 @@ impl BonsaiMetalEngine {
             if is_full {
                 let attn_idx = attn_kv.len();
                 let w = FullAttnLayerWeights {
-                    attn_norm: upload_raw(
+                    attn_norm: upload_f32_or_f16(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_norm.weight"),
-                        GGML_TYPE_F32,
                         &[hid],
                         &mut gpu_bytes,
                     )?,
-                    attn_q: upload_raw(
+                    attn_q: upload_trunk_linear(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_q.weight"),
-                        GGML_TYPE_PTQ1_0,
+                        trunk_format,
                         &[hid, q_full_dim],
                         &mut gpu_bytes,
                     )?,
-                    attn_k: upload_raw(
+                    attn_k: upload_trunk_linear(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_k.weight"),
-                        GGML_TYPE_PTQ1_0,
+                        trunk_format,
                         &[hid, kv_dim],
                         &mut gpu_bytes,
                     )?,
-                    attn_v: upload_raw(
+                    attn_v: upload_trunk_linear(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_v.weight"),
-                        GGML_TYPE_PTQ1_0,
+                        trunk_format,
                         &[hid, kv_dim],
                         &mut gpu_bytes,
                     )?,
-                    attn_q_norm: upload_raw(
+                    attn_q_norm: upload_f32_or_f16(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_q_norm.weight"),
-                        GGML_TYPE_F32,
                         &[cfg.head_dim],
                         &mut gpu_bytes,
                     )?,
-                    attn_k_norm: upload_raw(
+                    attn_k_norm: upload_f32_or_f16(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_k_norm.weight"),
-                        GGML_TYPE_F32,
                         &[cfg.head_dim],
                         &mut gpu_bytes,
                     )?,
-                    attn_output: upload_raw(
+                    attn_output: upload_trunk_linear(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_output.weight"),
-                        GGML_TYPE_PTQ1_0,
+                        trunk_format,
                         &[d_inner, hid],
                         &mut gpu_bytes,
                     )?,
-                    post_attn_norm: upload_raw(
+                    post_attn_norm: upload_f32_or_f16(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.post_attention_norm.weight"),
-                        GGML_TYPE_F32,
                         &[hid],
                         &mut gpu_bytes,
                     )?,
-                    ffn_gate: upload_raw(
+                    ffn_gate: upload_trunk_linear(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.ffn_gate.weight"),
-                        GGML_TYPE_PTQ1_0,
+                        trunk_format,
                         &[hid, ffn],
                         &mut gpu_bytes,
                     )?,
-                    ffn_up: upload_raw(
+                    ffn_up: upload_trunk_linear(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.ffn_up.weight"),
-                        GGML_TYPE_PTQ1_0,
+                        trunk_format,
                         &[hid, ffn],
                         &mut gpu_bytes,
                     )?,
-                    ffn_down: upload_raw(
+                    ffn_down: upload_trunk_linear(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.ffn_down.weight"),
-                        GGML_TYPE_PTQ1_0,
+                        trunk_format,
                         &[ffn, hid],
                         &mut gpu_bytes,
                     )?,
@@ -861,168 +1097,168 @@ impl BonsaiMetalEngine {
             } else {
                 let gdn_idx = gdn_states.len();
                 let w = GdnLayerWeights {
-                    attn_norm: upload_raw(
+                    attn_norm: upload_f32_or_f16(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_norm.weight"),
-                        GGML_TYPE_F32,
                         &[hid],
                         &mut gpu_bytes,
                     )?,
-                    attn_qkv: upload_raw(
+                    attn_qkv: upload_trunk_linear(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_qkv.weight"),
-                        GGML_TYPE_PTQ1_0,
+                        trunk_format,
                         &[hid, conv_c],
                         &mut gpu_bytes,
                     )?,
-                    attn_gate: upload_raw(
+                    attn_gate: upload_trunk_linear(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.attn_gate.weight"),
-                        GGML_TYPE_PTQ1_0,
+                        trunk_format,
                         &[hid, d_inner],
                         &mut gpu_bytes,
                     )?,
-                    ssm_alpha: upload_raw(
+                    ssm_gates: upload_ssm_gates(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.ssm_alpha.weight"),
-                        GGML_TYPE_F32,
-                        &[hid, cfg.ssm_time_step_rank],
-                        &mut gpu_bytes,
-                    )?,
-                    ssm_beta: upload_raw(
-                        &device,
-                        &gguf,
-                        &mut f,
                         &format!("{p}.ssm_beta.weight"),
-                        GGML_TYPE_F32,
                         &[hid, cfg.ssm_time_step_rank],
                         &mut gpu_bytes,
                     )?,
-                    ssm_a: upload_raw(
+                    ssm_a: upload_f32_or_f16(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.ssm_a"),
-                        GGML_TYPE_F32,
                         &[cfg.ssm_time_step_rank],
                         &mut gpu_bytes,
                     )?,
-                    ssm_dt_bias: upload_raw(
+                    ssm_dt_bias: upload_f32_or_f16(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.ssm_dt.bias"),
-                        GGML_TYPE_F32,
                         &[cfg.ssm_time_step_rank],
                         &mut gpu_bytes,
                     )?,
-                    ssm_conv1d: upload_raw(
+                    ssm_conv1d: upload_f32_or_f16(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.ssm_conv1d.weight"),
-                        GGML_TYPE_F32,
                         &[cfg.ssm_conv_kernel, conv_c],
                         &mut gpu_bytes,
                     )?,
-                    ssm_norm: upload_raw(
+                    ssm_norm: upload_f32_or_f16(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.ssm_norm.weight"),
-                        GGML_TYPE_F32,
                         &[cfg.ssm_state_size],
                         &mut gpu_bytes,
                     )?,
-                    ssm_out: upload_raw(
+                    ssm_out: upload_trunk_linear(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.ssm_out.weight"),
-                        GGML_TYPE_PTQ1_0,
+                        trunk_format,
                         &[d_inner, hid],
                         &mut gpu_bytes,
                     )?,
-                    post_attn_norm: upload_raw(
+                    post_attn_norm: upload_f32_or_f16(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.post_attention_norm.weight"),
-                        GGML_TYPE_F32,
                         &[hid],
                         &mut gpu_bytes,
                     )?,
-                    ffn_gate: upload_raw(
+                    ffn_gate: upload_trunk_linear(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.ffn_gate.weight"),
-                        GGML_TYPE_PTQ1_0,
+                        trunk_format,
                         &[hid, ffn],
                         &mut gpu_bytes,
                     )?,
-                    ffn_up: upload_raw(
+                    ffn_up: upload_trunk_linear(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.ffn_up.weight"),
-                        GGML_TYPE_PTQ1_0,
+                        trunk_format,
                         &[hid, ffn],
                         &mut gpu_bytes,
                     )?,
-                    ffn_down: upload_raw(
+                    ffn_down: upload_trunk_linear(
                         &device,
                         &gguf,
                         &mut f,
                         &format!("{p}.ffn_down.weight"),
-                        GGML_TYPE_PTQ1_0,
+                        trunk_format,
                         &[ffn, hid],
                         &mut gpu_bytes,
                     )?,
                 };
                 let ssm_bytes =
                     cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size * 4;
+                let conv_bytes = keep * conv_c * 4;
                 gdn_states.push(GdnLayerState {
-                    conv_hist: [
-                        alloc_zeroed(&device, keep * conv_c * 4, &mut gpu_bytes)?,
-                        alloc_zeroed(&device, keep * conv_c * 4, &mut gpu_bytes)?,
-                    ],
-                    ssm_state: [
-                        alloc_zeroed(&device, ssm_bytes, &mut gpu_bytes)?,
-                        alloc_zeroed(&device, ssm_bytes, &mut gpu_bytes)?,
-                    ],
-                    replay_qkv: alloc_buf(&device, MAX_VERIFY_BATCH * conv_c * 4, &mut gpu_bytes)?,
-                    replay_decay: alloc_buf(
-                        &device,
-                        MAX_VERIFY_BATCH * cfg.ssm_time_step_rank * 4,
-                        &mut gpu_bytes,
-                    )?,
-                    replay_beta: alloc_buf(
-                        &device,
-                        MAX_VERIFY_BATCH * cfg.ssm_time_step_rank * 4,
-                        &mut gpu_bytes,
-                    )?,
+                    conv_hist0: alloc_zeroed(&device, conv_bytes, &mut gpu_bytes)?,
+                    conv_hist1: if will_load_mtp {
+                        Some(alloc_zeroed(&device, conv_bytes, &mut gpu_bytes)?)
+                    } else {
+                        None
+                    },
+                    ssm_state0: alloc_zeroed(&device, ssm_bytes, &mut gpu_bytes)?,
+                    ssm_state1: if will_load_mtp {
+                        Some(alloc_zeroed(&device, ssm_bytes, &mut gpu_bytes)?)
+                    } else {
+                        None
+                    },
+                    replay_qkv: if will_load_mtp {
+                        Some(alloc_buf(
+                            &device,
+                            MAX_VERIFY_BATCH * conv_c * 4,
+                            &mut gpu_bytes,
+                        )?)
+                    } else {
+                        None
+                    },
+                    replay_decay: if will_load_mtp {
+                        Some(alloc_buf(
+                            &device,
+                            MAX_VERIFY_BATCH * cfg.ssm_time_step_rank * 4,
+                            &mut gpu_bytes,
+                        )?)
+                    } else {
+                        None
+                    },
+                    replay_beta: if will_load_mtp {
+                        Some(alloc_buf(
+                            &device,
+                            MAX_VERIFY_BATCH * cfg.ssm_time_step_rank * 4,
+                            &mut gpu_bytes,
+                        )?)
+                    } else {
+                        None
+                    },
                 });
                 layers.push(TrunkLayer::Gdn { w, gdn_idx });
             }
         }
 
         // Load optional native blk.64 Q4_0 MTP head + compact 32K DraftHead.
-        let mp = format!("blk.{}", cfg.trunk_layers);
-        let mtp = if enable_mtp
-            && cfg.mtp_layers > 0
-            && gguf
-                .tensors
-                .contains_key(&format!("{mp}.nextn.eh_proj.weight"))
-        {
+        let mtp = if will_load_mtp {
             let mtp_w = MtpWeights {
                 enorm: upload_raw(
                     &device,
@@ -1294,6 +1530,12 @@ impl BonsaiMetalEngine {
             device,
             kernels,
             cfg,
+            trunk_format,
+            embed_format,
+            head_format,
+            embed_inverse_rotated,
+            trunk_rotated,
+            head_rotated,
             model_tag,
             model_fingerprint,
             max_seq,
@@ -1610,9 +1852,9 @@ impl BonsaiMetalEngine {
             .gdn_states
             .iter()
             .map(|st| {
-                st.conv_hist[0]
+                st.conv_hist0
                     .bytes()
-                    .saturating_add(st.ssm_state[0].bytes())
+                    .saturating_add(st.ssm_state0.bytes())
             })
             .sum();
         let kv_layers = self.attn_kv.len() + usize::from(self.mtp.is_some());
@@ -1637,8 +1879,8 @@ impl BonsaiMetalEngine {
     /// Returns [`Refusal`] if a Metal command buffer is still in flight.
     pub fn reset(&mut self) -> Result<(), Refusal> {
         for st in &self.gdn_states {
-            st.conv_hist[0].zero()?;
-            st.ssm_state[0].zero()?;
+            st.conv_hist0.zero()?;
+            st.ssm_state0.zero()?;
         }
         self.scratch.pending_h.zero()?;
         self.gdn_bank = 0;
@@ -1659,6 +1901,310 @@ impl BonsaiMetalEngine {
             ));
         }
         Ok(())
+    }
+
+    fn encode_embed_host(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        tok_ids: &[u32],
+        out: &Buffer,
+    ) -> Result<(), Refusal> {
+        let hid = self.cfg.hidden;
+        let vocab = self.cfg.vocab_size;
+        match self.embed_format {
+            EmbedWeightFormat::Ptq1_0 => {
+                if let [single] = tok_ids {
+                    self.kernels.encode_embed_ptq1_fwht_inv(
+                        batch,
+                        &self.token_embd,
+                        &self.signs_5120,
+                        out,
+                        *single,
+                        vocab,
+                        hid,
+                    )
+                } else {
+                    self.kernels.encode_embed_ptq1_fwht_inv_b(
+                        batch,
+                        &self.token_embd,
+                        &self.signs_5120,
+                        out,
+                        tok_ids,
+                        vocab,
+                        hid,
+                    )
+                }
+            }
+            EmbedWeightFormat::Q2K => {
+                self.kernels.encode_embed_q2_k_b(
+                    batch,
+                    &self.token_embd,
+                    out,
+                    tok_ids,
+                    vocab,
+                    hid,
+                )?;
+                if self.embed_inverse_rotated {
+                    let inv_mode = match self.cfg.hadamard_sign_mode {
+                        HadamardSignMode::Identity => HadamardSignMode::Identity,
+                        HadamardSignMode::Explicit => HadamardSignMode::ExplicitPost,
+                        HadamardSignMode::ExplicitPost => HadamardSignMode::Explicit,
+                    };
+                    self.kernels.encode_fwht_1024_mode_b(
+                        batch,
+                        out,
+                        &self.signs_5120,
+                        &self.scratch.rot_x,
+                        hid,
+                        tok_ids.len(),
+                        inv_mode,
+                        None,
+                    )?;
+                    self.kernels.encode_copy_f32(
+                        batch,
+                        out,
+                        &self.scratch.rot_x,
+                        0,
+                        0,
+                        tok_ids.len() * hid,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn encode_trunk_linear(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        w: &Buffer,
+        x: &Buffer,
+        y: &Buffer,
+        rows: usize,
+        k: usize,
+        bs: usize,
+    ) -> Result<(), Refusal> {
+        match self.trunk_format {
+            TrunkLinearFormat::Ptq1_0 => {
+                if bs == 1 {
+                    self.kernels.encode_ptq1_0_gemv(batch, w, x, y, rows, k)
+                } else {
+                    self.kernels
+                        .encode_ptq1_0_gemm_b(batch, w, x, y, rows, k, bs)
+                }
+            }
+            TrunkLinearFormat::Tq1_0 => {
+                if bs == 1 {
+                    self.kernels
+                        .encode_tq1_0_gemv_b(batch, w, x, y, rows, k, 1)
+                } else {
+                    self.kernels
+                        .encode_tq1_0_gemm_b(batch, w, x, y, rows, k, bs)
+                }
+            }
+        }
+    }
+
+    fn encode_trunk_ffn_swiglu(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        layer_idx: usize,
+        layer: &TrunkLayer,
+        x_in: &Buffer,
+        bs: usize,
+    ) -> Result<(), Refusal> {
+        let hid = self.cfg.hidden;
+        let ffn = self.cfg.ffn_dim;
+        if let Some(lora) = self
+            .active_lora
+            .as_ref()
+            .filter(|l| l.has_ffn_gate_or_up(layer_idx))
+            && let (Some(g_tmp), Some(u_tmp)) = (&lora.ffn_gate_tmp, &lora.ffn_up_tmp)
+        {
+            self.encode_trunk_linear(batch, layer.ffn_gate(), x_in, g_tmp, ffn, hid, bs)?;
+            self.maybe_apply_lora(
+                batch,
+                layer_idx,
+                crate::lora::LoraTarget::GateProj,
+                &self.scratch.norm_x,
+                g_tmp,
+                bs,
+            )?;
+            self.encode_trunk_linear(batch, layer.ffn_up(), x_in, u_tmp, ffn, hid, bs)?;
+            self.maybe_apply_lora(
+                batch,
+                layer_idx,
+                crate::lora::LoraTarget::UpProj,
+                &self.scratch.norm_x,
+                u_tmp,
+                bs,
+            )?;
+            self.kernels
+                .encode_swiglu(batch, g_tmp, u_tmp, &self.scratch.ffn_mid, bs * ffn)
+        } else if self.trunk_format == TrunkLinearFormat::Ptq1_0 {
+            if bs == 1 {
+                self.kernels.encode_ptq1_0_gemv_swiglu(
+                    batch,
+                    layer.ffn_gate(),
+                    layer.ffn_up(),
+                    x_in,
+                    &self.scratch.ffn_mid,
+                    ffn,
+                    hid,
+                )
+            } else {
+                self.kernels.encode_ptq1_0_gemm_swiglu_b(
+                    batch,
+                    layer.ffn_gate(),
+                    layer.ffn_up(),
+                    x_in,
+                    &self.scratch.ffn_mid,
+                    ffn,
+                    hid,
+                    bs,
+                )
+            }
+        } else {
+            self.encode_trunk_linear(
+                batch,
+                layer.ffn_gate(),
+                x_in,
+                &self.scratch.ffn_mid,
+                ffn,
+                hid,
+                bs,
+            )?;
+            self.encode_trunk_linear(
+                batch,
+                layer.ffn_up(),
+                x_in,
+                &self.scratch.rot_17408,
+                ffn,
+                hid,
+                bs,
+            )?;
+            self.kernels.encode_swiglu(
+                batch,
+                &self.scratch.ffn_mid,
+                &self.scratch.rot_17408,
+                &self.scratch.ffn_mid,
+                bs * ffn,
+            )
+        }
+    }
+
+    fn encode_ssm_gates(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        w: &GdnLayerWeights,
+        norm_x: &Buffer,
+        decay_out: &Buffer,
+        beta_out: &Buffer,
+        nv: usize,
+        hid: usize,
+        bs: usize,
+    ) -> Result<(), Refusal> {
+        match &w.ssm_gates {
+            SsmGateWeights::F32 { alpha, beta } => {
+                if bs == 1 {
+                    self.kernels.encode_gdn_alpha_beta_decay(
+                        batch,
+                        alpha,
+                        beta,
+                        norm_x,
+                        &w.ssm_a,
+                        &w.ssm_dt_bias,
+                        decay_out,
+                        beta_out,
+                        nv,
+                        hid,
+                    )
+                } else {
+                    self.kernels.encode_gdn_alpha_beta_decay_b(
+                        batch,
+                        alpha,
+                        beta,
+                        norm_x,
+                        &w.ssm_a,
+                        &w.ssm_dt_bias,
+                        decay_out,
+                        beta_out,
+                        nv,
+                        hid,
+                        bs,
+                    )
+                }
+            }
+            SsmGateWeights::F16 { alpha, beta } => self.kernels.encode_gdn_alpha_beta_decay_f16_b(
+                batch,
+                alpha,
+                beta,
+                norm_x,
+                &w.ssm_a,
+                &w.ssm_dt_bias,
+                decay_out,
+                beta_out,
+                nv,
+                hid,
+                bs,
+            ),
+        }
+    }
+
+    fn encode_head_linear(
+        &self,
+        batch: &mut CommandBatch<'_>,
+        bs: usize,
+    ) -> Result<(), Refusal> {
+        let hid = self.cfg.hidden;
+        let head_in = if self.head_rotated {
+            self.kernels.encode_fwht_1024_mode_b(
+                batch,
+                &self.scratch.h_nextn,
+                &self.signs_5120,
+                &self.scratch.rot_x,
+                hid,
+                bs,
+                self.cfg.hadamard_sign_mode,
+                None,
+            )?;
+            &self.scratch.rot_x
+        } else {
+            &self.scratch.h_nextn
+        };
+        match self.head_format {
+            HeadWeightFormat::Ptq1_0 => {
+                if bs == 1 {
+                    self.kernels.encode_ptq1_0_gemv(
+                        batch,
+                        &self.output_w,
+                        head_in,
+                        &self.scratch.logits,
+                        self.cfg.vocab_size,
+                        hid,
+                    )
+                } else {
+                    self.kernels.encode_ptq1_0_gemm_b(
+                        batch,
+                        &self.output_w,
+                        head_in,
+                        &self.scratch.logits,
+                        self.cfg.vocab_size,
+                        hid,
+                        bs,
+                    )
+                }
+            }
+            HeadWeightFormat::Q3K => self.kernels.encode_q3_k_gemv_b(
+                batch,
+                &self.output_w,
+                head_in,
+                &self.scratch.logits,
+                self.cfg.vocab_size,
+                hid,
+                bs,
+            ),
+        }
     }
 
     /// Encode one token forward pass through all 64 trunk layers (+ optional LM
@@ -1685,15 +2231,7 @@ impl BonsaiMetalEngine {
         let seq_len = pos + 1;
         let n_splits = seq_len.div_ceil(64).clamp(1, MAX_GQA_SPLITS);
 
-        self.kernels.encode_embed_ptq1_fwht_inv(
-            batch,
-            &self.token_embd,
-            &self.signs_5120,
-            &self.scratch.h,
-            tok_id,
-            self.cfg.vocab_size,
-            hid,
-        )?;
+        self.encode_embed_host(batch, &[tok_id], &self.scratch.h)?;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             if layer_idx == 0 {
@@ -1718,26 +2256,33 @@ impl BonsaiMetalEngine {
                     eps,
                 )?;
             }
-            self.kernels.encode_fwht_1024_hadamard(
-                batch,
-                &self.scratch.norm_x,
-                Some(&self.signs_5120),
-                &self.scratch.rot_x,
-                hid,
-                false,
-                None,
-            )?;
+            let x_in = if self.trunk_rotated {
+                self.kernels.encode_fwht_1024_mode_b(
+                    batch,
+                    &self.scratch.norm_x,
+                    &self.signs_5120,
+                    &self.scratch.rot_x,
+                    hid,
+                    1,
+                    self.cfg.hadamard_sign_mode,
+                    None,
+                )?;
+                &self.scratch.rot_x
+            } else {
+                &self.scratch.norm_x
+            };
 
             match layer {
                 TrunkLayer::Gdn { w, gdn_idx } => {
                     let st = self.gdn_states.get(*gdn_idx).ok_or(Refusal::Size)?;
-                    self.kernels.encode_ptq1_0_gemv(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_qkv,
-                        &self.scratch.rot_x,
+                        x_in,
                         &self.scratch.gdn_qkv,
                         conv_c,
                         hid,
+                        1,
                     )?;
                     self.maybe_apply_lora(
                         batch,
@@ -1751,23 +2296,21 @@ impl BonsaiMetalEngine {
                     self.kernels.encode_conv_silu(
                         batch,
                         &self.scratch.gdn_qkv,
-                        st.conv(bank),
+                        st.conv(bank)?,
                         &w.ssm_conv1d,
                         &self.scratch.gdn_conv,
                         conv_c,
                         keep,
                     )?;
-                    self.kernels.encode_gdn_alpha_beta_decay(
+                    self.encode_ssm_gates(
                         batch,
-                        &w.ssm_alpha,
-                        &w.ssm_beta,
+                        w,
                         &self.scratch.norm_x,
-                        &w.ssm_a,
-                        &w.ssm_dt_bias,
                         &self.scratch.gdn_decay,
                         &self.scratch.gdn_beta,
                         nv,
                         hid,
+                        1,
                     )?;
                     let qk_bytes = nk * ssm_hd * 4;
                     self.kernels.encode_qk_l2norm_pair_b(
@@ -1784,7 +2327,7 @@ impl BonsaiMetalEngine {
                     )?;
                     self.kernels.encode_gdn_step_v_offset(
                         batch,
-                        st.ssm(bank),
+                        st.ssm(bank)?,
                         &self.scratch.gdn_q_norm,
                         &self.scratch.gdn_k_norm,
                         &self.scratch.gdn_conv,
@@ -1797,13 +2340,14 @@ impl BonsaiMetalEngine {
                         ssm_hd,
                         true,
                     )?;
-                    self.kernels.encode_ptq1_0_gemv(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_gate,
-                        &self.scratch.rot_x,
+                        x_in,
                         &self.scratch.gdn_z,
                         d_inner,
                         hid,
+                        1,
                     )?;
                     self.maybe_apply_lora(
                         batch,
@@ -1823,22 +2367,29 @@ impl BonsaiMetalEngine {
                         ssm_hd,
                         eps,
                     )?;
-                    self.kernels.encode_fwht_1024_hadamard(
-                        batch,
-                        &self.scratch.gdn_ng,
-                        Some(&self.signs_6144),
-                        &self.scratch.rot_6144,
-                        d_inner,
-                        false,
-                        Some((ssm_hd, nk, nv / nk)),
-                    )?;
-                    self.kernels.encode_ptq1_0_gemv(
+                    let ssm_in = if self.trunk_rotated {
+                        self.kernels.encode_fwht_1024_mode_b(
+                            batch,
+                            &self.scratch.gdn_ng,
+                            &self.signs_6144,
+                            &self.scratch.rot_6144,
+                            d_inner,
+                            1,
+                            self.cfg.hadamard_sign_mode,
+                            self.cfg.gdn_v_grouped.then_some((ssm_hd, nk, nv / nk)),
+                        )?;
+                        &self.scratch.rot_6144
+                    } else {
+                        &self.scratch.gdn_ng
+                    };
+                    self.encode_trunk_linear(
                         batch,
                         &w.ssm_out,
-                        &self.scratch.rot_6144,
+                        ssm_in,
                         &self.scratch.proj_out,
                         hid,
                         d_inner,
+                        1,
                     )?;
                     self.maybe_apply_lora(
                         batch,
@@ -1853,13 +2404,14 @@ impl BonsaiMetalEngine {
                     let kv = self.attn_kv.get(*attn_idx).ok_or(Refusal::Size)?;
                     let q_full_dim = self.cfg.num_q_heads * 2 * self.cfg.head_dim;
                     let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
-                    self.kernels.encode_ptq1_0_gemv(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_q,
-                        &self.scratch.rot_x,
+                        x_in,
                         &self.scratch.q_full,
                         q_full_dim,
                         hid,
+                        1,
                     )?;
                     self.maybe_apply_lora(
                         batch,
@@ -1869,13 +2421,14 @@ impl BonsaiMetalEngine {
                         &self.scratch.q_full,
                         1,
                     )?;
-                    self.kernels.encode_ptq1_0_gemv(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_k,
-                        &self.scratch.rot_x,
+                        x_in,
                         &self.scratch.k_raw,
                         kv_dim,
                         hid,
+                        1,
                     )?;
                     self.maybe_apply_lora(
                         batch,
@@ -1885,13 +2438,14 @@ impl BonsaiMetalEngine {
                         &self.scratch.k_raw,
                         1,
                     )?;
-                    self.kernels.encode_ptq1_0_gemv(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_v,
-                        &self.scratch.rot_x,
+                        x_in,
                         &self.scratch.v_raw,
                         kv_dim,
                         hid,
+                        1,
                     )?;
                     self.maybe_apply_lora(
                         batch,
@@ -1945,22 +2499,29 @@ impl BonsaiMetalEngine {
                         self.max_seq,
                         n_splits,
                     )?;
-                    self.kernels.encode_fwht_1024_hadamard(
-                        batch,
-                        &self.scratch.attn_out,
-                        Some(&self.signs_6144),
-                        &self.scratch.rot_6144,
-                        d_inner,
-                        false,
-                        None,
-                    )?;
-                    self.kernels.encode_ptq1_0_gemv(
+                    let o_in = if self.trunk_rotated {
+                        self.kernels.encode_fwht_1024_mode_b(
+                            batch,
+                            &self.scratch.attn_out,
+                            &self.signs_6144,
+                            &self.scratch.rot_6144,
+                            d_inner,
+                            1,
+                            self.cfg.hadamard_sign_mode,
+                            None,
+                        )?;
+                        &self.scratch.rot_6144
+                    } else {
+                        &self.scratch.attn_out
+                    };
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_output,
-                        &self.scratch.rot_6144,
+                        o_in,
                         &self.scratch.proj_out,
                         hid,
                         d_inner,
+                        1,
                     )?;
                     self.maybe_apply_lora(
                         batch,
@@ -1984,82 +2545,45 @@ impl BonsaiMetalEngine {
                 hid,
                 eps,
             )?;
-            self.kernels.encode_fwht_1024_hadamard(
-                batch,
-                &self.scratch.norm_x,
-                Some(&self.signs_5120),
-                &self.scratch.rot_x,
-                hid,
-                false,
-                None,
-            )?;
-            if let Some(lora) = self
-                .active_lora
-                .as_ref()
-                .filter(|l| l.has_ffn_gate_or_up(layer_idx))
-                && let (Some(g_tmp), Some(u_tmp)) = (&lora.ffn_gate_tmp, &lora.ffn_up_tmp)
-            {
-                self.kernels.encode_ptq1_0_gemv(
+            let ffn_in = if self.trunk_rotated {
+                self.kernels.encode_fwht_1024_mode_b(
                     batch,
-                    layer.ffn_gate(),
-                    &self.scratch.rot_x,
-                    g_tmp,
-                    ffn,
-                    hid,
-                )?;
-                self.maybe_apply_lora(
-                    batch,
-                    layer_idx,
-                    crate::lora::LoraTarget::GateProj,
                     &self.scratch.norm_x,
-                    g_tmp,
-                    1,
-                )?;
-                self.kernels.encode_ptq1_0_gemv(
-                    batch,
-                    layer.ffn_up(),
+                    &self.signs_5120,
                     &self.scratch.rot_x,
-                    u_tmp,
-                    ffn,
                     hid,
-                )?;
-                self.maybe_apply_lora(
-                    batch,
-                    layer_idx,
-                    crate::lora::LoraTarget::UpProj,
-                    &self.scratch.norm_x,
-                    u_tmp,
                     1,
+                    self.cfg.hadamard_sign_mode,
+                    None,
                 )?;
-                self.kernels
-                    .encode_swiglu(batch, g_tmp, u_tmp, &self.scratch.ffn_mid, ffn)?;
+                &self.scratch.rot_x
             } else {
-                self.kernels.encode_ptq1_0_gemv_swiglu(
+                &self.scratch.norm_x
+            };
+            self.encode_trunk_ffn_swiglu(batch, layer_idx, layer, ffn_in, 1)?;
+            let down_in = if self.trunk_rotated {
+                self.kernels.encode_fwht_1024_mode_b(
                     batch,
-                    layer.ffn_gate(),
-                    layer.ffn_up(),
-                    &self.scratch.rot_x,
                     &self.scratch.ffn_mid,
+                    &self.signs_17408,
+                    &self.scratch.rot_17408,
                     ffn,
-                    hid,
+                    1,
+                    self.cfg.hadamard_sign_mode,
+                    None,
                 )?;
-            }
-            self.kernels.encode_fwht_1024_hadamard(
-                batch,
-                &self.scratch.ffn_mid,
-                Some(&self.signs_17408),
-                &self.scratch.rot_17408,
-                ffn,
-                false,
-                None,
-            )?;
-            self.kernels.encode_ptq1_0_gemv(
+                &self.scratch.rot_17408
+            } else {
+                &self.scratch.ffn_mid
+            };
+            self.encode_trunk_linear(
                 batch,
                 layer.ffn_down(),
-                &self.scratch.rot_17408,
+                down_in,
                 &self.scratch.proj_out,
                 hid,
                 ffn,
+                1,
             )?;
             self.maybe_apply_lora(
                 batch,
@@ -2094,23 +2618,7 @@ impl BonsaiMetalEngine {
             )?;
         }
         if compute_logits {
-            self.kernels.encode_fwht_1024_hadamard(
-                batch,
-                &self.scratch.h_nextn,
-                Some(&self.signs_5120),
-                &self.scratch.rot_x,
-                hid,
-                false,
-                None,
-            )?;
-            self.kernels.encode_ptq1_0_gemv(
-                batch,
-                &self.output_w,
-                &self.scratch.rot_x,
-                &self.scratch.logits,
-                self.cfg.vocab_size,
-                hid,
-            )?;
+            self.encode_head_linear(batch, 1)?;
             if let Some((params, _)) = self.sampler {
                 self.kernels.encode_top_k_b(
                     batch,
@@ -2961,25 +3469,33 @@ impl BonsaiMetalEngine {
                     eps,
                 )?;
             }
-            self.kernels.encode_fwht_1024_hadamard_b(
-                batch,
-                &self.scratch.norm_x,
-                Some(&self.signs_5120),
-                &self.scratch.rot_x,
-                hid,
-                bs,
-                false,
-                None,
-            )?;
+            let x_in = if self.trunk_rotated {
+                self.kernels.encode_fwht_1024_mode_b(
+                    batch,
+                    &self.scratch.norm_x,
+                    &self.signs_5120,
+                    &self.scratch.rot_x,
+                    hid,
+                    bs,
+                    self.cfg.hadamard_sign_mode,
+                    None,
+                )?;
+                &self.scratch.rot_x
+            } else {
+                &self.scratch.norm_x
+            };
 
             match layer {
                 TrunkLayer::Gdn { w, gdn_idx } => {
                     let st = self.gdn_states.get(*gdn_idx).ok_or(Refusal::Size)?;
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    let replay_qkv = st.replay_qkv()?;
+                    let replay_decay = st.replay_decay()?;
+                    let replay_beta = st.replay_beta()?;
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_qkv,
-                        &self.scratch.rot_x,
-                        &st.replay_qkv,
+                        x_in,
+                        replay_qkv,
                         conv_c,
                         hid,
                         bs,
@@ -2989,28 +3505,25 @@ impl BonsaiMetalEngine {
                         layer_idx,
                         crate::lora::LoraTarget::InProjQkv,
                         &self.scratch.norm_x,
-                        &st.replay_qkv,
+                        replay_qkv,
                         bs,
                     )?;
                     self.kernels.encode_conv_silu_tree(
                         batch,
-                        &st.replay_qkv,
-                        st.conv(bank),
+                        replay_qkv,
+                        st.conv(bank)?,
                         &w.ssm_conv1d,
                         &self.scratch.gdn_conv,
                         conv_c,
                         keep,
                         parents,
                     )?;
-                    self.kernels.encode_gdn_alpha_beta_decay_b(
+                    self.encode_ssm_gates(
                         batch,
-                        &w.ssm_alpha,
-                        &w.ssm_beta,
+                        w,
                         &self.scratch.norm_x,
-                        &w.ssm_a,
-                        &w.ssm_dt_bias,
-                        &st.replay_decay,
-                        &st.replay_beta,
+                        replay_decay,
+                        replay_beta,
                         nv,
                         hid,
                         bs,
@@ -3029,14 +3542,14 @@ impl BonsaiMetalEngine {
                     )?;
                     self.kernels.encode_gdn_step_tree(
                         batch,
-                        st.ssm(bank),
+                        st.ssm(bank)?,
                         &self.scratch.gdn_q_norm,
                         &self.scratch.gdn_k_norm,
                         &self.scratch.gdn_conv,
                         conv_c,
                         2 * nk * ssm_hd,
-                        &st.replay_decay,
-                        &st.replay_beta,
+                        replay_decay,
+                        replay_beta,
                         &self.scratch.gdn_y,
                         nk,
                         nv,
@@ -3044,10 +3557,10 @@ impl BonsaiMetalEngine {
                         parents,
                         true,
                     )?;
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_gate,
-                        &self.scratch.rot_x,
+                        x_in,
                         &self.scratch.gdn_z,
                         d_inner,
                         hid,
@@ -3072,20 +3585,25 @@ impl BonsaiMetalEngine {
                         bs,
                         eps,
                     )?;
-                    self.kernels.encode_fwht_1024_hadamard_b(
-                        batch,
-                        &self.scratch.gdn_ng,
-                        Some(&self.signs_6144),
-                        &self.scratch.rot_6144,
-                        d_inner,
-                        bs,
-                        false,
-                        Some((ssm_hd, nk, nv / nk)),
-                    )?;
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    let ssm_in = if self.trunk_rotated {
+                        self.kernels.encode_fwht_1024_mode_b(
+                            batch,
+                            &self.scratch.gdn_ng,
+                            &self.signs_6144,
+                            &self.scratch.rot_6144,
+                            d_inner,
+                            bs,
+                            self.cfg.hadamard_sign_mode,
+                            self.cfg.gdn_v_grouped.then_some((ssm_hd, nk, nv / nk)),
+                        )?;
+                        &self.scratch.rot_6144
+                    } else {
+                        &self.scratch.gdn_ng
+                    };
+                    self.encode_trunk_linear(
                         batch,
                         &w.ssm_out,
-                        &self.scratch.rot_6144,
+                        ssm_in,
                         &self.scratch.proj_out,
                         hid,
                         d_inner,
@@ -3104,10 +3622,10 @@ impl BonsaiMetalEngine {
                     let kv = self.attn_kv.get(*attn_idx).ok_or(Refusal::Size)?;
                     let q_full_dim = self.cfg.num_q_heads * 2 * self.cfg.head_dim;
                     let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_q,
-                        &self.scratch.rot_x,
+                        x_in,
                         &self.scratch.q_full,
                         q_full_dim,
                         hid,
@@ -3121,10 +3639,10 @@ impl BonsaiMetalEngine {
                         &self.scratch.q_full,
                         bs,
                     )?;
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_k,
-                        &self.scratch.rot_x,
+                        x_in,
                         &self.scratch.k_raw,
                         kv_dim,
                         hid,
@@ -3138,10 +3656,10 @@ impl BonsaiMetalEngine {
                         &self.scratch.k_raw,
                         bs,
                     )?;
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_v,
-                        &self.scratch.rot_x,
+                        x_in,
                         &self.scratch.v_raw,
                         kv_dim,
                         hid,
@@ -3203,20 +3721,25 @@ impl BonsaiMetalEngine {
                         n_splits,
                         anc_masks,
                     )?;
-                    self.kernels.encode_fwht_1024_hadamard_b(
-                        batch,
-                        &self.scratch.attn_out,
-                        Some(&self.signs_6144),
-                        &self.scratch.rot_6144,
-                        d_inner,
-                        bs,
-                        false,
-                        None,
-                    )?;
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    let o_in = if self.trunk_rotated {
+                        self.kernels.encode_fwht_1024_mode_b(
+                            batch,
+                            &self.scratch.attn_out,
+                            &self.signs_6144,
+                            &self.scratch.rot_6144,
+                            d_inner,
+                            bs,
+                            self.cfg.hadamard_sign_mode,
+                            None,
+                        )?;
+                        &self.scratch.rot_6144
+                    } else {
+                        &self.scratch.attn_out
+                    };
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_output,
-                        &self.scratch.rot_6144,
+                        o_in,
                         &self.scratch.proj_out,
                         hid,
                         d_inner,
@@ -3243,84 +3766,41 @@ impl BonsaiMetalEngine {
                 hid,
                 eps,
             )?;
-            self.kernels.encode_fwht_1024_hadamard_b(
-                batch,
-                &self.scratch.norm_x,
-                Some(&self.signs_5120),
-                &self.scratch.rot_x,
-                hid,
-                bs,
-                false,
-                None,
-            )?;
-            if let Some(lora) = self
-                .active_lora
-                .as_ref()
-                .filter(|l| l.has_ffn_gate_or_up(layer_idx))
-                && let (Some(g_tmp), Some(u_tmp)) = (&lora.ffn_gate_tmp, &lora.ffn_up_tmp)
-            {
-                self.kernels.encode_ptq1_0_gemm_b(
+            let ffn_in = if self.trunk_rotated {
+                self.kernels.encode_fwht_1024_mode_b(
                     batch,
-                    layer.ffn_gate(),
+                    &self.scratch.norm_x,
+                    &self.signs_5120,
                     &self.scratch.rot_x,
-                    g_tmp,
-                    ffn,
                     hid,
                     bs,
+                    self.cfg.hadamard_sign_mode,
+                    None,
                 )?;
-                self.maybe_apply_lora(
-                    batch,
-                    layer_idx,
-                    crate::lora::LoraTarget::GateProj,
-                    &self.scratch.norm_x,
-                    g_tmp,
-                    bs,
-                )?;
-                self.kernels.encode_ptq1_0_gemm_b(
-                    batch,
-                    layer.ffn_up(),
-                    &self.scratch.rot_x,
-                    u_tmp,
-                    ffn,
-                    hid,
-                    bs,
-                )?;
-                self.maybe_apply_lora(
-                    batch,
-                    layer_idx,
-                    crate::lora::LoraTarget::UpProj,
-                    &self.scratch.norm_x,
-                    u_tmp,
-                    bs,
-                )?;
-                self.kernels
-                    .encode_swiglu(batch, g_tmp, u_tmp, &self.scratch.ffn_mid, bs * ffn)?;
+                &self.scratch.rot_x
             } else {
-                self.kernels.encode_ptq1_0_gemm_swiglu_b(
+                &self.scratch.norm_x
+            };
+            self.encode_trunk_ffn_swiglu(batch, layer_idx, layer, ffn_in, bs)?;
+            let down_in = if self.trunk_rotated {
+                self.kernels.encode_fwht_1024_mode_b(
                     batch,
-                    layer.ffn_gate(),
-                    layer.ffn_up(),
-                    &self.scratch.rot_x,
                     &self.scratch.ffn_mid,
+                    &self.signs_17408,
+                    &self.scratch.rot_17408,
                     ffn,
-                    hid,
                     bs,
+                    self.cfg.hadamard_sign_mode,
+                    None,
                 )?;
-            }
-            self.kernels.encode_fwht_1024_hadamard_b(
-                batch,
-                &self.scratch.ffn_mid,
-                Some(&self.signs_17408),
-                &self.scratch.rot_17408,
-                ffn,
-                bs,
-                false,
-                None,
-            )?;
-            self.kernels.encode_ptq1_0_gemm_b(
+                &self.scratch.rot_17408
+            } else {
+                &self.scratch.ffn_mid
+            };
+            self.encode_trunk_linear(
                 batch,
                 layer.ffn_down(),
-                &self.scratch.rot_17408,
+                down_in,
                 &self.scratch.proj_out,
                 hid,
                 ffn,
@@ -3346,25 +3826,7 @@ impl BonsaiMetalEngine {
             hid,
             eps,
         )?;
-        self.kernels.encode_fwht_1024_hadamard_b(
-            batch,
-            &self.scratch.h_nextn,
-            Some(&self.signs_5120),
-            &self.scratch.rot_x,
-            hid,
-            bs,
-            false,
-            None,
-        )?;
-        self.kernels.encode_ptq1_0_gemm_b(
-            batch,
-            &self.output_w,
-            &self.scratch.rot_x,
-            &self.scratch.logits,
-            self.cfg.vocab_size,
-            hid,
-            bs,
-        )?;
+        self.encode_head_linear(batch, bs)?;
         if let Some((params, _)) = self.sampler {
             self.kernels.encode_top_k_b(
                 batch,
@@ -3425,19 +3887,17 @@ impl BonsaiMetalEngine {
         rope_buf.upload_at(0, &rope_bytes)?;
         let max_seq_in_batch = pos0 + bs;
         let n_splits = max_seq_in_batch.div_ceil(64).clamp(1, MAX_GQA_SPLITS_BATCH);
+        if record_spec && self.mtp.is_none() {
+            return Err(shape(
+                "bonsai_metal_batch",
+                "speculative recording requires MTP",
+            ));
+        }
         let bank = self.gdn_bank;
         let dst_bank = if record_spec { bank ^ 1 } else { bank };
 
         if let Some(tok_ids) = host_toks {
-            self.kernels.encode_embed_ptq1_fwht_inv_b(
-                batch,
-                &self.token_embd,
-                &self.signs_5120,
-                &self.scratch.h,
-                tok_ids,
-                self.cfg.vocab_size,
-                hid,
-            )?;
+            self.encode_embed_host(batch, tok_ids, &self.scratch.h)?;
         } else {
             self.kernels.encode_embed_ptq1_fwht_inv_dev(
                 batch,
@@ -3475,34 +3935,39 @@ impl BonsaiMetalEngine {
                     eps,
                 )?;
             }
-            self.kernels.encode_fwht_1024_hadamard_b(
-                batch,
-                &self.scratch.norm_x,
-                Some(&self.signs_5120),
-                &self.scratch.rot_x,
-                hid,
-                bs,
-                false,
-                None,
-            )?;
+            let x_in = if self.trunk_rotated {
+                self.kernels.encode_fwht_1024_mode_b(
+                    batch,
+                    &self.scratch.norm_x,
+                    &self.signs_5120,
+                    &self.scratch.rot_x,
+                    hid,
+                    bs,
+                    self.cfg.hadamard_sign_mode,
+                    None,
+                )?;
+                &self.scratch.rot_x
+            } else {
+                &self.scratch.norm_x
+            };
 
             match layer {
                 TrunkLayer::Gdn { w, gdn_idx } => {
                     let st = self.gdn_states.get(*gdn_idx).ok_or(Refusal::Size)?;
                     let qkv_dst = if record_spec {
-                        &st.replay_qkv
+                        st.replay_qkv()?
                     } else {
                         &self.scratch.gdn_qkv
                     };
                     let (dec_dst, beta_dst) = if record_spec {
-                        (&st.replay_decay, &st.replay_beta)
+                        (st.replay_decay()?, st.replay_beta()?)
                     } else {
                         (&self.scratch.gdn_decay, &self.scratch.gdn_beta)
                     };
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_qkv,
-                        &self.scratch.rot_x,
+                        x_in,
                         qkv_dst,
                         conv_c,
                         hid,
@@ -3519,21 +3984,18 @@ impl BonsaiMetalEngine {
                     self.kernels.encode_conv_silu_b(
                         batch,
                         qkv_dst,
-                        st.conv(bank),
-                        st.conv(dst_bank),
+                        st.conv(bank)?,
+                        st.conv(dst_bank)?,
                         &w.ssm_conv1d,
                         &self.scratch.gdn_conv,
                         conv_c,
                         keep,
                         bs,
                     )?;
-                    self.kernels.encode_gdn_alpha_beta_decay_b(
+                    self.encode_ssm_gates(
                         batch,
-                        &w.ssm_alpha,
-                        &w.ssm_beta,
+                        w,
                         &self.scratch.norm_x,
-                        &w.ssm_a,
-                        &w.ssm_dt_bias,
                         dec_dst,
                         beta_dst,
                         nv,
@@ -3554,8 +4016,8 @@ impl BonsaiMetalEngine {
                     )?;
                     self.kernels.encode_gdn_step_b(
                         batch,
-                        st.ssm(bank),
-                        st.ssm(dst_bank),
+                        st.ssm(bank)?,
+                        st.ssm(dst_bank)?,
                         &self.scratch.gdn_q_norm,
                         &self.scratch.gdn_k_norm,
                         &self.scratch.gdn_conv,
@@ -3571,10 +4033,10 @@ impl BonsaiMetalEngine {
                         true,
                         true,
                     )?;
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_gate,
-                        &self.scratch.rot_x,
+                        x_in,
                         &self.scratch.gdn_z,
                         d_inner,
                         hid,
@@ -3599,20 +4061,25 @@ impl BonsaiMetalEngine {
                         bs,
                         eps,
                     )?;
-                    self.kernels.encode_fwht_1024_hadamard_b(
-                        batch,
-                        &self.scratch.gdn_ng,
-                        Some(&self.signs_6144),
-                        &self.scratch.rot_6144,
-                        d_inner,
-                        bs,
-                        false,
-                        Some((ssm_hd, nk, nv / nk)),
-                    )?;
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    let ssm_in = if self.trunk_rotated {
+                        self.kernels.encode_fwht_1024_mode_b(
+                            batch,
+                            &self.scratch.gdn_ng,
+                            &self.signs_6144,
+                            &self.scratch.rot_6144,
+                            d_inner,
+                            bs,
+                            self.cfg.hadamard_sign_mode,
+                            self.cfg.gdn_v_grouped.then_some((ssm_hd, nk, nv / nk)),
+                        )?;
+                        &self.scratch.rot_6144
+                    } else {
+                        &self.scratch.gdn_ng
+                    };
+                    self.encode_trunk_linear(
                         batch,
                         &w.ssm_out,
-                        &self.scratch.rot_6144,
+                        ssm_in,
                         &self.scratch.proj_out,
                         hid,
                         d_inner,
@@ -3631,10 +4098,10 @@ impl BonsaiMetalEngine {
                     let kv = self.attn_kv.get(*attn_idx).ok_or(Refusal::Size)?;
                     let q_full_dim = self.cfg.num_q_heads * 2 * self.cfg.head_dim;
                     let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_q,
-                        &self.scratch.rot_x,
+                        x_in,
                         &self.scratch.q_full,
                         q_full_dim,
                         hid,
@@ -3648,10 +4115,10 @@ impl BonsaiMetalEngine {
                         &self.scratch.q_full,
                         bs,
                     )?;
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_k,
-                        &self.scratch.rot_x,
+                        x_in,
                         &self.scratch.k_raw,
                         kv_dim,
                         hid,
@@ -3665,10 +4132,10 @@ impl BonsaiMetalEngine {
                         &self.scratch.k_raw,
                         bs,
                     )?;
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_v,
-                        &self.scratch.rot_x,
+                        x_in,
                         &self.scratch.v_raw,
                         kv_dim,
                         hid,
@@ -3729,20 +4196,25 @@ impl BonsaiMetalEngine {
                         n_splits,
                         bs,
                     )?;
-                    self.kernels.encode_fwht_1024_hadamard_b(
-                        batch,
-                        &self.scratch.attn_out,
-                        Some(&self.signs_6144),
-                        &self.scratch.rot_6144,
-                        d_inner,
-                        bs,
-                        false,
-                        None,
-                    )?;
-                    self.kernels.encode_ptq1_0_gemm_b(
+                    let o_in = if self.trunk_rotated {
+                        self.kernels.encode_fwht_1024_mode_b(
+                            batch,
+                            &self.scratch.attn_out,
+                            &self.signs_6144,
+                            &self.scratch.rot_6144,
+                            d_inner,
+                            bs,
+                            self.cfg.hadamard_sign_mode,
+                            None,
+                        )?;
+                        &self.scratch.rot_6144
+                    } else {
+                        &self.scratch.attn_out
+                    };
+                    self.encode_trunk_linear(
                         batch,
                         &w.attn_output,
-                        &self.scratch.rot_6144,
+                        o_in,
                         &self.scratch.proj_out,
                         hid,
                         d_inner,
@@ -3769,84 +4241,41 @@ impl BonsaiMetalEngine {
                 hid,
                 eps,
             )?;
-            self.kernels.encode_fwht_1024_hadamard_b(
-                batch,
-                &self.scratch.norm_x,
-                Some(&self.signs_5120),
-                &self.scratch.rot_x,
-                hid,
-                bs,
-                false,
-                None,
-            )?;
-            if let Some(lora) = self
-                .active_lora
-                .as_ref()
-                .filter(|l| l.has_ffn_gate_or_up(layer_idx))
-                && let (Some(g_tmp), Some(u_tmp)) = (&lora.ffn_gate_tmp, &lora.ffn_up_tmp)
-            {
-                self.kernels.encode_ptq1_0_gemm_b(
+            let ffn_in = if self.trunk_rotated {
+                self.kernels.encode_fwht_1024_mode_b(
                     batch,
-                    layer.ffn_gate(),
+                    &self.scratch.norm_x,
+                    &self.signs_5120,
                     &self.scratch.rot_x,
-                    g_tmp,
-                    ffn,
                     hid,
                     bs,
+                    self.cfg.hadamard_sign_mode,
+                    None,
                 )?;
-                self.maybe_apply_lora(
-                    batch,
-                    layer_idx,
-                    crate::lora::LoraTarget::GateProj,
-                    &self.scratch.norm_x,
-                    g_tmp,
-                    bs,
-                )?;
-                self.kernels.encode_ptq1_0_gemm_b(
-                    batch,
-                    layer.ffn_up(),
-                    &self.scratch.rot_x,
-                    u_tmp,
-                    ffn,
-                    hid,
-                    bs,
-                )?;
-                self.maybe_apply_lora(
-                    batch,
-                    layer_idx,
-                    crate::lora::LoraTarget::UpProj,
-                    &self.scratch.norm_x,
-                    u_tmp,
-                    bs,
-                )?;
-                self.kernels
-                    .encode_swiglu(batch, g_tmp, u_tmp, &self.scratch.ffn_mid, bs * ffn)?;
+                &self.scratch.rot_x
             } else {
-                self.kernels.encode_ptq1_0_gemm_swiglu_b(
+                &self.scratch.norm_x
+            };
+            self.encode_trunk_ffn_swiglu(batch, layer_idx, layer, ffn_in, bs)?;
+            let down_in = if self.trunk_rotated {
+                self.kernels.encode_fwht_1024_mode_b(
                     batch,
-                    layer.ffn_gate(),
-                    layer.ffn_up(),
-                    &self.scratch.rot_x,
                     &self.scratch.ffn_mid,
+                    &self.signs_17408,
+                    &self.scratch.rot_17408,
                     ffn,
-                    hid,
                     bs,
+                    self.cfg.hadamard_sign_mode,
+                    None,
                 )?;
-            }
-            self.kernels.encode_fwht_1024_hadamard_b(
-                batch,
-                &self.scratch.ffn_mid,
-                Some(&self.signs_17408),
-                &self.scratch.rot_17408,
-                ffn,
-                bs,
-                false,
-                None,
-            )?;
-            self.kernels.encode_ptq1_0_gemm_b(
+                &self.scratch.rot_17408
+            } else {
+                &self.scratch.ffn_mid
+            };
+            self.encode_trunk_linear(
                 batch,
                 layer.ffn_down(),
-                &self.scratch.rot_17408,
+                down_in,
                 &self.scratch.proj_out,
                 hid,
                 ffn,
@@ -3912,25 +4341,7 @@ impl BonsaiMetalEngine {
             )?;
         }
         if compute_logits {
-            self.kernels.encode_fwht_1024_hadamard_b(
-                batch,
-                &self.scratch.h_nextn,
-                Some(&self.signs_5120),
-                &self.scratch.rot_x,
-                hid,
-                bs,
-                false,
-                None,
-            )?;
-            self.kernels.encode_ptq1_0_gemm_b(
-                batch,
-                &self.output_w,
-                &self.scratch.rot_x,
-                &self.scratch.logits,
-                self.cfg.vocab_size,
-                hid,
-                bs,
-            )?;
+            self.encode_head_linear(batch, bs)?;
             if let Some((params, _)) = self.sampler {
                 self.kernels.encode_top_k_b(
                     batch,
@@ -3982,9 +4393,9 @@ impl BonsaiMetalEngine {
                 let st = self.gdn_states.get(*gdn_idx).ok_or(Refusal::Size)?;
                 self.kernels.encode_conv_silu_b(
                     batch,
-                    &st.replay_qkv,
-                    st.conv(src_bank),
-                    st.conv(dst_bank),
+                    st.replay_qkv()?,
+                    st.conv(src_bank)?,
+                    st.conv(dst_bank)?,
                     &w.ssm_conv1d,
                     &self.scratch.gdn_conv,
                     conv_c,
@@ -4005,15 +4416,15 @@ impl BonsaiMetalEngine {
                 )?;
                 self.kernels.encode_gdn_step_b(
                     batch,
-                    st.ssm(src_bank),
-                    st.ssm(dst_bank),
+                    st.ssm(src_bank)?,
+                    st.ssm(dst_bank)?,
                     &self.scratch.gdn_q_norm,
                     &self.scratch.gdn_k_norm,
                     &self.scratch.gdn_conv,
                     conv_c,
                     2 * nk * ssm_hd,
-                    &st.replay_decay,
-                    &st.replay_beta,
+                    st.replay_decay()?,
+                    st.replay_beta()?,
                     &self.scratch.gdn_y,
                     nk,
                     nv,
@@ -4050,9 +4461,9 @@ impl BonsaiMetalEngine {
                 let st = self.gdn_states.get(*gdn_idx).ok_or(Refusal::Size)?;
                 self.kernels.encode_conv_silu_path(
                     batch,
-                    &st.replay_qkv,
-                    st.conv(src_bank),
-                    st.conv(dst_bank),
+                    st.replay_qkv()?,
+                    st.conv(src_bank)?,
+                    st.conv(dst_bank)?,
                     &w.ssm_conv1d,
                     &self.scratch.gdn_conv,
                     conv_c,
@@ -4073,14 +4484,14 @@ impl BonsaiMetalEngine {
                 )?;
                 self.kernels.encode_gdn_step_path(
                     batch,
-                    st.ssm(src_bank),
-                    st.ssm(dst_bank),
+                    st.ssm(src_bank)?,
+                    st.ssm(dst_bank)?,
                     &self.scratch.gdn_k_norm,
                     &self.scratch.gdn_conv,
                     conv_c,
                     2 * nk * ssm_hd,
-                    &st.replay_decay,
-                    &st.replay_beta,
+                    st.replay_decay()?,
+                    st.replay_beta()?,
                     nk,
                     nv,
                     ssm_hd,
@@ -4975,11 +5386,11 @@ impl BonsaiMetalEngine {
         let mut gdn_conv = Vec::with_capacity(self.gdn_states.len());
         let mut gdn_ssm = Vec::with_capacity(self.gdn_states.len());
         for st in &self.gdn_states {
-            let conv = st.conv(bank);
+            let conv = st.conv(bank)?;
             let mut c = vec![0_u8; conv.bytes()];
             conv.download(&mut c)?;
             gdn_conv.push(c);
-            let ssm = st.ssm(bank);
+            let ssm = st.ssm(bank)?;
             let mut s = vec![0_u8; ssm.bytes()];
             ssm.download(&mut s)?;
             gdn_ssm.push(s);
@@ -5069,7 +5480,7 @@ impl BonsaiMetalEngine {
         for (i, st) in self.gdn_states.iter().enumerate() {
             let c = snap.gdn_conv.get(i).ok_or(Refusal::Size)?;
             let s = snap.gdn_ssm.get(i).ok_or(Refusal::Size)?;
-            if c.len() != st.conv_hist[0].bytes() || s.len() != st.ssm_state[0].bytes() {
+            if c.len() != st.conv_hist0.bytes() || s.len() != st.ssm_state0.bytes() {
                 return Err(shape(
                     "bonsai_metal_restore",
                     "snapshot GDN state byte length mismatch",
@@ -5114,8 +5525,8 @@ impl BonsaiMetalEngine {
         for (i, st) in self.gdn_states.iter().enumerate() {
             let c = snap.gdn_conv.get(i).ok_or(Refusal::Size)?;
             let s = snap.gdn_ssm.get(i).ok_or(Refusal::Size)?;
-            st.conv_hist[0].upload(c)?;
-            st.ssm_state[0].upload(s)?;
+            st.conv_hist0.upload(c)?;
+            st.ssm_state0.upload(s)?;
         }
         let head_stride = self.max_seq * BONSAI_KV_Q4_ROW_BYTES;
         for (i, kv) in self.attn_kv.iter().enumerate() {
@@ -6229,7 +6640,8 @@ impl Model for BonsaiMetalServeModel {
             .set_sampler(first_dev_sampler)
             .map_err(|e| format!("set_sampler: {e}"))?;
         self.engine.set_sampled_draft(self.opts.sampled_draft);
-        self.engine.set_tree_draft(self.opts.tree_draft);
+        self.engine
+            .set_tree_draft(self.opts.tree_draft && self.engine.has_mtp());
 
         let suffix = prompt
             .get(from..)
@@ -7505,6 +7917,112 @@ mod tests {
         assert_eq!(
             lin_vs_twig_matches, n_parity,
             "expected exact 96/96 greedy parity between linear B=8 and Twig-8A B=8 (both on mpp8)"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Apple Silicon Metal 4 GPU and SLIPSTONE_TEST_LOYAL_GGUF"]
+    fn metal4_loyal_6gb_real_gguf_loads_generates_and_snapshots() {
+        let Some(path_os) = std::env::var_os("SLIPSTONE_TEST_LOYAL_GGUF") else {
+            return;
+        };
+        let path = PathBuf::from(path_os);
+        assert!(path.exists(), "Loyal 6GB GGUF missing at {}", path.display());
+        let dev = Device::open().unwrap();
+        let t0 = Instant::now();
+        let mut engine = BonsaiMetalEngine::load(dev, &path, 4096).unwrap();
+        let load_s = t0.elapsed().as_secs_f64();
+        assert!(!engine.has_mtp(), "Loyal 6GB has no MTP layer");
+        let tok = BonsaiTokenizer::from_gguf(&path).unwrap();
+
+        let prompt = tok.encode(
+            "<|im_start|>user\nWrite a concise Rust function is_prime(n: u64) -> bool.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        );
+        let t_pre = Instant::now();
+        let mut next = engine.prefill(&prompt).unwrap();
+        let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+        let mut first_logits = vec![0.0_f32; engine.config().vocab_size];
+        engine.read_logits(&mut first_logits).unwrap();
+        let first_finite = first_logits.iter().all(|v| v.is_finite());
+        assert!(first_finite, "non-finite logits on Loyal 6GB Metal");
+
+        let mut out = vec![next];
+        let t_dec = Instant::now();
+        for _ in 0..47 {
+            if next == tok.special.im_end || next == tok.special.endoftext {
+                break;
+            }
+            next = engine.step_plain(next).unwrap();
+            out.push(next);
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        let text = tok.decode(&out);
+        eprintln!(
+            "Loyal 6GB Metal 4 (mpp={}): loaded {:.2} GiB in {load_s:.2}s | prefill {} tok in {pre_ms:.1} ms | {} tok in {:.2}s ({:.2} tok/s) | ids={:?} | text={text:?}",
+            engine.has_mpp(),
+            engine.gpu_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            prompt.len(),
+            out.len(),
+            dec_s,
+            out.len().saturating_sub(1) as f64 / dec_s.max(1e-6),
+            out.get(..out.len().min(16)).unwrap(),
+        );
+        assert!(
+            text.contains("fn is_prime") || text.contains("is_prime"),
+            "expected coherent Rust function from Loyal 6GB Metal, got: {text:?}"
+        );
+
+        // Non-MTP `.slipsnap` lossless round-trip verification.
+        engine.reset().unwrap();
+        let split = prompt.len() - 4;
+        let head = prompt.get(..split).unwrap();
+        let tail = prompt.get(split..).unwrap();
+        assert!(
+            engine
+                .prefill_no_logits_cancellable(head, &mut || false)
+                .unwrap()
+        );
+        let scope = crate::sha256::sha256(b"loyal-6gb-metal-slipsnap");
+        let raw = engine.snapshot_raw(head, scope).unwrap();
+        assert!(!raw.layout.has_mtp);
+        assert!(raw.pending_h.is_empty() && raw.mtp_kv_k.is_empty() && raw.mtp_kv_v.is_empty());
+        let comp =
+            crate::snapshot::encode_slipsnap(&raw, crate::snapshot::CodecProfile::Lossless)
+                .unwrap();
+        let (_hdr, dec_raw) = crate::snapshot::decode_slipsnap(
+            &comp.bytes,
+            &engine.model_fingerprint(),
+            engine.snapshot_layout(),
+            &scope,
+        )
+        .unwrap();
+        let live_tok = engine.prefill(tail).unwrap();
+        let mut live_logits = vec![0.0_f32; engine.config().vocab_size];
+        engine.read_logits(&mut live_logits).unwrap();
+
+        engine.reset().unwrap();
+        engine.restore_raw(&dec_raw).unwrap();
+        let rest_tok = engine.prefill(tail).unwrap();
+        let mut rest_logits = vec![0.0_f32; engine.config().vocab_size];
+        engine.read_logits(&mut rest_logits).unwrap();
+        assert_eq!(rest_tok, live_tok);
+        assert_eq!(rest_logits, live_logits, "lossless .slipsnap must be bit-exact");
+
+        // 512-token batched MPP prefill benchmark.
+        engine.reset().unwrap();
+        let mut bench_toks = Vec::with_capacity(512);
+        while bench_toks.len() < 512 {
+            bench_toks.extend_from_slice(&prompt);
+        }
+        bench_toks.truncate(512);
+        let t512 = Instant::now();
+        let _ = engine.prefill(&bench_toks).unwrap();
+        let s512 = t512.elapsed().as_secs_f64();
+        eprintln!(
+            "Loyal 6GB Metal 4 prefill 512 tok: {:.1} ms ({:.1} tok/s) | .slipsnap lossless={:.2} MiB",
+            s512 * 1e3,
+            512.0 / s512.max(1e-6),
+            comp.bytes.len() as f64 / (1024.0 * 1024.0),
         );
     }
 }
