@@ -6864,11 +6864,10 @@ fn stream_generation<M: Model>(
             go && alive
         },
     );
-    drop(lease);
     alive = alive && !sse.disconnected();
     // Immediate-EOS replies never triggered the first-token callback; still pad
-    // them to the timing floor before returning so zero-token responses cannot
-    // act as a TTFT cache-hit oracle.
+    // them to the timing floor before releasing the generation lease or returning
+    // so `/health` / queue admission stays consistent while the worker sleeps.
     if alive
         && !first_token_checked
         && result.is_ok()
@@ -6892,6 +6891,7 @@ fn stream_generation<M: Model>(
             }
         }
     }
+    drop(lease);
     let mut completed_session: Option<CompletedSession> = None;
     if alive {
         let called_in_stream = a.rs.called();

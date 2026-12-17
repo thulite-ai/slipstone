@@ -1,4 +1,4 @@
-//! Zero-dependency hot-swap LoRA & isolated Dream adapter store (`v0.5.0`).
+//! Zero-dependency hot-swap LoRA adapter store (`v0.5.0`).
 //!
 //! Security & numerical invariants:
 //! - Base model weights stay strictly read-only in GPU memory; active LoRA
@@ -466,7 +466,6 @@ pub fn lora_apply_ref_f64(
     Ok(())
 }
 
-/// Fail-closed content-addressed LoRA adapter directory (`--adapter-dir`, `0700`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FileStamp {
     ino: u64,
@@ -524,7 +523,7 @@ pub struct LoraAdapterStore {
     max_adapters: usize,
     loaded: VecDeque<LoraAdapter>,
     digest_index: HashMap<[u8; SHA256_BYTES], (PathBuf, String, bool)>,
-    scanned_entries: HashMap<PathBuf, EntryStamp>,
+    scanned_entries: HashMap<PathBuf, (EntryStamp, Option<[u8; SHA256_BYTES]>)>,
     hits: u64,
     loads: u64,
     evictions: u64,
@@ -672,7 +671,8 @@ impl LoraAdapterStore {
             self.scanned_entries.clear();
         }
         if let Some(st) = stamp {
-            self.scanned_entries.insert(path.clone(), st);
+            self.scanned_entries
+                .insert(path.clone(), (st, Some(digest)));
         }
         self.digest_index.insert(digest, (path, stem, is_dir));
     }
@@ -770,33 +770,46 @@ impl LoraAdapterStore {
                 if !is_dir && !is_gguf {
                     continue;
                 }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                // PEFT directories use their full directory name (so `foo.v1` never
+                // aliases `foo`); GGUF files strip only the `.gguf` suffix.
+                let Some(entry_name) = (if is_dir {
+                    path.file_name().and_then(|s| s.to_str())
+                } else {
+                    path.file_stem().and_then(|s| s.to_str())
+                }) else {
                     continue;
                 };
-                if !validate_adapter_selector(stem) {
+                if !validate_adapter_selector(entry_name) {
                     continue;
                 }
                 let Some(stamp) = entry_stamp(&path, is_dir) else {
                     continue;
                 };
-                if self.scanned_entries.get(&path) == Some(&stamp) {
+                if let Some(&(cached_stamp, cached_digest)) = self.scanned_entries.get(&path)
+                    && cached_stamp == stamp
+                    && cached_digest != Some(want)
+                {
                     continue;
                 }
                 let loaded = if is_dir {
-                    load_peft_dir(&path, stem)
+                    load_peft_dir(&path, entry_name)
                 } else {
-                    load_gguf_adapter(&path, stem)
+                    load_gguf_adapter(&path, entry_name)
                 };
                 if self.scanned_entries.len() >= MAX_INDEXED_ENTRIES {
                     self.scanned_entries.clear();
                 }
-                self.scanned_entries.insert(path.clone(), stamp);
-                if let Ok(adapter) = loaded {
-                    let digest = adapter.digest;
-                    let stem_owned = stem.to_owned();
-                    self.record_index(path, stem_owned, is_dir, Some(stamp), digest);
-                    if digest == want {
-                        return Ok(adapter);
+                match loaded {
+                    Ok(adapter) => {
+                        let digest = adapter.digest;
+                        let name_owned = entry_name.to_owned();
+                        self.record_index(path, name_owned, is_dir, Some(stamp), digest);
+                        if digest == want {
+                            return Ok(adapter);
+                        }
+                    }
+                    Err(_) => {
+                        self.scanned_entries.insert(path, (stamp, None));
                     }
                 }
             }
@@ -901,6 +914,26 @@ pub fn load_peft_dir(dir: &Path, name: &str) -> Result<LoraAdapter, String> {
         _ => {
             return Err(
                 "adapter_config.json: non-empty modules_to_save is not supported".to_owned(),
+            );
+        }
+    }
+    match find_field("alora_invocation_tokens") {
+        None | Some(Json::Null) => {}
+        Some(Json::Array(a)) if a.is_empty() => {}
+        _ => {
+            return Err(
+                "adapter_config.json: Activated LoRA (alora_invocation_tokens) is not supported"
+                    .to_owned(),
+            );
+        }
+    }
+    match find_field("invocation_string") {
+        None | Some(Json::Null) => {}
+        Some(Json::String(s)) if s.is_empty() => {}
+        _ => {
+            return Err(
+                "adapter_config.json: Activated LoRA (invocation_string) is not supported"
+                    .to_owned(),
             );
         }
     }
@@ -1310,6 +1343,14 @@ pub fn load_gguf_adapter(path: &Path, name: &str) -> Result<LoraAdapter, String>
     for _ in 0..kv_count {
         let key = read_gguf_str(&mut f, file_len)?;
         let vtype = read_u32_le(&mut f)?;
+        if key == "adapter.alora.invocation_tokens"
+            || key == "adapter.lora.alora_invocation_tokens"
+            || key.starts_with("adapter.alora.")
+        {
+            return Err(format!(
+                "gguf Activated LoRA ({key}) adapters are not supported"
+            ));
+        }
         match (key.as_str(), vtype) {
             ("general.type", 8) => general_type = Some(read_gguf_str(&mut f, file_len)?),
             ("adapter.type", 8) => adapter_type = Some(read_gguf_str(&mut f, file_len)?),
@@ -1814,6 +1855,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "comprehensive PEFT config and store fail-closed rejection checks"
+    )]
     fn adapter_store_enforces_0700_rejects_traversal_and_bad_rank() {
         assert!(!validate_adapter_selector(""));
         assert!(!validate_adapter_selector(".."));
@@ -1863,6 +1908,14 @@ mod tests {
             (
                 "modsave",
                 r#"{"peft_type":"LORA","r":2,"lora_alpha":4,"modules_to_save":["lm_head"]}"#,
+            ),
+            (
+                "alora-toks",
+                r#"{"peft_type":"LORA","r":2,"lora_alpha":4,"alora_invocation_tokens":[1,2]}"#,
+            ),
+            (
+                "alora-str",
+                r#"{"peft_type":"LORA","r":2,"lora_alpha":4,"invocation_string":"<|alora|>"}"#,
             ),
         ] {
             let d = root.join(tag);
@@ -2196,13 +2249,56 @@ mod tests {
         build_gguf(&p_bad, &[(0, 2, "ssm_a")]);
         assert!(load_gguf_adapter(&p_bad, "unknown").is_err());
 
-        // Digest lookup caches scanned entries across misses and still resolves real digests.
+        // Digest lookup caches scanned entries across misses, resolves real digests,
+        // falls back cleanly when an indexed alias is deleted, and preserves full
+        // dotted PEFT directory names (`foo.v1` does not alias `foo`).
         let mut store = LoraAdapterStore::open(root.clone(), 4).unwrap();
         let bogus = "0".repeat(64);
         assert!(store.resolve(&bogus).is_err());
         assert_eq!(store.scanned_entries.len(), 3);
         let hex = crate::snapshot::format_hex_32(&a1.digest);
         assert_eq!(store.resolve(&hex).unwrap().digest, a1.digest);
+
+        // Delete whichever alias was indexed (`order1.gguf` or `order2.gguf` — both share `a1.digest`),
+        // evict from RAM, and confirm the unchanged surviving copy still resolves by digest!
+        let _ = store.evict(&hex);
+        let indexed_path = store.digest_index.get(&a1.digest).unwrap().0.clone();
+        fs::remove_file(&indexed_path).unwrap();
+        assert_eq!(store.resolve(&hex).unwrap().digest, a1.digest);
+
+        // Dotted PEFT directory name (`foo.v1`) must not be cached under name `foo`.
+        let dotted = root.join("foo.v1");
+        write_peft_fixture(&dotted, 2, 4.0, &[0.25; 8], &[0.5; 8], 4, 4);
+        let dotted_digest = load_peft_dir(&dotted, "foo.v1").unwrap().digest;
+        let dotted_hex = crate::snapshot::format_hex_32(&dotted_digest);
+        let resolved_dotted = store.resolve(&dotted_hex).unwrap();
+        assert_eq!(resolved_dotted.name, "foo.v1");
+        assert!(store.resolve("foo").is_err());
+
+        // GGUF Activated LoRA (`adapter.alora.invocation_tokens`) must fail closed.
+        let alora_gguf = root.join("alora.gguf");
+        let mut abuf = Vec::new();
+        let push_s = |v: &mut Vec<u8>, s: &str| {
+            v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            v.extend_from_slice(s.as_bytes());
+        };
+        abuf.extend_from_slice(b"GGUF");
+        abuf.extend_from_slice(&3_u32.to_le_bytes());
+        abuf.extend_from_slice(&2_u64.to_le_bytes());
+        abuf.extend_from_slice(&3_u64.to_le_bytes());
+        push_s(&mut abuf, "general.type");
+        abuf.extend_from_slice(&8_u32.to_le_bytes());
+        push_s(&mut abuf, "adapter");
+        push_s(&mut abuf, "adapter.type");
+        abuf.extend_from_slice(&8_u32.to_le_bytes());
+        push_s(&mut abuf, "lora");
+        push_s(&mut abuf, "adapter.alora.invocation_tokens");
+        abuf.extend_from_slice(&9_u32.to_le_bytes()); // ARRAY
+        abuf.extend_from_slice(&4_u32.to_le_bytes()); // UINT32
+        abuf.extend_from_slice(&1_u64.to_le_bytes());
+        abuf.extend_from_slice(&42_u32.to_le_bytes());
+        fs::write(&alora_gguf, abuf).unwrap();
+        assert!(load_gguf_adapter(&alora_gguf, "alora").is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -28,6 +28,7 @@ import hashlib
 import http.server
 import json
 import math
+import re
 import socketserver
 import sys
 import threading
@@ -143,17 +144,36 @@ def token_key(entry: dict[str, Any]) -> tuple[int, ...]:
     return tuple(str(entry.get("token", "")).encode("utf-8", errors="surrogatepass"))
 
 
-def top_distribution(entry: dict[str, Any]) -> dict[tuple[int, ...], float]:
+def finite_logprob(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def top_distribution(
+    entry: dict[str, Any], require_top_logprobs: bool = False
+) -> dict[tuple[int, ...], float] | None:
+    tops = entry.get("top_logprobs")
+    if require_top_logprobs:
+        if not isinstance(tops, list) or len(tops) == 0:
+            return None
+    elif not tops:
+        lp = finite_logprob(entry.get("logprob"))
+        if lp is None or ("bytes" not in entry and "token" not in entry):
+            return None
+        return {token_key(entry): math.exp(min(0.0, lp))}
+    if not isinstance(tops, list):
+        return None
     dist: dict[tuple[int, ...], float] = {}
-    tops = entry.get("top_logprobs") or []
-    if not tops and "logprob" in entry and ("bytes" in entry or "token" in entry):
-        tops = [entry]
     for item in tops:
-        key = token_key(item)
-        lp = float(item.get("logprob", -9999.0))
-        if math.isfinite(lp):
-            dist[key] = math.exp(min(0.0, lp))
-    return dist
+        if not isinstance(item, dict):
+            return None
+        lp = finite_logprob(item.get("logprob"))
+        if lp is None:
+            return None
+        dist[token_key(item)] = math.exp(min(0.0, lp))
+    return dist if dist else None
 
 
 def compare_distributions(
@@ -187,11 +207,71 @@ def compare_distributions(
     return max(0.0, sym_kl), max(0.0, js), cos
 
 
+SUPPORTED_SCHEMA_KEYWORDS = frozenset(
+    {
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "items",
+        "enum",
+        "const",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "title",
+        "description",
+        "default",
+        "$schema",
+    }
+)
+
+
 def validate_json_schema(value: Any, schema: dict[str, Any]) -> bool:
-    """Validate a parsed JSON value against a strict JSON Schema subset
-    (`type`, `properties`, `required`, `additionalProperties`, `items`, `enum`)."""
-    if "enum" in schema and value not in schema["enum"]:
+    """Validate a parsed JSON value against a strict JSON Schema validator.
+    Fails closed (returns False) on any unsupported schema keyword."""
+    unknown = set(schema.keys()) - SUPPORTED_SCHEMA_KEYWORDS
+    if unknown:
         return False
+    if "const" in schema and (
+        type(value) is not type(schema["const"]) or value != schema["const"]
+    ):
+        return False
+    if "enum" in schema:
+        if not isinstance(schema["enum"], list) or not any(
+            type(value) is type(opt) and value == opt for opt in schema["enum"]
+        ):
+            return False
+    if "anyOf" in schema:
+        subs = schema["anyOf"]
+        if not isinstance(subs, list) or not any(
+            isinstance(s, dict) and validate_json_schema(value, s) for s in subs
+        ):
+            return False
+    if "oneOf" in schema:
+        subs = schema["oneOf"]
+        if not isinstance(subs, list):
+            return False
+        hits = sum(1 for s in subs if isinstance(s, dict) and validate_json_schema(value, s))
+        if hits != 1:
+            return False
+    if "allOf" in schema:
+        subs = schema["allOf"]
+        if not isinstance(subs, list) or not all(
+            isinstance(s, dict) and validate_json_schema(value, s) for s in subs
+        ):
+            return False
+
     want_type = schema.get("type")
     if want_type == "object":
         if not isinstance(value, dict):
@@ -212,20 +292,51 @@ def validate_json_schema(value: Any, schema: dict[str, Any]) -> bool:
     if want_type == "array":
         if not isinstance(value, list):
             return False
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            return False
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            return False
+        if schema.get("uniqueItems") is True:
+            seen_items = [json.dumps(el, sort_keys=True) for el in value]
+            if len(seen_items) != len(set(seen_items)):
+                return False
         items_schema = schema.get("items")
         if isinstance(items_schema, dict):
             return all(validate_json_schema(el, items_schema) for el in value)
         return True
     if want_type == "string":
-        return isinstance(value, str)
+        if not isinstance(value, str):
+            return False
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            return False
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            return False
+        if "pattern" in schema:
+            if not isinstance(schema["pattern"], str) or re.search(schema["pattern"], value) is None:
+                return False
+        return True
     if want_type == "integer":
-        return isinstance(value, int) and not isinstance(value, bool)
-    if want_type == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
-    if want_type == "boolean":
+        if not (isinstance(value, int) and not isinstance(value, bool)):
+            return False
+    elif want_type == "number":
+        if not (isinstance(value, (int, float)) and not isinstance(value, bool)):
+            return False
+    elif want_type == "boolean":
         return isinstance(value, bool)
-    if want_type == "null":
+    elif want_type == "null":
         return value is None
+    elif want_type is not None:
+        return False
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            return False
+        if "maximum" in schema and value > schema["maximum"]:
+            return False
+        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
+            return False
+        if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
+            return False
     return True
 
 
@@ -247,6 +358,7 @@ def compare_responses(
     expect_json: bool = False,
     json_schema: dict[str, Any] | None = None,
     require_warm_cache: bool = False,
+    require_top_logprobs: bool = True,
 ) -> dict[str, Any]:
     ref_text, ref_recs, ref_cached = extract_token_records(ref_resp)
     cand_text, cand_recs, cand_cached = extract_token_records(cand_resp)
@@ -260,6 +372,7 @@ def compare_responses(
     js_vals: list[float] = []
     cos_vals: list[float] = []
     margins: list[float] = []
+    score_errors = 0
 
     # Score positions up to and including the first divergence (where both models
     # still share identical prefix history); stop after divergence to avoid
@@ -269,16 +382,25 @@ def compare_responses(
         c = cand_recs[i]
         r_key = token_key(r)
         c_key = token_key(c)
-        r_lp = float(r.get("logprob", -9999.0))
-        c_lp = float(c.get("logprob", -9999.0))
-        if math.isfinite(r_lp) and math.isfinite(c_lp):
+        r_lp = finite_logprob(r.get("logprob"))
+        c_lp = finite_logprob(c.get("logprob"))
+        if r_lp is not None and c_lp is not None:
             max_abs_lp = max(max_abs_lp, abs(r_lp - c_lp))
         else:
             max_abs_lp = float("inf")
-        skl, js, cos = compare_distributions(top_distribution(r), top_distribution(c))
-        kl_vals.append(skl)
-        js_vals.append(js)
-        cos_vals.append(cos)
+            score_errors += 1
+        r_dist = top_distribution(r, require_top_logprobs=require_top_logprobs)
+        c_dist = top_distribution(c, require_top_logprobs=require_top_logprobs)
+        if r_dist is None or c_dist is None:
+            score_errors += 1
+            kl_vals.append(float("inf"))
+            js_vals.append(float("inf"))
+            cos_vals.append(0.0)
+        else:
+            skl, js, cos = compare_distributions(r_dist, c_dist)
+            kl_vals.append(skl)
+            js_vals.append(js)
+            cos_vals.append(cos)
         m = argmax_margin(r)
         if m is not None:
             margins.append(m)
@@ -292,7 +414,13 @@ def compare_responses(
         first_div = n_cmp
 
     denom = max(n_ref, n_cand)
-    has_scored_tokens = n_ref > 0 and n_cand > 0 and len(kl_vals) > 0
+    has_scored_tokens = (
+        n_ref > 0
+        and n_cand > 0
+        and len(kl_vals) > 0
+        and score_errors == 0
+        and math.isfinite(max_abs_lp)
+    )
     exact_rate = (matches / denom) if denom > 0 else 0.0
     json_valid: bool | None = None
     if expect_json or json_schema is not None:
@@ -632,10 +760,67 @@ def run_self_test() -> int:
             0.99,
             1.0,
         )
-        if any([neg_empty, neg_no_lp, neg_fffd, neg_schema, neg_cache]):
+        # Missing chosen logprob or missing top_logprobs alternatives must fail closed.
+        missing_lp_resp = {
+            "choices": [
+                {
+                    "message": {"content": "hi"},
+                    "logprobs": {
+                        "content": [
+                            {"token": "hi", "bytes": [104, 105], "top_logprobs": []}
+                        ]
+                    },
+                }
+            ]
+        }
+        neg_missing_lp, _ = evaluate_suite(
+            [compare_responses("missing_lp", missing_lp_resp, missing_lp_resp, require_top_logprobs=True)],
+            0.05,
+            0.99,
+            1.0,
+        )
+        missing_alts_resp = {
+            "choices": [
+                {
+                    "message": {"content": "hi"},
+                    "logprobs": {
+                        "content": [
+                            {"token": "hi", "logprob": -0.01, "bytes": [104, 105], "top_logprobs": []}
+                        ]
+                    },
+                }
+            ]
+        }
+        neg_missing_alts, _ = evaluate_suite(
+            [compare_responses("missing_alts", missing_alts_resp, missing_alts_resp, require_top_logprobs=True)],
+            0.05,
+            0.99,
+            1.0,
+        )
+        # Unsupported schema keyword or violated const/minLength must fail closed.
+        neg_unknown_kw = validate_json_schema("abc", {"type": "string", "notARealKeyword": 1})
+        neg_const_fail = validate_json_schema("abc", {"type": "string", "const": "xyz"})
+        neg_minlen_fail = validate_json_schema("ab", {"type": "string", "minLength": 3})
+
+        if any(
+            [
+                neg_empty,
+                neg_no_lp,
+                neg_fffd,
+                neg_schema,
+                neg_cache,
+                neg_missing_lp,
+                neg_missing_alts,
+                neg_unknown_kw,
+                neg_const_fail,
+                neg_minlen_fail,
+            ]
+        ):
             print(
                 f"SELF-TEST FAIL (negative control passed: empty={neg_empty} no_lp={neg_no_lp} "
-                f"fffd={neg_fffd} schema={neg_schema} cache0={neg_cache})",
+                f"fffd={neg_fffd} schema={neg_schema} cache0={neg_cache} "
+                f"missing_lp={neg_missing_lp} missing_alts={neg_missing_alts} "
+                f"unknown_kw={neg_unknown_kw} const={neg_const_fail} minlen={neg_minlen_fail})",
                 file=sys.stderr,
             )
             return 1
@@ -728,7 +913,12 @@ def main() -> int:
             cand_resp = post_chat(args.cand_url, cand_pl, api_key=args.cand_api_key)
             results.append(
                 compare_responses(
-                    pid, ref_resp, cand_resp, expect_json=expect_json, json_schema=schema
+                    pid,
+                    ref_resp,
+                    cand_resp,
+                    expect_json=expect_json,
+                    json_schema=schema,
+                    require_top_logprobs=args.top_logprobs > 0,
                 )
             )
     else:
@@ -774,6 +964,7 @@ def main() -> int:
                     expect_json=expect_json,
                     json_schema=schema,
                     require_warm_cache=True,
+                    require_top_logprobs=args.top_logprobs > 0,
                 )
             )
 

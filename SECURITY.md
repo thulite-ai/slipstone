@@ -128,12 +128,13 @@ Only the latest release gets fixes.
 - **Hot-swap LoRA adapters are isolated and zero-filled on eviction.**
   Opt-in `--adapter-dir` enforces `0700` owner-only permissions, validates
   adapter rank (`1..=64`), supported PEFT config options, and finite weights
-  across both HF PEFT safetensors and GGUF adapter files (rejecting unknown or
-  unsupported tensors fail-closed), hashes every adapter canonically, folds the
-  adapter digest into the effective prefix-cache and `/v1/responses` session
-  scope, emits unsigned content-digest receipt headers (`X-Slipstone-Base-Digest`
-  and, when active, `X-Slipstone-Adapter-Digest`), and overwrites evicted or
-  unbound host and GPU adapter weight buffers with zeros.
+  across both HF PEFT safetensors and GGUF adapter files (rejecting Activated
+  LoRA `aLoRA` metadata and unknown or unsupported tensors fail-closed), hashes
+  every adapter canonically, folds the adapter digest into the effective
+  prefix-cache and `/v1/responses` session scope, emits unsigned content-digest
+  receipt headers (`X-Slipstone-Base-Digest` and, when active,
+  `X-Slipstone-Adapter-Digest`), and performs best-effort zero-fill of evicted
+  or unbound host and GPU adapter weight buffers.
 - **Static PTX & MSL kernel invariant linting.** Every embedded CUDA PTX (15
   modules) and Metal MSL (9 libraries) source in `crates/engine` is statically
   checked by `crates/engine/tests/kernel_verify.rs` (with a file-manifest test

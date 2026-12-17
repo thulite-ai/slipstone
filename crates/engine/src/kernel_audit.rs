@@ -222,11 +222,18 @@ fn contains_ident_cmp(compact: &str, var: &str) -> bool {
                 .get(idx.saturating_sub(1))
                 .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
         let after_idx = idx.saturating_add(vlen);
+        // Also recognize vector thread-index components such as `tid.x`, `tid.y`, `tid.z`.
+        let cmp_idx = match compact.get(after_idx..) {
+            Some(s) if s.starts_with(".x") || s.starts_with(".y") || s.starts_with(".z") => {
+                after_idx.saturating_add(2)
+            }
+            _ => after_idx,
+        };
         let after_ok = bytes
-            .get(after_idx)
+            .get(cmp_idx)
             .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
         if before_ok && after_ok {
-            let after = compact.get(after_idx..).unwrap_or("");
+            let after = compact.get(cmp_idx..).unwrap_or("");
             let before = compact.get(..idx).unwrap_or("");
             if after.starts_with("==")
                 || after.starts_with("!=")
@@ -871,6 +878,19 @@ kernel void lora_narrow(device float* x [[buffer(0)]], uint idx [[thread_positio
                 .iter()
                 .any(|v| v.rule == "wide_index_64bit"),
             "{rep_l:?}"
+        );
+
+        let bad_vec_barrier = r"
+kernel void vec_div_kern(device float* x [[buffer(0)]], uint3 tid [[thread_position_in_threadgroup]]) {
+    if (tid.x == 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    x[0] = 1.0f;
+}";
+        let rep_vb = audit_msl_source("synthetic", bad_vec_barrier, None);
+        assert!(
+            rep_vb.violations.iter().any(|v| v.rule == "barrier_safety"),
+            "{rep_vb:?}"
         );
     }
 
