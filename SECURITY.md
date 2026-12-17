@@ -104,8 +104,12 @@ Only the latest release gets fixes.
   permission to remove and recreate the claimed directory in that instant
   could still be replaced.
 - **Model files are untrusted input (with built-in supply-chain metadata scanning).**
-  The GGUF and safetensors readers check every length and offset against the
-  file before they allocate or read, and refuse rather than guess. Run
+  The GGUF and safetensors readers (including the `EmbeddingGemma-2` directory
+  loader, which opens files with `O_NOFOLLOW`, checks pre/post file identity,
+  rejects duplicate keys, overlapping tensor ranges, and non-finite post-narrowing
+  BF16 weights, and computes a streaming canonical SHA-256) check every length
+  and offset against the file before they allocate or read, and refuse rather
+  than guess. Run
   `slipstone scan <path>` (`--json`, `--out <json>`, `--strict`, opt-in
   `--follow-symlinks`) or pass opt-in `--scan-policy warn|strict` (default
   `off`; `strict` blocks High/Critical) on `serve`, `run`, and `bench` to audit
@@ -135,8 +139,8 @@ Only the latest release gets fixes.
   receipt headers (`X-Slipstone-Base-Digest` and, when active,
   `X-Slipstone-Adapter-Digest`), and performs best-effort zero-fill of evicted
   or unbound host and GPU adapter weight buffers.
-- **Static PTX & MSL kernel invariant linting.** Every embedded CUDA PTX (15
-  modules) and Metal MSL (9 libraries) source in `crates/engine` is statically
+- **Static PTX & MSL kernel invariant linting.** Every embedded CUDA PTX (16
+  modules) and Metal MSL (10 libraries) source in `crates/engine` is statically
   checked by `crates/engine/tests/kernel_verify.rs` (with a file-manifest test
   ensuring 100% coverage of `*msl*.rs` and `*ptx*.rs`) for balanced delimiters,
   entry-table parity, absence of fast-math intrinsics (noting intentional
@@ -165,9 +169,10 @@ Only the latest release gets fixes.
   `SLIPSTONE_CUDA_DRIVER` replaces the search with the path it names, which
   must be absolute and passes the same checks; `slipstone doctor
   --cuda-driver <path>` overrides both for the doctor's own check.
-- **Unsafe code lives in one place**, `crates/engine/src/ffi`, where every
-  block has a `// SAFETY:` comment. Every other file forbids `unsafe`, and
-  a test checks that.
+- **Unsafe code lives in one place**, `crates/engine/src/ffi` (driver FFI,
+  POSIX socket/signal wrappers, and runtime-dispatched CPU SIMD micro-kernels),
+  where every block has a `// SAFETY:` comment. Every other file forbids
+  `unsafe`, and a test checks that.
 
 Out of scope: someone who can already write files as your user or as root,
 and anything a model says. slipstone runs the model you give it; it doesn't

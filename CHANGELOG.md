@@ -2,7 +2,7 @@
 
 All notable changes to **slipstone** are documented in this file.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-16
 
 ### Added
 - **Pure-Rust `EmbeddingGemma-2` text encoder & OpenAI `POST /v1/embeddings` (`embed`, `serve`, `cli`):**
