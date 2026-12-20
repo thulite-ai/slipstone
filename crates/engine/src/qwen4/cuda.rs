@@ -107,7 +107,7 @@ pub const QWEN4_OPS_ENTRIES: [EntrySpec; 22] = [
     },
     EntrySpec {
         name: "q4_gdn_alpha_beta_decay_f32",
-        params: &[P, P, P, P, P, U32],
+        params: &[P, P, U32, P, P, P, P, U32],
     },
     EntrySpec {
         name: "q4_gdn_norm_sigmoid_f32",
@@ -139,7 +139,7 @@ pub const QWEN4_OPS_ENTRIES: [EntrySpec; 22] = [
     },
     EntrySpec {
         name: "q4_moe_combine_shexp_f32",
-        params: &[P, P, P, P, P, U32, U32, U32],
+        params: &[P, P, P, P, P, U32, U32, U32, F32],
     },
     EntrySpec {
         name: "q4_fwht_512_mode_f32",
@@ -394,18 +394,19 @@ struct DevMtp {
     d_h_nextn: DeviceSlice<f32>,
 }
 
+struct ZeroizingDevF32(DeviceSlice<f32>);
+
+impl Drop for ZeroizingDevF32 {
+    fn drop(&mut self) {
+        let _ = self.0.zero_all_words();
+    }
+}
+
 struct DevLoraPair {
     rank: usize,
     scale: f32,
-    a: DeviceSlice<f32>,
-    b: DeviceSlice<f32>,
-}
-
-impl Drop for DevLoraPair {
-    fn drop(&mut self) {
-        let _ = self.a.zero_all_words();
-        let _ = self.b.zero_all_words();
-    }
+    a: ZeroizingDevF32,
+    b: ZeroizingDevF32,
 }
 
 #[derive(Default)]
@@ -484,6 +485,7 @@ pub struct Qwen4CudaEngine {
 
     _arena: DeviceArena,
     used_vram_bytes: u64,
+    model_fingerprint: Option<[u8; 32]>,
     luts: IqDeviceLuts,
     ple_reader: Option<PleTableReader>,
     tok_embd: DevMat,
@@ -528,6 +530,8 @@ pub struct Qwen4CudaEngine {
     d_gdn_q_norm: DeviceSlice<f32>,
     d_gdn_k_norm: DeviceSlice<f32>,
     d_gdn_ba: DeviceSlice<f32>,
+    d_gdn_beta_raw: DeviceSlice<f32>,
+    d_gdn_alpha_raw: DeviceSlice<f32>,
     d_gdn_beta: DeviceSlice<f32>,
     d_gdn_decay: DeviceSlice<f32>,
     d_gdn_y: DeviceSlice<f32>,
@@ -672,7 +676,35 @@ impl Qwen4CudaEngine {
         engram_overlay: Option<&Path>,
         load_mtp: bool,
     ) -> Result<Self, Refusal> {
+        Self::load_inner(ctx, gguf_path, ctx_limit, engram_overlay, load_mtp, false)
+    }
+
+    /// Load onto CUDA and compute the canonical parallel-chunked split-GGUF
+    /// SHA-256 fingerprint (`X-Slipstone-Base-Digest`) over the pinned shard fds.
+    pub fn load_for_serve(
+        ctx: &Context,
+        gguf_path: &Path,
+        ctx_limit: usize,
+        engram_overlay: Option<&Path>,
+        load_mtp: bool,
+    ) -> Result<Self, Refusal> {
+        Self::load_inner(ctx, gguf_path, ctx_limit, engram_overlay, load_mtp, true)
+    }
+
+    fn load_inner(
+        ctx: &Context,
+        gguf_path: &Path,
+        ctx_limit: usize,
+        engram_overlay: Option<&Path>,
+        load_mtp: bool,
+        compute_digest: bool,
+    ) -> Result<Self, Refusal> {
         let split = SplitGguf::open(gguf_path)?;
+        let model_fingerprint = if compute_digest {
+            Some(split.fingerprint_sha256()?)
+        } else {
+            None
+        };
         let cfg = Qwen4Config::from_split_gguf(&split)?;
         if ctx_limit == 0 || ctx_limit > cfg.context_length {
             return Err(bad(format!(
@@ -1386,6 +1418,14 @@ impl Qwen4CudaEngine {
         let exp_ffn = cfg.expert_ffn_dim.max(1);
         let sh_ffn = cfg.shared_expert_ffn_dim.max(1);
         let max_sel = cfg.indexer_top_k + cfg.indexer_kpool.max(4);
+        let idx_q_elems = cfg
+            .indexer_n_head
+            .checked_mul(cfg.indexer_head_size)
+            .ok_or(Refusal::Size)?
+            .max(1);
+        let rope_elems = cfg.rope_dim.max(256);
+        let moe_logit_elems = cfg.expert_count.max(1);
+        let moe_topk_elems = k_used.max(16);
         let mut qsa_lora = Vec::with_capacity(qsa_n);
         for _ in 0..qsa_n {
             qsa_lora.push(DevQsaLora::default());
@@ -1408,6 +1448,7 @@ impl Qwen4CudaEngine {
             tq1_k,
             _arena: arena,
             used_vram_bytes: planned_bytes.get(),
+            model_fingerprint,
             luts,
             ple_reader,
             tok_embd,
@@ -1427,7 +1468,7 @@ impl Qwen4CudaEngine {
             d_idx_k_raw,
             d_idx_k_pooled,
             d_tok_id: DeviceSlice::zeroed(ctx, 1)?,
-            d_rope_cs: DeviceSlice::scratch(ctx, 256)?,
+            d_rope_cs: DeviceSlice::scratch(ctx, rope_elems)?,
             d_tok_emb: DeviceSlice::scratch(ctx, hidden)?,
             d_res_hc: DeviceSlice::scratch(ctx, hc_dim)?,
             d_xn: DeviceSlice::scratch(ctx, hc_dim)?,
@@ -1449,6 +1490,8 @@ impl Qwen4CudaEngine {
             d_gdn_q_norm: DeviceSlice::scratch(ctx, conv_ch)?,
             d_gdn_k_norm: DeviceSlice::scratch(ctx, conv_ch)?,
             d_gdn_ba: DeviceSlice::scratch(ctx, 2 * nv)?,
+            d_gdn_beta_raw: DeviceSlice::scratch(ctx, nv)?,
+            d_gdn_alpha_raw: DeviceSlice::scratch(ctx, nv)?,
             d_gdn_beta: DeviceSlice::scratch(ctx, nv)?,
             d_gdn_decay: DeviceSlice::scratch(ctx, nv)?,
             d_gdn_y: DeviceSlice::scratch(ctx, nv * ssm_d)?,
@@ -1459,13 +1502,13 @@ impl Qwen4CudaEngine {
             d_qsa_q: DeviceSlice::scratch(ctx, nh * hd)?,
             d_qsa_gate: DeviceSlice::scratch(ctx, nh * hd)?,
             d_qsa_attn: DeviceSlice::scratch(ctx, nh * hd)?,
-            d_idx_q_raw: DeviceSlice::scratch(ctx, 2048)?,
-            d_idx_q_norm: DeviceSlice::scratch(ctx, 2048)?,
+            d_idx_q_raw: DeviceSlice::scratch(ctx, idx_q_elems)?,
+            d_idx_q_norm: DeviceSlice::scratch(ctx, idx_q_elems)?,
             d_idx_scores: DeviceSlice::scratch(ctx, max_blocks)?,
             d_idx_sel: DeviceSlice::scratch(ctx, max_sel)?,
-            d_moe_logits: DeviceSlice::scratch(ctx, 512)?,
-            d_moe_ids: DeviceSlice::scratch(ctx, 16)?,
-            d_moe_weights: DeviceSlice::scratch(ctx, 16)?,
+            d_moe_logits: DeviceSlice::scratch(ctx, moe_logit_elems)?,
+            d_moe_ids: DeviceSlice::scratch(ctx, moe_topk_elems)?,
+            d_moe_weights: DeviceSlice::scratch(ctx, moe_topk_elems)?,
             d_moe_in_rot: DeviceSlice::scratch(ctx, hidden)?,
             d_moe_gate: DeviceSlice::scratch(ctx, k_used * exp_ffn)?,
             d_moe_up: DeviceSlice::scratch(ctx, k_used * exp_ffn)?,
@@ -1489,6 +1532,12 @@ impl Qwen4CudaEngine {
     #[must_use]
     pub const fn config(&self) -> &Qwen4Config {
         &self.cfg
+    }
+
+    /// Canonical split-GGUF SHA-256 fingerprint when loaded via [`Self::load_for_serve`].
+    #[must_use]
+    pub const fn model_fingerprint(&self) -> Option<[u8; 32]> {
+        self.model_fingerprint
     }
 
     /// Configured maximum context length.
@@ -1592,19 +1641,39 @@ impl Qwen4CudaEngine {
                     adapter.name, pair.layer, pair.target, pair.in_dim, pair.out_dim
                 )));
             }
+            let want_a = pair.rank.checked_mul(want_in).ok_or(Refusal::Size)?;
+            let want_b = want_out.checked_mul(pair.rank).ok_or(Refusal::Size)?;
+            if pair.a.len() != want_a || pair.b.len() != want_b {
+                return Err(bad(format!(
+                    "LoRA adapter {} layer {} {:?} buffer lens ({},{}) != ({want_a},{want_b})",
+                    adapter.name,
+                    pair.layer,
+                    pair.target,
+                    pair.a.len(),
+                    pair.b.len()
+                )));
+            }
+            if !pair.a.iter().all(|v| v.is_finite()) || !pair.b.iter().all(|v| v.is_finite()) {
+                return Err(bad(format!(
+                    "LoRA adapter {} layer {} {:?} contains non-finite weights",
+                    adapter.name, pair.layer, pair.target
+                )));
+            }
         }
 
-        // Pass 2: upload into fresh table, then atomically swap and zeroize old.
+        // Pass 2: upload into individually zeroizing wrappers, then atomically swap.
         let mut next: Vec<DevQsaLora> = (0..self.qsa_lora.len())
             .map(|_| DevQsaLora::default())
             .collect();
         for pair in &adapter.pairs {
             let slot = self.cfg.qsa_slot(pair.layer).ok_or_else(|| bad("qsa slot"))?;
+            let a = ZeroizingDevF32(DeviceSlice::upload(&self.ctx, &pair.a)?);
+            let b = ZeroizingDevF32(DeviceSlice::upload(&self.ctx, &pair.b)?);
             let dev = DevLoraPair {
                 rank: pair.rank,
                 scale: pair.scale,
-                a: DeviceSlice::upload(&self.ctx, &pair.a)?,
-                b: DeviceSlice::upload(&self.ctx, &pair.b)?,
+                a,
+                b,
             };
             match pair.target {
                 LoraTarget::QProj => next[slot].q = Some(dev),
@@ -1637,12 +1706,31 @@ impl Qwen4CudaEngine {
         if rank == 0 || rank > 256 || !scale.is_finite() {
             return Err(bad(format!("invalid LoRA rank={rank} scale={scale}")));
         }
-        let pair = DevLoraPair {
-            rank,
-            scale,
-            a: DeviceSlice::upload(ctx, a_host)?,
-            b: DeviceSlice::upload(ctx, b_host)?,
+        let hidden = self.cfg.hidden_size;
+        let q_out = self.cfg.attn_heads * 2 * self.cfg.attn_head_dim;
+        let kv_out = self.cfg.attn_kv_heads * self.cfg.attn_head_dim;
+        let o_in = self.cfg.attn_heads * self.cfg.attn_head_dim;
+        let (want_in, want_out) = match target {
+            "q" => (hidden, q_out),
+            "k" | "v" => (hidden, kv_out),
+            "o" => (o_in, hidden),
+            _ => return Err(bad(format!("unknown QSA LoRA target {target:?}"))),
         };
+        let want_a = rank.checked_mul(want_in).ok_or(Refusal::Size)?;
+        let want_b = want_out.checked_mul(rank).ok_or(Refusal::Size)?;
+        if a_host.len() != want_a || b_host.len() != want_b {
+            return Err(bad(format!(
+                "QSA LoRA target {target:?} lens ({},{}) != ({want_a},{want_b})",
+                a_host.len(),
+                b_host.len()
+            )));
+        }
+        if !a_host.iter().all(|v| v.is_finite()) || !b_host.iter().all(|v| v.is_finite()) {
+            return Err(bad(format!("QSA LoRA target {target:?} contains non-finite weights")));
+        }
+        let a = ZeroizingDevF32(DeviceSlice::upload(ctx, a_host)?);
+        let b = ZeroizingDevF32(DeviceSlice::upload(ctx, b_host)?);
+        let pair = DevLoraPair { rank, scale, a, b };
         let dst = &mut self.qsa_lora[qsa_slot];
         match target {
             "q" => dst.q = Some(pair),
@@ -1831,7 +1919,7 @@ impl Qwen4CudaEngine {
             },
             &[
                 x.arg(),
-                p.a.arg(),
+                p.a.0.arg(),
                 self.d_lora_tmp.arg(),
                 Arg::U32(1),
                 Arg::U32(k),
@@ -1848,7 +1936,7 @@ impl Qwen4CudaEngine {
             },
             &[
                 self.d_lora_tmp.arg(),
-                p.b.arg(),
+                p.b.0.arg(),
                 y.arg(),
                 Arg::U32(1),
                 Arg::U32(m),
@@ -2205,20 +2293,25 @@ impl Qwen4CudaEngine {
                     let qkv_slice = self.d_gdn_qkvz.subslice(0, conv_ch)?;
                     let z_slice = self.d_gdn_qkvz.subslice(conv_ch, self.cfg.ssm_inner_size)?;
 
-                    if let Some(ref wba) = gdn.beta_alpha {
-                        self.launch_matvec(wba, &self.d_cur, &self.d_gdn_ba)?;
-                    } else if let (Some(wb), Some(wa)) = (&gdn.beta, &gdn.alpha) {
-                        let bs = self.d_gdn_ba.subslice(0, nv)?;
-                        let as_ = self.d_gdn_ba.subslice(nv, nv)?;
-                        self.launch_matvec(wb, &self.d_cur, &bs)?;
-                        self.launch_matvec(wa, &self.d_cur, &as_)?;
-                    }
+                    let (beta_raw_arg, alpha_raw_arg, alpha_off) =
+                        if let Some(ref wba) = gdn.beta_alpha {
+                            self.launch_matvec(wba, &self.d_cur, &self.d_gdn_ba)?;
+                            (self.d_gdn_ba.arg(), self.d_gdn_ba.arg(), u32_of(nv)?)
+                        } else if let (Some(wb), Some(wa)) = (&gdn.beta, &gdn.alpha) {
+                            self.launch_matvec(wb, &self.d_cur, &self.d_gdn_beta_raw)?;
+                            self.launch_matvec(wa, &self.d_cur, &self.d_gdn_alpha_raw)?;
+                            (self.d_gdn_beta_raw.arg(), self.d_gdn_alpha_raw.arg(), 0_u32)
+                        } else {
+                            return Err(bad("GDN missing both fused and split beta/alpha weights"));
+                        };
 
                     self.ops_fn[OP_GDN_AB].launch_dims(
                         Some(&self.stream),
                         LaunchDims::linear(u32_of(nv)?.div_ceil(32), 32),
                         &[
-                            self.d_gdn_ba.arg(),
+                            beta_raw_arg,
+                            alpha_raw_arg,
+                            Arg::U32(alpha_off),
                             gdn.dt_bias.arg(),
                             gdn.ssm_a.arg(),
                             self.d_gdn_beta.arg(),
@@ -2490,17 +2583,38 @@ impl Qwen4CudaEngine {
 
             let moe_x_in =
                 if let (Some(hcfg), Some(signs)) = (&self.cfg.hadamard, &moe.hadamard_in_signs) {
-                    let mut rot_s = self.d_moe_in_rot.subslice(0, hidden)?;
-                    self.tq1_k.fwht_1024_mode(
-                        &self.stream,
-                        &self.d_cur,
-                        signs,
-                        &mut rot_s,
-                        hidden,
-                        1,
-                        hcfg.sign_mode,
-                        false,
-                    )?;
+                    let blk = hcfg.block_size.min(hidden);
+                    if blk == 512 {
+                        let flags = hadamard_mode_flags(hcfg.sign_mode, false);
+                        self.ops_fn[OP_FWHT_512].launch_dims(
+                            Some(&self.stream),
+                            LaunchDims {
+                                grid: [u32_of(hidden / 512)?, 1, 1],
+                                block: [256, 1, 1],
+                                shared_mem_bytes: 0,
+                            },
+                            &[
+                                self.d_cur.arg(),
+                                signs.arg(),
+                                self.d_moe_in_rot.arg(),
+                                Arg::U32(u32_of(hidden)?),
+                                Arg::U32(1),
+                                Arg::U32(flags),
+                            ],
+                        )?;
+                    } else {
+                        let mut rot_s = self.d_moe_in_rot.subslice(0, hidden)?;
+                        self.tq1_k.fwht_1024_mode(
+                            &self.stream,
+                            &self.d_cur,
+                            signs,
+                            &mut rot_s,
+                            hidden,
+                            1,
+                            hcfg.sign_mode,
+                            false,
+                        )?;
+                    }
                     &self.d_moe_in_rot
                 } else {
                     &self.d_cur
@@ -2537,12 +2651,13 @@ impl Qwen4CudaEngine {
 
             let down_x_in =
                 if let (Some(hcfg), Some(signs)) = (&self.cfg.hadamard, &moe.hadamard_down_signs) {
-                    if exp_ffn == 512 {
+                    let blk = hcfg.block_size.min(exp_ffn);
+                    if blk == 512 {
                         let flags = hadamard_mode_flags(hcfg.sign_mode, false);
                         self.ops_fn[OP_FWHT_512].launch_dims(
                             Some(&self.stream),
                             LaunchDims {
-                                grid: [1, u32_of(k_used)?, 1],
+                                grid: [u32_of(exp_ffn / 512)?, u32_of(k_used)?, 1],
                                 block: [256, 1, 1],
                                 shared_mem_bytes: 0,
                             },
@@ -2550,7 +2665,7 @@ impl Qwen4CudaEngine {
                                 self.d_moe_mid.arg(),
                                 signs.arg(),
                                 self.d_moe_mid_rot.arg(),
-                                Arg::U32(512),
+                                Arg::U32(u32_of(exp_ffn)?),
                                 Arg::U32(u32_of(k_used)?),
                                 Arg::U32(flags),
                             ],
@@ -2617,6 +2732,11 @@ impl Qwen4CudaEngine {
                 self.launch_matvec(sd, &self.d_shexp_m, &self.d_shexp_out)?;
             }
 
+            let w_scale = if self.cfg.expert_weights_scale > 0.0 {
+                self.cfg.expert_weights_scale
+            } else {
+                1.0
+            };
             self.ops_fn[OP_MOE_COMBINE].launch_dims(
                 Some(&self.stream),
                 LaunchDims::linear(u32_of(hidden)?.div_ceil(256), 256),
@@ -2629,6 +2749,7 @@ impl Qwen4CudaEngine {
                     Arg::U32(u32_of(hidden)?),
                     Arg::U32(u32_of(k_used)?),
                     Arg::U32(has_shexp),
+                    Arg::F32(w_scale),
                 ],
             )?;
 
@@ -2923,17 +3044,38 @@ impl Qwen4CudaEngine {
         )?;
         let mtp_moe_x_in =
             if let (Some(hcfg), Some(signs)) = (&self.cfg.hadamard, &mtp.moe.hadamard_in_signs) {
-                let mut rot_s = self.d_moe_in_rot.subslice(0, hidden)?;
-                self.tq1_k.fwht_1024_mode(
-                    &self.stream,
-                    &self.d_cur,
-                    signs,
-                    &mut rot_s,
-                    hidden,
-                    1,
-                    hcfg.sign_mode,
-                    false,
-                )?;
+                let blk = hcfg.block_size.min(hidden);
+                if blk == 512 {
+                    let flags = hadamard_mode_flags(hcfg.sign_mode, false);
+                    self.ops_fn[OP_FWHT_512].launch_dims(
+                        Some(&self.stream),
+                        LaunchDims {
+                            grid: [u32_of(hidden / 512)?, 1, 1],
+                            block: [256, 1, 1],
+                            shared_mem_bytes: 0,
+                        },
+                        &[
+                            self.d_cur.arg(),
+                            signs.arg(),
+                            self.d_moe_in_rot.arg(),
+                            Arg::U32(u32_of(hidden)?),
+                            Arg::U32(1),
+                            Arg::U32(flags),
+                        ],
+                    )?;
+                } else {
+                    let mut rot_s = self.d_moe_in_rot.subslice(0, hidden)?;
+                    self.tq1_k.fwht_1024_mode(
+                        &self.stream,
+                        &self.d_cur,
+                        signs,
+                        &mut rot_s,
+                        hidden,
+                        1,
+                        hcfg.sign_mode,
+                        false,
+                    )?;
+                }
                 &self.d_moe_in_rot
             } else {
                 &self.d_cur
@@ -2953,12 +3095,13 @@ impl Qwen4CudaEngine {
         )?;
         let mtp_down_x_in =
             if let (Some(hcfg), Some(signs)) = (&self.cfg.hadamard, &mtp.moe.hadamard_down_signs) {
-                if exp_ffn == 512 {
+                let blk = hcfg.block_size.min(exp_ffn);
+                if blk == 512 {
                     let flags = hadamard_mode_flags(hcfg.sign_mode, false);
                     self.ops_fn[OP_FWHT_512].launch_dims(
                         Some(&self.stream),
                         LaunchDims {
-                            grid: [1, u32_of(k_used)?, 1],
+                            grid: [u32_of(exp_ffn / 512)?, u32_of(k_used)?, 1],
                             block: [256, 1, 1],
                             shared_mem_bytes: 0,
                         },
@@ -2966,7 +3109,7 @@ impl Qwen4CudaEngine {
                             self.d_moe_mid.arg(),
                             signs.arg(),
                             self.d_moe_mid_rot.arg(),
-                            Arg::U32(512),
+                            Arg::U32(u32_of(exp_ffn)?),
                             Arg::U32(u32_of(k_used)?),
                             Arg::U32(flags),
                         ],
@@ -3023,6 +3166,11 @@ impl Qwen4CudaEngine {
             )?;
             self.launch_matvec(sd, &self.d_shexp_m, &self.d_shexp_out)?;
         }
+        let w_scale = if self.cfg.expert_weights_scale > 0.0 {
+            self.cfg.expert_weights_scale
+        } else {
+            1.0
+        };
         self.ops_fn[OP_MOE_COMBINE].launch_dims(
             Some(&self.stream),
             LaunchDims::linear(u32_of(hidden)?.div_ceil(256), 256),
@@ -3035,6 +3183,7 @@ impl Qwen4CudaEngine {
                 Arg::U32(u32_of(hidden)?),
                 Arg::U32(u32_of(k_used)?),
                 Arg::U32(has_shexp),
+                Arg::F32(w_scale),
             ],
         )?;
         self.run_hc_combine()?;
@@ -3087,6 +3236,17 @@ impl Qwen4CudaEngine {
         )?;
         let best = self.d_am_out_id.read_words_range_on(&self.stream, 0, 1)?;
         Ok(best[0])
+    }
+
+    /// Execute one native `blk.40` MTP draft step and also return full-vocabulary logits.
+    pub fn mtp_draft_step_with_logits(
+        &mut self,
+        token_id: u32,
+        mtp_pos: usize,
+    ) -> Result<(u32, Vec<f32>), Refusal> {
+        let best = self.mtp_draft_step(token_id, mtp_pos)?;
+        let logits = self.d_logits.read_on(&self.stream)?;
+        Ok((best, logits))
     }
 }
 
@@ -3240,7 +3400,13 @@ pub(crate) fn verify_moe_gemv_all_formats(ctx: &Context) -> Result<(), Refusal> 
                         .zip(x_slot.iter())
                         .map(|(&a, &b)| f64::from(a) * f64::from(b))
                         .sum();
-                    let diff = (got[slot * rows + r] - want as f32).abs();
+                    let g = got[slot * rows + r];
+                    let w = want as f32;
+                    assert!(
+                        g.is_finite() && w.is_finite(),
+                        "non-finite MoE GEMV output for {kind:?} is_down={is_down}: got={g} want={w}"
+                    );
+                    let diff = (g - w).abs();
                     if diff > max_err {
                         max_err = diff;
                     }

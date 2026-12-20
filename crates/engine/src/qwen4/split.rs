@@ -18,14 +18,15 @@
 )]
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt};
 
 use crate::Refusal;
+use crate::ffi::sys::open_nofollow_readonly;
 use crate::inkling2::shape;
 use crate::inkling2::weights::{GgmlType, GgufFile, GgufTensor, GgufValue};
 
@@ -37,36 +38,19 @@ pub const MAX_GGUF_SPLITS: usize = 64;
 /// Maximum header bytes per split shard (`64 MiB`).
 const SPLIT_HEADER_CAP: u64 = 64 << 20;
 
+/// Maximum Sovereign Engram Overlay payload size (`256 MiB`).
+const MAX_OVERLAY_BYTES: u64 = 256 << 20;
+
 fn bad(detail: impl Into<String>) -> Refusal {
     shape("qwen4 split", detail)
 }
 
-/// Open a regular file without following the final path component symlink.
+/// Open a regular file read-only without following a final symlink (`O_NOFOLLOW`)
+/// or blocking on a planted FIFO (`O_NONBLOCK`), delegating to the cross-arch
+/// `ffi::sys::open_nofollow_readonly` primitive.
 fn open_regular_nofollow(path: &Path) -> Result<File, Refusal> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(0x20000); // O_NOFOLLOW on Linux; verified below via symlink_metadata
-    // Note: macOS O_NOFOLLOW is 0x0100; rather than hardcoding OS flags, check
-    // symlink_metadata cleanly on non-Linux and open safely.
-    let _ = opts;
-    let sym = std::fs::symlink_metadata(path)
-        .map_err(|e| bad(format!("stat {}: {e}", path.display())))?;
-    if sym.file_type().is_symlink() || !sym.file_type().is_file() {
-        return Err(bad(format!(
-            "refusing non-regular or symlink GGUF path {}",
-            path.display()
-        )));
-    }
-    let mut open = OpenOptions::new();
-    open.read(true);
-    #[cfg(target_os = "linux")]
-    open.custom_flags(0x20000); // O_NOFOLLOW
-    #[cfg(target_os = "macos")]
-    open.custom_flags(0x0100); // O_NOFOLLOW
-    let file = open
-        .open(path)
-        .map_err(|e| bad(format!("open {}: {e}", path.display())))?;
+    let file = open_nofollow_readonly(path)
+        .map_err(|e| bad(format!("open nofollow {}: {e}", path.display())))?;
     let meta = file
         .metadata()
         .map_err(|e| bad(format!("fstat {}: {e}", path.display())))?;
@@ -133,7 +117,9 @@ impl SplitGguf {
     /// has a mismatched `split.no`/`split.count`, or defines a duplicate tensor.
     pub fn open(path: &Path) -> Result<Self, Refusal> {
         let f0 = open_regular_nofollow(path)?;
-        let raw0 = open_regular_nofollow(path)?;
+        let raw0 = f0
+            .try_clone()
+            .map_err(|e| bad(format!("clone fd {}: {e}", path.display())))?;
         let g0 = GgufFile::parse_with(BufReader::with_capacity(1 << 20, f0), SPLIT_HEADER_CAP)?;
 
         let split_count = g0
@@ -167,7 +153,9 @@ impl SplitGguf {
         for idx in 1..split_count {
             let p = resolve_split_path(path, idx, split_count)?;
             let f = open_regular_nofollow(&p)?;
-            let raw = open_regular_nofollow(&p)?;
+            let raw = f
+                .try_clone()
+                .map_err(|e| bad(format!("clone fd {}: {e}", p.display())))?;
             let g = GgufFile::parse_with(BufReader::with_capacity(1 << 20, f), SPLIT_HEADER_CAP)?;
             let sc = meta_uint(&g, "split.count").unwrap_or(0) as usize;
             let sn = meta_uint(&g, "split.no").unwrap_or(u64::MAX) as usize;
@@ -318,9 +306,149 @@ impl SplitGguf {
         }
         #[cfg(not(unix))]
         {
-            let _ = (file, offset, buf);
-            Err(bad("positional pread requires unix"))
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            let mut f = file
+                .try_clone()
+                .map_err(|e| bad(format!("clone shard {shard}: {e}")))?;
+            f.seek(SeekFrom::Start(offset))
+                .map_err(|e| bad(format!("seek shard {shard} @{offset}: {e}")))?;
+            f.read_exact(buf)
+                .map_err(|e| bad(format!("read shard {shard} @{offset}: {e}")))?;
+            Ok(())
         }
+    }
+
+    /// Compute a canonical, parallel-chunked domain-separated SHA-256
+    /// fingerprint across all opened shard descriptors (`SLIPSTONE-QWEN4-SPLIT-V1`).
+    ///
+    /// Uses the already-opened shard descriptors and verifies file length and
+    /// inode identity before and after hashing so concurrent file replacement or
+    /// truncation fails closed.
+    ///
+    /// # Errors
+    /// Returns [`Refusal::Shape`] if any shard cannot be read or changes mid-hash.
+    pub fn fingerprint_sha256(&self) -> Result<[u8; 32], Refusal> {
+        const CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+        const CHUNK_USIZE: usize = 16 * 1024 * 1024;
+
+        let mut root = crate::sha256::Sha256::new();
+        root.update(b"SLIPSTONE-QWEN4-SPLIT-V1\0");
+        root.update(&(self.raw_files.len() as u64).to_le_bytes());
+
+        for (shard_idx, file) in self.raw_files.iter().enumerate() {
+            let before = file
+                .metadata()
+                .map_err(|e| bad(format!("fstat shard {shard_idx}: {e}")))?;
+            let file_len = before.len();
+            let n_chunks = usize::try_from(file_len.div_ceil(CHUNK_BYTES))
+                .map_err(|_| bad("shard chunk count overflow"))?;
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .clamp(1, 8)
+                .min(n_chunks.max(1));
+
+            let mut chunk_hashes = vec![[0_u8; 32]; n_chunks];
+            if workers <= 1 || n_chunks <= 1 {
+                let cap = CHUNK_USIZE.min(usize::try_from(file_len).unwrap_or(CHUNK_USIZE));
+                let mut buf = vec![0_u8; cap];
+                for (ci, slot) in chunk_hashes.iter_mut().enumerate() {
+                    let off = (ci as u64) * CHUNK_BYTES;
+                    let take = usize::try_from((file_len - off).min(CHUNK_BYTES))
+                        .map_err(|_| Refusal::Size)?;
+                    let dst = buf.get_mut(..take).ok_or(Refusal::Size)?;
+                    self.read_exact_at(shard_idx, off, dst)?;
+                    *slot = crate::sha256::sha256(dst);
+                }
+            } else {
+                let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+                let first_err: std::sync::Mutex<Option<Refusal>> = std::sync::Mutex::new(None);
+                let results: std::sync::Mutex<Vec<(usize, [u8; 32])>> =
+                    std::sync::Mutex::new(Vec::with_capacity(n_chunks));
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| {
+                            let mut buf = vec![0_u8; CHUNK_USIZE];
+                            loop {
+                                if first_err.lock().is_ok_and(|g| g.is_some()) {
+                                    break;
+                                }
+                                let ci =
+                                    next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if ci >= n_chunks {
+                                    break;
+                                }
+                                let off = (ci as u64) * CHUNK_BYTES;
+                                let Ok(take) =
+                                    usize::try_from((file_len - off).min(CHUNK_BYTES))
+                                else {
+                                    if let Ok(mut g) = first_err.lock() {
+                                        let _ = g.get_or_insert(Refusal::Size);
+                                    }
+                                    break;
+                                };
+                                let Some(dst) = buf.get_mut(..take) else {
+                                    if let Ok(mut g) = first_err.lock() {
+                                        let _ = g.get_or_insert(Refusal::Size);
+                                    }
+                                    break;
+                                };
+                                if let Err(e) = self.read_exact_at(shard_idx, off, dst) {
+                                    if let Ok(mut g) = first_err.lock() {
+                                        let _ = g.get_or_insert(e);
+                                    }
+                                    break;
+                                }
+                                let h = crate::sha256::sha256(dst);
+                                if let Ok(mut out) = results.lock() {
+                                    out.push((ci, h));
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Ok(mut g) = first_err.lock()
+                    && let Some(e) = g.take()
+                {
+                    return Err(e);
+                }
+                if let Ok(out) = results.lock() {
+                    if out.len() != n_chunks {
+                        return Err(bad("incomplete parallel shard fingerprint"));
+                    }
+                    for &(ci, h) in out.iter() {
+                        chunk_hashes[ci] = h;
+                    }
+                } else {
+                    return Err(bad("fingerprint mutex poisoned"));
+                }
+            }
+
+            let after = file
+                .metadata()
+                .map_err(|e| bad(format!("post-hash fstat shard {shard_idx}: {e}")))?;
+            let changed = after.len() != before.len() || {
+                #[cfg(unix)]
+                {
+                    after.dev() != before.dev() || after.ino() != before.ino()
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            };
+            if changed {
+                return Err(bad(format!(
+                    "shard {shard_idx} changed during fingerprint calculation"
+                )));
+            }
+
+            root.update(&file_len.to_le_bytes());
+            root.update(&(chunk_hashes.len() as u64).to_le_bytes());
+            for h in &chunk_hashes {
+                root.update(h);
+            }
+        }
+        Ok(root.finalize())
     }
 
     /// Build a zero-VRAM host `pread` reader for `per_layer_token_embd.weight`
@@ -370,7 +498,9 @@ impl SplitGguf {
         } else {
             1.0_f32
         };
-        let file = open_regular_nofollow(&self.paths[info.shard])?;
+        let file = self.raw_files[info.shard]
+            .try_clone()
+            .map_err(|e| bad(format!("clone PLE shard fd: {e}")))?;
         let overlay = match overlay_path {
             Some(p) => Some(SovereignEngramOverlay::load(p, ple_dim, rows)?),
             None => None,
@@ -429,7 +559,7 @@ impl SovereignEngramOverlay {
     pub fn load(path: &Path, expected_dim: usize, max_rows: usize) -> Result<Self, Refusal> {
         use std::io::Read as _;
 
-        let mut file = open_regular_nofollow(path)?;
+        let file = open_regular_nofollow(path)?;
         let meta = file
             .metadata()
             .map_err(|e| bad(format!("stat overlay {}: {e}", path.display())))?;
@@ -444,7 +574,7 @@ impl SovereignEngramOverlay {
                 )));
             }
         }
-        if meta.len() > 256 * 1024 * 1024 {
+        if meta.len() > MAX_OVERLAY_BYTES {
             return Err(bad(format!(
                 "sovereign engram overlay {} exceeds 256 MiB cap ({} bytes)",
                 path.display(),
@@ -452,8 +582,15 @@ impl SovereignEngramOverlay {
             )));
         }
         let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-        file.read_to_end(&mut bytes)
+        file.take(MAX_OVERLAY_BYTES + 1)
+            .read_to_end(&mut bytes)
             .map_err(|e| bad(format!("read overlay {}: {e}", path.display())))?;
+        if (bytes.len() as u64) > MAX_OVERLAY_BYTES {
+            return Err(bad(format!(
+                "sovereign engram overlay {} grew past 256 MiB cap during read",
+                path.display()
+            )));
+        }
         if bytes.len() < 20 || bytes[0..8] != SOVEREIGN_ENGRAM_MAGIC {
             return Err(bad("invalid sovereign engram overlay magic"));
         }
@@ -593,11 +730,26 @@ impl PleTableReader {
             self.file
                 .read_exact_at(&mut raw, off)
                 .map_err(|e| bad(format!("PLE pread row {r} @{off}: {e}")))?;
+            #[cfg(not(unix))]
+            {
+                use std::io::{Read as _, Seek as _, SeekFrom};
+                let mut f = self
+                    .file
+                    .try_clone()
+                    .map_err(|e| bad(format!("PLE clone fd: {e}")))?;
+                f.seek(SeekFrom::Start(off))
+                    .map_err(|e| bad(format!("PLE seek row {r} @{off}: {e}")))?;
+                f.read_exact(&mut raw)
+                    .map_err(|e| bad(format!("PLE read row {r} @{off}: {e}")))?;
+            }
             let dst = &mut out[i * self.ple_dim..(i + 1) * self.ple_dim];
             dequant_row(self.kind, &raw, self.ple_dim, dst)?;
             if self.scale != 1.0 {
                 for v in dst.iter_mut() {
                     *v *= self.scale;
+                    if !v.is_finite() {
+                        return Err(bad(format!("non-finite scaled PLE value at row {r}")));
+                    }
                 }
             }
             if let Some(ov) = &self.overlay
@@ -605,6 +757,9 @@ impl PleTableReader {
             {
                 for (v, &d) in dst.iter_mut().zip(delta.iter()) {
                     *v += d;
+                    if !v.is_finite() {
+                        return Err(bad(format!("overlay overflow to non-finite at row {r}")));
+                    }
                 }
             }
         }
@@ -640,4 +795,113 @@ impl PleTableReader {
 #[must_use]
 pub fn tensor_ggml_type(split: &SplitGguf, name: &str) -> Option<GgmlType> {
     split.tensor(name).map(|t| t.tensor.ggml_type())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unit tests")]
+mod tests {
+    use super::*;
+
+    fn write_overlay(path: &Path, dim: u32, entries: &[(u32, Vec<f32>)], mode: u32) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&SOVEREIGN_ENGRAM_MAGIC);
+        buf.extend_from_slice(&1_u32.to_le_bytes());
+        buf.extend_from_slice(&dim.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (row, vals) in entries {
+            buf.extend_from_slice(&row.to_le_bytes());
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        std::fs::write(path, &buf).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    #[test]
+    fn overlay_loader_enforces_mode_symlink_header_uniqueness_and_finiteness() {
+        let dir = std::env::temp_dir().join(format!("slipstone-ov-neg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Valid 0600 overlay passes.
+        let good = dir.join("good.slipengr");
+        write_overlay(&good, 4, &[(0, vec![1.0, 2.0, 3.0, 4.0])], 0o600);
+        let ov = SovereignEngramOverlay::load(&good, 4, 8).unwrap();
+        assert_eq!(ov.len(), 1);
+        assert_eq!(ov.delta(0).unwrap(), &[1.0, 2.0, 3.0, 4.0]);
+
+        // 2. Loose 0644 permissions rejected on Unix.
+        #[cfg(unix)]
+        {
+            let loose = dir.join("loose.slipengr");
+            write_overlay(&loose, 4, &[(0, vec![0.0; 4])], 0o644);
+            assert!(SovereignEngramOverlay::load(&loose, 4, 8).is_err());
+
+            // 3. Symlink rejected fail-closed.
+            let link = dir.join("link.slipengr");
+            std::os::unix::fs::symlink(&good, &link).unwrap();
+            assert!(SovereignEngramOverlay::load(&link, 4, 8).is_err());
+        }
+
+        // 4. Bad magic, dim mismatch, duplicate row, out-of-bounds row, NaN delta.
+        let bad_magic = dir.join("bad_magic.slipengr");
+        std::fs::write(&bad_magic, b"BADMAGIC123456789012").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&bad_magic, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(SovereignEngramOverlay::load(&bad_magic, 4, 8).is_err());
+        assert!(SovereignEngramOverlay::load(&good, 8, 8).is_err());
+
+        let dup = dir.join("dup.slipengr");
+        write_overlay(&dup, 4, &[(1, vec![0.0; 4]), (1, vec![1.0; 4])], 0o600);
+        assert!(SovereignEngramOverlay::load(&dup, 4, 8).is_err());
+
+        let oob = dir.join("oob.slipengr");
+        write_overlay(&oob, 4, &[(9, vec![0.0; 4])], 0o600);
+        assert!(SovereignEngramOverlay::load(&oob, 4, 8).is_err());
+
+        let nan = dir.join("nan.slipengr");
+        write_overlay(&nan, 4, &[(0, vec![f32::NAN, 0.0, 0.0, 0.0])], 0o600);
+        assert!(SovereignEngramOverlay::load(&nan, 4, 8).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ple_gather_rejects_post_overlay_overflow_to_infinity() {
+        let dir = std::env::temp_dir().join(format!("slipstone-ple-ovf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let table_path = dir.join("table.bin");
+        let mut raw = Vec::new();
+        for _ in 0..4 {
+            raw.extend_from_slice(&3.0e38_f32.to_le_bytes());
+        }
+        std::fs::write(&table_path, &raw).unwrap();
+        let ov_path = dir.join("ov.slipengr");
+        write_overlay(&ov_path, 4, &[(0, vec![3.0e38_f32; 4])], 0o600);
+        let ov = SovereignEngramOverlay::load(&ov_path, 4, 1).unwrap();
+        let reader = PleTableReader {
+            file: open_regular_nofollow(&table_path).unwrap(),
+            base_offset: 0,
+            kind: Qwen4QuantKind::F32,
+            ple_dim: 4,
+            rows: 1,
+            row_bytes: 16,
+            scale: 1.0,
+            overlay: Some(ov),
+        };
+        let mut out = [0.0_f32; 4];
+        assert!(reader.gather_rows_into(&[0], &mut out).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

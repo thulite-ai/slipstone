@@ -22,7 +22,7 @@ Always size `--ctx-size` to your available memory. CUDA `serve` and Inkling Meta
 
 | Model | Backend | `--ctx-size` | Extras | Observed memory | Tested hardware |
 |---|---|---:|---|---:|---|
-| **Qwen4-35B-A3B** (`UD-IQ2_XS` split GGUF, `qwen4exp`) | CUDA (`f16` QSA KV + `0`-VRAM `pread` PLE) | `2,048` | Arena-packed Sparse MoE trunk; optional `--mtp` (`blk.40` `+464 MiB`) | **`11.60 GiB`** trunk (`11,879 MiB`) / **`12.05 GiB`** with `--mtp` | RTX 5070 Ti 16 GB |
+| **Qwen4-35B-A3B** (`UD-IQ2_XS` split GGUF, `qwen4exp`) | CUDA (`f16` QSA KV + `0`-VRAM `pread` PLE) | `2,048` (`serve` default `16,384`) | Arena-packed Sparse MoE trunk; optional preloaded `--mtp` (`blk.40` `+464 MiB`) | **`11.60 GiB`** trunk (`11,879 MiB`) / **`12.05 GiB`** with `--mtp` | RTX 5070 Ti 16 GB (Metal 4 verified on synthetic 4L+MTP fixture) |
 | **Ternary-Bonsai-2.5-27B** | CUDA (`q4_0` KV) | `262,144` | MTP `d=7`, `--prefix-slots 4` | **`13.46 GiB`** peak VRAM (`13,783 MiB`) | RTX 5070 Ti 16 GB, driver `620.85.02` |
 | **Ternary-Bonsai-2.5-27B** | CUDA (`q4_0` KV) | `262,144` | Plain (`--draft-len 0`), `--prefix-slots 4` | **`13.53 GiB`** peak VRAM (`13,855 MiB`) | RTX 5070 Ti 16 GB |
 | **Ternary-Bonsai-2.5-27B** | Metal 4 (`q4_0` KV) | `65,536` | Native `PTQ1_0` + Metal 4 MPP + `blk.64` MTP (`d=7`), `--prefix-ram-mib 512` | **`7.36 GiB`** GPU buffers (`7.82–7.96 GiB` `phys_footprint`; `19,584 B/tok` KV) | Apple M6 Mac mini 32 GiB (pre-M5 `Apple 7–9` Macs fall back to MSL 3.2 `simdgroup_half8x8`, unbenchmarked) |
@@ -49,10 +49,10 @@ In `0.4.0` on Apple M6, Metal 4 MPP Flash-SDPA and opt-in `--tree-draft` (`Twig`
 
 ### CLI default context windows (when `--ctx-size` is omitted)
 
-| Command | Bonsai (CUDA) | Bonsai (Metal 4) | Inkling (CUDA) | Inkling (Metal 4) |
-|---|---:|---:|---:|---:|
-| `slipstone serve` | `262,144` | `65,536` | `262,144` | `262,144` |
-| `slipstone run` | `32,768` | `32,768` | `131,072` | `262,144` |
-| `slipstone bench` | `262,144` | `32,768` | `131,072` | `262,144` |
+| Command | Qwen4-35B-A3B (CUDA / Metal 4) | Bonsai (CUDA) | Bonsai (Metal 4) | Inkling (CUDA) | Inkling (Metal 4) |
+|---|---:|---:|---:|---:|---:|
+| `slipstone serve` | `16,384` | `262,144` | `65,536` | `262,144` | `262,144` |
+| `slipstone run` | `4,096` | `32,768` | `32,768` | `131,072` | `262,144` |
+| `slipstone bench` | `4,096` | `262,144` | `32,768` | `131,072` | `262,144` |
 
 See [docs/benchmarks.md](benchmarks.md) for full throughput, prefill, needle, and prefix-cache numbers.

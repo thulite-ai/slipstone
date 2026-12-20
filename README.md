@@ -2,7 +2,7 @@
 
 **slipstone** is a standalone GPU inference engine written in pure Rust for **NVIDIA CUDA** (Linux x86_64, `sm_80+`, driver CUDA 11.8+) and **Apple Silicon Metal 4** (macOS arm64). One `cargo build --release` produces a single binary with zero crates.io dependencies, zero `build.rs` scripts, no Python runtime, no C/C++ wrapper, and no CUDA toolkit or Xcode project.
 
-`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/models`, `/v1/stats`, and `/health`) with per-request sampling, bounded `logprobs` (`top_logprobs: 0..=20` across Bonsai, Loyal 6GB, Nanbeige4.3-3B, and Inkling 2 Mini on CUDA & Metal 4), token-ID control framing, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, standalone or co-hosted packed-varlen GPU `EmbeddingGemma-2` embeddings (CUDA Tensor Core & Metal 4 MPP BF16 GEMM, Matryoshka `dimensions`, `float`/`base64`), a bounded FIFO queue with client disconnect cancellation (between prefill chunks on Metal and Nanbeige and between decode steps), prefix-preserving inline `<think>` multi-turn & post-generation full-turn KV/GDN prefix caching with optional `.slipsnap` (`SinkState` + `KVTC`) compression, disk hibernation (`--snapshot-dir`), `X-Slipstone-Scope` isolation, SafeKV cache policies (`X-Slipstone-Cache-Policy`, `--public-system-cache`, `--prefix-timing-floor-ms`), per-request hot-swap LoRA adapters (`X-Slipstone-Adapter`, `--adapter-dir`), opt-in zero-weight pipelined early-loop self-speculation (`--early-loop-draft` on 2-loop Nanbeige), `--deterministic` (`SamePath`) serving on Bonsai, Loyal 6GB, and Nanbeige4.3-3B, opt-in supply-chain metadata scanning (`slipstone scan`, `--scan-policy`), opt-in token-ID session resume (`--max-sessions`) with optional watermark soft context rollover (`--soft-reset-watermark`, `--soft-reset-keep-tail`), `X-Slipstone-Usage` metering headers, optional off-by-default `x402` v2 payment middleware (`--x402-*`), and graceful `SIGINT`/`SIGTERM` shutdown.
+`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/models`, `/v1/stats`, and `/health`) with per-request sampling, bounded `logprobs` (`top_logprobs: 0..=20` across Qwen4-35B-A3B, Bonsai, Loyal 6GB, Nanbeige4.3-3B, and Inkling 2 Mini on CUDA & Metal 4), token-ID control framing, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, standalone or co-hosted packed-varlen GPU `EmbeddingGemma-2` embeddings (CUDA Tensor Core & Metal 4 MPP BF16 GEMM, Matryoshka `dimensions`, `float`/`base64`), a bounded FIFO queue with client disconnect cancellation (between prefill chunks on Metal and Nanbeige and between decode steps), prefix-preserving inline `<think>` multi-turn & post-generation full-turn KV/GDN prefix caching with optional `.slipsnap` (`SinkState` + `KVTC`) compression, disk hibernation (`--snapshot-dir`), `X-Slipstone-Scope` isolation, SafeKV cache policies (`X-Slipstone-Cache-Policy`, `--public-system-cache`, `--prefix-timing-floor-ms`), per-request hot-swap LoRA adapters (`X-Slipstone-Adapter`, `--adapter-dir`), opt-in zero-weight pipelined early-loop self-speculation (`--early-loop-draft` on 2-loop Nanbeige), `--deterministic` (`SamePath`) serving on Qwen4-35B-A3B, Bonsai, Loyal 6GB, and Nanbeige4.3-3B, opt-in supply-chain metadata scanning (`slipstone scan`, `--scan-policy`), opt-in token-ID session resume (`--max-sessions`) with optional watermark soft context rollover (`--soft-reset-watermark`, `--soft-reset-keep-tail`), `X-Slipstone-Usage` metering headers, optional off-by-default `x402` v2 payment middleware (`--x402-*`), and graceful `SIGINT`/`SIGTERM` shutdown.
 
 ## 1. Install and verify (no GPU required)
 
@@ -49,7 +49,7 @@ Exits `0` when a supported NVIDIA (`sm_80+`) or Apple Metal 4 GPU is usable, or 
 
 | Model | Backends | Download | Disk | Recommended `--ctx-size` | Measured memory |
 |---|---|---:|---:|---:|---:|
-| **Qwen4-35B-A3B** (Alibaba Cloud, hybrid GDN + QSA Sparse MoE + zero-VRAM PLE Engram + `blk.40` MTP) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `22.7 GiB` split GGUF (`UD-IQ2_XS`, 2 shards) | `22.7 GiB` (direct) | `2048–32768` (`blk.1` PLE streamed via host `pread`, `0` VRAM) | `11.60 GiB` CUDA trunk / `12.05 GiB` with `--mtp` (`93.5–99.0 tok/s` RTX 5070 Ti) |
+| **Qwen4-35B-A3B** (Alibaba Cloud, hybrid GDN + QSA Sparse MoE + zero-VRAM PLE Engram) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `22.7 GiB` split GGUF (`UD-IQ2_XS`, 2 shards) | `22.7 GiB` (direct) | `2048` measured CUDA (`serve` default `16384`; `blk.1` PLE streamed via host `pread`, `0` VRAM) | `11.60 GiB` CUDA trunk / `12.05 GiB` with preloaded `--mtp` at `ctx=2048` (`93.5–99.0 tok/s` RTX 5070 Ti; Metal 4 verified on synthetic 4L+MTP fixture) |
 | **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.8 GiB` GGUF | `5.8 GiB` | `262144` CUDA / `65536` Metal | `13.46 GiB` CUDA (262K) / `7.36 GiB` Metal GPU buffers (64K, MTP) |
 | **Loyal 6GB** (LoyalAI, `TQ1_0` + `explicit-post` Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.74 GiB` GGUF (`6.16 GB`) | `5.74 GiB` | `4096` measured (`18.0 KiB/tok` KV) | `6.26 GiB` (640 ctx) / `6.32 GiB` (4K ctx) CUDA / `6.16 GiB` Metal GPU buffers (4K ctx) |
 | **Nanbeige4.3-3B** (Nanbeige, `22×2` Looped Transformer + optional `DFlash2`) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `2.7 GiB` `Q4_K_M` GGUF (+ `491 MiB` `DFlash2`) | `2.7–3.2 GiB` | `32768` serve default (`65536` fits 16 GB CUDA via `--kv-quant q8_0`) | `3.85 GiB` FP16 / `3.53 GiB` `q8_0` CUDA (`8.48 GiB` @ 64K `q8_0`) / `3.81 GiB` FP16 / `3.49 GiB` `q8_0` Metal (4K + `DFlash2`) |
@@ -66,13 +66,16 @@ See [docs/models.md](docs/models.md) for `hf` installation, `curl` alternatives,
 ### Qwen4-35B-A3B (hybrid GDN + QSA Sparse MoE + zero-VRAM PLE Engram, CUDA or Metal 4)
 
 ```sh
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  --include "UD-IQ2_XS/*" --local-dir models/qwen4-35b-a3b
+
 # Auto-detects general.architecture = "qwen4exp" and split GGUF shards (00001-of-00002, ...);
 # streams the 20.48B blk.1 PLE Engram table from disk/page cache (0 GPU VRAM).
-# Optional: --mtp (loads embedded blk.40 native MTP), --engram-overlay <0700-file.slipengr>,
-# --adapter-dir <0700-dir> (hot-swap QSA LoRA via X-Slipstone-Adapter).
+# Optional: --engram-overlay <0700-file.slipengr>, --adapter-dir <0700-dir> (hot-swap QSA LoRA
+# via X-Slipstone-Adapter), --mtp (preloads blk.40 MTP weights for engine API; serve decodes trunk).
 ./target/release/slipstone serve \
-  --model models/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf \
-  --ctx-size 8192 --mtp
+  --model models/qwen4-35b-a3b/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf \
+  --ctx-size 8192
 ```
 
 ### Ternary-Bonsai-2.5-27B (NVIDIA CUDA or Apple Metal 4)
@@ -224,6 +227,8 @@ Run `slipstone help <command>` for flags (passing an unknown flag prints the bac
 
 All throughput numbers use the identical client wall clock via [benchmarks/run_public_bench.py](benchmarks/run_public_bench.py) (CUDA and Inkling reports from `0.2.1`; Bonsai Metal 4 measured on Apple M6). Full tables, caveats, and raw JSON reports live in [docs/benchmarks.md](docs/benchmarks.md) and [benchmarks/results/](benchmarks/results/).
 
+- **Qwen4-35B-A3B (`qwen4exp`, 4-stream Hyper-Connections + 30 GDN + 10 QSA + 256E-top8 Sparse MoE + zero-VRAM host `pread` PLE Engram):** On real 24 GB (`22.7 GiB`) two-shard `Qwen4-35B-A3B-UD-IQ2_XS` on **NVIDIA RTX 5070 Ti CUDA** (`ctx = 2048`): loads in `17.9–18.5 s` (`11.60 GiB` VRAM trunk / `12.05 GiB` with preloaded `blk.40` MTP, `0` VRAM for the 20.48B `blk.1` PLE table, `307 MiB` host RSS), prefill **`96.8–98.8 tok/s`**, greedy decode **`93.5–99.0 tok/s`**, exact step-0 top-5 and exact output parity vs `llama.cpp-qwen4`, and 2-for-2 exact token match from the `blk.40` MTP engine API (`mtp_draft_step`). Both NVIDIA CUDA PTX and Apple M6 Metal 4 MSL are additionally verified end-to-end against the `f64` CPU reference oracle on a synthetic 4-layer + `blk.4` MTP `TQ1_0` + `explicit-post` Hadamard + `SLIPENGR` overlay + sparse QSA (with tail) + rank-4 hot-swap QSA LoRA checkpoint (`0` errors under `compute-sanitizer --tool memcheck`).
+
 - **Ternary-Bonsai-2.5-27B on RTX 5070 Ti 16 GB (CUDA, 262K ctx, `q4_0` KV, sampled):** **298.3 tok/s** median decode with MTP (`d=7`) vs **103.2 tok/s** slipstone plain (`d=0`) vs **99.1 tok/s** Prism ML `llama-server` (`prism-b12232`, no MTP); `3,081 tok/s` 4K prefill (`1.50x`); `3/3` needles to 66K; **`793 MiB` less peak VRAM** (`13.46` vs `14.23 GiB`).
 
 <p align="center"><img src="docs/assets/bench-bonsai-5070ti-1600x900.png" alt="slipstone 0.2.1 Bonsai-2.5-27B on RTX 5070 Ti CUDA (equal client wall clock): 298.3 tok/s MTP median vs 103.2 plain vs 99.1 llama.cpp, 3,081 tok/s 4K prefill, 793 MiB less peak VRAM" width="760"></p>
@@ -249,7 +254,7 @@ All throughput numbers use the identical client wall clock via [benchmarks/run_p
 
 ## Limitations
 
-- **Five open model families:** Ternary-Bonsai-2.5-27B (CUDA and Metal 4), Loyal 6GB (`LoyalAI/loyal-6gb`, CUDA and Metal 4), Nanbeige4.3-3B (`22×2` Looped Transformer + `DFlash2`, CUDA and Metal 4), Inkling 2 Mini (Metal 4 and CUDA), and EmbeddingGemma-2 (CUDA, Metal 4, and CPU SIMD). Adding a new architecture means writing its PTX/MSL kernels and forward pass in Rust; there is no generic graph interpreter.
+- **Six open model families:** Qwen4-35B-A3B (CUDA verified on live `UD-IQ2_XS` + synthetic `TQ1_0`/MTP; Metal 4 verified on synthetic 4-layer + MTP fixture), Ternary-Bonsai-2.5-27B (CUDA and Metal 4), Loyal 6GB (`LoyalAI/loyal-6gb`, CUDA and Metal 4), Nanbeige4.3-3B (`22×2` Looped Transformer + `DFlash2`, CUDA and Metal 4), Inkling 2 Mini (Metal 4 and CUDA), and EmbeddingGemma-2 (CUDA, Metal 4, and CPU SIMD). Adding a new architecture means writing its PTX/MSL kernels and forward pass in Rust; there is no generic graph interpreter.
 - **Platforms:** Linux x86_64 with NVIDIA `sm_80+` and macOS arm64 with Apple Silicon Metal 4. No native Windows, AMD ROCm, Intel, Vulkan, or multi-GPU tensor parallelism.
 - **Concurrency:** one generation runs on the GPU at a time (no continuous batching); concurrent requests wait in the bounded FIFO queue.
 - **Parsers & network:** HTTP, JSON, GGUF, safetensors, `Modelfile`, LoRA, PNG, JPEG, `.sliptrace`, and `.slipsnap` readers are safe Rust, fail closed with unit tests, and run a 10,000-mutation CI adversarial harness (`tests/fuzz_corpus.rs`) plus standalone `cargo-fuzz` targets (`fuzz/`), though continuous 24/7 cloud fuzzing (OSS-Fuzz) is not yet enabled. Plain HTTP only; put TLS in front off loopback ([docs/deploy.md](docs/deploy.md)).

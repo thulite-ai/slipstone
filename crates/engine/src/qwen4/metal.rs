@@ -289,18 +289,19 @@ struct MetalMtp {
     d_h_nextn: Buffer,
 }
 
+struct ZeroizingMetalBuf(Buffer);
+
+impl Drop for ZeroizingMetalBuf {
+    fn drop(&mut self) {
+        let _ = self.0.zero();
+    }
+}
+
 struct MetalLoraPair {
     rank: usize,
     scale: f32,
-    a: Buffer,
-    b: Buffer,
-}
-
-impl Drop for MetalLoraPair {
-    fn drop(&mut self) {
-        let _ = self.a.zero();
-        let _ = self.b.zero();
-    }
+    a: ZeroizingMetalBuf,
+    b: ZeroizingMetalBuf,
 }
 
 #[derive(Default)]
@@ -355,6 +356,7 @@ pub struct Qwen4MetalEngine {
     cfg: Qwen4Config,
     ctx_limit: usize,
     used_bytes: u64,
+    model_fingerprint: Option<[u8; 32]>,
     pipes: Vec<Pipeline>,
     luts: MetalLuts,
     ple_reader: Option<PleTableReader>,
@@ -563,7 +565,35 @@ impl Qwen4MetalEngine {
         engram_overlay: Option<&Path>,
         load_mtp: bool,
     ) -> Result<Self, Refusal> {
+        Self::load_inner(dev, gguf_path, ctx_limit, engram_overlay, load_mtp, false)
+    }
+
+    /// Load onto Apple Silicon Metal 4 and compute the canonical parallel-chunked
+    /// split-GGUF SHA-256 fingerprint (`X-Slipstone-Base-Digest`) over the pinned fds.
+    pub fn load_for_serve(
+        dev: Device,
+        gguf_path: &Path,
+        ctx_limit: usize,
+        engram_overlay: Option<&Path>,
+        load_mtp: bool,
+    ) -> Result<Self, Refusal> {
+        Self::load_inner(dev, gguf_path, ctx_limit, engram_overlay, load_mtp, true)
+    }
+
+    fn load_inner(
+        dev: Device,
+        gguf_path: &Path,
+        ctx_limit: usize,
+        engram_overlay: Option<&Path>,
+        load_mtp: bool,
+        compute_digest: bool,
+    ) -> Result<Self, Refusal> {
         let split = SplitGguf::open(gguf_path)?;
+        let model_fingerprint = if compute_digest {
+            Some(split.fingerprint_sha256()?)
+        } else {
+            None
+        };
         let cfg = Qwen4Config::from_split_gguf(&split)?;
         if ctx_limit == 0 || ctx_limit > cfg.context_length {
             return Err(bad(format!(
@@ -842,10 +872,18 @@ impl Qwen4MetalEngine {
         let exp_ffn = cfg.expert_ffn_dim.max(1);
         let sh_ffn = cfg.shared_expert_ffn_dim.max(1);
         let max_sel = cfg.indexer_top_k + cfg.indexer_kpool.max(4);
+        let idx_q_elems = cfg
+            .indexer_n_head
+            .checked_mul(cfg.indexer_head_size)
+            .ok_or(Refusal::Size)?
+            .max(1);
+        let rope_elems = cfg.rope_dim.max(256);
+        let moe_logit_elems = cfg.expert_count.max(1);
+        let moe_topk_elems = k_used.max(16);
         let qsa_lora = (0..qsa_n).map(|_| MetalQsaLora::default()).collect();
 
         let d_lora_tmp = alloc_buf(&dev, 256 * 4, &mut total)?;
-        let d_rope_cs = alloc_buf(&dev, 256 * 4, &mut total)?;
+        let d_rope_cs = alloc_buf(&dev, rope_elems * 4, &mut total)?;
         let d_tok_emb = alloc_buf(&dev, hidden * 4, &mut total)?;
         let d_res_hc = alloc_buf(&dev, hc_dim * 4, &mut total)?;
         let d_xn = alloc_buf(&dev, hc_dim * 4, &mut total)?;
@@ -877,13 +915,13 @@ impl Qwen4MetalEngine {
         let d_qsa_q = alloc_buf(&dev, nh * hd * 4, &mut total)?;
         let d_qsa_gate = alloc_buf(&dev, nh * hd * 4, &mut total)?;
         let d_qsa_attn = alloc_buf(&dev, nh * hd * 4, &mut total)?;
-        let d_idx_q_raw = alloc_buf(&dev, 2048 * 4, &mut total)?;
-        let d_idx_q_norm = alloc_buf(&dev, 2048 * 4, &mut total)?;
+        let d_idx_q_raw = alloc_buf(&dev, idx_q_elems * 4, &mut total)?;
+        let d_idx_q_norm = alloc_buf(&dev, idx_q_elems * 4, &mut total)?;
         let d_idx_scores = alloc_buf(&dev, max_blocks * 4, &mut total)?;
         let d_idx_sel = alloc_buf(&dev, max_sel * 4, &mut total)?;
-        let d_moe_logits = alloc_buf(&dev, 512 * 4, &mut total)?;
-        let d_moe_ids = alloc_buf(&dev, 16 * 4, &mut total)?;
-        let d_moe_weights = alloc_buf(&dev, 16 * 4, &mut total)?;
+        let d_moe_logits = alloc_buf(&dev, moe_logit_elems * 4, &mut total)?;
+        let d_moe_ids = alloc_buf(&dev, moe_topk_elems * 4, &mut total)?;
+        let d_moe_weights = alloc_buf(&dev, moe_topk_elems * 4, &mut total)?;
         let d_moe_in_rot = alloc_buf(&dev, hidden * 4, &mut total)?;
         let d_moe_gate = alloc_buf(&dev, k_used * exp_ffn * 4, &mut total)?;
         let d_moe_up = alloc_buf(&dev, k_used * exp_ffn * 4, &mut total)?;
@@ -905,6 +943,7 @@ impl Qwen4MetalEngine {
             cfg,
             ctx_limit,
             used_bytes: total,
+            model_fingerprint,
             pipes,
             luts,
             ple_reader,
@@ -987,6 +1026,12 @@ impl Qwen4MetalEngine {
         &self.cfg
     }
 
+    /// Canonical split-GGUF SHA-256 fingerprint when loaded via [`Self::load_for_serve`].
+    #[must_use]
+    pub const fn model_fingerprint(&self) -> Option<[u8; 32]> {
+        self.model_fingerprint
+    }
+
     /// Configured context length ceiling.
     #[must_use]
     pub const fn ctx_limit(&self) -> usize {
@@ -1056,13 +1101,32 @@ impl Qwen4MetalEngine {
         if rank == 0 || rank > 256 || !scale.is_finite() {
             return Err(bad(format!("invalid LoRA rank={rank} scale={scale}")));
         }
-        let mut sink = 0_u64;
-        let pair = MetalLoraPair {
-            rank,
-            scale,
-            a: upload_f32s(&self.dev, a_host, &mut sink)?,
-            b: upload_f32s(&self.dev, b_host, &mut sink)?,
+        let hidden = self.cfg.hidden_size;
+        let q_out = self.cfg.attn_heads * 2 * self.cfg.attn_head_dim;
+        let kv_out = self.cfg.attn_kv_heads * self.cfg.attn_head_dim;
+        let o_in = self.cfg.attn_heads * self.cfg.attn_head_dim;
+        let (want_in, want_out) = match target {
+            "q" => (hidden, q_out),
+            "k" | "v" => (hidden, kv_out),
+            "o" => (o_in, hidden),
+            _ => return Err(bad(format!("unknown QSA LoRA target {target:?}"))),
         };
+        let want_a = rank.checked_mul(want_in).ok_or(Refusal::Size)?;
+        let want_b = want_out.checked_mul(rank).ok_or(Refusal::Size)?;
+        if a_host.len() != want_a || b_host.len() != want_b {
+            return Err(bad(format!(
+                "QSA LoRA target {target:?} lens ({},{}) != ({want_a},{want_b})",
+                a_host.len(),
+                b_host.len()
+            )));
+        }
+        if !a_host.iter().all(|v| v.is_finite()) || !b_host.iter().all(|v| v.is_finite()) {
+            return Err(bad(format!("QSA LoRA target {target:?} contains non-finite weights")));
+        }
+        let mut sink = 0_u64;
+        let a = ZeroizingMetalBuf(upload_f32s(&self.dev, a_host, &mut sink)?);
+        let b = ZeroizingMetalBuf(upload_f32s(&self.dev, b_host, &mut sink)?);
+        let pair = MetalLoraPair { rank, scale, a, b };
         let dst = &mut self.qsa_lora[qsa_slot];
         match target {
             "q" => dst.q = Some(pair),
@@ -1116,6 +1180,24 @@ impl Qwen4MetalEngine {
                     adapter.name, pair.layer, pair.target, pair.in_dim, pair.out_dim
                 )));
             }
+            let want_a = pair.rank.checked_mul(want_in).ok_or(Refusal::Size)?;
+            let want_b = want_out.checked_mul(pair.rank).ok_or(Refusal::Size)?;
+            if pair.a.len() != want_a || pair.b.len() != want_b {
+                return Err(bad(format!(
+                    "LoRA adapter {} layer {} {:?} buffer lens ({},{}) != ({want_a},{want_b})",
+                    adapter.name,
+                    pair.layer,
+                    pair.target,
+                    pair.a.len(),
+                    pair.b.len()
+                )));
+            }
+            if !pair.a.iter().all(|v| v.is_finite()) || !pair.b.iter().all(|v| v.is_finite()) {
+                return Err(bad(format!(
+                    "LoRA adapter {} layer {} {:?} contains non-finite weights",
+                    adapter.name, pair.layer, pair.target
+                )));
+            }
         }
 
         let mut next: Vec<MetalQsaLora> = (0..self.qsa_lora.len())
@@ -1124,11 +1206,13 @@ impl Qwen4MetalEngine {
         let mut sink = 0_u64;
         for pair in &adapter.pairs {
             let slot = self.cfg.qsa_slot(pair.layer).ok_or_else(|| bad("qsa slot"))?;
+            let a = ZeroizingMetalBuf(upload_f32s(&self.dev, &pair.a, &mut sink)?);
+            let b = ZeroizingMetalBuf(upload_f32s(&self.dev, &pair.b, &mut sink)?);
             let dev_pair = MetalLoraPair {
                 rank: pair.rank,
                 scale: pair.scale,
-                a: upload_f32s(&self.dev, &pair.a, &mut sink)?,
-                b: upload_f32s(&self.dev, &pair.b, &mut sink)?,
+                a,
+                b,
             };
             match pair.target {
                 LoraTarget::QProj => next[slot].q = Some(dev_pair),
@@ -1251,7 +1335,7 @@ impl Qwen4MetalEngine {
             block: [256, 1, 1],
             args: &[
                 Arg::Buffer(x),
-                Arg::Buffer(&p.a),
+                Arg::Buffer(&p.a.0),
                 Arg::Buffer(&self.d_lora_tmp),
                 Arg::Bytes(&params),
             ],
@@ -1263,7 +1347,7 @@ impl Qwen4MetalEngine {
             block: [256, 1, 1],
             args: &[
                 Arg::Buffer(&self.d_lora_tmp),
-                Arg::Buffer(&p.b),
+                Arg::Buffer(&p.b.0),
                 Arg::Buffer(y),
                 Arg::Bytes(&params),
             ],
@@ -1544,7 +1628,17 @@ impl Qwen4MetalEngine {
             self.enc_matvec(batch, sd, &self.d_shexp_m, &self.d_shexp_out)?;
         }
 
-        let p_cb = pack_u32s(&[u32_of(hidden)?, u32_of(k_used)?, has_shexp]);
+        let w_scale = if self.cfg.expert_weights_scale > 0.0 {
+            self.cfg.expert_weights_scale
+        } else {
+            1.0
+        };
+        let p_cb = pack_u32s(&[
+            u32_of(hidden)?,
+            u32_of(k_used)?,
+            has_shexp,
+            w_scale.to_bits(),
+        ]);
         batch.dispatch(&RawDispatch {
             pipeline: &self.pipes[P_MOE_COMBINE],
             grid: [u32_of(hidden)?.div_ceil(256), 1, 1],
@@ -2072,6 +2166,9 @@ impl Qwen4MetalEngine {
         if mtp_pos >= self.ctx_limit {
             return Err(bad(format!("MTP pos {mtp_pos} >= ctx_limit {}", self.ctx_limit)));
         }
+        if (token_id as usize) >= self.cfg.vocab_size {
+            return Err(bad(format!("MTP token_id {token_id} >= vocab {}", self.cfg.vocab_size)));
+        }
         let hidden = self.cfg.hidden_size;
         let hc = self.cfg.hc_mult;
         let hc_dim = self.cfg.hc_dim();
@@ -2285,5 +2382,16 @@ impl Qwen4MetalEngine {
         self.enc_argmax(&mut batch)?;
         let _ = batch.finish()?;
         download_u32(&self.d_am_out_id)
+    }
+
+    /// Execute one native `blk.40` MTP draft step and also return full-vocabulary logits.
+    pub fn mtp_draft_step_with_logits(
+        &mut self,
+        token_id: u32,
+        mtp_pos: usize,
+    ) -> Result<(u32, Vec<f32>), Refusal> {
+        let best = self.mtp_draft_step(token_id, mtp_pos)?;
+        let logits = download_f32s(&self.d_logits, self.cfg.vocab_size)?;
+        Ok((best, logits))
     }
 }

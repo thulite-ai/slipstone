@@ -33,8 +33,14 @@ use super::split::{SplitGguf, meta_uint};
 pub const MAX_QWEN4_LAYERS: usize = 128;
 /// Hard ceiling on Hyper-Connection parallel residual streams.
 pub const MAX_HC_STREAMS: usize = 16;
-/// Hard ceiling on routed MoE experts.
+/// Hard ceiling on routed MoE experts (`q4m_moe_router_topk_softmax` & `gdn_k`).
 pub const MAX_MOE_EXPERTS: usize = 512;
+/// Hard ceiling on active MoE experts selected per token.
+pub const MAX_MOE_TOPK: usize = 16;
+/// Hard ceiling on attention and indexer head widths in PTX & MSL register kernels.
+pub const MAX_HEAD_DIM: usize = 256;
+/// Hard ceiling on flattened QSA indexer query width (`indexer_n_head * indexer_head_size`).
+pub const MAX_INDEXER_Q_WIDTH: usize = 16_384;
 /// Hard ceiling on PLE n-gram width (`<= 8`).
 pub const MAX_PLE_NGRAM: usize = 8;
 /// Hard ceiling on PLE hash heads (`<= 64`).
@@ -264,8 +270,18 @@ impl Qwen4Config {
                 .ok_or_else(|| bad(format!("missing f32 {key}")))
         };
 
+        let opt_usize = |suffix: &str, default: usize| -> Result<usize, Refusal> {
+            let key = format!("qwen4exp.{suffix}");
+            if g.meta(&key).is_none() {
+                return Ok(default);
+            }
+            let v = meta_uint(g, &key)
+                .ok_or_else(|| bad(format!("malformed unsigned integer metadata {key}")))?;
+            usize::try_from(v).map_err(|_| bad(format!("{key} overflow: {v}")))
+        };
+
         let block_count = req_usize("block_count")?;
-        let mtp_layers = meta_uint(g, "qwen4exp.nextn_predict_layers").unwrap_or(0) as usize;
+        let mtp_layers = opt_usize("nextn_predict_layers", 0)?;
         if mtp_layers > 1 || block_count <= mtp_layers || block_count > MAX_QWEN4_LAYERS {
             return Err(bad(format!(
                 "invalid block_count={block_count}, nextn_predict_layers={mtp_layers}"
@@ -277,7 +293,9 @@ impl Qwen4Config {
         let emb = split
             .tensor("token_embd.weight")
             .ok_or_else(|| bad("missing token_embd.weight"))?;
-        if emb.tensor.dims().len() != 2 || emb.tensor.dims()[0] as usize != hidden_size {
+        if emb.tensor.dims().len() != 2
+            || usize::try_from(emb.tensor.dims()[0]).ok() != Some(hidden_size)
+        {
             return Err(bad(format!(
                 "token_embd.weight dims {:?} disagree with hidden_size={hidden_size}",
                 emb.tensor.dims()
@@ -292,8 +310,13 @@ impl Qwen4Config {
                 "invalid hyper_connection count={hc_mult}, low_rank={hc_low_rank}"
             )));
         }
+        let _ = hc_mult
+            .checked_mul(hidden_size)
+            .ok_or_else(|| bad("hc_mult * hidden_size overflow"))?;
 
-        let is_recurrent = if let Some(v) = meta_bool_vec(split, "qwen4exp.attention.recurrent_layers") {
+        let is_recurrent = if g.meta("qwen4exp.attention.recurrent_layers").is_some() {
+            let v = meta_bool_vec(split, "qwen4exp.attention.recurrent_layers")
+                .ok_or_else(|| bad("malformed qwen4exp.attention.recurrent_layers"))?;
             if v.len() != block_count {
                 return Err(bad(format!(
                     "attention.recurrent_layers len {} != block_count {block_count}",
@@ -302,7 +325,7 @@ impl Qwen4Config {
             }
             v
         } else {
-            let interval = meta_uint(g, "qwen4exp.full_attention_interval").unwrap_or(4) as usize;
+            let interval = opt_usize("full_attention_interval", 4)?;
             if interval == 0 {
                 return Err(bad("full_attention_interval must be > 0"));
             }
@@ -311,16 +334,19 @@ impl Qwen4Config {
                 .collect()
         };
 
-        let rope_sec_raw = meta_u64_vec(split, "qwen4exp.rope.dimension_sections")
-            .unwrap_or_else(|_| vec![11, 11, 10, 0]);
+        let rope_sec_raw = if g.meta("qwen4exp.rope.dimension_sections").is_some() {
+            meta_u64_vec(split, "qwen4exp.rope.dimension_sections")?
+        } else {
+            vec![11, 11, 10, 0]
+        };
         if rope_sec_raw.len() < 4 {
             return Err(bad("rope.dimension_sections needs 4 entries"));
         }
         let rope_sections = [
-            rope_sec_raw[0] as u32,
-            rope_sec_raw[1] as u32,
-            rope_sec_raw[2] as u32,
-            rope_sec_raw[3] as u32,
+            u32::try_from(rope_sec_raw[0]).map_err(|_| bad("rope section[0] overflow"))?,
+            u32::try_from(rope_sec_raw[1]).map_err(|_| bad("rope section[1] overflow"))?,
+            u32::try_from(rope_sec_raw[2]).map_err(|_| bad("rope section[2] overflow"))?,
+            u32::try_from(rope_sec_raw[3]).map_err(|_| bad("rope section[3] overflow"))?,
         ];
 
         let indexer_n_head = req_usize("attention.indexer.head_count")?;
@@ -331,14 +357,17 @@ impl Qwen4Config {
         }
 
         let compress_ratios: Vec<usize> =
-            if let Ok(arr) = meta_u64_vec(split, "qwen4exp.attention.compress_ratios") {
+            if g.meta("qwen4exp.attention.compress_ratios").is_some() {
+                let arr = meta_u64_vec(split, "qwen4exp.attention.compress_ratios")?;
                 if arr.len() != block_count {
                     return Err(bad(format!(
                         "attention.compress_ratios len {} != {block_count}",
                         arr.len()
                     )));
                 }
-                arr.into_iter().map(|v| v as usize).collect()
+                arr.into_iter()
+                    .map(|v| usize::try_from(v).map_err(|_| bad("compress_ratio overflow")))
+                    .collect::<Result<Vec<_>, _>>()?
             } else {
                 vec![0; block_count]
             };
@@ -370,7 +399,7 @@ impl Qwen4Config {
                     layers.len()
                 )));
             }
-            let layer = layers[0] as usize;
+            let layer = usize::try_from(layers[0]).map_err(|_| bad("PLE layer overflow"))?;
             if layer >= trunk_layers || !is_recurrent[layer] {
                 return Err(bad(format!(
                     "PLE layer {layer} must be a valid recurrent trunk layer"
@@ -380,16 +409,27 @@ impl Qwen4Config {
             let heads_per_ngram = req_usize("ple.heads_per_ngram")?;
             let conv_kernel = req_usize("ple.conv_kernel")?;
             let ple_dim = req_usize("embedding_length_per_layer_input")?;
-            let eos_token_id = req_usize("ple.eos_token_id")? as u32;
-            let image_token_id = meta_uint(g, "qwen4exp.ple.image_token_id")
-                .map(|v| v as u32)
-                .filter(|&v| v != 0)
-                .unwrap_or(eos_token_id);
+            let eos_token_id = u32::try_from(req_usize("ple.eos_token_id")?)
+                .map_err(|_| bad("ple.eos_token_id overflow"))?;
+            let image_token_id = if g.meta("qwen4exp.ple.image_token_id").is_some() {
+                let raw = meta_uint(g, "qwen4exp.ple.image_token_id")
+                    .ok_or_else(|| bad("malformed qwen4exp.ple.image_token_id"))?;
+                let v = u32::try_from(raw)
+                    .map_err(|_| bad("ple.image_token_id overflow"))?;
+                if v == 0 { eos_token_id } else { v }
+            } else {
+                eos_token_id
+            };
             if !(2..=MAX_PLE_NGRAM).contains(&ngram_size) || conv_kernel == 0 || ple_dim == 0 {
                 return Err(bad("invalid PLE ngram_size / conv_kernel / ple_dim"));
             }
-            let n_heads = (ngram_size - 1) * heads_per_ngram;
-            if n_heads == 0 || n_heads > MAX_PLE_HEADS || n_heads * ple_dim != hidden_size {
+            let n_heads = (ngram_size - 1)
+                .checked_mul(heads_per_ngram)
+                .ok_or_else(|| bad("PLE n_heads overflow"))?;
+            let ple_total = n_heads
+                .checked_mul(ple_dim)
+                .ok_or_else(|| bad("PLE n_heads * ple_dim overflow"))?;
+            if n_heads == 0 || n_heads > MAX_PLE_HEADS || ple_total != hidden_size {
                 return Err(bad(format!(
                     "PLE n_heads={n_heads} * ple_dim={ple_dim} != hidden_size={hidden_size}"
                 )));
@@ -409,13 +449,15 @@ impl Qwen4Config {
             for h in 0..n_heads {
                 let off = raw_offsets[h];
                 let vs = raw_vocabs[h];
-                if vs == 0 || off > i32::MAX as u64 || vs > i32::MAX as u64 || off + vs > i32::MAX as u64
-                {
+                let end = off
+                    .checked_add(vs)
+                    .ok_or_else(|| bad(format!("PLE head {h} offset+vocab overflow")))?;
+                if vs == 0 || off > i32::MAX as u64 || vs > i32::MAX as u64 || end > i32::MAX as u64 {
                     return Err(bad(format!("PLE head {h} range out of i32 bounds")));
                 }
                 head_offsets.push(off as u32);
                 head_vocab_sizes.push(vs as u32);
-                min_table_rows = min_table_rows.max((off + vs) as usize);
+                min_table_rows = min_table_rows.max(end as usize);
             }
             Some(Qwen4PleConfig {
                 layer,
@@ -435,14 +477,23 @@ impl Qwen4Config {
             None
         };
 
-        let hadamard = if let Some(bs) = meta_uint(g, "prism.hadamard.block_size") {
-            let mode = match g.meta_str("prism.hadamard.sign_mode").unwrap_or("explicit-post") {
-                "identity" => HadamardSignMode::Identity,
-                "explicit" => HadamardSignMode::Explicit,
-                "explicit-post" => HadamardSignMode::ExplicitPost,
-                other => return Err(bad(format!("unknown prism.hadamard.sign_mode {other:?}"))),
+        let hadamard = if g.meta("prism.hadamard.block_size").is_some() {
+            let bs_raw = meta_uint(g, "prism.hadamard.block_size")
+                .ok_or_else(|| bad("malformed prism.hadamard.block_size"))?;
+            let bs = usize::try_from(bs_raw)
+                .map_err(|_| bad("prism.hadamard.block_size overflow"))?;
+            let mode = if g.meta("prism.hadamard.sign_mode").is_some() {
+                match g.meta_str("prism.hadamard.sign_mode") {
+                    Some("identity") => HadamardSignMode::Identity,
+                    Some("explicit") => HadamardSignMode::Explicit,
+                    Some("explicit-post") => HadamardSignMode::ExplicitPost,
+                    other => {
+                        return Err(bad(format!("unknown prism.hadamard.sign_mode {other:?}")));
+                    }
+                }
+            } else {
+                HadamardSignMode::ExplicitPost
             };
-            let bs = bs as usize;
             if bs != 512 && bs != 1024 {
                 return Err(bad(format!("unsupported prism.hadamard.block_size {bs}")));
             }
@@ -455,12 +506,16 @@ impl Qwen4Config {
             None
         };
 
-        let expert_count = meta_uint(g, "qwen4exp.expert_count").unwrap_or(0) as usize;
-        let expert_used_count = meta_uint(g, "qwen4exp.expert_used_count").unwrap_or(0) as usize;
-        let expert_ffn_dim = meta_uint(g, "qwen4exp.expert_feed_forward_length").unwrap_or(0) as usize;
-        let shared_expert_ffn_dim =
-            meta_uint(g, "qwen4exp.expert_shared_feed_forward_length").unwrap_or(0) as usize;
-        let expert_weights_scale = g.meta_f32("qwen4exp.expert_weights_scale").unwrap_or(0.0);
+        let expert_count = opt_usize("expert_count", 0)?;
+        let expert_used_count = opt_usize("expert_used_count", 0)?;
+        let expert_ffn_dim = opt_usize("expert_feed_forward_length", 0)?;
+        let shared_expert_ffn_dim = opt_usize("expert_shared_feed_forward_length", 0)?;
+        let expert_weights_scale = if g.meta("qwen4exp.expert_weights_scale").is_some() {
+            g.meta_f32("qwen4exp.expert_weights_scale")
+                .ok_or_else(|| bad("malformed f32 qwen4exp.expert_weights_scale"))?
+        } else {
+            0.0
+        };
 
         let cfg = Self {
             block_count,
@@ -506,8 +561,12 @@ impl Qwen4Config {
     /// # Errors
     /// Returns [`Refusal::Shape`] if any dimension or divisibility invariant fails.
     pub fn validate(&self) -> Result<(), Refusal> {
-        if self.trunk_layers == 0 || self.trunk_layers + self.mtp_layers != self.block_count {
-            return Err(bad("invalid trunk_layers / mtp_layers sum"));
+        if self.trunk_layers == 0
+            || self.trunk_layers.checked_add(self.mtp_layers) != Some(self.block_count)
+            || self.is_recurrent.len() != self.block_count
+            || self.compress_ratios.len() != self.block_count
+        {
+            return Err(bad("invalid trunk_layers / mtp_layers / layer vector length"));
         }
         if self.hidden_size == 0 || self.vocab_size == 0 || self.context_length == 0 {
             return Err(bad("zero hidden_size, vocab_size, or context_length"));
@@ -515,9 +574,23 @@ impl Qwen4Config {
         if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
             return Err(bad("invalid rms_norm_eps"));
         }
+        if !self.rope_freq_base.is_finite() || self.rope_freq_base <= 0.0 {
+            return Err(bad("invalid rope_freq_base"));
+        }
+        if !self.expert_weights_scale.is_finite() || self.expert_weights_scale < 0.0 {
+            return Err(bad("invalid expert_weights_scale"));
+        }
         if self.hc_mult <= 1 || self.hc_mult > MAX_HC_STREAMS || self.hc_low_rank == 0 {
             return Err(bad("invalid HC streams or low_rank"));
         }
+        let hc_dim = self
+            .hc_mult
+            .checked_mul(self.hidden_size)
+            .ok_or_else(|| bad("hc_mult * hidden_size overflow"))?;
+        let _ = hc_dim
+            .checked_mul(4)
+            .ok_or_else(|| bad("hc_dim byte size overflow"))?;
+
         if self.attn_heads == 0
             || self.attn_kv_heads == 0
             || !self.attn_heads.is_multiple_of(self.attn_kv_heads)
@@ -525,18 +598,54 @@ impl Qwen4Config {
             return Err(bad("attn_heads not divisible by attn_kv_heads"));
         }
         if self.attn_head_dim == 0
+            || self.attn_head_dim > MAX_HEAD_DIM
             || self.rope_dim == 0
             || self.rope_dim > self.attn_head_dim
             || !self.rope_dim.is_multiple_of(2)
         {
-            return Err(bad("invalid attn_head_dim / rope_dim"));
+            return Err(bad("invalid attn_head_dim / rope_dim (max head_dim=256)"));
         }
+        if self.indexer_n_head == 0
+            || self.indexer_head_size == 0
+            || self.indexer_head_size > MAX_HEAD_DIM
+            || self.rope_dim > self.indexer_head_size
+            || self.indexer_top_k == 0
+        {
+            return Err(bad(
+                "invalid QSA indexer dimensions (require rope_dim <= indexer_head_size <= 256)",
+            ));
+        }
+        let idx_q_width = self
+            .indexer_n_head
+            .checked_mul(self.indexer_head_size)
+            .ok_or_else(|| bad("indexer_n_head * indexer_head_size overflow"))?;
+        if idx_q_width > MAX_INDEXER_Q_WIDTH {
+            return Err(bad("QSA indexer query width exceeds MAX_INDEXER_Q_WIDTH"));
+        }
+        if self.indexer_kpool == 1
+            || (self.indexer_kpool > 0 && !self.indexer_top_k.is_multiple_of(self.indexer_kpool))
+        {
+            return Err(bad("invalid QSA indexer_kpool / indexer_top_k"));
+        }
+
+        let ssm_inner = self
+            .ssm_num_v_heads
+            .checked_mul(self.ssm_state_size)
+            .ok_or_else(|| bad("ssm_num_v_heads * ssm_state_size overflow"))?;
+        let ssm_qk = self
+            .ssm_num_k_heads
+            .checked_mul(self.ssm_state_size)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| bad("2 * ssm_num_k_heads * ssm_state_size overflow"))?;
+        let _ = ssm_qk
+            .checked_add(ssm_inner)
+            .ok_or_else(|| bad("ssm_conv_channels overflow"))?;
         if self.ssm_conv_kernel < 2
             || self.ssm_state_size == 0
             || self.ssm_num_k_heads == 0
             || self.ssm_num_v_heads == 0
             || !self.ssm_num_v_heads.is_multiple_of(self.ssm_num_k_heads)
-            || self.ssm_inner_size != self.ssm_num_v_heads * self.ssm_state_size
+            || self.ssm_inner_size != ssm_inner
         {
             return Err(bad("invalid GDN SSM dimensions"));
         }
@@ -546,9 +655,27 @@ impl Qwen4Config {
         if self.expert_count > 0
             && (self.expert_used_count == 0
                 || self.expert_used_count > self.expert_count
+                || self.expert_used_count > MAX_MOE_TOPK
                 || self.expert_ffn_dim == 0)
         {
-            return Err(bad("invalid MoE expert_used_count or expert_ffn_dim"));
+            return Err(bad(
+                "invalid MoE expert_used_count (max 16) or expert_ffn_dim",
+            ));
+        }
+        if let Some(ref hcfg) = self.hadamard {
+            if hcfg.block_size != 512 && hcfg.block_size != 1024 {
+                return Err(bad("unsupported hadamard block_size (expected 512 or 1024)"));
+            }
+            let in_blk = hcfg.block_size.min(self.hidden_size);
+            if (in_blk != 512 && in_blk != 1024) || !self.hidden_size.is_multiple_of(in_blk) {
+                return Err(bad("hidden_size incompatible with hadamard block_size"));
+            }
+            if self.expert_ffn_dim > 0 {
+                let dn_blk = hcfg.block_size.min(self.expert_ffn_dim);
+                if (dn_blk != 512 && dn_blk != 1024) || !self.expert_ffn_dim.is_multiple_of(dn_blk) {
+                    return Err(bad("expert_ffn_dim incompatible with hadamard block_size"));
+                }
+            }
         }
         Ok(())
     }
@@ -606,5 +733,96 @@ impl Qwen4Config {
             return None;
         }
         Some(self.is_recurrent[..layer].iter().filter(|&&r| r).count())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unit tests")]
+mod tests {
+    use super::*;
+
+    fn valid_cfg() -> Qwen4Config {
+        Qwen4Config {
+            block_count: 4,
+            trunk_layers: 4,
+            mtp_layers: 0,
+            context_length: 4096,
+            hidden_size: 1024,
+            vocab_size: 128,
+            rms_norm_eps: 1e-6,
+            hc_mult: 4,
+            hc_low_rank: 64,
+            is_recurrent: vec![true, true, true, false],
+            attn_heads: 8,
+            attn_kv_heads: 2,
+            attn_head_dim: 128,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10, 0],
+            rope_freq_base: 10_000_000.0,
+            indexer_n_head: 2,
+            indexer_head_size: 64,
+            indexer_top_k: 16,
+            indexer_kpool: 4,
+            compress_ratios: vec![0, 0, 0, 4],
+            ssm_conv_kernel: 4,
+            ssm_state_size: 128,
+            ssm_num_k_heads: 4,
+            ssm_num_v_heads: 8,
+            ssm_inner_size: 1024,
+            expert_count: 256,
+            expert_used_count: 8,
+            expert_ffn_dim: 512,
+            shared_expert_ffn_dim: 256,
+            expert_weights_scale: 1.0,
+            ple: None,
+            hadamard: Some(Qwen4HadamardConfig {
+                block_size: 1024,
+                sign_mode: HadamardSignMode::ExplicitPost,
+                rotated_moe: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn config_validate_enforces_kernel_bounds_and_fail_closed_invariants() {
+        assert!(valid_cfg().validate().is_ok());
+
+        // P0.1: expert_used_count > 16 must be rejected fail-closed.
+        let mut c = valid_cfg();
+        c.expert_used_count = 17;
+        assert!(c.validate().is_err());
+
+        // P0.2: attn_head_dim > 256, indexer_head_size > 256, and rope_dim > indexer_head_size.
+        let mut c = valid_cfg();
+        c.attn_head_dim = 320;
+        assert!(c.validate().is_err());
+
+        let mut c = valid_cfg();
+        c.indexer_head_size = 320;
+        assert!(c.validate().is_err());
+
+        let mut c = valid_cfg();
+        c.rope_dim = 96;
+        c.indexer_head_size = 64;
+        assert!(c.validate().is_err());
+
+        // Non-finite / negative rope_freq_base or expert_weights_scale.
+        let mut c = valid_cfg();
+        c.rope_freq_base = f32::NAN;
+        assert!(c.validate().is_err());
+
+        let mut c = valid_cfg();
+        c.expert_weights_scale = -0.5;
+        assert!(c.validate().is_err());
+
+        // Multiplication overflow must return Err, never panic.
+        let mut c = valid_cfg();
+        c.ssm_num_v_heads = usize::MAX;
+        assert!(c.validate().is_err());
+
+        // Hadamard divisibility check.
+        let mut c = valid_cfg();
+        c.hidden_size = 768;
+        assert!(c.validate().is_err());
     }
 }

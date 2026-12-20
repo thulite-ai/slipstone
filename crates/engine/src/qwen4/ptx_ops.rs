@@ -761,10 +761,14 @@ PLEC_EXIT:
 	ret;
 }
 
-// 10) q4_gdn_alpha_beta_decay_f32(ba_raw, dt_bias, ssm_a, beta_out, decay_out, nv)
-//     ba_raw = [beta_0..nv-1 | alpha_0..nv-1]. grid = (ceil(nv/32), 1, 1), block = (32, 1, 1).
+// 10) q4_gdn_alpha_beta_decay_f32(beta_raw, alpha_raw, alpha_off, dt_bias, ssm_a, beta_out, decay_out, nv)
+//     Supports both fused `ba_raw` (`beta_raw == alpha_raw`, `alpha_off = nv`) and
+//     separately aligned split `beta_raw`/`alpha_raw` (`alpha_off = 0`).
+//     grid = (ceil(nv/32), 1, 1), block = (32, 1, 1).
 .visible .entry q4_gdn_alpha_beta_decay_f32(
-	.param .u64 p_ba,
+	.param .u64 p_beta_in,
+	.param .u64 p_alpha_in,
+	.param .u32 p_alpha_off,
 	.param .u64 p_dt,
 	.param .u64 p_a,
 	.param .u64 p_beta,
@@ -773,17 +777,20 @@ PLEC_EXIT:
 )
 {
 	.reg .pred 	%p<3>;
-	.reg .b32 	%r<7>;
+	.reg .b32 	%r<8>;
 	.reg .f32 	%f<12>;
-	.reg .b64 	%rd<10>;
+	.reg .b64 	%rd<11>;
 
-	ld.param.u64 	%rd1, [p_ba];
+	ld.param.u64 	%rd1, [p_beta_in];
+	ld.param.u64 	%rd10, [p_alpha_in];
+	ld.param.u32 	%r7, [p_alpha_off];
 	ld.param.u64 	%rd2, [p_dt];
 	ld.param.u64 	%rd3, [p_a];
 	ld.param.u64 	%rd4, [p_beta];
 	ld.param.u64 	%rd5, [p_decay];
 	ld.param.u32 	%r1, [p_nv];
 	cvta.to.global.u64 	%rd1, %rd1;
+	cvta.to.global.u64 	%rd10, %rd10;
 	cvta.to.global.u64 	%rd2, %rd2;
 	cvta.to.global.u64 	%rd3, %rd3;
 	cvta.to.global.u64 	%rd4, %rd4;
@@ -800,9 +807,9 @@ PLEC_EXIT:
 	add.s64 	%rd7, %rd1, %rd6;
 	ld.global.f32 	%f1, [%rd7]; // beta_raw
 
-	add.u32 	%r6, %r5, %r1;
+	add.u32 	%r6, %r5, %r7;
 	mul.wide.u32 	%rd8, %r6, 4;
-	add.s64 	%rd8, %rd1, %rd8;
+	add.s64 	%rd8, %rd10, %rd8;
 	ld.global.f32 	%f2, [%rd8]; // alpha_raw
 
 	// beta = sigmoid(beta_raw)
@@ -1872,7 +1879,7 @@ SWG_EXIT:
 
 // 18) q4_moe_combine_shexp_f32(down_slots, topk_weights, shexp_out, shexp_gate_scalar, out, hidden, top_k, has_shexp)
 //     out[j] = sum_{s=0..top_k-1} topk_weights[s] * down_slots[s*hidden + j]
-//            + (has_shexp ? sigmoid(shexp_gate_scalar[0]) * shexp_out[j] : 0).
+//            * w_scale + (has_shexp ? sigmoid(shexp_gate_scalar[0]) * shexp_out[j] : 0).
 .visible .entry q4_moe_combine_shexp_f32(
 	.param .u64 p_slots,
 	.param .u64 p_w,
@@ -1881,7 +1888,8 @@ SWG_EXIT:
 	.param .u64 p_out,
 	.param .u32 p_hidden,
 	.param .u32 p_topk,
-	.param .u32 p_has_sh
+	.param .u32 p_has_sh,
+	.param .f32 p_wscale
 )
 {
 	.reg .pred 	%p<4>;
@@ -1897,6 +1905,7 @@ SWG_EXIT:
 	ld.param.u32 	%r1, [p_hidden];
 	ld.param.u32 	%r2, [p_topk];
 	ld.param.u32 	%r3, [p_has_sh];
+	ld.param.f32 	%f8, [p_wscale];
 	cvta.to.global.u64 	%rd1, %rd1;
 	cvta.to.global.u64 	%rd2, %rd2;
 	cvta.to.global.u64 	%rd3, %rd3;
@@ -1926,6 +1935,7 @@ MCB_LOOP:
 	add.u32 	%r8, %r8, 1;
 	bra 	MCB_LOOP;
 MCB_SHEXP:
+	mul.f32 	%f1, %f1, %f8;
 	setp.eq.u32 	%p3, %r3, 0;
 	@%p3 bra 	MCB_STORE;
 	ld.global.f32 	%f4, [%rd4];

@@ -65,10 +65,10 @@ Nanbeige4.3-3B and Nanbeige4.3-3B-Dflash2
 Qwen4-35B-A3B
   Alibaba Cloud's Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`) is Apache-2.0.
   slipstone executes its hybrid GDN + QSA Sparse MoE, 4-stream Hyper-Connection,
-  zero-VRAM host-pread Per-Layer Embedding (Engram), and embedded blk.40 MTP
-  architecture directly from split GGUF files (including Unsloth UD-IQ2_XS/IQ2_S/
-  IQ3_XXS/IQ3_S/IQ4_XS and TQ1_0 + prism.hadamard explicit-post exports) without
-  bundling or modifying model weights.
+  zero-VRAM host-pread Per-Layer Embedding (Engram), and optional embedded
+  blk.40 MTP layer directly from split GGUF files (verified on Unsloth
+  UD-IQ2_XS real weights and synthetic TQ1_0 + prism.hadamard explicit-post
+  checkpoints) without bundling or modifying model weights.
   crates/engine/tests/fixtures/qwen4-35b-a3b-chat-template.jinja holds the
   verbatim Apache-2.0 chat template from Qwen4-35B-A3B as a benign regression
   fixture for slipstone scan.
@@ -99,8 +99,11 @@ Copyright © 1991-2024 Unicode, Inc.)
 
 GGML, GGUF and llama.cpp (MIT, ggml-org)
   slipstone reads the GGUF container and the Q4_0, Q8_0, Q2_K, Q3_K, Q4_K,
-  Q5_K, Q6_K and TQ1_0 block layouts for interoperability, and several tests
-  compare its output with llama.cpp's.
+  Q5_K, Q6_K, TQ1_0, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS block
+  layouts for interoperability, embeds the six GGML IQ lookup tables
+  (kvalues_iq4nl, ksigns_iq2xs, iq2xs_grid, iq2s_grid, iq3xxs_grid, iq3s_grid)
+  in crates/engine/src/qwen4/iq_tables.rs, and compares its output with
+  llama.cpp's in several tests.
 
 MLX (MIT, Apple)
   The q8_0 matrices use MLX's affine 8-bit layout (groups of 64 with bf16

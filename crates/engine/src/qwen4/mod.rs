@@ -2,9 +2,10 @@
 //! inference engine — 4-stream Hyper-Connections, 3:1 hybrid Gated DeltaNet +
 //! Qwen Sparse Attention (QSA), zero-VRAM host `pread` PLE Engram N-gram table
 //! (`blk.1`, `20.48B` params) with optional `0700` Sovereign Engram Overlay,
-//! 256-expert top-8 Sparse MoE (`TQ1_0` ternary + GGML `IQ2_XS`/`IQ2_S`/
-//! `IQ3_XXS`/`IQ3_S`/`IQ4_NL`/`IQ4_XS`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`BF16`),
-//! and optional `blk.40` native MTP speculative decoding.
+//! 256-expert top-8 Sparse MoE (11 CUDA MoE formats: `IQ2_XS`/`IQ2_S`/`IQ3_XXS`/
+//! `IQ3_S`/`IQ4_XS`/`TQ1_0`/`Q4_K`/`Q6_K`/`Q8_0`/`BF16`/`F32`; 15 Metal 4 dense/MoE
+//! formats adding `Q2_K`/`Q3_K`/`Q5_K`/`F16`), and optional preloaded embedded
+//! `blk.40` MTP layer (`mtp_draft_step` / `mtp_draft_step_with_logits` engine API).
 //!
 //! Pure-Rust, zero-dependency implementation:
 #![forbid(unsafe_code)]
@@ -47,15 +48,18 @@ mod tests {
     use super::*;
     use crate::gdn::bonsai_tok::BonsaiTokenizer;
 
+    fn env_qwen4_gguf() -> Option<std::path::PathBuf> {
+        let p = std::path::PathBuf::from(std::env::var_os("SLIPSTONE_TEST_QWEN4_GGUF")?);
+        p.is_file().then_some(p)
+    }
+
     #[test]
+    #[ignore = "requires SLIPSTONE_TEST_QWEN4_GGUF pointing to Qwen4-35B-A3B split GGUF"]
     fn real_qwen4_split_gguf_parses_config_tokenizer_and_ple_pread() {
-        let p = Path::new(
-            "/home/nate/dev/inkling-5070ti-lab/models/bakeoff/Qwen4-35B-A3B-GGUF/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
-        );
-        if !p.is_file() {
+        let Some(p) = env_qwen4_gguf() else {
             return;
-        }
-        let split = SplitGguf::open(p).unwrap();
+        };
+        let split = SplitGguf::open(&p).unwrap();
         assert_eq!(split.split_count(), 2);
 
         let cfg = Qwen4Config::from_split_gguf(&split).unwrap();
@@ -88,7 +92,7 @@ mod tests {
         assert!(out.iter().all(|v| v.is_finite()));
         assert!(out.iter().any(|&v| v != 0.0));
 
-        let tok = BonsaiTokenizer::from_gguf(p).unwrap();
+        let tok = BonsaiTokenizer::from_gguf(&p).unwrap();
         let prompt = "<|im_start|>user\nWhat is the capital of France? Answer in one short sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
         let got = tok.encode(prompt);
         let expected: &[u32] = &[
@@ -100,22 +104,24 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "live 24 GB RTX 5070 Ti CUDA parity test against llama.cpp-qwen4 oracle"]
+    #[ignore = "requires SLIPSTONE_TEST_QWEN4_GGUF and CUDA GPU for live Qwen4-35B-A3B oracle check"]
     fn live_cuda_qwen4_35b_matches_llama_cpp_oracle() {
         use std::time::Instant;
-        let p = Path::new(
-            "/home/nate/dev/inkling-5070ti-lab/models/bakeoff/Qwen4-35B-A3B-GGUF/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
+        let p_opt = env_qwen4_gguf();
+        assert!(
+            p_opt.is_some(),
+            "set SLIPSTONE_TEST_QWEN4_GGUF to Qwen4-35B-A3B split GGUF"
         );
-        assert!(p.is_file(), "missing local Qwen4-35B-A3B-UD-IQ2_XS GGUF");
+        let p = p_opt.unwrap();
         let cuda_lib = crate::ffi::cuda::Cuda::load().unwrap();
         let dev = cuda_lib.device(0).unwrap();
         let ctx = dev.context().unwrap();
 
         let t_load = Instant::now();
-        let mut eng = cuda::Qwen4CudaEngine::load(&ctx, p, 2048, None).unwrap();
+        let mut eng = cuda::Qwen4CudaEngine::load(&ctx, &p, 2048, None).unwrap();
         eprintln!("Qwen4-35B-A3B loaded in {:.2}s", t_load.elapsed().as_secs_f64());
 
-        let tok = BonsaiTokenizer::from_gguf(p).unwrap();
+        let tok = BonsaiTokenizer::from_gguf(&p).unwrap();
         let prompt = "<|im_start|>user\nWhat is the capital of France? Answer in one short sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
         let prompt_ids = tok.encode(prompt);
 
@@ -138,6 +144,7 @@ mod tests {
         );
 
         let logits = step0_logits.unwrap();
+        assert!(logits.iter().all(|v| v.is_finite()), "non-finite live logits");
         let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let lse = max_l
             + logits
@@ -180,19 +187,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "live 24 GB RTX 5070 Ti CUDA blk.40 native MTP smoke test"]
+    #[ignore = "requires SLIPSTONE_TEST_QWEN4_GGUF and CUDA GPU for live blk.40 MTP check"]
     fn live_cuda_qwen4_35b_mtp_draft_step() {
-        let p = Path::new(
-            "/home/nate/dev/inkling-5070ti-lab/models/bakeoff/Qwen4-35B-A3B-GGUF/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
+        let p_opt = env_qwen4_gguf();
+        assert!(
+            p_opt.is_some(),
+            "set SLIPSTONE_TEST_QWEN4_GGUF to Qwen4-35B-A3B split GGUF"
         );
-        assert!(p.is_file(), "missing local Qwen4-35B-A3B-UD-IQ2_XS GGUF");
+        let p = p_opt.unwrap();
         let cuda_lib = crate::ffi::cuda::Cuda::load().unwrap();
         let dev = cuda_lib.device(0).unwrap();
         let ctx = dev.context().unwrap();
 
-        let mut eng = cuda::Qwen4CudaEngine::load_with_opts(&ctx, p, 2048, None, true).unwrap();
+        let mut eng = cuda::Qwen4CudaEngine::load_with_opts(&ctx, &p, 2048, None, true).unwrap();
         assert!(eng.has_mtp(), "expected embedded blk.40 MTP to load");
-        let tok = BonsaiTokenizer::from_gguf(p).unwrap();
+        let tok = BonsaiTokenizer::from_gguf(&p).unwrap();
         let prompt = "<|im_start|>user\nWhat is the capital of France? Answer in one short sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
         let prompt_ids = tok.encode(prompt);
         let mut pred = 0_u32;
@@ -234,8 +243,10 @@ mod tests {
         cuda::verify_moe_gemv_all_formats(&ctx).unwrap();
     }
 
-    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-    fn emit_rust_synthetic_qwen4_fixture(out_dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    fn emit_rust_synthetic_qwen4_fixture(
+        out_dir: &Path,
+        hadamard_block_size: usize,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
         use std::io::Write as _;
 
         struct SynthBuilder {
@@ -309,6 +320,7 @@ mod tests {
         let hc_lr = 64_usize;
         let vocab = 128_usize;
         let trunk_layers = 4_usize;
+        let mtp_il = trunk_layers;
         let (nh, nkv, hd, rope_dim) = (8_usize, 2_usize, 128_usize, 64_usize);
         let (nk, nv, ssm_d, conv_k) = (4_usize, 8_usize, 128_usize, 4_usize);
         let conv_ch = 2 * nk * ssm_d + nv * ssm_d;
@@ -419,7 +431,15 @@ mod tests {
         b.push_f32("output_hc_down.weight".into(), vec![hc_dim as u64, hc_lr as u64], 0.03, false);
         b.push_f32("output_hc_up.weight".into(), vec![hc_lr as u64, hc_dim as u64], 0.03, false);
 
-        for il in 0..trunk_layers {
+        for il in 0..=trunk_layers {
+            if il == mtp_il {
+                b.push_f32(format!("blk.{il}.nextn.eh_proj.weight"), vec![(2 * hidden) as u64, hidden as u64], 0.03, false);
+                b.push_f32(format!("blk.{il}.nextn.enorm.weight"), vec![hidden as u64], 0.0, true);
+                b.push_f32(format!("blk.{il}.nextn.hnorm.weight"), vec![hc_dim as u64], 0.0, true);
+                b.push_f32(format!("blk.{il}.nextn.hc_head_norm.weight"), vec![hc_dim as u64], 0.0, true);
+                b.push_f32(format!("blk.{il}.nextn.hc_head_down.weight"), vec![hc_dim as u64, hc_lr as u64], 0.03, false);
+                b.push_f32(format!("blk.{il}.nextn.hc_head_up.weight"), vec![hc_lr as u64, hc_dim as u64], 0.03, false);
+            }
             for pref in ["hc_attn", "hc_ffn"] {
                 b.push_f32(format!("blk.{il}.{pref}_norm.weight"), vec![hc_dim as u64], 0.0, true);
                 b.push_f32(
@@ -438,7 +458,7 @@ mod tests {
                 b.push_f32("blk.1.ple_norm_conv.weight".into(), vec![hc_dim as u64], 0.0, true);
                 b.push_f32("blk.1.ple_conv1d.weight".into(), vec![ple_ck as u64, hc_dim as u64], 0.05, false);
             }
-            if il == 3 {
+            if il == 3 || il == mtp_il {
                 b.push_f32(format!("blk.{il}.attn_q.weight"), vec![hidden as u64, (nh * 2 * hd) as u64], 0.03, false);
                 b.push_f32(format!("blk.{il}.attn_k.weight"), vec![hidden as u64, (nkv * hd) as u64], 0.03, false);
                 b.push_f32(format!("blk.{il}.attn_v.weight"), vec![hidden as u64, (nkv * hd) as u64], 0.03, false);
@@ -460,7 +480,13 @@ mod tests {
                 b.push_f32(format!("blk.{il}.ssm_dt.bias"), vec![nv as u64], 0.1, false);
                 let a_vals: Vec<f32> = (0..nv).map(|_| -b.next_f32(0.4).abs() - 0.1).collect();
                 b.push_f32_vec(format!("blk.{il}.ssm_a"), vec![nv as u64], &a_vals);
-                b.push_f32(format!("blk.{il}.ssm_beta_alpha.weight"), vec![hidden as u64, (2 * nv) as u64], 0.03, false);
+                if il == 1 {
+                    // Exercise split ssm_beta + ssm_alpha path alongside fused layers 0 & 2.
+                    b.push_f32(format!("blk.{il}.ssm_beta.weight"), vec![hidden as u64, nv as u64], 0.03, false);
+                    b.push_f32(format!("blk.{il}.ssm_alpha.weight"), vec![hidden as u64, nv as u64], 0.03, false);
+                } else {
+                    b.push_f32(format!("blk.{il}.ssm_beta_alpha.weight"), vec![hidden as u64, (2 * nv) as u64], 0.03, false);
+                }
                 b.push_f32(format!("blk.{il}.ssm_norm.weight"), vec![ssm_d as u64], 0.0, true);
                 b.push_f32(format!("blk.{il}.ssm_out.weight"), vec![(nv * ssm_d) as u64, hidden as u64], 0.03, false);
             }
@@ -478,11 +504,12 @@ mod tests {
             b.push_f32(format!("blk.{il}.ffn_down_shexp.weight"), vec![sh_ffn as u64, hidden as u64], 0.04, false);
         }
 
-        let total_tensors = (b.tensors.len() + 1) as u32;
+        // Include non-unit per_layer_token_embd.scale (0.85) in shard 1 alongside PLE table.
+        let total_tensors = (b.tensors.len() + 2) as u32;
         let kvs0 = vec![
             ("general.architecture", Kv::Str("qwen4exp")),
-            ("qwen4exp.block_count", Kv::U32(trunk_layers as u32)),
-            ("qwen4exp.nextn_predict_layers", Kv::U32(0)),
+            ("qwen4exp.block_count", Kv::U32((trunk_layers + 1) as u32)),
+            ("qwen4exp.nextn_predict_layers", Kv::U32(1)),
             ("qwen4exp.context_length", Kv::U32(4096)),
             ("qwen4exp.embedding_length", Kv::U32(hidden as u32)),
             ("qwen4exp.attention.head_count", Kv::U32(nh as u32)),
@@ -495,11 +522,17 @@ mod tests {
             ("qwen4exp.attention.layer_norm_rms_epsilon", Kv::F32(1e-6)),
             ("qwen4exp.hyper_connection.count", Kv::U32(hc as u32)),
             ("qwen4exp.hyper_connection.low_rank", Kv::U32(hc_lr as u32)),
-            ("qwen4exp.attention.recurrent_layers", Kv::ArrBool(vec![true, true, true, false])),
+            (
+                "qwen4exp.attention.recurrent_layers",
+                Kv::ArrBool(vec![true, true, true, false, false]),
+            ),
             ("qwen4exp.attention.indexer.head_count", Kv::U32(idx_h as u32)),
             ("qwen4exp.attention.indexer.key_length", Kv::U32(idx_d as u32)),
             ("qwen4exp.attention.indexer.top_k", Kv::U32(idx_topk as u32)),
-            ("qwen4exp.attention.compress_ratios", Kv::ArrU32(vec![0, 0, 0, kpool as u32])),
+            (
+                "qwen4exp.attention.compress_ratios",
+                Kv::ArrU32(vec![0, 0, 0, kpool as u32, kpool as u32]),
+            ),
             ("qwen4exp.ssm.conv_kernel", Kv::U32(conv_k as u32)),
             ("qwen4exp.ssm.state_size", Kv::U32(ssm_d as u32)),
             ("qwen4exp.ssm.group_count", Kv::U32(nk as u32)),
@@ -509,6 +542,7 @@ mod tests {
             ("qwen4exp.expert_used_count", Kv::U32(k_used as u32)),
             ("qwen4exp.expert_feed_forward_length", Kv::U32(exp_ffn as u32)),
             ("qwen4exp.expert_shared_feed_forward_length", Kv::U32(sh_ffn as u32)),
+            ("qwen4exp.expert_weights_scale", Kv::F32(1.75)),
             ("qwen4exp.ple.layers", Kv::ArrU32(vec![1])),
             ("qwen4exp.ple.ngram_size", Kv::U32(ple_ngram as u32)),
             ("qwen4exp.ple.heads_per_ngram", Kv::U32(ple_hpn as u32)),
@@ -522,7 +556,7 @@ mod tests {
             ),
             ("qwen4exp.ple.head_offsets", Kv::ArrU64(ple_offsets.to_vec())),
             ("qwen4exp.ple.head_vocab_sizes", Kv::ArrU64(ple_vocabs.to_vec())),
-            ("prism.hadamard.block_size", Kv::U32(1024)),
+            ("prism.hadamard.block_size", Kv::U32(hadamard_block_size as u32)),
             ("prism.hadamard.sign_mode", Kv::Str("explicit-post")),
             ("split.no", Kv::U32(0)),
             ("split.count", Kv::U32(2)),
@@ -542,12 +576,20 @@ mod tests {
         write_gguf(
             &shard1,
             &kvs1,
-            &[(
-                "per_layer_token_embd.weight".into(),
-                vec![ple_dim as u64, ple_rows as u64],
-                0,
-                SynthBuilder::f32_bytes(&ple_vals),
-            )],
+            &[
+                (
+                    "per_layer_token_embd.weight".into(),
+                    vec![ple_dim as u64, ple_rows as u64],
+                    0,
+                    SynthBuilder::f32_bytes(&ple_vals),
+                ),
+                (
+                    "per_layer_token_embd.scale".into(),
+                    vec![1],
+                    0,
+                    SynthBuilder::f32_bytes(&[0.85_f32]),
+                ),
+            ],
         );
 
         let overlay = out_dir.join("sovereign.slipengr");
@@ -571,6 +613,46 @@ mod tests {
         (shard0, overlay)
     }
 
+    #[test]
+    fn synthetic_split_gguf_config_fingerprint_ple_and_cpu_ref() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "slipstone-qwen4-cpu-synth-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let (shard0, overlay) = emit_rust_synthetic_qwen4_fixture(&tmp_dir, 1024);
+
+        let split = SplitGguf::open(&shard0).unwrap();
+        assert_eq!(split.split_count(), 2);
+        let fp1 = split.fingerprint_sha256().unwrap();
+        let fp2 = split.fingerprint_sha256().unwrap();
+        assert_eq!(fp1, fp2, "split GGUF fingerprint must be deterministic");
+        assert_ne!(fp1, [0_u8; 32]);
+
+        let cfg = Qwen4Config::from_split_gguf(&split).unwrap();
+        assert_eq!(cfg.trunk_layers, 4);
+        assert_eq!(cfg.mtp_layers, 1);
+        assert!((cfg.expert_weights_scale - 1.75).abs() < 1e-6);
+
+        let ref_model = reference::Qwen4RefModel::from_split_gguf(&shard0, Some(&overlay)).unwrap();
+        assert!(ref_model.mtp.is_some());
+        let mut st = reference::Qwen4RefState::new(&ref_model.cfg);
+        let mut last_h = Vec::new();
+        let mut last_logits = Vec::new();
+        for tid in [7_u32, 26, 45, 64, 83, 102] {
+            let (lg, h) = ref_model.step(&mut st, tid).unwrap();
+            assert!(lg.iter().all(|v| v.is_finite()));
+            last_logits = lg;
+            last_h = h;
+        }
+        let (m1, h1) = ref_model.step_mtp(&mut st, 11, 0, &last_h).unwrap();
+        let (m2, _) = ref_model.step_mtp(&mut st, 22, 1, &h1).unwrap();
+        assert!(m1.iter().all(|v| v.is_finite()));
+        assert!(m2.iter().all(|v| v.is_finite()));
+        assert_eq!(last_logits.len(), cfg.vocab_size);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn synthetic_tq1_hadamard_engram_lora_cuda_matches_cpu_ref() {
@@ -584,19 +666,28 @@ mod tests {
 
         let tmp_dir = std::env::temp_dir().join(format!("slipstone-qwen4-synth-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        let (shard0, overlay) = emit_rust_synthetic_qwen4_fixture(&tmp_dir);
+        let (shard0, overlay) = emit_rust_synthetic_qwen4_fixture(&tmp_dir, 1024);
 
-        // 1) Base TQ1_0 + explicit-post Hadamard + PLE + QSA sparse top-k (> 16 tokens!)
+        // 1) Base TQ1_0 + explicit-post Hadamard + PLE (scale=0.85) + Overlay + split ssm_beta/alpha
+        //    + expert_weights_scale=1.75 + QSA sparse top-k with non-empty tail (23 = 5*4 + 3 tokens!)
         let mut ref_model = reference::Qwen4RefModel::from_split_gguf(&shard0, Some(&overlay)).unwrap();
         let mut ref_state = reference::Qwen4RefState::new(&ref_model.cfg);
-        let mut gpu = cuda::Qwen4CudaEngine::load(&ctx, &shard0, 64, Some(&overlay)).unwrap();
+        let mut gpu =
+            cuda::Qwen4CudaEngine::load_for_serve(&ctx, &shard0, 64, Some(&overlay), true).unwrap();
+        assert!(gpu.has_mtp());
+        assert!(gpu.model_fingerprint().is_some());
 
-        let tokens: Vec<u32> = (0..20).map(|i| ((i * 19 + 7) % 120) as u32).collect();
+        let tokens: Vec<u32> = (0..23).map(|i| ((i * 19 + 7) % 120) as u32).collect();
         let mut max_diff = 0.0_f32;
+        let mut last_ref_h = Vec::new();
         for (step, &tid) in tokens.iter().enumerate() {
-            let (ref_logits, _) = ref_model.step(&mut ref_state, tid).unwrap();
+            let (ref_logits, h_nextn) = ref_model.step(&mut ref_state, tid).unwrap();
             let (gpu_arg, gpu_logits_opt) = gpu.step_token(tid, true).unwrap();
             let gpu_logits = gpu_logits_opt.unwrap();
+            assert!(
+                ref_logits.iter().all(|v| v.is_finite()) && gpu_logits.iter().all(|v| v.is_finite()),
+                "step {step}: non-finite logits detected"
+            );
             let ref_arg = ref_logits
                 .iter()
                 .enumerate()
@@ -616,10 +707,34 @@ mod tests {
                 "step {step} CUDA vs CPU ref max logit diff = {step_diff}"
             );
             assert_eq!(gpu_arg, ref_arg, "step {step} argmax mismatch");
+            last_ref_h = h_nextn;
         }
-        eprintln!("Synthetic 4L TQ1_0+Hadamard+PLE+Overlay+QSA-sparse CUDA 20-tok max_diff={max_diff:.6}");
+        eprintln!("Synthetic 4L TQ1_0+Hadamard+PLE+Overlay+QSA-sparse(tail) CUDA 23-tok max_diff={max_diff:.6}");
 
-        // 2) Hot-swap rank-4 QSA LoRA on layer 3 (Q/K/V/O) parity check.
+        // 2) Chained 2-step blk.4 MTP full-logits parity + OOB token rejection + reset() reproducibility.
+        assert!(gpu.mtp_draft_step(9999, 0).is_err(), "OOB MTP token must fail closed");
+        let (ref_m1, ref_next_h1) = ref_model.step_mtp(&mut ref_state, 15, 0, &last_ref_h).unwrap();
+        let (gpu_m1_arg, gpu_m1) = gpu.mtp_draft_step_with_logits(15, 0).unwrap();
+        let (ref_m2, _) = ref_model.step_mtp(&mut ref_state, 33, 1, &ref_next_h1).unwrap();
+        let (gpu_m2_arg, gpu_m2) = gpu.mtp_draft_step_with_logits(33, 1).unwrap();
+        for (k, (rl, gl, ga)) in [(1, (&ref_m1, &gpu_m1, gpu_m1_arg)), (2, (&ref_m2, &gpu_m2, gpu_m2_arg))] {
+            assert!(rl.iter().all(|v| v.is_finite()) && gl.iter().all(|v| v.is_finite()));
+            let d = rl.iter().zip(gl.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            let ra = rl.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            assert!(d < 2e-3, "CUDA MTP step {k} max_diff={d}");
+            assert_eq!(ga, ra, "CUDA MTP step {k} argmax mismatch");
+        }
+        eprintln!("Synthetic chained 2-step blk.4 MTP CUDA parity PASS");
+
+        // Verify reset() clears trunk & MTP caches identically.
+        gpu.reset().unwrap();
+        for &tid in &tokens {
+            let _ = gpu.step_token(tid, false).unwrap();
+        }
+        let (_, gpu_m1_repeat) = gpu.mtp_draft_step_with_logits(15, 0).unwrap();
+        assert_eq!(gpu_m1, gpu_m1_repeat, "CUDA reset() must reproduce identical MTP logits");
+
+        // 3) Negative LoRA bounds & finiteness checks + hot-swap rank-4 QSA LoRA (Q/K/V/O) parity.
         let cfg = ref_model.cfg.clone();
         let hidden = cfg.hidden_size;
         let q_out = cfg.attn_heads * 2 * cfg.attn_head_dim;
@@ -627,6 +742,9 @@ mod tests {
         let o_in = cfg.attn_heads * cfg.attn_head_dim;
         let rank = 4_usize;
         let scale = 0.5_f32;
+        assert!(gpu.set_qsa_lora(&ctx, 3, "q", rank, scale, &[0.0_f32; 8], &[0.0_f32; 8]).is_err());
+        assert!(gpu.set_qsa_lora(&ctx, 3, "q", rank, f32::NAN, &vec![0.0_f32; rank * hidden], &vec![0.0_f32; q_out * rank]).is_err());
+
         let make_vec = |n: usize, salt: usize| -> Vec<f32> {
             (0..n)
                 .map(|i| (((i * 29 + salt * 13) % 89) as f32 - 44.0) * 0.002)
@@ -658,9 +776,11 @@ mod tests {
         for &tid in &tokens[..6] {
             let (rl, _) = ref_model.step(&mut lora_state, tid).unwrap();
             let (_, gl) = gpu.step_token(tid, true).unwrap();
+            let gl = gl.unwrap();
+            assert!(rl.iter().all(|v| v.is_finite()) && gl.iter().all(|v| v.is_finite()));
             let d = rl
                 .iter()
-                .zip(gl.unwrap().iter())
+                .zip(gl.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
             if d > max_lora_diff {
@@ -672,7 +792,28 @@ mod tests {
             "QSA hot-swap LoRA CUDA vs CPU max_diff={max_lora_diff}"
         );
         eprintln!("Synthetic QSA hot-swap LoRA CUDA 6-tok max_diff={max_lora_diff:.6}");
+        gpu.clear_lora();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 4) Verify prism.hadamard.block_size = 512 across hidden = 1024 (2 blocks of 512).
+        let tmp_dir_512 = std::env::temp_dir().join(format!("slipstone-qwen4-synth512-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir_512);
+        let (shard0_512, overlay_512) = emit_rust_synthetic_qwen4_fixture(&tmp_dir_512, 512);
+        let ref512 = reference::Qwen4RefModel::from_split_gguf(&shard0_512, Some(&overlay_512)).unwrap();
+        let mut st512 = reference::Qwen4RefState::new(&ref512.cfg);
+        let mut gpu512 = cuda::Qwen4CudaEngine::load(&ctx, &shard0_512, 32, Some(&overlay_512)).unwrap();
+        let mut max512 = 0.0_f32;
+        for &tid in &tokens[..4] {
+            let (rl, _) = ref512.step(&mut st512, tid).unwrap();
+            let (_, gl) = gpu512.step_token(tid, true).unwrap();
+            let gl = gl.unwrap();
+            assert!(rl.iter().all(|v| v.is_finite()) && gl.iter().all(|v| v.is_finite()));
+            let d = rl.iter().zip(gl.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            max512 = max512.max(d);
+        }
+        assert!(max512 < 2e-3, "CUDA 512-wide Hadamard max_diff={max512}");
+        eprintln!("Synthetic 512-wide Hadamard CUDA 4-tok max_diff={max512:.6}");
+        let _ = std::fs::remove_dir_all(&tmp_dir_512);
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -683,18 +824,26 @@ mod tests {
         };
         let tmp_dir = std::env::temp_dir().join(format!("slipstone-qwen4-metal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        let (shard0, overlay) = emit_rust_synthetic_qwen4_fixture(&tmp_dir);
+        let (shard0, overlay) = emit_rust_synthetic_qwen4_fixture(&tmp_dir, 1024);
 
         let mut ref_model = reference::Qwen4RefModel::from_split_gguf(&shard0, Some(&overlay)).unwrap();
         let mut ref_state = reference::Qwen4RefState::new(&ref_model.cfg);
-        let mut gpu = metal::Qwen4MetalEngine::load(dev, &shard0, 64, Some(&overlay)).unwrap();
+        let mut gpu =
+            metal::Qwen4MetalEngine::load_for_serve(dev, &shard0, 64, Some(&overlay), true).unwrap();
+        assert!(gpu.has_mtp());
+        assert!(gpu.model_fingerprint().is_some());
 
-        let tokens: Vec<u32> = (0..20).map(|i| ((i * 19 + 7) % 120) as u32).collect();
+        let tokens: Vec<u32> = (0..23).map(|i| ((i * 19 + 7) % 120) as u32).collect();
         let mut max_diff = 0.0_f32;
+        let mut last_ref_h = Vec::new();
         for (step, &tid) in tokens.iter().enumerate() {
-            let (ref_logits, _) = ref_model.step(&mut ref_state, tid).unwrap();
+            let (ref_logits, h_nextn) = ref_model.step(&mut ref_state, tid).unwrap();
             let (gpu_arg, gpu_logits_opt) = gpu.step_token(tid, true).unwrap();
             let gpu_logits = gpu_logits_opt.unwrap();
+            assert!(
+                ref_logits.iter().all(|v| v.is_finite()) && gpu_logits.iter().all(|v| v.is_finite()),
+                "step {step}: non-finite Metal logits detected"
+            );
             let ref_arg = ref_logits
                 .iter()
                 .enumerate()
@@ -714,10 +863,33 @@ mod tests {
                 "step {step} Metal 4 vs CPU ref max logit diff = {step_diff}"
             );
             assert_eq!(gpu_arg, ref_arg, "step {step} Metal 4 argmax mismatch");
+            last_ref_h = h_nextn;
         }
-        eprintln!("Synthetic 4L TQ1_0+Hadamard+PLE+Overlay+QSA-sparse Metal 4 20-tok max_diff={max_diff:.6}");
+        eprintln!("Synthetic 4L TQ1_0+Hadamard+PLE+Overlay+QSA-sparse(tail) Metal 4 23-tok max_diff={max_diff:.6}");
 
-        // Hot-swap rank-4 QSA LoRA on Metal 4
+        // Chained 2-step blk.4 MTP full-logits parity + OOB rejection + reset() reproducibility.
+        assert!(gpu.mtp_draft_step(9999, 0).is_err(), "OOB MTP token must fail closed");
+        let (ref_m1, ref_next_h1) = ref_model.step_mtp(&mut ref_state, 15, 0, &last_ref_h).unwrap();
+        let (gpu_m1_arg, gpu_m1) = gpu.mtp_draft_step_with_logits(15, 0).unwrap();
+        let (ref_m2, _) = ref_model.step_mtp(&mut ref_state, 33, 1, &ref_next_h1).unwrap();
+        let (gpu_m2_arg, gpu_m2) = gpu.mtp_draft_step_with_logits(33, 1).unwrap();
+        for (k, (rl, gl, ga)) in [(1, (&ref_m1, &gpu_m1, gpu_m1_arg)), (2, (&ref_m2, &gpu_m2, gpu_m2_arg))] {
+            assert!(rl.iter().all(|v| v.is_finite()) && gl.iter().all(|v| v.is_finite()));
+            let d = rl.iter().zip(gl.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            let ra = rl.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            assert!(d < 2e-3, "Metal 4 MTP step {k} max_diff={d}");
+            assert_eq!(ga, ra, "Metal 4 MTP step {k} argmax mismatch");
+        }
+        eprintln!("Synthetic chained 2-step blk.4 MTP Metal 4 parity PASS");
+
+        gpu.reset().unwrap();
+        for &tid in &tokens {
+            let _ = gpu.step_token(tid, false).unwrap();
+        }
+        let (_, gpu_m1_repeat) = gpu.mtp_draft_step_with_logits(15, 0).unwrap();
+        assert_eq!(gpu_m1, gpu_m1_repeat, "Metal 4 reset() must reproduce identical MTP logits");
+
+        // Negative LoRA bounds & finiteness checks + hot-swap rank-4 QSA LoRA on Metal 4.
         let cfg = ref_model.cfg.clone();
         let hidden = cfg.hidden_size;
         let q_out = cfg.attn_heads * 2 * cfg.attn_head_dim;
@@ -725,6 +897,9 @@ mod tests {
         let o_in = cfg.attn_heads * cfg.attn_head_dim;
         let rank = 4_usize;
         let scale = 0.5_f32;
+        assert!(gpu.set_qsa_lora(3, "q", rank, scale, &[0.0_f32; 8], &[0.0_f32; 8]).is_err());
+        assert!(gpu.set_qsa_lora(3, "q", rank, f32::NAN, &vec![0.0_f32; rank * hidden], &vec![0.0_f32; q_out * rank]).is_err());
+
         let make_vec = |n: usize, salt: usize| -> Vec<f32> {
             (0..n)
                 .map(|i| (((i * 29 + salt * 13) % 89) as f32 - 44.0) * 0.002)
@@ -756,9 +931,11 @@ mod tests {
         for &tid in &tokens[..6] {
             let (rl, _) = ref_model.step(&mut lora_state, tid).unwrap();
             let (_, gl) = gpu.step_token(tid, true).unwrap();
+            let gl = gl.unwrap();
+            assert!(rl.iter().all(|v| v.is_finite()) && gl.iter().all(|v| v.is_finite()));
             let d = rl
                 .iter()
-                .zip(gl.unwrap().iter())
+                .zip(gl.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
             if d > max_lora_diff {
@@ -770,6 +947,7 @@ mod tests {
             "QSA hot-swap LoRA Metal 4 vs CPU max_diff={max_lora_diff}"
         );
         eprintln!("Synthetic QSA hot-swap LoRA Metal 4 6-tok max_diff={max_lora_diff:.6}");
+        gpu.clear_lora();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

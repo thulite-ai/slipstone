@@ -63,7 +63,7 @@ stderr.
   --model <path>    Qwen4/Nanbeige/Bonsai/Loyal .gguf (CUDA or Metal) or Inkling checkpoint directory
   --draft-gguf <p>  Nanbeige: optional official DFlash2 block-diffusion drafter GGUF
   --engram-overlay <p>  Qwen4: optional 0700 SLIPENGR Sovereign Engram Overlay file
-  --mtp             Qwen4: load embedded blk.40 native MTP speculative weights
+  --mtp             Qwen4: preload embedded blk.40 MTP weights (engine API; serve/run decode trunk only)
   --prompt \"...\"    the user message
   --max-tokens N    longest answer, in tokens
   --think LEVEL     none, low, medium, high or xhigh (Metal Bonsai `run`
@@ -98,7 +98,7 @@ bounded FIFO for waiting requests:
 
   --model <path>        Qwen4/Nanbeige/Bonsai/Loyal .gguf (CUDA or Metal) or Inkling checkpoint directory
   --engram-overlay <p>  Qwen4: optional 0700 SLIPENGR Sovereign Engram Overlay file
-  --mtp                 Qwen4: load embedded blk.40 native MTP speculative weights
+  --mtp                 Qwen4: preload embedded blk.40 MTP weights (engine API; serve decodes trunk only)
   --embed-model <dir>   EmbeddingGemma-2 Hugging Face directory (standalone or co-hosted)
   --embed-alias <name>  public alias for /v1/embeddings (default directory name)
   --embed-device MODE   embedding device (`auto`, `cpu`, `cuda`, `metal`; default `auto`)

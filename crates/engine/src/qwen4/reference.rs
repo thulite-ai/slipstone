@@ -218,6 +218,29 @@ pub struct RefLayer {
     pub moe: RefMoeWeights,
 }
 
+/// Optional embedded `blk.40` native MTP weights in [`Qwen4RefModel`].
+#[derive(Clone, Debug)]
+pub struct RefMtpWeights {
+    /// GGUF block index (`cfg.trunk_layers`).
+    pub layer_idx: usize,
+    /// `[hidden, 2 * hidden]` projection on `[enorm(e); hnorm(h)_c]`.
+    pub eh_proj: RefMat,
+    /// `[hidden]` embedding RMSNorm weight.
+    pub enorm: Vec<f32>,
+    /// `[hc_dim]` grouped stream RMSNorm weight.
+    pub hnorm: Vec<f32>,
+    /// MTP head HC mixer (`hc_head_*`).
+    pub hc_head: RefHcWeights,
+    /// Pre-QSA HC mixer.
+    pub hc_attn: RefHcWeights,
+    /// MTP QSA attention weights.
+    pub qsa: RefQsaWeights,
+    /// Pre-MoE HC mixer.
+    pub hc_ffn: RefHcWeights,
+    /// MTP MoE + Shared Expert weights.
+    pub moe: RefMoeWeights,
+}
+
 /// Complete CPU reference model for `qwen4exp`.
 #[derive(Clone, Debug)]
 pub struct Qwen4RefModel {
@@ -229,6 +252,8 @@ pub struct Qwen4RefModel {
     pub ple_table: Option<RefMat>,
     /// Trunk layers (`len == cfg.trunk_layers`).
     pub layers: Vec<RefLayer>,
+    /// Optional embedded `blk.40` MTP layer.
+    pub mtp: Option<RefMtpWeights>,
     /// Final Hyper-Connection head mixer (replaces `output_norm`).
     pub hc_head: RefHcWeights,
     /// LM head (`[vocab_size, hidden_size]`).
@@ -365,7 +390,37 @@ impl Qwen4RefModel {
 
         let ple_table = if let Some(ref pcfg) = cfg.ple {
             let mut data = split.read_tensor_f32("per_layer_token_embd.weight")?;
+            if !data.len().is_multiple_of(pcfg.ple_dim) {
+                return Err(shape(
+                    "qwen4 ref",
+                    "per_layer_token_embd.weight length not divisible by ple_dim",
+                ));
+            }
             let rows = data.len() / pcfg.ple_dim;
+            if rows < pcfg.min_table_rows {
+                return Err(shape(
+                    "qwen4 ref",
+                    format!(
+                        "per_layer_token_embd.weight rows {rows} < min_table_rows {}",
+                        pcfg.min_table_rows
+                    ),
+                ));
+            }
+            if split.tensor("per_layer_token_embd.scale").is_some() {
+                let s = split.read_tensor_f32("per_layer_token_embd.scale")?;
+                if s.len() != 1 || !s[0].is_finite() {
+                    return Err(shape("qwen4 ref", "invalid per_layer_token_embd.scale"));
+                }
+                let scale = s[0];
+                if (scale - 1.0).abs() > f32::EPSILON {
+                    for v in &mut data {
+                        *v *= scale;
+                        if !v.is_finite() {
+                            return Err(shape("qwen4 ref", "non-finite scaled PLE value"));
+                        }
+                    }
+                }
+            }
             if let Some(ov_path) = engram_overlay {
                 let ov = SovereignEngramOverlay::load(ov_path, pcfg.ple_dim, rows)?;
                 for r in 0..rows {
@@ -375,6 +430,9 @@ impl Qwen4RefModel {
                             .zip(delta.iter())
                         {
                             *v += d;
+                            if !v.is_finite() {
+                                return Err(shape("qwen4 ref", "non-finite PLE overlay sum"));
+                            }
                         }
                     }
                 }
@@ -600,12 +658,156 @@ impl Qwen4RefModel {
             });
         }
 
-        let qsa_lora = vec![RefQsaLora::default(); cfg.qsa_trunk_count()];
+        let mtp = if cfg.mtp_layers > 0 {
+            let il = cfg.trunk_layers;
+            let load_hc_mtp = |prefix: &str| -> Result<RefHcWeights, Refusal> {
+                let norm = split.read_tensor_f32(&format!("blk.{il}.{prefix}_norm.weight"))?;
+                let di = format!("blk.{il}.{prefix}_down_inject.weight");
+                let (down, inject) = if split.tensor(&di).is_some() {
+                    let merged = load_mat(&di, hc_lr + hc, hc_dim)?;
+                    let split_at = hc_lr * hc_dim;
+                    (
+                        RefMat {
+                            rows: hc_lr,
+                            cols: hc_dim,
+                            data: merged.data[..split_at].to_vec(),
+                        },
+                        Some(RefMat {
+                            rows: hc,
+                            cols: hc_dim,
+                            data: merged.data[split_at..].to_vec(),
+                        }),
+                    )
+                } else {
+                    (
+                        load_mat(&format!("blk.{il}.{prefix}_down.weight"), hc_lr, hc_dim)?,
+                        Some(load_mat(
+                            &format!("blk.{il}.{prefix}_inject.weight"),
+                            hc,
+                            hc_dim,
+                        )?),
+                    )
+                };
+                let up = load_mat(&format!("blk.{il}.{prefix}_up.weight"), hc_dim, hc_lr)?;
+                Ok(RefHcWeights {
+                    norm,
+                    down,
+                    up,
+                    inject,
+                })
+            };
+            let sh_inp_n = format!("blk.{il}.ffn_gate_inp_shexp.weight");
+            let (shexp_gate_inp, shexp_gate, shexp_up, shexp_down) =
+                if cfg.shared_expert_ffn_dim > 0 && split.tensor(&sh_inp_n).is_some() {
+                    (
+                        Some(split.read_tensor_f32(&sh_inp_n)?),
+                        Some(load_mat(
+                            &format!("blk.{il}.ffn_gate_shexp.weight"),
+                            cfg.shared_expert_ffn_dim,
+                            hidden,
+                        )?),
+                        Some(load_mat(
+                            &format!("blk.{il}.ffn_up_shexp.weight"),
+                            cfg.shared_expert_ffn_dim,
+                            hidden,
+                        )?),
+                        Some(load_mat(
+                            &format!("blk.{il}.ffn_down_shexp.weight"),
+                            hidden,
+                            cfg.shared_expert_ffn_dim,
+                        )?),
+                    )
+                } else {
+                    (None, None, None, None)
+                };
+            let had_in_name = format!("blk.{il}.hadamard_moe_in.signs");
+            let had_down_name = format!("blk.{il}.hadamard_moe_down.signs");
+            let hadamard_in_signs = if split.tensor(&had_in_name).is_some() {
+                Some(split.read_tensor_f32(&had_in_name)?)
+            } else {
+                None
+            };
+            let hadamard_down_signs = if split.tensor(&had_down_name).is_some() {
+                Some(split.read_tensor_f32(&had_down_name)?)
+            } else {
+                None
+            };
+            Some(RefMtpWeights {
+                layer_idx: il,
+                eh_proj: load_mat(&format!("blk.{il}.nextn.eh_proj.weight"), hidden, 2 * hidden)?,
+                enorm: split.read_tensor_f32(&format!("blk.{il}.nextn.enorm.weight"))?,
+                hnorm: split.read_tensor_f32(&format!("blk.{il}.nextn.hnorm.weight"))?,
+                hc_head: RefHcWeights {
+                    norm: split.read_tensor_f32(&format!("blk.{il}.nextn.hc_head_norm.weight"))?,
+                    down: load_mat(&format!("blk.{il}.nextn.hc_head_down.weight"), hc_lr, hc_dim)?,
+                    up: load_mat(&format!("blk.{il}.nextn.hc_head_up.weight"), hc_dim, hc_lr)?,
+                    inject: None,
+                },
+                hc_attn: load_hc_mtp("hc_attn")?,
+                qsa: RefQsaWeights {
+                    wq: load_mat(&format!("blk.{il}.attn_q.weight"), nh * 2 * hd, hidden)?,
+                    wk: load_mat(&format!("blk.{il}.attn_k.weight"), nkv * hd, hidden)?,
+                    wv: load_mat(&format!("blk.{il}.attn_v.weight"), nkv * hd, hidden)?,
+                    wo: load_mat(&format!("blk.{il}.attn_output.weight"), hidden, nh * hd)?,
+                    q_norm: split.read_tensor_f32(&format!("blk.{il}.attn_q_norm.weight"))?,
+                    k_norm: split.read_tensor_f32(&format!("blk.{il}.attn_k_norm.weight"))?,
+                    idx_q_proj: load_mat(
+                        &format!("blk.{il}.indexer.q_proj.weight"),
+                        cfg.indexer_n_head * cfg.indexer_head_size,
+                        hidden,
+                    )?,
+                    idx_k_proj: load_mat(
+                        &format!("blk.{il}.indexer.k_proj.weight"),
+                        cfg.indexer_head_size,
+                        hidden,
+                    )?,
+                    idx_q_norm: split.read_tensor_f32(&format!("blk.{il}.indexer.q_norm.weight"))?,
+                    idx_k_norm: split.read_tensor_f32(&format!("blk.{il}.indexer.k_norm.weight"))?,
+                },
+                hc_ffn: load_hc_mtp("hc_ffn")?,
+                moe: RefMoeWeights {
+                    router: load_mat(
+                        &format!("blk.{il}.ffn_gate_inp.weight"),
+                        cfg.expert_count,
+                        hidden,
+                    )?,
+                    gate_exps: load_exps(
+                        &format!("blk.{il}.ffn_gate_exps.weight"),
+                        cfg.expert_count,
+                        cfg.expert_ffn_dim,
+                        hidden,
+                    )?,
+                    up_exps: load_exps(
+                        &format!("blk.{il}.ffn_up_exps.weight"),
+                        cfg.expert_count,
+                        cfg.expert_ffn_dim,
+                        hidden,
+                    )?,
+                    down_exps: load_exps(
+                        &format!("blk.{il}.ffn_down_exps.weight"),
+                        cfg.expert_count,
+                        hidden,
+                        cfg.expert_ffn_dim,
+                    )?,
+                    shexp_gate_inp,
+                    shexp_gate,
+                    shexp_up,
+                    shexp_down,
+                    hadamard_in_signs,
+                    hadamard_down_signs,
+                },
+            })
+        } else {
+            None
+        };
+
+        let qsa_lora = vec![RefQsaLora::default(); cfg.qsa_trunk_count() + cfg.mtp_layers];
         Ok(Self {
             cfg,
             tok_embd,
             ple_table,
             layers,
+            mtp,
             hc_head,
             output,
             qsa_lora,
@@ -641,7 +843,7 @@ impl Qwen4RefState {
     #[must_use]
     pub fn new(cfg: &Qwen4Config) -> Self {
         let gdn_n = cfg.gdn_trunk_count();
-        let qsa_n = cfg.qsa_trunk_count();
+        let qsa_n = cfg.qsa_trunk_count() + cfg.mtp_layers;
         let keep = cfg.ssm_conv_kernel.saturating_sub(1);
         let conv_ch = cfg.ssm_conv_channels();
         let state_elems = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_state_size;
@@ -925,6 +1127,65 @@ impl Qwen4RefModel {
         let (final_norm, _) = hc_mix_ref(&res_hc, &self.hc_head, hc, hidden, cfg.rms_norm_eps);
         let logits = self.output.matvec(&final_norm);
         Ok((logits, h_nextn))
+    }
+
+    /// Execute one native `blk.40` MTP draft step in `f64` precision conditioned on
+    /// `token_id`, `mtp_pos`, and `h_nextn` (`[hc_dim]`), returning `(logits, next_h_nextn)`.
+    ///
+    /// # Errors
+    /// Returns [`Refusal::Shape`] if the model has no MTP block or `token_id` is out of bounds.
+    pub fn step_mtp(
+        &self,
+        state: &mut Qwen4RefState,
+        token_id: u32,
+        mtp_pos: usize,
+        h_nextn: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>), Refusal> {
+        let Some(ref mtp) = self.mtp else {
+            return Err(shape("qwen4 ref", "MTP block not loaded"));
+        };
+        let cfg = &self.cfg;
+        let hidden = cfg.hidden_size;
+        let hc = cfg.hc_mult;
+        let hc_dim = cfg.hc_dim();
+        let tok = token_id as usize;
+        if tok >= cfg.vocab_size || h_nextn.len() != hc_dim {
+            return Err(shape("qwen4 ref", "MTP token_id or h_nextn shape invalid"));
+        }
+
+        let emb = &self.tok_embd.data[tok * hidden..(tok + 1) * hidden];
+        let e_norm = rms_norm_ref(emb, &mtp.enorm, cfg.rms_norm_eps);
+        let mut h_norm = vec![0.0_f32; hc_dim];
+        for c in 0..hc {
+            let hs = &h_nextn[c * hidden..(c + 1) * hidden];
+            let hw = &mtp.hnorm[c * hidden..(c + 1) * hidden];
+            let hn = rms_norm_ref(hs, hw, cfg.rms_norm_eps);
+            h_norm[c * hidden..(c + 1) * hidden].copy_from_slice(&hn);
+        }
+        let mut res_hc = vec![0.0_f32; hc_dim];
+        let mut eh = vec![0.0_f32; 2 * hidden];
+        for c in 0..hc {
+            eh[..hidden].copy_from_slice(&e_norm);
+            eh[hidden..].copy_from_slice(&h_norm[c * hidden..(c + 1) * hidden]);
+            let proj = mtp.eh_proj.matvec(&eh);
+            res_hc[c * hidden..(c + 1) * hidden].copy_from_slice(&proj);
+        }
+
+        let (cur, attn_inject) = hc_mix_ref(&res_hc, &mtp.hc_attn, hc, hidden, cfg.rms_norm_eps);
+        let attn_inject = attn_inject.ok_or_else(|| shape("qwen4 ref", "missing mtp attn inject"))?;
+        let mtp_qsa_slot = cfg.qsa_trunk_count();
+        let attn_out = self.step_qsa(&mtp.qsa, &cur, mtp_pos, mtp.layer_idx, mtp_qsa_slot, state);
+        hc_combine_ref(&mut res_hc, &attn_out, &attn_inject, hc, hidden);
+
+        let (ffn_in, ffn_inject) = hc_mix_ref(&res_hc, &mtp.hc_ffn, hc, hidden, cfg.rms_norm_eps);
+        let ffn_inject = ffn_inject.ok_or_else(|| shape("qwen4 ref", "missing mtp ffn inject"))?;
+        let ffn_out = self.step_moe(&mtp.moe, &ffn_in);
+        hc_combine_ref(&mut res_hc, &ffn_out, &ffn_inject, hc, hidden);
+
+        let next_h = res_hc.clone();
+        let (final_norm, _) = hc_mix_ref(&res_hc, &mtp.hc_head, hc, hidden, cfg.rms_norm_eps);
+        let logits = self.output.matvec(&final_norm);
+        Ok((logits, next_h))
     }
 
     fn step_gdn(

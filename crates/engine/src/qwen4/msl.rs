@@ -190,6 +190,7 @@ struct Q4CombineParams {
     uint hidden;
     uint top_k;
     uint has_shexp;
+    float w_scale;
 };
 
 struct Q4FwhtParams {
@@ -1469,7 +1470,7 @@ kernel void q4m_moe_router_topk_softmax_f32(
     constant Q4RouterParams& p [[buffer(3)]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    if (tid != 0u || p.n_exp == 0u || p.n_exp > 512u) return;
+    if (tid != 0u || p.n_exp == 0u || p.n_exp > 512u || p.top_k == 0u || p.top_k > 16u || p.top_k > p.n_exp) return;
     float probs[512];
     float mx = logits[0];
     for (uint i = 1; i < p.n_exp; ++i) mx = max(mx, logits[i]);
@@ -1518,6 +1519,7 @@ kernel void q4m_moe_combine_shexp_f32(
     for (uint s = 0; s < p.top_k; ++s) {
         acc = fma(weights[s], slots[s * p.hidden + gid], acc);
     }
+    acc *= p.w_scale;
     if (p.has_shexp != 0u) {
         acc = fma(q4_sigmoid(shexp_gate[0]), shexp_out[gid], acc);
     }

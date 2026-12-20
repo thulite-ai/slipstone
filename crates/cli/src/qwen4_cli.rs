@@ -2,8 +2,8 @@
 //! on **`Qwen4-35B-A3B`** and **`Thulite 35B-A3B`** (`general.architecture == "qwen4exp"`)
 //! split GGUFs with zero-VRAM host `pread` PLE Engram, optional `0700` `SLIPENGR`
 //! Sovereign Engram Overlays (`--engram-overlay`), optional embedded `blk.40` MTP
-//! (`--mtp`), and `<1 ms` hot-swap QSA LoRA (`--adapter-dir`) on both NVIDIA CUDA
-//! and Apple Silicon Metal 4.
+//! weight preloading (`--mtp`), and hot-swap QSA LoRA (`--adapter-dir`) on both
+//! NVIDIA CUDA and Apple Silicon Metal 4.
 #![forbid(unsafe_code)]
 #![allow(
     clippy::arithmetic_side_effects,
@@ -25,7 +25,9 @@ use slipstone_engine::gdn::bonsai_tok::BonsaiTokenizer;
 use slipstone_engine::inkling2::serve::{
     self as wire, Control, ServeConfig, ServeQueue, ShutdownWatcher, serve_shared_with_embedder,
 };
-use slipstone_engine::qwen4::serve::{Qwen4Backend, Qwen4ServeModel, Qwen4ServeOpts};
+use slipstone_engine::qwen4::serve::{
+    Qwen4Backend, Qwen4ServeModel, Qwen4ServeOpts, render_qwen4_single_turn_segments,
+};
 use slipstone_engine::sampling::{History, SamplingOptions};
 use slipstone_engine::scan::ScanPolicy;
 use slipstone_engine::x402::X402CliBuilder;
@@ -64,6 +66,7 @@ fn open_backend(
     engram_overlay: Option<&Path>,
     load_mtp: bool,
     cuda_driver: Option<&Path>,
+    compute_digest: bool,
 ) -> Result<(slipstone_engine::qwen4::serve::Qwen4CudaBackend, u64, String), String> {
     use slipstone_engine::ffi::cuda::Cuda;
     use slipstone_engine::qwen4::cuda::Qwen4CudaEngine;
@@ -78,9 +81,12 @@ fn open_backend(
     let ctx = dev.context().map_err(|e| format!("CUDA context: {e}"))?;
     let tokenizer =
         BonsaiTokenizer::from_gguf(model_path).map_err(|e| format!("load Qwen4 tokenizer: {e}"))?;
-    let engine =
+    let engine = if compute_digest {
+        Qwen4CudaEngine::load_for_serve(&ctx, model_path, ctx_size, engram_overlay, load_mtp)
+    } else {
         Qwen4CudaEngine::load_with_opts(&ctx, model_path, ctx_size, engram_overlay, load_mtp)
-            .map_err(|e| format!("load Qwen4 CUDA engine: {e}"))?;
+    }
+    .map_err(|e| format!("load Qwen4 CUDA engine: {e}"))?;
     Ok((
         Qwen4CudaBackend { engine, tokenizer },
         total_mem,
@@ -95,6 +101,7 @@ fn open_backend(
     engram_overlay: Option<&Path>,
     load_mtp: bool,
     _cuda_driver: Option<&Path>,
+    compute_digest: bool,
 ) -> Result<(slipstone_engine::qwen4::serve::Qwen4MetalBackend, u64, String), String> {
     use slipstone_engine::ffi::metal::Device;
     use slipstone_engine::qwen4::metal::Qwen4MetalEngine;
@@ -105,9 +112,12 @@ fn open_backend(
     let total_mem = dev.words().map_or(0, |w| w.working_set);
     let tokenizer =
         BonsaiTokenizer::from_gguf(model_path).map_err(|e| format!("load Qwen4 tokenizer: {e}"))?;
-    let engine =
+    let engine = if compute_digest {
+        Qwen4MetalEngine::load_for_serve(dev, model_path, ctx_size, engram_overlay, load_mtp)
+    } else {
         Qwen4MetalEngine::load_with_opts(dev, model_path, ctx_size, engram_overlay, load_mtp)
-            .map_err(|e| format!("load Qwen4 Metal engine: {e}"))?;
+    }
+    .map_err(|e| format!("load Qwen4 Metal engine: {e}"))?;
     Ok((
         Qwen4MetalBackend { engine, tokenizer },
         total_mem,
@@ -147,17 +157,6 @@ pub(crate) fn dispatch(
 }
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-fn format_qwen4_prompt(user_prompt: &str, think: bool) -> String {
-    if think {
-        format!("<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n")
-    } else {
-        format!(
-            "<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        )
-    }
-}
-
-#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn run_cmd(args: &[String]) -> ExitCode {
     let mut gguf: Option<PathBuf> = None;
     let mut prompt: Option<String> = None;
@@ -165,7 +164,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
     let mut cuda_driver: Option<PathBuf> = None;
     let mut max_tokens: usize = 512;
     let mut ctx_size: usize = DEFAULT_RUN_CTX;
-    let mut think = false;
+    let mut think_effort = "off".to_owned();
     let mut load_mtp = false;
     let mut sample = false;
     let mut seed: u64 = 1;
@@ -194,7 +193,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     .map(|n| ctx_size = n)
                     .map_err(|_| format!("invalid --ctx-size {v:?}"))
             }),
-            "--think" => next(&mut i, a).map(|v| think = !matches!(v.as_str(), "none" | "off")),
+            "--think" => next(&mut i, a).map(|v| think_effort = v),
             "--mtp" => {
                 load_mtp = true;
                 Ok(())
@@ -233,6 +232,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         engram_overlay.as_deref(),
         load_mtp,
         cuda_driver.as_deref(),
+        false,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -242,8 +242,8 @@ fn run_cmd(args: &[String]) -> ExitCode {
     };
     let load_s = t_load.elapsed().as_secs_f64();
 
-    let rendered = format_qwen4_prompt(&user_prompt, think);
-    let prompt_ids = backend.tokenizer().encode(&rendered);
+    let segs = render_qwen4_single_turn_segments(&user_prompt, &think_effort);
+    let prompt_ids = backend.tokenizer().encode_segments(&segs);
     if prompt_ids.is_empty() || prompt_ids.len() >= ctx_size {
         eprintln!(
             "slipstone run: prompt tokens ({}) exceed ctx_size ({ctx_size})",
@@ -521,6 +521,7 @@ fn serve_cmd(args: &[String]) -> ExitCode {
         engram_overlay.as_deref(),
         load_mtp,
         cuda_driver.as_deref(),
+        true,
     ) {
         Ok(b) => b,
         Err(e) => {
@@ -529,6 +530,7 @@ fn serve_cmd(args: &[String]) -> ExitCode {
         }
     };
     let load_s = t_load.elapsed().as_secs_f64();
+    let base_digest = backend.engine.model_fingerprint();
 
     let rec_sample = if use_sample {
         Some(SampleParams {
@@ -547,7 +549,7 @@ fn serve_cmd(args: &[String]) -> ExitCode {
         sample: rec_sample,
         presence_penalty,
         seed,
-        base_digest: None,
+        base_digest,
         total_gpu_bytes,
         adapter_dir,
         max_adapters,
@@ -703,6 +705,7 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
         engram_overlay.as_deref(),
         load_mtp,
         cuda_driver.as_deref(),
+        false,
     ) {
         Ok(b) => b,
         Err(e) => {
@@ -712,11 +715,11 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
     };
     let load_s = t_load.elapsed().as_secs_f64();
 
-    let prompt = format_qwen4_prompt(
+    let segs = render_qwen4_single_turn_segments(
         "Write a concise, idiomatic pure-safe Rust function that computes an iterative binary search over a sorted slice.",
-        false,
+        "off",
     );
-    let prompt_ids = backend.tokenizer().encode(&prompt);
+    let prompt_ids = backend.tokenizer().encode_segments(&segs);
 
     let t_pre = Instant::now();
     let mut next_tok = 0_u32;
