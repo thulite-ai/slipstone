@@ -746,7 +746,10 @@ impl Qwen4Config {
     #[must_use]
     pub fn estimate_snapshot_bytes(&self, pos: usize, with_mtp: bool) -> usize {
         let ple_elems = self.ple.as_ref().map_or(1, |p| {
-            p.conv_kernel.saturating_sub(1) * p.ngram_size * self.hc_dim()
+            p.conv_kernel
+                .saturating_sub(1)
+                .saturating_mul(p.ngram_size)
+                .saturating_mul(self.hc_dim())
         });
         let keep = self.ssm_conv_kernel.saturating_sub(1);
         let gdn_n = self.gdn_trunk_count();
@@ -794,7 +797,7 @@ impl Qwen4Config {
 }
 
 /// Optional `blk.40` MTP cache slice inside [`Qwen4StateSnapshot`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Qwen4MtpSnapshot {
     /// Trunk hidden state `h_nextn` (`[hc_dim]`) at `pos - 1`.
     pub h_nextn: Vec<f32>,
@@ -812,7 +815,7 @@ pub struct Qwen4MtpSnapshot {
 
 /// Host-RAM snapshot of all live recurrent (`PLE` + `GDN`), `QSA` KV/indexer,
 /// and optional `blk.40` `MTP` caches at sequence position `pos`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Qwen4StateSnapshot {
     /// Sequence position (`tokens_hist.len()`).
     pub pos: usize,

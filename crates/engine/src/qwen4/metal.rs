@@ -99,19 +99,19 @@ const P_MOE_COMBINE: usize = 36;
 const P_FWHT_MODE: usize = 37;
 const P_MTP_EH_CONCAT: usize = 40;
 const P_COPY_WORDS: usize = 43;
+const P_Q4K_GEMM_EXACT: usize = 44;
+const P_Q5K_GEMM_EXACT: usize = 45;
+const P_Q6K_GEMM_EXACT: usize = 46;
+const P_Q8_0_GEMM_EXACT: usize = 47;
 
 // Shared fast-path pipelines compiled from `crate::nanbeige::msl::SOURCE`.
-const NB_PIPE_NAMES: [&str; 16] = [
+const NB_PIPE_NAMES: [&str; 12] = [
     "nb_q4k_gemv_f32",
     "nb_q5k_gemv_f32",
     "nb_q6k_gemv_f32",
     "nb_q8_0_gemv_f32",
     "nb_f16_gemv_f32",
     "nb_bf16_gemv_f32",
-    "nb_q4k_gemm_sgh",
-    "nb_q5k_gemm_sgh",
-    "nb_q6k_gemm_sgh",
-    "nb_q8_0_gemm_sgh",
     "nb_f16_gemm_f32",
     "nb_bf16_gemm_f32",
     "nb_argmax_stage1_f32",
@@ -125,16 +125,12 @@ const NB_GEMV_Q6K: usize = 2;
 const NB_GEMV_Q8_0: usize = 3;
 const NB_GEMV_F16: usize = 4;
 const NB_GEMV_BF16: usize = 5;
-const NB_GEMM_Q4K_SGH: usize = 6;
-const NB_GEMM_Q5K_SGH: usize = 7;
-const NB_GEMM_Q6K_SGH: usize = 8;
-const NB_GEMM_Q8_0_SGH: usize = 9;
-const NB_GEMM_F16: usize = 10;
-const NB_GEMM_BF16: usize = 11;
-const NB_ARGMAX1: usize = 12;
-const NB_ARGMAX2: usize = 13;
-const NB_LORA_A: usize = 14;
-const NB_LORA_B: usize = 15;
+const NB_GEMM_F16: usize = 6;
+const NB_GEMM_BF16: usize = 7;
+const NB_ARGMAX1: usize = 8;
+const NB_ARGMAX2: usize = 9;
+const NB_LORA_A: usize = 10;
+const NB_LORA_B: usize = 11;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LmHeadMode {
@@ -379,6 +375,8 @@ struct MetalMtp {
     hc_ffn: MetalHc,
     moe: MetalMoe,
     mtp_pos: usize,
+    /// True after a direct public `mtp_draft_step` mutates uncommitted MTP KV / `d_h_nextn`.
+    mtp_dirty: bool,
     k_cache: Buffer,
     v_cache: Buffer,
     idx_k_raw: Buffer,
@@ -1258,12 +1256,18 @@ impl Qwen4MetalEngine {
             let mut ckpt_gdn_conv = Vec::with_capacity(MAX_QWEN4_DRAFT);
             let mut ckpt_gdn_state = Vec::with_capacity(MAX_QWEN4_DRAFT);
             for _ in 0..MAX_QWEN4_DRAFT {
-                ckpt_ple_conv.push(alloc_buf(&dev, ple_hist_elems * 4, &mut total)?);
+                let pc = alloc_buf(&dev, ple_hist_elems * 4, &mut total)?;
+                pc.zero()?;
+                ckpt_ple_conv.push(pc);
                 let mut gc = Vec::with_capacity(gdn_n);
                 let mut gs = Vec::with_capacity(gdn_n);
                 for _ in 0..gdn_n {
-                    gc.push(alloc_buf(&dev, (keep * conv_ch).max(1) * 4, &mut total)?);
-                    gs.push(alloc_buf(&dev, nv * ssm_d * ssm_d * 4, &mut total)?);
+                    let gcb = alloc_buf(&dev, (keep * conv_ch).max(1) * 4, &mut total)?;
+                    gcb.zero()?;
+                    let gsb = alloc_buf(&dev, nv * ssm_d * ssm_d * 4, &mut total)?;
+                    gsb.zero()?;
+                    gc.push(gcb);
+                    gs.push(gsb);
                 }
                 ckpt_gdn_conv.push(gc);
                 ckpt_gdn_state.push(gs);
@@ -1327,6 +1331,7 @@ impl Qwen4MetalEngine {
                 hc_ffn: load_hc_block(il, "hc_ffn", &mut total)?,
                 moe: load_moe_block(il, &mut total)?,
                 mtp_pos: 0,
+                mtp_dirty: false,
                 k_cache: {
                     let b = alloc_buf(&dev, ctx_limit * nkv * hd * 2, &mut total)?;
                     b.zero()?;
@@ -1383,18 +1388,18 @@ impl Qwen4MetalEngine {
         let mut d_idx_k_raw = Vec::with_capacity(qsa_n);
         let mut d_idx_k_pooled = Vec::with_capacity(qsa_n);
         for _ in 0..qsa_n {
-            d_qsa_k_cache.push(alloc_buf(&dev, ctx_limit * nkv * hd * 2, &mut total)?);
-            d_qsa_v_cache.push(alloc_buf(&dev, ctx_limit * nkv * hd * 2, &mut total)?);
-            d_idx_k_raw.push(alloc_buf(
-                &dev,
-                ctx_limit * cfg.indexer_head_size * 4,
-                &mut total,
-            )?);
-            d_idx_k_pooled.push(alloc_buf(
-                &dev,
-                max_blocks * cfg.indexer_head_size * 4,
-                &mut total,
-            )?);
+            let kc = alloc_buf(&dev, ctx_limit * nkv * hd * 2, &mut total)?;
+            kc.zero()?;
+            let vc = alloc_buf(&dev, ctx_limit * nkv * hd * 2, &mut total)?;
+            vc.zero()?;
+            let ir = alloc_buf(&dev, ctx_limit * cfg.indexer_head_size * 4, &mut total)?;
+            ir.zero()?;
+            let ip = alloc_buf(&dev, max_blocks * cfg.indexer_head_size * 4, &mut total)?;
+            ip.zero()?;
+            d_qsa_k_cache.push(kc);
+            d_qsa_v_cache.push(vc);
+            d_idx_k_raw.push(ir);
+            d_idx_k_pooled.push(ip);
         }
 
         let k_used = cfg.expert_used_count.max(1);
@@ -1612,8 +1617,15 @@ impl Qwen4MetalEngine {
         for b in &self.d_gdn_state {
             b.zero()?;
         }
+        for s in 0..self.d_qsa_k_cache.len() {
+            self.d_qsa_k_cache[s].zero()?;
+            self.d_qsa_v_cache[s].zero()?;
+            self.d_idx_k_raw[s].zero()?;
+            self.d_idx_k_pooled[s].zero()?;
+        }
         if let Some(ref mut mtp) = self.mtp {
             mtp.mtp_pos = 0;
+            mtp.mtp_dirty = false;
             mtp.k_cache.zero()?;
             mtp.v_cache.zero()?;
             mtp.idx_k_raw.zero()?;
@@ -1838,7 +1850,7 @@ impl Qwen4MetalEngine {
         if b == 0 || b > MAX_QWEN4_BATCH {
             return Err(bad(format!("invalid Metal matmul batch {b}")));
         }
-        let can_use_nb = matches!(
+        let can_use_fast = matches!(
             w.kind,
             Qwen4QuantKind::Q4K
                 | Qwen4QuantKind::Q5K
@@ -1846,12 +1858,20 @@ impl Qwen4MetalEngine {
                 | Qwen4QuantKind::Q8_0
                 | Qwen4QuantKind::F16
                 | Qwen4QuantKind::Bf16
-        ) && (b == 1
-            || matches!(w.kind, Qwen4QuantKind::F16 | Qwen4QuantKind::Bf16)
-            || (x_off.is_multiple_of(16) && w.cols.is_multiple_of(4)));
-        if can_use_nb {
-            let (nb_idx, groups) = if b == 1 {
-                let i = match w.kind {
+        ) && (b > 1
+            || x_off.is_multiple_of(16)
+            || matches!(
+                w.kind,
+                Qwen4QuantKind::Q6K
+                    | Qwen4QuantKind::Q8_0
+                    | Qwen4QuantKind::F16
+                    | Qwen4QuantKind::Bf16
+            ));
+        if can_use_fast {
+            let groups = w.rows.div_ceil(4);
+            let params = pack_u32s(&[u32_of(w.rows)?, u32_of(w.cols)?, u32_of(b)?]);
+            let pipeline = if b == 1 {
+                let nb_idx = match w.kind {
                     Qwen4QuantKind::Q4K => NB_GEMV_Q4K,
                     Qwen4QuantKind::Q5K => NB_GEMV_Q5K,
                     Qwen4QuantKind::Q6K => NB_GEMV_Q6K,
@@ -1859,20 +1879,19 @@ impl Qwen4MetalEngine {
                     Qwen4QuantKind::F16 => NB_GEMV_F16,
                     _ => NB_GEMV_BF16,
                 };
-                (i, w.rows.div_ceil(4))
+                &self.nb_pipes[nb_idx]
             } else {
                 match w.kind {
-                    Qwen4QuantKind::Q4K => (NB_GEMM_Q4K_SGH, w.rows.div_ceil(64)),
-                    Qwen4QuantKind::Q5K => (NB_GEMM_Q5K_SGH, w.rows.div_ceil(64)),
-                    Qwen4QuantKind::Q6K => (NB_GEMM_Q6K_SGH, w.rows.div_ceil(64)),
-                    Qwen4QuantKind::Q8_0 => (NB_GEMM_Q8_0_SGH, w.rows.div_ceil(64)),
-                    Qwen4QuantKind::F16 => (NB_GEMM_F16, w.rows.div_ceil(4)),
-                    _ => (NB_GEMM_BF16, w.rows.div_ceil(4)),
+                    Qwen4QuantKind::Q4K => &self.pipes[P_Q4K_GEMM_EXACT],
+                    Qwen4QuantKind::Q5K => &self.pipes[P_Q5K_GEMM_EXACT],
+                    Qwen4QuantKind::Q6K => &self.pipes[P_Q6K_GEMM_EXACT],
+                    Qwen4QuantKind::Q8_0 => &self.pipes[P_Q8_0_GEMM_EXACT],
+                    Qwen4QuantKind::F16 => &self.nb_pipes[NB_GEMM_F16],
+                    _ => &self.nb_pipes[NB_GEMM_BF16],
                 }
             };
-            let params = pack_u32s(&[u32_of(w.rows)?, u32_of(w.cols)?, u32_of(b)?]);
             return batch.dispatch(&RawDispatch {
-                pipeline: &self.nb_pipes[nb_idx],
+                pipeline,
                 grid: [u32_of(groups)?, 1, 1],
                 block: [128, 1, 1],
                 args: &[
@@ -3282,8 +3301,7 @@ impl Qwen4MetalEngine {
             }
         }
 
-        let do_prime = prime_mtp && self.mtp.is_some();
-        let hc_dim = self.cfg.hc_dim();
+        let do_prime = prime_mtp && self.mtp.as_ref().is_some_and(|m| !m.mtp_dirty);
         let mut last_pred = 0_u32;
         let mut last_logits = None;
         let mut offset = 0_usize;
@@ -3294,7 +3312,13 @@ impl Qwen4MetalEngine {
             let is_last_chunk = offset + take == tokens.len();
             let pos0 = self.pos;
 
-            if do_prime && pos0 > 0 && self.mtp.as_ref().is_some_and(|m| m.mtp_pos == pos0 - 1) {
+            if do_prime
+                && pos0 > 0
+                && self
+                    .mtp
+                    .as_ref()
+                    .is_some_and(|m| !m.mtp_dirty && m.mtp_pos == pos0 - 1)
+            {
                 let _ = self.mtp_step_inner(chunk[0], pos0 - 1, false, None, false)?;
                 if let Some(ref mut mtp) = self.mtp {
                     mtp.mtp_pos = pos0;
@@ -3319,7 +3343,7 @@ impl Qwen4MetalEngine {
                     if self
                         .mtp
                         .as_ref()
-                        .is_some_and(|m| m.mtp_pos == target_mtp_pos)
+                        .is_some_and(|m| !m.mtp_dirty && m.mtp_pos == target_mtp_pos)
                     {
                         let _ = self.mtp_step_inner(
                             chunk[b + 1],
@@ -3332,18 +3356,6 @@ impl Qwen4MetalEngine {
                             mtp.mtp_pos = target_mtp_pos + 1;
                         }
                     }
-                }
-                if let Some(ref mtp) = self.mtp {
-                    let mut cb = self.dev.batch()?;
-                    self.enc_copy_words(
-                        &mut cb,
-                        &mtp.d_h_nextn_batch,
-                        &mtp.d_h_nextn,
-                        (take - 1) * hc_dim,
-                        0,
-                        hc_dim,
-                    )?;
-                    let _ = cb.finish()?;
                 }
             }
 
@@ -3650,7 +3662,11 @@ impl Qwen4MetalEngine {
 
     /// Execute one native `blk.40` MTP draft step conditioned on `token_id` and saved `h_nextn`.
     pub fn mtp_draft_step(&mut self, token_id: u32, mtp_pos: usize) -> Result<u32, Refusal> {
-        self.mtp_step_inner(token_id, mtp_pos, true, None, true)
+        let best = self.mtp_step_inner(token_id, mtp_pos, true, None, true)?;
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.mtp_dirty = true;
+        }
+        Ok(best)
     }
 
     /// Execute one native `blk.40` MTP draft step and also return full-vocabulary logits.
@@ -3685,7 +3701,7 @@ impl Qwen4MetalEngine {
         let mtp_synced = self
             .mtp
             .as_ref()
-            .is_some_and(|m| self.pos > 0 && m.mtp_pos == self.pos - 1);
+            .is_some_and(|m| !m.mtp_dirty && self.pos > 0 && m.mtp_pos == self.pos - 1);
 
         if max_d == 0 || !mtp_synced {
             let (pred, _) = self.step_token(anchor_token, false)?;
@@ -3736,14 +3752,16 @@ impl Qwen4MetalEngine {
                 let gdn_state_elems =
                     self.cfg.ssm_num_v_heads * self.cfg.ssm_state_size * self.cfg.ssm_state_size;
                 let mut cb = self.dev.batch()?;
-                self.enc_copy_words(
-                    &mut cb,
-                    &mtp.ckpt_ple_conv[n_accept],
-                    &self.d_ple_conv_hist,
-                    0,
-                    0,
-                    ple_elems,
-                )?;
+                if self.cfg.ple.is_some() {
+                    self.enc_copy_words(
+                        &mut cb,
+                        &mtp.ckpt_ple_conv[n_accept],
+                        &self.d_ple_conv_hist,
+                        0,
+                        0,
+                        ple_elems,
+                    )?;
+                }
                 for s in 0..self.d_gdn_conv_hist.len() {
                     self.enc_copy_words(
                         &mut cb,
@@ -3789,6 +3807,11 @@ impl Qwen4MetalEngine {
     /// Export a host-RAM snapshot of all live recurrent (`PLE` + `GDN`), `QSA` KV/indexer,
     /// and optional `blk.40` `MTP` caches at `self.pos`.
     pub fn export_state_snapshot(&self) -> Result<Qwen4StateSnapshot, Refusal> {
+        if self.mtp.as_ref().is_some_and(|m| m.mtp_dirty) {
+            return Err(bad(
+                "cannot export snapshot after uncommitted public mtp_draft_step; reset() first",
+            ));
+        }
         let pos = self.pos;
         let kv_elems = pos
             .checked_mul(self.cfg.attn_kv_heads)
@@ -3886,8 +3909,10 @@ impl Qwen4MetalEngine {
         let ple_elems = self.cfg.ple.as_ref().map_or(1, |p| {
             p.conv_kernel.saturating_sub(1) * p.ngram_size * self.cfg.hc_dim()
         });
-        if snap.ple_conv_hist.len() != ple_elems {
-            return Err(bad("snapshot ple_conv_hist length mismatch"));
+        if snap.ple_conv_hist.len() != ple_elems
+            || !snap.ple_conv_hist.iter().all(|v| v.is_finite())
+        {
+            return Err(bad("snapshot ple_conv_hist length or finiteness mismatch"));
         }
         let gdn_n = self.d_gdn_conv_hist.len();
         let qsa_n = self.d_qsa_k_cache.len();
@@ -3901,8 +3926,10 @@ impl Qwen4MetalEngine {
         for s in 0..gdn_n {
             if snap.gdn_conv_hist[s].len() != gdn_conv_elems
                 || snap.gdn_state[s].len() != gdn_state_elems
+                || !snap.gdn_conv_hist[s].iter().all(|v| v.is_finite())
+                || !snap.gdn_state[s].iter().all(|v| v.is_finite())
             {
-                return Err(bad("snapshot GDN buffer length mismatch"));
+                return Err(bad("snapshot GDN buffer length or finiteness mismatch"));
             }
         }
         let kv_elems = pos
@@ -3928,13 +3955,23 @@ impl Qwen4MetalEngine {
                 || snap.qsa_v_cache[s].len() != kv_elems
                 || snap.idx_k_raw[s].len() != idx_elems
                 || snap.idx_k_pooled[s].len() != pool_elems
+                || !snap.idx_k_raw[s].iter().all(|v| v.is_finite())
+                || !snap.idx_k_pooled[s].iter().all(|v| v.is_finite())
             {
-                return Err(bad("snapshot QSA slice length mismatch"));
+                return Err(bad("snapshot QSA slice length or finiteness mismatch"));
             }
         }
         if let (Some(_), Some(m_snap)) = (&self.mtp, &snap.mtp) {
-            if m_snap.mtp_pos > pos || m_snap.h_nextn.len() != self.cfg.hc_dim() {
-                return Err(bad("snapshot MTP pos or h_nextn length mismatch"));
+            let valid_mpos = if pos == 0 {
+                m_snap.mtp_pos == 0
+            } else {
+                m_snap.mtp_pos < pos
+            };
+            if !valid_mpos
+                || m_snap.h_nextn.len() != self.cfg.hc_dim()
+                || !m_snap.h_nextn.iter().all(|v| v.is_finite())
+            {
+                return Err(bad("snapshot MTP pos or h_nextn mismatch"));
             }
             let mkv = m_snap
                 .mtp_pos
@@ -3956,8 +3993,12 @@ impl Qwen4MetalEngine {
                 || m_snap.v_cache.len() != mkv
                 || m_snap.idx_k_raw.len() != midx
                 || m_snap.idx_k_pooled.len() != mpool
+                || !m_snap.idx_k_raw.iter().all(|v| v.is_finite())
+                || !m_snap.idx_k_pooled.iter().all(|v| v.is_finite())
             {
-                return Err(bad("snapshot MTP KV/indexer slice length mismatch"));
+                return Err(bad(
+                    "snapshot MTP KV/indexer slice length or finiteness mismatch",
+                ));
             }
         }
 
@@ -3973,6 +4014,7 @@ impl Qwen4MetalEngine {
             upload_f32s_into(&self.d_idx_k_pooled[s], &snap.idx_k_pooled[s])?;
         }
         if let Some(ref mut m_dev) = self.mtp {
+            m_dev.mtp_dirty = false;
             if let Some(ref m_snap) = snap.mtp {
                 upload_f32s_into(&m_dev.d_h_nextn, &m_snap.h_nextn)?;
                 upload_u16s_into(&m_dev.k_cache, &m_snap.k_cache)?;
@@ -3993,4 +4035,131 @@ impl Qwen4MetalEngine {
         self.tokens_hist.clone_from(&snap.tokens_hist);
         Ok(())
     }
+}
+
+/// Verify bit-for-bit (`to_bits()`) identity between `B=1` `nb_*_gemv_f32` and `B=2..=8`
+/// `q4m_*_gemm_exact_f32` across `Q4_K`, `Q5_K`, `Q6_K`, and `Q8_0`, including the exact
+/// `x = 1 + 2^-23, scale = 1, q = 3, min = 3` adversarial cancellation case.
+#[cfg(test)]
+pub(crate) fn verify_metal_exact_quant_batch_parity(dev: &Device) -> Result<(), Refusal> {
+    let q4_lib = dev.library(msl::SOURCE, (3, 2))?;
+    let nb_lib = dev.library(crate::nanbeige::msl::SOURCE, (3, 2))?;
+    let rows = 8_usize;
+    let cols = 256_usize;
+
+    let cases: [(&str, &str, usize); 4] = [
+        ("nb_q4k_gemv_f32", "q4m_q4k_gemm_exact_f32", 144),
+        ("nb_q5k_gemv_f32", "q4m_q5k_gemm_exact_f32", 176),
+        ("nb_q6k_gemv_f32", "q4m_q6k_gemm_exact_f32", 210),
+        (
+            "nb_q8_0_gemv_f32",
+            "q4m_q8_0_gemm_exact_f32",
+            34 * (cols / 32),
+        ),
+    ];
+
+    let mut xs_all = vec![0.0_f32; 8 * cols];
+    // Batch slot 0: adversarial single-nonzero `1 + 2^-23` (catches dequant-first cancellation).
+    xs_all[0] = f32::from_bits(0x3f80_0001);
+    for b in 1..8_usize {
+        for c in 0..cols {
+            let v = (((b * 97 + c * 31) % 251) as f32 - 125.0) * 0.013_7;
+            xs_all[b * cols + c] = v;
+        }
+    }
+    let mut tot = 0_u64;
+    let x_buf = upload_f32s(dev, &xs_all, &mut tot)?;
+    let y_single = alloc_buf(dev, rows * 4, &mut tot)?;
+    let y_batch = alloc_buf(dev, 8 * rows * 4, &mut tot)?;
+
+    for (gemv_name, gemm_name, row_bytes) in cases {
+        let p_gemv = nb_lib.raw_pipeline(gemv_name)?;
+        let p_gemm = q4_lib.raw_pipeline(gemm_name)?;
+        let mut w_raw = vec![0_u8; rows * row_bytes];
+        for r in 0..rows {
+            let base = r * row_bytes;
+            if gemv_name == "nb_q4k_gemv_f32" && r == 0 {
+                // Unit f16 scale=1.0 (0x3c00), dmin=1.0 (0x3c00), sc[0]=1, m[0]=1, q=3 at idx 0.
+                w_raw[base] = 0x00;
+                w_raw[base + 1] = 0x3c;
+                w_raw[base + 2] = 0x00;
+                w_raw[base + 3] = 0x3c;
+                w_raw[base + 4] = 1;
+                w_raw[base + 8] = 3; // min = 3
+                w_raw[base + 16] = 3; // q = 3 -> q - min == 0 if dequantized first!
+            } else {
+                for i in 0..row_bytes {
+                    w_raw[base + i] = ((r * 53 + i * 19 + 7) & 0xFF) as u8;
+                }
+                // Ensure valid finite f16 scales at header offsets.
+                if gemv_name == "nb_q4k_gemv_f32" || gemv_name == "nb_q5k_gemv_f32" {
+                    w_raw[base] = 0x00;
+                    w_raw[base + 1] = 0x38; // 0.5
+                    w_raw[base + 2] = 0x00;
+                    w_raw[base + 3] = 0x34; // 0.25
+                } else if gemv_name == "nb_q6k_gemv_f32" {
+                    w_raw[base + 208] = 0x00;
+                    w_raw[base + 209] = 0x38;
+                } else {
+                    for blk in 0..(cols / 32) {
+                        w_raw[base + blk * 34] = 0x00;
+                        w_raw[base + blk * 34 + 1] = 0x38;
+                    }
+                }
+            }
+        }
+        let w_buf = upload_bytes(dev, &w_raw, &mut tot)?;
+        let mut ref_rows = Vec::with_capacity(8);
+        let p1 = pack_u32s(&[u32_of(rows)?, u32_of(cols)?, 1]);
+        for b in 0..8_usize {
+            let mut cb = dev.batch()?;
+            cb.dispatch(&RawDispatch {
+                pipeline: &p_gemv,
+                grid: [u32_of(rows.div_ceil(4))?, 1, 1],
+                block: [128, 1, 1],
+                args: &[
+                    Arg::Buffer(&w_buf),
+                    Arg::BufferOffset(&x_buf, b * cols * 4),
+                    Arg::Buffer(&y_single),
+                    Arg::Bytes(&p1),
+                ],
+                threadgroup_mem: &[],
+            })?;
+            let _ = cb.finish()?;
+            ref_rows.push(download_f32s(&y_single, rows)?);
+        }
+
+        for batch in [2_usize, 5, 8] {
+            let pb = pack_u32s(&[u32_of(rows)?, u32_of(cols)?, u32_of(batch)?]);
+            let mut cb = dev.batch()?;
+            cb.dispatch(&RawDispatch {
+                pipeline: &p_gemm,
+                grid: [u32_of(rows.div_ceil(4))?, 1, 1],
+                block: [128, 1, 1],
+                args: &[
+                    Arg::Buffer(&w_buf),
+                    Arg::Buffer(&x_buf),
+                    Arg::Buffer(&y_batch),
+                    Arg::Bytes(&pb),
+                ],
+                threadgroup_mem: &[],
+            })?;
+            let _ = cb.finish()?;
+            let got = download_f32s(&y_batch, batch * rows)?;
+            for b in 0..batch {
+                for r in 0..rows {
+                    let want = ref_rows[b][r];
+                    let actual = got[b * rows + r];
+                    if want.to_bits() != actual.to_bits() {
+                        return Err(bad(format!(
+                            "{gemm_name} batch={batch} slot={b} row={r}: bits {:#010x} ({actual}) != gemv {:#010x} ({want})",
+                            actual.to_bits(),
+                            want.to_bits()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

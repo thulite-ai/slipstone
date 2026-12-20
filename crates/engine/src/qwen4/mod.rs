@@ -1434,8 +1434,11 @@ mod tests {
             .fold(0.0_f32, f32::max);
         assert_eq!(batch_arg, seq_first_arg, "batched prefill argmax mismatch");
         assert!(
-            diff_vs_seq < 1e-4,
-            "batched prefill vs B=1 CUDA max_diff={diff_vs_seq}"
+            batch_lg
+                .iter()
+                .zip(seq_first_logits.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "batched prefill vs B=1 CUDA must be bit-identical (max_diff={diff_vs_seq})"
         );
         assert!(
             diff_vs_ref < 2e-3,
@@ -1476,7 +1479,7 @@ mod tests {
             "Synthetic CUDA v0.13 batched prefill (diff={diff_vs_seq:.6}) + MTP spec 12/12 EXACT (accepted={total_accepted}/{total_drafted})"
         );
 
-        // 5) Snapshot fail-closed validation + exact restore & speculative continuation.
+        // 5) Snapshot fail-closed validation + exact restore, dirty-MTP guard, & continuation.
         let mut bad_snap = snap.clone();
         bad_snap.pos = 999;
         assert!(gpu.import_state_snapshot(&bad_snap).is_err());
@@ -1486,10 +1489,31 @@ mod tests {
         let mut bad_kv = snap.clone();
         bad_kv.qsa_k_cache[0].pop();
         assert!(gpu.import_state_snapshot(&bad_kv).is_err());
+        let mut bad_nan = snap.clone();
+        bad_nan.gdn_state[0][0] = f32::NAN;
+        assert!(gpu.import_state_snapshot(&bad_nan).is_err());
+        let mut bad_mpos = snap.clone();
+        bad_mpos.mtp.as_mut().unwrap().mtp_pos = bad_mpos.pos;
+        assert!(gpu.import_state_snapshot(&bad_mpos).is_err());
 
         gpu.reset().unwrap();
         gpu.import_state_snapshot(&snap).unwrap();
         assert_eq!(gpu.pos(), 23);
+        let roundtrip = gpu.export_state_snapshot().unwrap();
+        assert_eq!(
+            roundtrip, snap,
+            "restored CUDA snapshot must round-trip bit-identically"
+        );
+
+        // Uncommitted direct public `mtp_draft_step` marks MTP dirty and fails closed on export.
+        let _ = gpu.mtp_draft_step(batch_arg, 22).unwrap();
+        assert!(
+            gpu.export_state_snapshot().is_err(),
+            "export_state_snapshot must reject uncommitted public mtp_draft_step state"
+        );
+        gpu.reset().unwrap();
+        gpu.import_state_snapshot(&snap).unwrap();
+
         let mut restored_gen = vec![batch_arg];
         let mut cur_r = batch_arg;
         while restored_gen.len() < seq_gen.len() {
@@ -1518,6 +1542,10 @@ mod tests {
             );
             return;
         };
+
+        // 0) Direct bit-exact (`to_bits()`) Metal quantized B=1 GEMV vs B=2,5,8 GEMM check
+        //    across Q4_K, Q5_K, Q6_K, Q8_0 including adversarial x=1+2^-23, q=3, min=3.
+        metal::verify_metal_exact_quant_batch_parity(&dev).unwrap();
 
         let tmp_dir =
             std::env::temp_dir().join(format!("slipstone-qwen4-v013-metal-{}", std::process::id()));
@@ -1572,8 +1600,11 @@ mod tests {
             "Metal batched prefill argmax mismatch"
         );
         assert!(
-            diff_vs_seq < 5e-4,
-            "Metal batched prefill vs B=1 max_diff={diff_vs_seq}"
+            batch_lg
+                .iter()
+                .zip(seq_first_logits.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "Metal batched prefill vs B=1 must be bit-identical (max_diff={diff_vs_seq})"
         );
         assert!(
             diff_vs_ref < 2e-3,
@@ -1613,6 +1644,25 @@ mod tests {
         let mut bad_snap = snap.clone();
         bad_snap.pos = 999;
         assert!(gpu.import_state_snapshot(&bad_snap).is_err());
+        let mut bad_nan = snap.clone();
+        bad_nan.gdn_state[0][0] = f32::NAN;
+        assert!(gpu.import_state_snapshot(&bad_nan).is_err());
+        let mut bad_mpos = snap.clone();
+        bad_mpos.mtp.as_mut().unwrap().mtp_pos = bad_mpos.pos;
+        assert!(gpu.import_state_snapshot(&bad_mpos).is_err());
+
+        gpu.reset().unwrap();
+        gpu.import_state_snapshot(&snap).unwrap();
+        let roundtrip = gpu.export_state_snapshot().unwrap();
+        assert_eq!(
+            roundtrip, snap,
+            "restored Metal 4 snapshot must round-trip bit-identically"
+        );
+        let _ = gpu.mtp_draft_step(batch_arg, 22).unwrap();
+        assert!(
+            gpu.export_state_snapshot().is_err(),
+            "Metal 4 export_state_snapshot must reject uncommitted public mtp_draft_step state"
+        );
         gpu.reset().unwrap();
         gpu.import_state_snapshot(&snap).unwrap();
         let mut restored_gen = vec![batch_arg];
@@ -1687,7 +1737,13 @@ mod tests {
             batch_first, seq_first,
             "live batched prefill argmax mismatch"
         );
-        assert!(max_diff < 5e-3, "live batched prefill max_diff={max_diff}");
+        assert!(
+            batch_lg
+                .iter()
+                .zip(seq_lg.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "live batched prefill vs B=1 must be bit-identical (max_diff={max_diff})"
+        );
 
         let snap = eng.export_state_snapshot().unwrap();
         let t_dec = std::time::Instant::now();
@@ -1709,23 +1765,34 @@ mod tests {
             cur_s = *chunk.last().unwrap();
         }
         let dec_s = t_dec.elapsed().as_secs_f64();
+        assert!(
+            drafted > 0 && accepted > 0,
+            "expected live MTP drafts & acceptances"
+        );
         assert_eq!(
             spec_out, seq_out,
             "live 64/64 greedy MTP speculative tokens must match B=1 bit-for-bit!"
         );
 
-        // 3) Snapshot restore + speculative continuation.
+        // 3) Snapshot restore + full 16-token speculative continuation.
         eng.reset().unwrap();
         eng.import_state_snapshot(&snap).unwrap();
-        let (chunk_r, _, _) = eng.step_speculative_greedy(batch_first, 3, &[]).unwrap();
-        for (idx, &tok_id) in chunk_r.iter().enumerate() {
-            assert_eq!(
-                tok_id,
-                seq_out[1 + idx],
-                "restored snapshot mismatch at token {}",
-                1 + idx
-            );
+        let mut restored_out = vec![batch_first];
+        let mut cur_r = batch_first;
+        while restored_out.len() < 16 {
+            let (chunk_r, _, _) = eng.step_speculative_greedy(cur_r, 3, &[]).unwrap();
+            for &tok_id in &chunk_r {
+                if restored_out.len() < 16 {
+                    restored_out.push(tok_id);
+                }
+            }
+            cur_r = *chunk_r.last().unwrap();
         }
+        assert_eq!(
+            restored_out.as_slice(),
+            &seq_out[..16],
+            "restored snapshot must reproduce 16/16 tokens identically"
+        );
         eprintln!(
             "LIVE Qwen4-35B-A3B v0.13 CUDA PASS: 64/64 bit-exact MTP parity! prefill={:.1} tok/s (diff={max_diff:.6}), decode={:.1} tok/s, accept={accepted}/{drafted} ({:.1}%)",
             prompt_ids.len() as f64 / pre_s.max(1e-6),

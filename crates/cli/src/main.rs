@@ -135,18 +135,18 @@ bounded FIFO for waiting requests:
   --tree-draft          Bonsai (Metal): Twig-8A tree verification (8 nodes, depth <= 4)
   --prefix-slots N      Bonsai/Nanbeige/Qwen4: scope-isolated RAM prefix cache slots (default 4)
   --prefix-ram-mib N    Bonsai/Nanbeige/Qwen4: RAM cap in MiB for prefix snapshots
-                        (default 2048 Bonsai, 1024 Qwen4)
+                        (default 2048 Bonsai, 1024 Nanbeige/Qwen4)
   --prefix-codec MODE   Bonsai: .slipsnap prefix compression (`none`, `lossless`,
                         `balanced`, `compact`; default `none`)
   --snapshot-dir <dir>  Bonsai: optional directory for 0600 .slipsnap disk hibernation
   --snapshot-dir-mib N  Bonsai: disk budget in MiB for --snapshot-dir (default 4096)
-  --adapter-dir <dir>   Bonsai/Nanbeige: optional 0700 directory for hot-swap LoRA adapters
-  --max-adapters N      Bonsai/Nanbeige: resident LoRA adapters cached in RAM (1 to 64, default 8)
-  --public-system-cache Bonsai: opt-in public system-prompt-only prefix cache tier for
+  --adapter-dir <dir>   Bonsai/Nanbeige/Qwen4: optional 0700 directory for hot-swap LoRA adapters
+  --max-adapters N      Bonsai/Nanbeige/Qwen4: resident LoRA adapters cached in RAM (1 to 64, default 8)
+  --public-system-cache Bonsai/Nanbeige/Qwen4: opt-in public system-prompt-only prefix cache tier for
                         X-Slipstone-Cache-Policy: public-system-only
-  --prefix-timing-floor-ms N  pad fast prefix-cache TTFT up to N ms (0 to 60000;
+  --prefix-timing-floor-ms N  Bonsai/Nanbeige: pad fast prefix-cache TTFT up to N ms (0 to 60000;
                         redacts cached_tokens in client usage while active)
-  --deterministic       Bonsai: single-token SamePath deterministic mode (disables
+  --deterministic       Bonsai/Nanbeige/Qwen4: single-token SamePath deterministic mode (disables
                         speculation and lossy snapshots; emits X-Slipstone-Deterministic)
   --max-queue N         waiting requests allowed (0 to 32, default 8)
   --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)
@@ -212,6 +212,9 @@ Loads the model, runs the built-in prompts and prints a Markdown table of
 the timings and checks. `--out` writes the full JSON. Exit 0 when every
 check passed, 1 when one failed, 2 when the run was refused.
 
+  Qwen4 (CUDA/Metal): batched prefill and decode speed, optional embedded blk.40
+    MTP speculation (`--mtp`, `--draft-len 0..=4` default 1; `--out` JSON includes
+    `speculative`, `draft_len`, `spec_drafted`, `spec_accepted`, `spec_accept_rate`).
   Nanbeige (CUDA/Metal): looped Transformer prefill/decode, KV snapshot parity
     (`--kv-quant f16|q8_0`), optional DFlash2 speculative speedup (`--draft-gguf`,
     `--sampled-draft`), and zero-weight early-loop self-speculation (`--early-loop-draft`).

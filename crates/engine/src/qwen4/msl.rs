@@ -70,9 +70,14 @@ pub const ENTRIES: &[&str] = &[
     "q4m_argmax_stage1_f32",
     "q4m_argmax_stage2_f32",
     "q4m_copy_words_f32",
+    // Bit-exact batched quantized dense GEMM (B <= 8, identical FMA order to B=1 GEMV)
+    "q4m_q4k_gemm_exact_f32",
+    "q4m_q5k_gemm_exact_f32",
+    "q4m_q6k_gemm_exact_f32",
+    "q4m_q8_0_gemm_exact_f32",
 ];
 
-/// Metal Shading Language source for all 44 `Qwen4-35B-A3B` / `Thulite 35B-A3B` kernels.
+/// Metal Shading Language source for all 48 `Qwen4-35B-A3B` / `Thulite 35B-A3B` kernels.
 pub const SOURCE: &str = r"#include <metal_stdlib>
 using namespace metal;
 
@@ -1754,5 +1759,271 @@ kernel void q4m_copy_words_f32(
 {
     if (idx >= p.n) return;
     dst[ulong(p.dst_off) + ulong(idx)] = src[ulong(p.src_off) + ulong(idx)];
+}
+
+// ---------------------------------------------------------------------------
+// 45..48) Bit-exact batched quantized dense GEMM (B <= 8)
+// Grid: (ceil(rows / 4), 1, 1), TG: (128, 1, 1) (4 simdgroups x 32 lanes).
+// Reads each quantized weight block once across b in 0..batch while executing
+// the exact bit-identical FP32 FMA sequence as B=1 `nb_*_gemv_f32`.
+// ---------------------------------------------------------------------------
+
+struct Q4BatchMatParams {
+    uint rows;
+    uint cols;
+    uint batch;
+};
+
+inline void q4_get_scale_min_k4(uint j, const device uchar* q, thread uint& d, thread uint& m) {
+    if (j < 4u) {
+        d = uint(q[j]) & 63u;
+        m = uint(q[j + 4u]) & 63u;
+    } else {
+        d = (uint(q[j + 4u]) & 0x0Fu) | ((uint(q[j - 4u]) >> 6) << 4);
+        m = (uint(q[j + 4u]) >> 4) | ((uint(q[j]) >> 6) << 4);
+    }
+}
+
+kernel void q4m_q4k_gemm_exact_f32(
+    const device uchar* weights [[buffer(0)]],
+    const device float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Q4BatchMatParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row = tgid * 4u + sg;
+    if (row >= p.rows) return;
+    uint batch = min(p.batch, 8u);
+    ulong nb = ulong(p.cols / 256u);
+    const device uchar* row_ptr = weights + ulong(row) * nb * 144UL;
+    uint sub_pair = lane >> 3;
+    uint off4 = (lane & 7u) * 4u;
+
+    float acc[8];
+    for (uint bi = 0u; bi < 8u; ++bi) {
+        acc[bi] = 0.0f;
+    }
+
+    for (ulong b = 0UL; b < nb; ++b) {
+        const device uchar* bp = row_ptr + b * 144UL;
+        float d = q4_f16_le(bp);
+        float dmin = q4_f16_le(bp + 2);
+        const device uchar* sc = bp + 4;
+        uint s0 = 0u, m0 = 0u, s1 = 0u, m1 = 0u;
+        q4_get_scale_min_k4(sub_pair * 2u, sc, s0, m0);
+        q4_get_scale_min_k4(sub_pair * 2u + 1u, sc, s1, m1);
+
+        const device uchar* qp = bp + 16u + sub_pair * 32u + off4;
+        uchar4 q4 = uchar4(qp[0], qp[1], qp[2], qp[3]);
+        float4 qlo = float4(float(q4.x & 0x0Fu), float(q4.y & 0x0Fu), float(q4.z & 0x0Fu), float(q4.w & 0x0Fu));
+        float4 qhi = float4(float(q4.x >> 4), float(q4.y >> 4), float(q4.z >> 4), float(q4.w >> 4));
+
+        float ds0 = d * float(s0);
+        float dm0 = -dmin * float(m0);
+        float ds1 = d * float(s1);
+        float dm1 = -dmin * float(m1);
+        ulong k_off = b * 256UL + ulong(sub_pair * 64u + off4);
+
+        for (uint bi = 0u; bi < batch; ++bi) {
+            const device float* x0p = x + ulong(bi) * ulong(p.cols) + k_off;
+            const device float* x1p = x0p + 32u;
+            float4 xv0 = float4(x0p[0], x0p[1], x0p[2], x0p[3]);
+            float4 xv1 = float4(x1p[0], x1p[1], x1p[2], x1p[3]);
+            float dot0 = dot(qlo, xv0);
+            float sumx0 = xv0.x + xv0.y + xv0.z + xv0.w;
+            float dot1 = dot(qhi, xv1);
+            float sumx1 = xv1.x + xv1.y + xv1.z + xv1.w;
+            acc[bi] = fma(ds0, dot0, acc[bi]);
+            acc[bi] = fma(dm0, sumx0, acc[bi]);
+            acc[bi] = fma(ds1, dot1, acc[bi]);
+            acc[bi] = fma(dm1, sumx1, acc[bi]);
+        }
+    }
+
+    for (uint bi = 0u; bi < batch; ++bi) {
+        float total = simd_sum(acc[bi]);
+        if (lane == 0u) {
+            y[ulong(bi) * ulong(p.rows) + ulong(row)] = total;
+        }
+    }
+}
+
+kernel void q4m_q5k_gemm_exact_f32(
+    const device uchar* weights [[buffer(0)]],
+    const device float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Q4BatchMatParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row = tgid * 4u + sg;
+    if (row >= p.rows) return;
+    uint batch = min(p.batch, 8u);
+    ulong nb = ulong(p.cols / 256u);
+    const device uchar* row_ptr = weights + ulong(row) * nb * 176UL;
+    uint sub_pair = lane >> 3;
+    uint off4 = (lane & 7u) * 4u;
+    uint hb0 = 1u << (sub_pair * 2u);
+    uint hb1 = 1u << (sub_pair * 2u + 1u);
+
+    float acc[8];
+    for (uint bi = 0u; bi < 8u; ++bi) {
+        acc[bi] = 0.0f;
+    }
+
+    for (ulong b = 0UL; b < nb; ++b) {
+        const device uchar* bp = row_ptr + b * 176UL;
+        float d = q4_f16_le(bp);
+        float dmin = q4_f16_le(bp + 2);
+        const device uchar* sc = bp + 4;
+        uint s0 = 0u, m0 = 0u, s1 = 0u, m1 = 0u;
+        q4_get_scale_min_k4(sub_pair * 2u, sc, s0, m0);
+        q4_get_scale_min_k4(sub_pair * 2u + 1u, sc, s1, m1);
+
+        const device uchar* qhp = bp + 16u + off4;
+        const device uchar* qp = bp + 48u + sub_pair * 32u + off4;
+        uchar4 qh4 = uchar4(qhp[0], qhp[1], qhp[2], qhp[3]);
+        uchar4 q4 = uchar4(qp[0], qp[1], qp[2], qp[3]);
+        float4 qlo = float4(
+            float((q4.x & 0x0Fu) + ((qh4.x & hb0) ? 16u : 0u)),
+            float((q4.y & 0x0Fu) + ((qh4.y & hb0) ? 16u : 0u)),
+            float((q4.z & 0x0Fu) + ((qh4.z & hb0) ? 16u : 0u)),
+            float((q4.w & 0x0Fu) + ((qh4.w & hb0) ? 16u : 0u))
+        );
+        float4 qhi = float4(
+            float((q4.x >> 4) + ((qh4.x & hb1) ? 16u : 0u)),
+            float((q4.y >> 4) + ((qh4.y & hb1) ? 16u : 0u)),
+            float((q4.z >> 4) + ((qh4.z & hb1) ? 16u : 0u)),
+            float((q4.w >> 4) + ((qh4.w & hb1) ? 16u : 0u))
+        );
+
+        float ds0 = d * float(s0);
+        float dm0 = -dmin * float(m0);
+        float ds1 = d * float(s1);
+        float dm1 = -dmin * float(m1);
+        ulong k_off = b * 256UL + ulong(sub_pair * 64u + off4);
+
+        for (uint bi = 0u; bi < batch; ++bi) {
+            const device float* x0p = x + ulong(bi) * ulong(p.cols) + k_off;
+            const device float* x1p = x0p + 32u;
+            float4 xv0 = float4(x0p[0], x0p[1], x0p[2], x0p[3]);
+            float4 xv1 = float4(x1p[0], x1p[1], x1p[2], x1p[3]);
+            acc[bi] = fma(ds0, dot(qlo, xv0), acc[bi]);
+            acc[bi] = fma(dm0, xv0.x + xv0.y + xv0.z + xv0.w, acc[bi]);
+            acc[bi] = fma(ds1, dot(qhi, xv1), acc[bi]);
+            acc[bi] = fma(dm1, xv1.x + xv1.y + xv1.z + xv1.w, acc[bi]);
+        }
+    }
+
+    for (uint bi = 0u; bi < batch; ++bi) {
+        float total = simd_sum(acc[bi]);
+        if (lane == 0u) {
+            y[ulong(bi) * ulong(p.rows) + ulong(row)] = total;
+        }
+    }
+}
+
+kernel void q4m_q6k_gemm_exact_f32(
+    const device uchar* weights [[buffer(0)]],
+    const device float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Q4BatchMatParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row = tgid * 4u + sg;
+    if (row >= p.rows) return;
+    uint batch = min(p.batch, 8u);
+    ulong nb = ulong(p.cols / 256u);
+    const device uchar* row_ptr = weights + ulong(row) * nb * 210UL;
+    uint is = lane >> 4;
+
+    float acc[8];
+    for (uint bi = 0u; bi < 8u; ++bi) {
+        acc[bi] = 0.0f;
+    }
+
+    for (ulong b = 0UL; b < nb; ++b) {
+        const device uchar* bp = row_ptr + b * 210UL;
+        float d = q4_f16_le(bp + 208);
+        const device char* sc_base = reinterpret_cast<const device char*>(bp + 192);
+
+        #pragma unroll
+        for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+            const device uchar* ql = bp + half_idx * 64u;
+            const device uchar* qh = bp + 128u + half_idx * 32u;
+            const device char* sc = sc_base + half_idx * 8u;
+
+            uchar ql0 = ql[lane];
+            uchar ql1 = ql[lane + 32u];
+            uint qhb = uint(qh[lane]);
+
+            int q0 = int(uint(ql0 & 0x0Fu) | ((qhb & 3u) << 4)) - 32;
+            int q1 = int(uint(ql1 & 0x0Fu) | (((qhb >> 2) & 3u) << 4)) - 32;
+            int q2 = int(uint(ql0 >> 4) | (((qhb >> 4) & 3u) << 4)) - 32;
+            int q3 = int(uint(ql1 >> 4) | (((qhb >> 6) & 3u) << 4)) - 32;
+
+            float w0 = float(sc[is + 0u]) * float(q0);
+            float w1 = float(sc[is + 2u]) * float(q1);
+            float w2 = float(sc[is + 4u]) * float(q2);
+            float w3 = float(sc[is + 6u]) * float(q3);
+            ulong k_off = b * 256UL + ulong(half_idx * 128u + lane);
+
+            for (uint bi = 0u; bi < batch; ++bi) {
+                const device float* xb = x + ulong(bi) * ulong(p.cols) + k_off;
+                float s_sum = w0 * xb[0] + w1 * xb[32] + w2 * xb[64] + w3 * xb[96];
+                acc[bi] = fma(d, s_sum, acc[bi]);
+            }
+        }
+    }
+
+    for (uint bi = 0u; bi < batch; ++bi) {
+        float total = simd_sum(acc[bi]);
+        if (lane == 0u) {
+            y[ulong(bi) * ulong(p.rows) + ulong(row)] = total;
+        }
+    }
+}
+
+kernel void q4m_q8_0_gemm_exact_f32(
+    const device uchar* weights [[buffer(0)]],
+    const device float* x [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant Q4BatchMatParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row = tgid * 4u + sg;
+    if (row >= p.rows) return;
+    uint batch = min(p.batch, 8u);
+    ulong nb = ulong(p.cols / 32u);
+    const device uchar* row_ptr = weights + ulong(row) * nb * 34UL;
+
+    float acc[8];
+    for (uint bi = 0u; bi < 8u; ++bi) {
+        acc[bi] = 0.0f;
+    }
+
+    for (ulong b = 0UL; b < nb; ++b) {
+        const device uchar* bp = row_ptr + b * 34UL;
+        float d = q4_f16_le(bp);
+        float w = d * float(as_type<char>(bp[2u + lane]));
+        ulong k_off = b * 32UL + ulong(lane);
+        for (uint bi = 0u; bi < batch; ++bi) {
+            acc[bi] = fma(w, x[ulong(bi) * ulong(p.cols) + k_off], acc[bi]);
+        }
+    }
+
+    for (uint bi = 0u; bi < batch; ++bi) {
+        float total = simd_sum(acc[bi]);
+        if (lane == 0u) {
+            y[ulong(bi) * ulong(p.rows) + ulong(row)] = total;
+        }
+    }
 }
 ";

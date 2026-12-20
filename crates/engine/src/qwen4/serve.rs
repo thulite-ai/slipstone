@@ -854,7 +854,10 @@ impl<B: Qwen4Backend> Qwen4ServeModel<B> {
                 }
             }
             CachePolicy::Private => {
-                let base = effective_execution_scope(self.scope_digest, self.deterministic);
+                let mut h = crate::sha256::Sha256::new();
+                h.update(b"SLIPSTONE-QWEN4-PRIVATE-V1\0");
+                h.update(&self.scope_digest);
+                let base = effective_execution_scope(h.finalize(), self.deterministic);
                 Some(crate::lora::effective_adapter_scope(base, adapter_digest))
             }
         }
@@ -1323,11 +1326,13 @@ impl<B: Qwen4Backend> Model for Qwen4ServeModel<B> {
             && let Some(slot) = self.prefix_cache.remove(slot_idx)
         {
             let import_res = self.backend.import_state_snapshot(&slot.snap);
-            self.prefix_cache.push_back(slot);
             if import_res.is_ok() {
+                self.prefix_cache.push_back(slot);
                 cached_tokens = matched_len;
                 self.cache_hits = self.cache_hits.saturating_add(1);
             } else {
+                // Evict corrupt/unrestorable slot instead of retrying it on every future request.
+                self.prefix_ram_bytes = self.prefix_ram_bytes.saturating_sub(slot.bytes);
                 self.backend.reset().map_err(|e| format!("reset: {e}"))?;
                 self.cache_misses = self.cache_misses.saturating_add(1);
             }
@@ -1551,8 +1556,15 @@ impl<B: Qwen4Backend> Model for Qwen4ServeModel<B> {
             let eff_d = if want_mtp_spec {
                 let rem_max = max.saturating_sub(generated);
                 let rem_ctx = ctx_cap.saturating_sub(self.backend.pos() + 1);
-                let rem_think = if in_think {
-                    think_cap.map_or(usize::MAX, |cap| cap.saturating_sub(think_tokens))
+                let think_draft_cap = if let Some(cap) = think_cap {
+                    if in_think {
+                        cap.saturating_sub(think_tokens).saturating_sub(1)
+                    } else {
+                        // Even if `<think>` opens on the first accepted draft token,
+                        // at most `eff_d - 1` subsequent tokens in this round can be
+                        // thinking content; bounding by `cap` prevents any overshoot.
+                        cap
+                    }
                 } else {
                     usize::MAX
                 };
@@ -1561,7 +1573,7 @@ impl<B: Qwen4Backend> Model for Qwen4ServeModel<B> {
                     .min(MAX_QWEN4_DRAFT_LEN)
                     .min(rem_max.saturating_sub(1))
                     .min(rem_ctx)
-                    .min(rem_think.saturating_sub(1))
+                    .min(think_draft_cap)
             } else {
                 0
             };
@@ -1637,6 +1649,7 @@ impl<B: Qwen4Backend> Model for Qwen4ServeModel<B> {
         if self.cache_policy == CachePolicy::Private
             && (sink_alive || ended)
             && committed_tokens.len() > prompt.len()
+            && committed_tokens.len() < ctx_cap
             && committed_tokens.len() == self.backend.pos()
             && committed_tokens.len() == prompt.len() + self.last_generated.len()
             && let Some(scope) = eff_scope

@@ -415,6 +415,8 @@ struct DevMtp {
     hc_ffn: DevHc,
     moe: DevMoe,
     mtp_pos: usize,
+    /// True after a direct public `mtp_draft_step` mutates uncommitted MTP KV / `d_h_nextn`.
+    mtp_dirty: bool,
     k_cache: DeviceSlice<u16>,
     v_cache: DeviceSlice<u16>,
     idx_k_raw: DeviceSlice<f32>,
@@ -1760,12 +1762,12 @@ impl Qwen4CudaEngine {
             let mut ckpt_gdn_conv = Vec::with_capacity(MAX_QWEN4_DRAFT);
             let mut ckpt_gdn_state = Vec::with_capacity(MAX_QWEN4_DRAFT);
             for _ in 0..MAX_QWEN4_DRAFT {
-                ckpt_ple_conv.push(DeviceSlice::<f32>::scratch(ctx, ple_hist_elems)?);
+                ckpt_ple_conv.push(DeviceSlice::<f32>::zeroed(ctx, ple_hist_elems)?);
                 let mut gc = Vec::with_capacity(gdn_n);
                 let mut gs = Vec::with_capacity(gdn_n);
                 for _ in 0..gdn_n {
-                    gc.push(DeviceSlice::<f32>::scratch(ctx, keep * conv_ch)?);
-                    gs.push(DeviceSlice::<f32>::scratch(ctx, nv * ssm_d * ssm_d)?);
+                    gc.push(DeviceSlice::<f32>::zeroed(ctx, keep * conv_ch)?);
+                    gs.push(DeviceSlice::<f32>::zeroed(ctx, nv * ssm_d * ssm_d)?);
                 }
                 ckpt_gdn_conv.push(gc);
                 ckpt_gdn_state.push(gs);
@@ -1792,6 +1794,7 @@ impl Qwen4CudaEngine {
                     hadamard_down_signs,
                 },
                 mtp_pos: 0,
+                mtp_dirty: false,
                 k_cache: {
                     let b = DeviceSlice::<u16>::scratch(ctx, ctx_limit * nkv * hd)?;
                     b.zero_all_words()?;
@@ -1833,13 +1836,13 @@ impl Qwen4CudaEngine {
         let mut d_idx_k_raw = Vec::with_capacity(qsa_n);
         let mut d_idx_k_pooled = Vec::with_capacity(qsa_n);
         for _ in 0..qsa_n {
-            d_qsa_k_cache.push(DeviceSlice::<u16>::scratch(ctx, ctx_limit * nkv * hd)?);
-            d_qsa_v_cache.push(DeviceSlice::<u16>::scratch(ctx, ctx_limit * nkv * hd)?);
-            d_idx_k_raw.push(DeviceSlice::<f32>::scratch(
+            d_qsa_k_cache.push(DeviceSlice::<u16>::zeroed(ctx, ctx_limit * nkv * hd)?);
+            d_qsa_v_cache.push(DeviceSlice::<u16>::zeroed(ctx, ctx_limit * nkv * hd)?);
+            d_idx_k_raw.push(DeviceSlice::<f32>::zeroed(
                 ctx,
                 ctx_limit * cfg.indexer_head_size,
             )?);
-            d_idx_k_pooled.push(DeviceSlice::<f32>::scratch(
+            d_idx_k_pooled.push(DeviceSlice::<f32>::zeroed(
                 ctx,
                 max_blocks * cfg.indexer_head_size,
             )?);
@@ -2025,8 +2028,15 @@ impl Qwen4CudaEngine {
         for b in &self.d_gdn_state {
             b.zero_all_words()?;
         }
+        for s in 0..self.d_qsa_k_cache.len() {
+            self.d_qsa_k_cache[s].zero_all_words()?;
+            self.d_qsa_v_cache[s].zero_all_words()?;
+            self.d_idx_k_raw[s].zero_all_words()?;
+            self.d_idx_k_pooled[s].zero_all_words()?;
+        }
         if let Some(ref mut mtp) = self.mtp {
             mtp.mtp_pos = 0;
+            mtp.mtp_dirty = false;
             mtp.k_cache.zero_all_words()?;
             mtp.v_cache.zero_all_words()?;
             mtp.idx_k_raw.zero_all_words()?;
@@ -2202,6 +2212,7 @@ impl Qwen4CudaEngine {
             && self.cfg.hc_low_rank.is_multiple_of(64)
             && (self.cfg.attn_kv_heads * self.cfg.attn_head_dim).is_multiple_of(64)
             && (self.cfg.attn_heads * self.cfg.attn_head_dim).is_multiple_of(64)
+            && (self.cfg.ssm_num_k_heads * self.cfg.ssm_state_size).is_multiple_of(64)
             && self.cfg.ssm_inner_size.is_multiple_of(64)
             && self.cfg.ssm_conv_channels().is_multiple_of(64)
             && (self.cfg.shared_expert_ffn_dim == 0
@@ -3861,13 +3872,12 @@ impl Qwen4CudaEngine {
             }
         }
 
-        let do_prime = prime_mtp && self.mtp.is_some();
+        let do_prime = prime_mtp && self.mtp.as_ref().is_some_and(|m| !m.mtp_dirty);
         let chunk_cap = if self.supports_batch_alignment() {
             MAX_QWEN4_BATCH
         } else {
             1
         };
-        let hc_dim = self.cfg.hc_dim();
         let mut last_pred = 0_u32;
         let mut last_logits = None;
         let mut offset = 0_usize;
@@ -3878,7 +3888,13 @@ impl Qwen4CudaEngine {
             let is_last_chunk = offset + take == tokens.len();
             let pos0 = self.pos;
 
-            if do_prime && pos0 > 0 && self.mtp.as_ref().is_some_and(|m| m.mtp_pos == pos0 - 1) {
+            if do_prime
+                && pos0 > 0
+                && self
+                    .mtp
+                    .as_ref()
+                    .is_some_and(|m| !m.mtp_dirty && m.mtp_pos == pos0 - 1)
+            {
                 let _ = self.mtp_step_inner(chunk[0], pos0 - 1, false, None, false)?;
                 if let Some(ref mut mtp) = self.mtp {
                     mtp.mtp_pos = pos0;
@@ -3903,7 +3919,7 @@ impl Qwen4CudaEngine {
                     if self
                         .mtp
                         .as_ref()
-                        .is_some_and(|m| m.mtp_pos == target_mtp_pos)
+                        .is_some_and(|m| !m.mtp_dirty && m.mtp_pos == target_mtp_pos)
                     {
                         let _ = self.mtp_step_inner(
                             chunk[b + 1],
@@ -3916,15 +3932,6 @@ impl Qwen4CudaEngine {
                             mtp.mtp_pos = target_mtp_pos + 1;
                         }
                     }
-                }
-                if let Some(ref mtp) = self.mtp {
-                    self.copy_f32(
-                        &mtp.d_h_nextn_batch,
-                        &mtp.d_h_nextn,
-                        (take - 1) * hc_dim,
-                        0,
-                        hc_dim,
-                    )?;
                 }
             }
 
@@ -4403,7 +4410,11 @@ impl Qwen4CudaEngine {
     /// Updates `mtp.d_h_nextn` with the MTP layer's post-MoE 4-stream residual so
     /// consecutive calls chain naturally across multi-step draft proposals.
     pub fn mtp_draft_step(&mut self, token_id: u32, mtp_pos: usize) -> Result<u32, Refusal> {
-        self.mtp_step_inner(token_id, mtp_pos, true, None, true)
+        let best = self.mtp_step_inner(token_id, mtp_pos, true, None, true)?;
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.mtp_dirty = true;
+        }
+        Ok(best)
     }
 
     /// Execute one native `blk.40` MTP draft step and also return full-vocabulary logits.
@@ -4444,7 +4455,7 @@ impl Qwen4CudaEngine {
         let mtp_synced = self
             .mtp
             .as_ref()
-            .is_some_and(|m| self.pos > 0 && m.mtp_pos == self.pos - 1);
+            .is_some_and(|m| !m.mtp_dirty && self.pos > 0 && m.mtp_pos == self.pos - 1);
 
         if max_d == 0 || !mtp_synced || !self.supports_batch_alignment() {
             let (pred, _) = self.step_token(anchor_token, false)?;
@@ -4495,13 +4506,15 @@ impl Qwen4CudaEngine {
         //    drafts matched (`step_batch_inner` already wrote `d_h_nextn` for `n_accept == eff_d`).
         if n_accept < eff_d {
             if let Some(ref mtp) = self.mtp {
-                self.copy_f32(
-                    &mtp.ckpt_ple_conv[n_accept],
-                    &self.d_ple_conv_hist,
-                    0,
-                    0,
-                    self.d_ple_conv_hist.len(),
-                )?;
+                if self.cfg.ple.is_some() {
+                    self.copy_f32(
+                        &mtp.ckpt_ple_conv[n_accept],
+                        &self.d_ple_conv_hist,
+                        0,
+                        0,
+                        self.d_ple_conv_hist.len(),
+                    )?;
+                }
                 for s in 0..self.d_gdn_conv_hist.len() {
                     self.copy_f32(
                         &mtp.ckpt_gdn_conv[n_accept][s],
@@ -4546,6 +4559,11 @@ impl Qwen4CudaEngine {
     /// Export a host-RAM snapshot of every live recurrent (`PLE` + `GDN`), `QSA` KV/indexer,
     /// and optional `blk.40` `MTP` cache slice at the current sequence position `self.pos`.
     pub fn export_state_snapshot(&self) -> Result<Qwen4StateSnapshot, Refusal> {
+        if self.mtp.as_ref().is_some_and(|m| m.mtp_dirty) {
+            return Err(bad(
+                "cannot export snapshot after uncommitted public mtp_draft_step; reset() first",
+            ));
+        }
         let pos = self.pos;
         let kv_elems = pos
             .checked_mul(self.cfg.attn_kv_heads)
@@ -4644,8 +4662,10 @@ impl Qwen4CudaEngine {
         {
             return Err(bad("snapshot contains out-of-range token id"));
         }
-        if snap.ple_conv_hist.len() != self.d_ple_conv_hist.len() {
-            return Err(bad("snapshot ple_conv_hist length mismatch"));
+        if snap.ple_conv_hist.len() != self.d_ple_conv_hist.len()
+            || !snap.ple_conv_hist.iter().all(|v| v.is_finite())
+        {
+            return Err(bad("snapshot ple_conv_hist length or finiteness mismatch"));
         }
         let gdn_n = self.d_gdn_conv_hist.len();
         let qsa_n = self.d_qsa_k_cache.len();
@@ -4655,8 +4675,10 @@ impl Qwen4CudaEngine {
         for s in 0..gdn_n {
             if snap.gdn_conv_hist[s].len() != self.d_gdn_conv_hist[s].len()
                 || snap.gdn_state[s].len() != self.d_gdn_state[s].len()
+                || !snap.gdn_conv_hist[s].iter().all(|v| v.is_finite())
+                || !snap.gdn_state[s].iter().all(|v| v.is_finite())
             {
-                return Err(bad("snapshot GDN buffer length mismatch"));
+                return Err(bad("snapshot GDN buffer length or finiteness mismatch"));
             }
         }
         let kv_elems = pos
@@ -4682,13 +4704,23 @@ impl Qwen4CudaEngine {
                 || snap.qsa_v_cache[s].len() != kv_elems
                 || snap.idx_k_raw[s].len() != idx_elems
                 || snap.idx_k_pooled[s].len() != pool_elems
+                || !snap.idx_k_raw[s].iter().all(|v| v.is_finite())
+                || !snap.idx_k_pooled[s].iter().all(|v| v.is_finite())
             {
-                return Err(bad("snapshot QSA slice length mismatch"));
+                return Err(bad("snapshot QSA slice length or finiteness mismatch"));
             }
         }
         if let (Some(m_dev), Some(m_snap)) = (&self.mtp, &snap.mtp) {
-            if m_snap.mtp_pos > pos || m_snap.h_nextn.len() != m_dev.d_h_nextn.len() {
-                return Err(bad("snapshot MTP pos or h_nextn length mismatch"));
+            let valid_mpos = if pos == 0 {
+                m_snap.mtp_pos == 0
+            } else {
+                m_snap.mtp_pos < pos
+            };
+            if !valid_mpos
+                || m_snap.h_nextn.len() != m_dev.d_h_nextn.len()
+                || !m_snap.h_nextn.iter().all(|v| v.is_finite())
+            {
+                return Err(bad("snapshot MTP pos or h_nextn mismatch"));
             }
             let mkv = m_snap
                 .mtp_pos
@@ -4710,8 +4742,12 @@ impl Qwen4CudaEngine {
                 || m_snap.v_cache.len() != mkv
                 || m_snap.idx_k_raw.len() != midx
                 || m_snap.idx_k_pooled.len() != mpool
+                || !m_snap.idx_k_raw.iter().all(|v| v.is_finite())
+                || !m_snap.idx_k_pooled.iter().all(|v| v.is_finite())
             {
-                return Err(bad("snapshot MTP KV/indexer slice length mismatch"));
+                return Err(bad(
+                    "snapshot MTP KV/indexer slice length or finiteness mismatch",
+                ));
             }
         }
 
@@ -4730,6 +4766,7 @@ impl Qwen4CudaEngine {
             self.d_idx_k_pooled[s].write_prefix_words(&snap.idx_k_pooled[s])?;
         }
         if let Some(ref mut m_dev) = self.mtp {
+            m_dev.mtp_dirty = false;
             if let Some(ref m_snap) = snap.mtp {
                 m_dev.d_h_nextn.write_prefix_words(&m_snap.h_nextn)?;
                 m_dev.k_cache.write_prefix_words(&m_snap.k_cache)?;

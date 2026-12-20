@@ -1,9 +1,10 @@
 //! CLI entry points for `slipstone run`, `slipstone serve`, and `slipstone bench`
 //! on **`Qwen4-35B-A3B`** and **`Thulite 35B-A3B`** (`general.architecture == "qwen4exp"`)
 //! split GGUFs with zero-VRAM host `pread` PLE Engram, optional `0700` `SLIPENGR`
-//! Sovereign Engram Overlays (`--engram-overlay`), optional embedded `blk.40` MTP
-//! weight preloading (`--mtp`), and hot-swap QSA LoRA (`--adapter-dir`) on both
-//! NVIDIA CUDA and Apple Silicon Metal 4.
+//! Sovereign Engram Overlays (`--engram-overlay`), live embedded `blk.40` MTP
+//! speculative decoding (`--mtp`, `--draft-len`), scope-isolated RAM prefix caching
+//! (`--prefix-slots`, `--prefix-ram-mib`, `--public-system-cache`), and hot-swap
+//! QSA LoRA (`--adapter-dir`) on both NVIDIA CUDA and Apple Silicon Metal 4.
 #![forbid(unsafe_code)]
 #![allow(
     clippy::arithmetic_side_effects,
@@ -631,7 +632,7 @@ fn serve_cmd(args: &[String]) -> ExitCode {
         &model_path,
         ctx_size,
         engram_overlay.as_deref(),
-        load_mtp,
+        load_mtp && !deterministic,
         cuda_driver.as_deref(),
         true,
     ) {
@@ -887,10 +888,6 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
         if next_tok == sp.im_end || next_tok == sp.endoftext {
             break;
         }
-        generated += 1;
-        if generated >= gen_tokens || backend.pos() >= ctx_size {
-            break;
-        }
         let round_d = eff_draft_len
             .min(gen_tokens.saturating_sub(generated + 1))
             .min(ctx_size.saturating_sub(backend.pos() + 1));
@@ -915,6 +912,7 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
                         if stopped {
                             break;
                         }
+                        generated += 1;
                         next_tok = next_pred;
                     }
                 }
@@ -925,7 +923,10 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
             }
         } else {
             match backend.step_token(next_tok, false) {
-                Ok((pred, _)) => next_tok = pred,
+                Ok((pred, _)) => {
+                    generated += 1;
+                    next_tok = pred;
+                }
                 Err(e) => {
                     eprintln!("slipstone bench: decode error: {e}");
                     return ExitCode::from(1);
