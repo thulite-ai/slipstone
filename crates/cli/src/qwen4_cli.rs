@@ -26,7 +26,9 @@ use slipstone_engine::inkling2::serve::{
     self as wire, Control, ServeConfig, ServeQueue, ShutdownWatcher, serve_shared_with_embedder,
 };
 use slipstone_engine::qwen4::serve::{
-    Qwen4Backend, Qwen4ServeModel, Qwen4ServeOpts, render_qwen4_single_turn_segments,
+    DEFAULT_QWEN4_DRAFT_LEN, DEFAULT_QWEN4_PREFIX_RAM_MIB, DEFAULT_QWEN4_PREFIX_SLOTS,
+    MAX_QWEN4_DRAFT_LEN, Qwen4Backend, Qwen4ServeModel, Qwen4ServeOpts,
+    render_qwen4_single_turn_segments,
 };
 use slipstone_engine::sampling::{History, SamplingOptions};
 use slipstone_engine::scan::ScanPolicy;
@@ -180,6 +182,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
     let mut ctx_size: usize = DEFAULT_RUN_CTX;
     let mut think_effort = "off".to_owned();
     let mut load_mtp = false;
+    let mut draft_len: Option<usize> = None;
     let mut sample = false;
     let mut seed: u64 = 1;
 
@@ -220,6 +223,17 @@ fn run_cmd(args: &[String]) -> ExitCode {
                 load_mtp = true;
                 Ok(())
             }
+            "--draft-len" => next(&mut i, a).and_then(|v| {
+                v.parse::<usize>()
+                    .ok()
+                    .filter(|&n| n <= MAX_QWEN4_DRAFT_LEN)
+                    .map(|n| draft_len = Some(n))
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid --draft-len {v:?} (expected 0..={MAX_QWEN4_DRAFT_LEN})"
+                        )
+                    })
+            }),
             "--sample" => {
                 sample = true;
                 Ok(())
@@ -286,38 +300,35 @@ fn run_cmd(args: &[String]) -> ExitCode {
     };
     let sampler = SamplingOptions::default().resolve(base_sample, seed);
     let need_logits = !sampler.plain_greedy();
+    let eff_draft_len = if load_mtp && backend.has_mtp() && !need_logits {
+        draft_len.unwrap_or(DEFAULT_QWEN4_DRAFT_LEN)
+    } else {
+        0
+    };
+    let prime_mtp = eff_draft_len > 0;
 
     let t_pre = Instant::now();
-    let mut next_tok = 0_u32;
-    let mut last_logits: Option<Vec<f32>> = None;
-    for (idx, &tid) in prompt_ids.iter().enumerate() {
-        let is_last = idx + 1 == prompt_ids.len();
-        match backend.step_token(tid, is_last && need_logits) {
-            Ok((arg, lg)) => {
-                next_tok = arg;
-                if is_last {
-                    last_logits = lg;
-                }
-            }
+    let (mut next_tok, mut last_logits) =
+        match backend.prefill_tokens(&prompt_ids, need_logits, prime_mtp) {
+            Ok(v) => v,
             Err(e) => {
                 eprintln!("slipstone run: prefill error: {e}");
                 return ExitCode::from(1);
             }
-        }
-    }
+        };
     let pre_s = t_pre.elapsed().as_secs_f64();
 
     let mut history = History::new(&prompt_ids, &[]);
     let mut gen_count = 0_usize;
+    let mut spec_drafted = 0_usize;
+    let mut spec_accepted = 0_usize;
     let t_gen = Instant::now();
     let stdout = io::stdout();
     let mut out_lock = stdout.lock();
     let sp = backend.tokenizer().special;
 
-    for step in 0..max_tokens {
-        if backend.pos() >= ctx_size {
-            break;
-        }
+    let mut step = 0_usize;
+    while gen_count < max_tokens && backend.pos() < ctx_size {
         let chosen = if need_logits {
             if let Some(ref lg) = last_logits {
                 let scores = history.penalize(&sampler, lg);
@@ -328,6 +339,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         } else {
             next_tok
         };
+        step = step.saturating_add(1);
         if chosen == sp.im_end || chosen == sp.endoftext {
             break;
         }
@@ -339,25 +351,74 @@ fn run_cmd(args: &[String]) -> ExitCode {
         if gen_count >= max_tokens || backend.pos() >= ctx_size {
             break;
         }
-        match backend.step_token(chosen, need_logits) {
-            Ok((arg, lg)) => {
-                next_tok = arg;
-                last_logits = lg;
+        let round_d = eff_draft_len
+            .min(max_tokens.saturating_sub(gen_count + 1))
+            .min(ctx_size.saturating_sub(backend.pos() + 1));
+        if round_d > 0 {
+            match backend.step_speculative_greedy(chosen, round_d, &[sp.im_end, sp.endoftext]) {
+                Ok((chunk, drafted, accepted)) => {
+                    spec_drafted = spec_drafted.saturating_add(drafted);
+                    spec_accepted = spec_accepted.saturating_add(accepted);
+                    if let Some((&next_pred, accepted_prefix)) = chunk.split_last() {
+                        let mut stopped = false;
+                        for &acc in accepted_prefix {
+                            if acc == sp.im_end || acc == sp.endoftext {
+                                stopped = true;
+                                break;
+                            }
+                            let p = backend.tokenizer().decode_bytes(&[acc]);
+                            let _ = out_lock.write_all(&p);
+                            let _ = out_lock.flush();
+                            history.push(acc);
+                            gen_count += 1;
+                            if gen_count >= max_tokens {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                        if stopped {
+                            break;
+                        }
+                        next_tok = next_pred;
+                        last_logits = None;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("\nslipstone run: speculative decode error: {e}");
+                    return ExitCode::from(1);
+                }
             }
-            Err(e) => {
-                eprintln!("\nslipstone run: decode error: {e}");
-                return ExitCode::from(1);
+        } else {
+            match backend.step_token(chosen, need_logits) {
+                Ok((arg, lg)) => {
+                    next_tok = arg;
+                    last_logits = lg;
+                }
+                Err(e) => {
+                    eprintln!("\nslipstone run: decode error: {e}");
+                    return ExitCode::from(1);
+                }
             }
         }
     }
     let _ = writeln!(out_lock);
     let gen_s = t_gen.elapsed().as_secs_f64().max(1e-6);
-    eprintln!(
-        "[qwen4exp {label}] load={load_s:.2}s prefill={} tok ({:.1} tok/s) decode={gen_count} tok ({:.1} tok/s)",
-        prompt_ids.len(),
-        prompt_ids.len() as f64 / pre_s.max(1e-6),
-        gen_count as f64 / gen_s,
-    );
+    if spec_drafted > 0 {
+        eprintln!(
+            "[qwen4exp {label}] load={load_s:.2}s prefill={} tok ({:.1} tok/s) decode={gen_count} tok ({:.1} tok/s) spec={spec_accepted}/{spec_drafted} ({:.1}%)",
+            prompt_ids.len(),
+            prompt_ids.len() as f64 / pre_s.max(1e-6),
+            gen_count as f64 / gen_s,
+            100.0 * (spec_accepted as f64) / (spec_drafted as f64),
+        );
+    } else {
+        eprintln!(
+            "[qwen4exp {label}] load={load_s:.2}s prefill={} tok ({:.1} tok/s) decode={gen_count} tok ({:.1} tok/s)",
+            prompt_ids.len(),
+            prompt_ids.len() as f64 / pre_s.max(1e-6),
+            gen_count as f64 / gen_s,
+        );
+    }
     ExitCode::SUCCESS
 }
 
@@ -375,6 +436,10 @@ fn serve_cmd(args: &[String]) -> ExitCode {
     let mut thinking_cap: Option<usize> = Some(14_336);
     let mut deterministic = false;
     let mut load_mtp = false;
+    let mut draft_len: Option<usize> = None;
+    let mut prefix_slots: usize = DEFAULT_QWEN4_PREFIX_SLOTS;
+    let mut prefix_ram_mib: usize = DEFAULT_QWEN4_PREFIX_RAM_MIB;
+    let mut public_system_cache = false;
     let mut use_sample = false;
     let mut presence_penalty: f32 = 0.0;
     let mut seed: Option<u64> = None;
@@ -442,6 +507,29 @@ fn serve_cmd(args: &[String]) -> ExitCode {
             }
             "--mtp" => {
                 load_mtp = true;
+                Ok(())
+            }
+            "--draft-len" => need().and_then(|v| {
+                v.parse::<usize>()
+                    .ok()
+                    .filter(|&n| n <= MAX_QWEN4_DRAFT_LEN)
+                    .map(|n| draft_len = Some(n))
+                    .ok_or_else(|| {
+                        format!("invalid --draft-len {v:?} (expected 0..={MAX_QWEN4_DRAFT_LEN})")
+                    })
+            }),
+            "--prefix-slots" => need().and_then(|v| {
+                v.parse()
+                    .map(|n| prefix_slots = n)
+                    .map_err(|_| format!("invalid --prefix-slots {v:?}"))
+            }),
+            "--prefix-ram-mib" => need().and_then(|v| {
+                v.parse()
+                    .map(|n| prefix_ram_mib = n)
+                    .map_err(|_| format!("invalid --prefix-ram-mib {v:?}"))
+            }),
+            "--public-system-cache" => {
+                public_system_cache = true;
                 Ok(())
             }
             "--sample" => {
@@ -567,9 +655,20 @@ fn serve_cmd(args: &[String]) -> ExitCode {
         None
     };
 
+    let eff_draft_len = if load_mtp && backend.has_mtp() && !deterministic {
+        draft_len.unwrap_or(DEFAULT_QWEN4_DRAFT_LEN)
+    } else {
+        0
+    };
+    let speculative = eff_draft_len > 0;
+
     let opts = Qwen4ServeOpts {
         thinking_cap,
         deterministic,
+        draft_len: eff_draft_len,
+        prefix_slots,
+        prefix_ram_mib,
+        public_system_cache,
         sample: rec_sample,
         presence_penalty,
         seed,
@@ -583,12 +682,13 @@ fn serve_cmd(args: &[String]) -> ExitCode {
         alias: alias.clone(),
         ctx_size,
         max_output_tokens,
-        speculative: false,
+        speculative,
         api_key: resolved_key,
         max_queue,
         queue_timeout,
         max_sessions,
         deterministic,
+        public_system_cache,
         x402: x402_cfg,
         ..ServeConfig::default()
     };
@@ -621,9 +721,15 @@ fn serve_cmd(args: &[String]) -> ExitCode {
     };
     let bound = listener.local_addr().unwrap_or(listen);
     eprintln!(
-        "slipstone {} Qwen4-35B-A3B server listening on http://{bound} (alias={alias}, ctx={ctx_size}, backend={backend_label}, loaded={load_s:.2}s{})",
+        "slipstone {} Qwen4-35B-A3B server listening on http://{bound} (alias={alias}, ctx={ctx_size}, backend={backend_label}, loaded={load_s:.2}s, prefix_slots={prefix_slots}, prefix_ram_mib={prefix_ram_mib}{})",
         env!("CARGO_PKG_VERSION"),
-        if load_mtp { ", mtp=loaded" } else { "" }
+        if speculative {
+            format!(", mtp=draft_len:{eff_draft_len}")
+        } else if load_mtp {
+            ", mtp=loaded".to_owned()
+        } else {
+            String::new()
+        }
     );
 
     let (tx, rx) = mpsc::channel();
@@ -680,6 +786,7 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
     let mut ctx_size: usize = DEFAULT_RUN_CTX;
     let mut gen_tokens: usize = 64;
     let mut load_mtp = false;
+    let mut draft_len: Option<usize> = None;
 
     let mut i = 0;
     while let Some(a_str) = args.get(i) {
@@ -708,6 +815,15 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
                 load_mtp = true;
                 Ok(())
             }
+            "--draft-len" => next(&mut i, a).and_then(|v| {
+                v.parse::<usize>()
+                    .ok()
+                    .filter(|&n| n <= MAX_QWEN4_DRAFT_LEN)
+                    .map(|n| draft_len = Some(n))
+                    .ok_or_else(|| {
+                        format!("invalid --draft-len {v:?} (expected 0..={MAX_QWEN4_DRAFT_LEN})")
+                    })
+            }),
             other => Err(format!("unknown flag {other:?}")),
         };
         if let Err(e) = res {
@@ -745,32 +861,75 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
     );
     let prompt_ids = backend.tokenizer().encode_segments(&segs);
 
+    let eff_draft_len = if load_mtp && backend.has_mtp() {
+        draft_len.unwrap_or(DEFAULT_QWEN4_DRAFT_LEN)
+    } else {
+        0
+    };
+    let prime_mtp = eff_draft_len > 0;
+
     let t_pre = Instant::now();
-    let mut next_tok = 0_u32;
-    for &tid in &prompt_ids {
-        match backend.step_token(tid, false) {
-            Ok((pred, _)) => next_tok = pred,
-            Err(e) => {
-                eprintln!("slipstone bench: prefill error: {e}");
-                return ExitCode::from(1);
-            }
+    let (mut next_tok, _) = match backend.prefill_tokens(&prompt_ids, false, prime_mtp) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("slipstone bench: prefill error: {e}");
+            return ExitCode::from(1);
         }
-    }
+    };
     let pre_s = t_pre.elapsed().as_secs_f64().max(1e-6);
 
     let t_gen = Instant::now();
     let mut generated = 0_usize;
+    let mut spec_drafted = 0_usize;
+    let mut spec_accepted = 0_usize;
     let sp = backend.tokenizer().special;
-    for _ in 0..gen_tokens {
-        if next_tok == sp.im_end || next_tok == sp.endoftext || backend.pos() >= ctx_size {
+    while generated < gen_tokens && backend.pos() < ctx_size {
+        if next_tok == sp.im_end || next_tok == sp.endoftext {
             break;
         }
         generated += 1;
-        match backend.step_token(next_tok, false) {
-            Ok((pred, _)) => next_tok = pred,
-            Err(e) => {
-                eprintln!("slipstone bench: decode error: {e}");
-                return ExitCode::from(1);
+        if generated >= gen_tokens || backend.pos() >= ctx_size {
+            break;
+        }
+        let round_d = eff_draft_len
+            .min(gen_tokens.saturating_sub(generated + 1))
+            .min(ctx_size.saturating_sub(backend.pos() + 1));
+        if round_d > 0 {
+            match backend.step_speculative_greedy(next_tok, round_d, &[sp.im_end, sp.endoftext]) {
+                Ok((chunk, drafted, accepted)) => {
+                    spec_drafted = spec_drafted.saturating_add(drafted);
+                    spec_accepted = spec_accepted.saturating_add(accepted);
+                    if let Some((&next_pred, accepted_prefix)) = chunk.split_last() {
+                        let mut stopped = false;
+                        for &acc in accepted_prefix {
+                            if acc == sp.im_end || acc == sp.endoftext {
+                                stopped = true;
+                                break;
+                            }
+                            generated += 1;
+                            if generated >= gen_tokens {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                        if stopped {
+                            break;
+                        }
+                        next_tok = next_pred;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("slipstone bench: speculative decode error: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            match backend.step_token(next_tok, false) {
+                Ok((pred, _)) => next_tok = pred,
+                Err(e) => {
+                    eprintln!("slipstone bench: decode error: {e}");
+                    return ExitCode::from(1);
+                }
             }
         }
     }
@@ -778,17 +937,31 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
     let pre_tps = prompt_ids.len() as f64 / pre_s;
     let dec_tps = generated as f64 / gen_s;
     let vram_mib = backend.used_gpu_bytes() as f64 / (1024.0 * 1024.0);
+    let accept_rate = if spec_drafted > 0 {
+        (spec_accepted as f64) / (spec_drafted as f64)
+    } else {
+        0.0
+    };
 
-    println!(
-        "Qwen4-35B-A3B bench ({label}): load={load_s:.2}s vram={vram_mib:.1} MiB prefill={} tok ({pre_tps:.1} tok/s) decode={generated} tok ({dec_tps:.1} tok/s)",
-        prompt_ids.len()
-    );
+    if spec_drafted > 0 {
+        println!(
+            "Qwen4-35B-A3B bench ({label}): load={load_s:.2}s vram={vram_mib:.1} MiB prefill={} tok ({pre_tps:.1} tok/s) decode={generated} tok ({dec_tps:.1} tok/s) spec={spec_accepted}/{spec_drafted} ({:.1}%)",
+            prompt_ids.len(),
+            accept_rate * 100.0
+        );
+    } else {
+        println!(
+            "Qwen4-35B-A3B bench ({label}): load={load_s:.2}s vram={vram_mib:.1} MiB prefill={} tok ({pre_tps:.1} tok/s) decode={generated} tok ({dec_tps:.1} tok/s)",
+            prompt_ids.len()
+        );
+    }
 
     if let Some(out_path) = out_json {
         let json = format!(
-            "{{\n  \"architecture\": \"qwen4exp\",\n  \"backend\": \"{}\",\n  \"load_s\": {load_s:.4},\n  \"vram_mib\": {vram_mib:.2},\n  \"prompt_tokens\": {},\n  \"prefill_tok_s\": {pre_tps:.2},\n  \"decode_tokens\": {generated},\n  \"decode_tok_s\": {dec_tps:.2}\n}}\n",
+            "{{\n  \"architecture\": \"qwen4exp\",\n  \"backend\": \"{}\",\n  \"load_s\": {load_s:.4},\n  \"vram_mib\": {vram_mib:.2},\n  \"prompt_tokens\": {},\n  \"prefill_tok_s\": {pre_tps:.2},\n  \"decode_tokens\": {generated},\n  \"decode_tok_s\": {dec_tps:.2},\n  \"speculative\": {},\n  \"draft_len\": {eff_draft_len},\n  \"spec_drafted\": {spec_drafted},\n  \"spec_accepted\": {spec_accepted},\n  \"spec_accept_rate\": {accept_rate:.4}\n}}\n",
             escape_json_str(&label),
             prompt_ids.len(),
+            eff_draft_len > 0,
         );
         if let Err(e) = std::fs::write(out_path, json) {
             eprintln!("slipstone bench: write {out_path}: {e}");

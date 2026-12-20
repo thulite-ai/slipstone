@@ -49,7 +49,7 @@ Exits `0` when a supported NVIDIA (`sm_80+`) or Apple Metal 4 GPU is usable, or 
 
 | Model | Backends | Download | Disk | Recommended `--ctx-size` | Measured memory |
 |---|---|---:|---:|---:|---:|
-| **Qwen4-35B-A3B** (Alibaba Cloud, hybrid GDN + QSA Sparse MoE + zero-VRAM PLE Engram) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `22.7 GiB` split GGUF (`UD-IQ2_XS`, 2 shards) | `22.7 GiB` (direct) | `2048` measured CUDA (`serve` default `16384`; `blk.1` PLE streamed via host `pread`, `0` VRAM) | `11.60 GiB` CUDA trunk / `12.05 GiB` with preloaded `--mtp` at `ctx=2048` (`93.5–99.0 tok/s` RTX 5070 Ti; Metal 4 verified on synthetic 4L+MTP fixture) |
+| **Qwen4-35B-A3B** (Alibaba Cloud, hybrid GDN + QSA Sparse MoE + zero-VRAM PLE Engram) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `22.7 GiB` split GGUF (`UD-IQ2_XS`, 2 shards) | `22.7 GiB` (direct) | `2048`–`4096` measured (`serve` default `16384`; `blk.1` PLE streamed via host `pread`, `0` VRAM) | `11.60 GiB` trunk / `12.05 GiB` `--mtp` CUDA (`102.9` / `108.0 tok/s`, `173.5 tok/s` prefill RTX 5070 Ti); `11.72 GiB` / `12.43 GiB` Metal 4 (`29.8–32.8 tok/s`, `52–55 tok/s` prefill Apple M6) |
 | **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.8 GiB` GGUF | `5.8 GiB` | `262144` CUDA / `65536` Metal | `13.46 GiB` CUDA (262K) / `7.36 GiB` Metal GPU buffers (64K, MTP) |
 | **Loyal 6GB** (LoyalAI, `TQ1_0` + `explicit-post` Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.74 GiB` GGUF (`6.16 GB`) | `5.74 GiB` | `4096` measured (`18.0 KiB/tok` KV) | `6.26 GiB` (640 ctx) / `6.32 GiB` (4K ctx) CUDA / `6.16 GiB` Metal GPU buffers (4K ctx) |
 | **Nanbeige4.3-3B** (Nanbeige, `22×2` Looped Transformer + optional `DFlash2`) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `2.7 GiB` `Q4_K_M` GGUF (+ `491 MiB` `DFlash2`) | `2.7–3.2 GiB` | `32768` serve default (`65536` fits 16 GB CUDA via `--kv-quant q8_0`) | `3.85 GiB` FP16 / `3.53 GiB` `q8_0` CUDA (`8.48 GiB` @ 64K `q8_0`) / `3.81 GiB` FP16 / `3.49 GiB` `q8_0` Metal (4K + `DFlash2`) |
@@ -71,11 +71,12 @@ hf download unsloth/Qwen4-35B-A3B-GGUF \
 
 # Auto-detects general.architecture = "qwen4exp" and split GGUF shards (00001-of-00002, ...);
 # streams the 20.48B blk.1 PLE Engram table from disk/page cache (0 GPU VRAM).
-# Optional: --engram-overlay <0700-file.slipengr>, --adapter-dir <0700-dir> (hot-swap QSA LoRA
-# via X-Slipstone-Adapter), --mtp (preloads blk.40 MTP weights for engine API; serve decodes trunk).
+# Optional: --mtp [--draft-len 0..=4] (live embedded blk.40 MTP speculation, default d=1),
+# --prefix-slots N / --prefix-ram-mib N / --public-system-cache (scope-isolated RAM prefix cache),
+# --engram-overlay <0700-file.slipengr>, --adapter-dir <0700-dir> (hot-swap QSA LoRA).
 ./target/release/slipstone serve \
   --model models/qwen4-35b-a3b/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf \
-  --ctx-size 8192
+  --ctx-size 8192 --mtp --prefix-slots 4
 ```
 
 ### Ternary-Bonsai-2.5-27B (NVIDIA CUDA or Apple Metal 4)

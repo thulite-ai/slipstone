@@ -63,15 +63,15 @@ stderr.
   --model <path>    Qwen4/Nanbeige/Bonsai/Loyal .gguf (CUDA or Metal) or Inkling checkpoint directory
   --draft-gguf <p>  Nanbeige: optional official DFlash2 block-diffusion drafter GGUF
   --engram-overlay <p>  Qwen4: optional 0700 SLIPENGR Sovereign Engram Overlay file
-  --mtp             Qwen4: preload embedded blk.40 MTP weights (engine API; serve/run decode trunk only)
+  --mtp             Qwen4: enable embedded blk.40 native MTP speculative decoding
   --prompt \"...\"    the user message
   --max-tokens N    longest answer, in tokens
   --think LEVEL     none, low, medium, high or xhigh (Metal Bonsai `run`
                     toggles thinking off for `none` and on otherwise)
   --ctx-size N      context window (default 32768 Bonsai, 131072 Inkling CUDA,
-                    262144 Inkling Metal, 16384 Nanbeige)
+                    262144 Inkling Metal, 16384 Nanbeige, 4096 Qwen4)
   --kv-quant MODE   Nanbeige: KV cache precision (`f16` default or `q8_0` ~47% smaller)
-  --draft-len N     Bonsai: speculative MTP draft length (0..=7, default 7)
+  --draft-len N     speculative MTP draft length (Bonsai 0..=7 default 7; Qwen4 0..=4 default 1 with --mtp)
   --no-draft-adapt  Bonsai (Metal): keep fixed --draft-len instead of adapting
   --no-mtp          Bonsai (Metal): skip loading blk.64 MTP weights and KV cache
   --sample          Bonsai/Nanbeige: enable model-recommended sampling
@@ -98,7 +98,7 @@ bounded FIFO for waiting requests:
 
   --model <path>        Qwen4/Nanbeige/Bonsai/Loyal .gguf (CUDA or Metal) or Inkling checkpoint directory
   --engram-overlay <p>  Qwen4: optional 0700 SLIPENGR Sovereign Engram Overlay file
-  --mtp                 Qwen4: preload embedded blk.40 MTP weights (engine API; serve decodes trunk only)
+  --mtp                 Qwen4: enable embedded blk.40 native MTP speculative decoding
   --embed-model <dir>   EmbeddingGemma-2 Hugging Face directory (standalone or co-hosted)
   --embed-alias <name>  public alias for /v1/embeddings (default directory name)
   --embed-device MODE   embedding device (`auto`, `cpu`, `cuda`, `metal`; default `auto`)
@@ -120,8 +120,8 @@ bounded FIFO for waiting requests:
   --draft <mode>        Inkling (Metal): dflash2, dspark, lookup or none
   --max-rows N          Inkling (Metal): prefill chunk rows (default 128)
   --mmproj <gguf>       Inkling: the vision tower GGUF, for image inputs
-  --draft-len N         speculative draft length (Bonsai default 7, 0 disables;
-                        Inkling 1..=7 or `auto` on Metal)
+  --draft-len N         speculative draft length (Bonsai 0..=7 default 7;
+                        Qwen4 0..=4 default 1 with --mtp; Inkling 1..=7 or `auto` on Metal)
   --draft-adapt         Bonsai: adapt MTP draft length (on by default;
                         --no-draft-adapt keeps a fixed draft length)
   --no-mtp              Bonsai (Metal): skip loading blk.64 MTP weights and KV
@@ -133,9 +133,9 @@ bounded FIFO for waiting requests:
   --sampled-draft       Bonsai/Nanbeige: Leviathan/Chen sampled speculative verification
   --early-loop-draft    Nanbeige: zero-weight pipelined early-loop self-speculation (2-loop)
   --tree-draft          Bonsai (Metal): Twig-8A tree verification (8 nodes, depth <= 4)
-  --prefix-slots N      Bonsai: host-pinned / unified KV prefix cache slots
-  --prefix-ram-mib N    Bonsai: pinned host / unified RAM cap in MiB for prefix
-                        snapshots (default 2048)
+  --prefix-slots N      Bonsai/Nanbeige/Qwen4: scope-isolated RAM prefix cache slots (default 4)
+  --prefix-ram-mib N    Bonsai/Nanbeige/Qwen4: RAM cap in MiB for prefix snapshots
+                        (default 2048 Bonsai, 1024 Qwen4)
   --prefix-codec MODE   Bonsai: .slipsnap prefix compression (`none`, `lossless`,
                         `balanced`, `compact`; default `none`)
   --snapshot-dir <dir>  Bonsai: optional directory for 0600 .slipsnap disk hibernation

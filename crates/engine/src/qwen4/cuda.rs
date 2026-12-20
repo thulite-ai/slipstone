@@ -43,7 +43,7 @@ use crate::gdn::cuda_tq1::{Tq1CudaKernels, hadamard_mode_flags};
 use crate::inkling2::{DeviceArena, DeviceArenaPlan, DeviceSlice, EntrySpec, parse_entries, shape};
 use crate::nanbeige::cuda::{NANBEIGE_OPS_PTX, NANBEIGE_QUANT_PTX, OPS_ENTRIES, QUANT_ENTRIES};
 
-use super::config::Qwen4Config;
+use super::config::{Qwen4Config, Qwen4MtpSnapshot, Qwen4StateSnapshot};
 use super::iq_tables::{
     IQ2S_GRID, IQ2XS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL,
 };
@@ -55,6 +55,15 @@ use KernelParam::{F32, Pointer as P, U32};
 
 /// Arena slab ceiling (`1 GiB`).
 const ARENA_SLAB_BYTES: usize = 1 << 30;
+
+/// Maximum tokens per batched prefill chunk (`B <= 8`).
+pub const MAX_QWEN4_BATCH: usize = 8;
+
+/// Maximum embedded `blk.40` native MTP draft tokens per speculative round.
+pub const MAX_QWEN4_DRAFT: usize = 4;
+
+/// Maximum verified tokens in one speculative trunk pass (`1 + MAX_QWEN4_DRAFT`).
+const MAX_QWEN4_VERIFY: usize = 1 + MAX_QWEN4_DRAFT;
 
 /// Argmax stage-1 chunk width (matching `nb_argmax_stage1_f32`).
 const VOCAB_CHUNK: usize = 2048;
@@ -68,7 +77,7 @@ pub const QWEN4_MOE_PTX: ApprovedPtx = ApprovedPtx::new("qwen4-moe-v1", ptx_moe:
 const P_MOE_GEMV: &[KernelParam] = &[P, P, P, P, P, P, U32, U32, U32, U32];
 
 /// Every `.entry` of [`QWEN4_OPS_PTX`], in source order.
-pub const QWEN4_OPS_ENTRIES: [EntrySpec; 22] = [
+pub const QWEN4_OPS_ENTRIES: [EntrySpec; 24] = [
     EntrySpec {
         name: "q4_f32_gemv_f32",
         params: &[P, P, P, U32, U32],
@@ -157,6 +166,14 @@ pub const QWEN4_OPS_ENTRIES: [EntrySpec; 22] = [
         name: "q4_mtp_eh_concat_f32",
         params: &[P, P, P, U32, U32],
     },
+    EntrySpec {
+        name: "q4_f32_gemm_f32",
+        params: &[P, P, P, U32, U32, U32],
+    },
+    EntrySpec {
+        name: "q4_copy_words_f32",
+        params: &[P, P, U32, U32, U32],
+    },
 ];
 
 /// Every `.entry` of [`QWEN4_MOE_PTX`], in source order.
@@ -229,6 +246,8 @@ const OP_FWHT_512: usize = 18;
 const OP_GDN_STEP: usize = 19;
 const OP_EMBED_F32: usize = 20;
 const OP_MTP_EH_CONCAT: usize = 21;
+const OP_F32_GEMM: usize = 22;
+const OP_COPY_WORDS: usize = 23;
 
 const MOE_IQ2XS: usize = 0;
 const MOE_IQ2S: usize = 1;
@@ -248,6 +267,10 @@ const NB_EMBED_Q6K: usize = 2;
 const NB_EMBED_Q8_0: usize = 3;
 const NB_EMBED_F16: usize = 4;
 const NB_EMBED_BF16: usize = 5;
+const NB_GEMM_Q4K: usize = 6;
+const NB_GEMM_Q5K: usize = 7;
+const NB_GEMM_Q6K: usize = 8;
+const NB_GEMM_Q8_0: usize = 9;
 const NB_GEMM_F16: usize = 10;
 const NB_GEMM_BF16: usize = 11;
 const NB_GEMV_Q4K: usize = 12;
@@ -258,6 +281,13 @@ const NB_OP_ARGMAX1: usize = 7;
 const NB_OP_ARGMAX2: usize = 8;
 const NB_OP_LORA_A: usize = 14;
 const NB_OP_LORA_B: usize = 15;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LmHeadMode {
+    None,
+    LastOnly,
+    All,
+}
 
 fn u32_of(v: usize) -> Result<u32, Refusal> {
     u32::try_from(v).map_err(|_| Refusal::Size)
@@ -384,6 +414,7 @@ struct DevMtp {
     qsa: DevQsa,
     hc_ffn: DevHc,
     moe: DevMoe,
+    mtp_pos: usize,
     k_cache: DeviceSlice<u16>,
     v_cache: DeviceSlice<u16>,
     idx_k_raw: DeviceSlice<f32>,
@@ -392,6 +423,10 @@ struct DevMtp {
     d_hnorm: DeviceSlice<f32>,
     d_eh: DeviceSlice<f32>,
     d_h_nextn: DeviceSlice<f32>,
+    d_h_nextn_batch: DeviceSlice<f32>,
+    ckpt_ple_conv: Vec<DeviceSlice<f32>>,
+    ckpt_gdn_conv: Vec<Vec<DeviceSlice<f32>>>,
+    ckpt_gdn_state: Vec<Vec<DeviceSlice<f32>>>,
 }
 
 struct ZeroizingDevF32(DeviceSlice<f32>);
@@ -446,23 +481,33 @@ impl IqDeviceLuts {
             iq2s_grid: DeviceSlice::upload(ctx, &g2s)?,
             iq3xxs_grid: DeviceSlice::upload(ctx, &IQ3XXS_GRID)?,
             iq3s_grid: DeviceSlice::upload(ctx, &IQ3S_GRID)?,
-            zero_id: DeviceSlice::upload(ctx, &[0_u32])?,
+            zero_id: DeviceSlice::upload(ctx, &[0_u32; MAX_QWEN4_BATCH])?,
         })
     }
 }
 
-fn compute_rope_cs(rope_dim: usize, pos: usize, freq_base: f32) -> Vec<f32> {
+fn build_rope_table(
+    rope_dim: usize,
+    rope_stride: usize,
+    ctx_limit: usize,
+    freq_base: f32,
+) -> Vec<f32> {
     let half = rope_dim / 2;
-    let mut out = Vec::with_capacity(rope_dim);
-    let p = pos as f64;
     let base = f64::from(freq_base);
-    for i in 0..half {
-        let inv_freq = base.powf(-2.0 * (i as f64) / (rope_dim as f64));
-        let (sin_t, cos_t) = (p * inv_freq).sin_cos();
-        out.push(cos_t as f32);
-        out.push(sin_t as f32);
+    let inv_freqs: Vec<f64> = (0..half)
+        .map(|i| base.powf(-2.0 * (i as f64) / (rope_dim as f64)))
+        .collect();
+    let mut table = vec![0.0_f32; ctx_limit * rope_stride];
+    for pos in 0..ctx_limit {
+        let p = pos as f64;
+        let row = &mut table[pos * rope_stride..pos * rope_stride + rope_dim];
+        for (i, &inv_freq) in inv_freqs.iter().enumerate() {
+            let (sin_t, cos_t) = (p * inv_freq).sin_cos();
+            row[2 * i] = cos_t as f32;
+            row[2 * i + 1] = sin_t as f32;
+        }
     }
-    out
+    table
 }
 
 /// Complete NVIDIA CUDA PTX inference engine for `Qwen4-35B-A3B` / `Thulite 35B-A3B`.
@@ -508,13 +553,16 @@ pub struct Qwen4CudaEngine {
     d_idx_k_pooled: Vec<DeviceSlice<f32>>,
 
     d_tok_id: DeviceSlice<u32>,
-    d_rope_cs: DeviceSlice<f32>,
+    rope_stride: usize,
+    d_rope_table: DeviceSlice<f32>,
     d_tok_emb: DeviceSlice<f32>,
     d_res_hc: DeviceSlice<f32>,
     d_xn: DeviceSlice<f32>,
     d_hc_lo_inj: DeviceSlice<f32>,
+    d_hc_lo_inj_one: DeviceSlice<f32>,
     d_hc_lo: DeviceSlice<f32>,
     d_hc_inj: DeviceSlice<f32>,
+    d_hc_inj_one: DeviceSlice<f32>,
     d_hc_gate: DeviceSlice<f32>,
     d_cur: DeviceSlice<f32>,
     d_blk_out: DeviceSlice<f32>,
@@ -526,12 +574,17 @@ pub struct Qwen4CudaEngine {
     d_ple_gated: DeviceSlice<f32>,
     d_ple_cnorm: DeviceSlice<f32>,
     d_gdn_qkvz: DeviceSlice<f32>,
+    d_gdn_qkv_split: DeviceSlice<f32>,
+    d_gdn_z_split: DeviceSlice<f32>,
     d_gdn_conv_out: DeviceSlice<f32>,
     d_gdn_q_norm: DeviceSlice<f32>,
     d_gdn_k_norm: DeviceSlice<f32>,
     d_gdn_ba: DeviceSlice<f32>,
+    d_gdn_ba_one: DeviceSlice<f32>,
     d_gdn_beta_raw: DeviceSlice<f32>,
+    d_gdn_beta_raw_one: DeviceSlice<f32>,
     d_gdn_alpha_raw: DeviceSlice<f32>,
+    d_gdn_alpha_raw_one: DeviceSlice<f32>,
     d_gdn_beta: DeviceSlice<f32>,
     d_gdn_decay: DeviceSlice<f32>,
     d_gdn_y: DeviceSlice<f32>,
@@ -548,7 +601,9 @@ pub struct Qwen4CudaEngine {
     d_idx_sel: DeviceSlice<u32>,
     d_moe_logits: DeviceSlice<f32>,
     d_moe_ids: DeviceSlice<u32>,
+    d_moe_ids_one: DeviceSlice<u32>,
     d_moe_weights: DeviceSlice<f32>,
+    d_moe_weights_one: DeviceSlice<f32>,
     d_moe_in_rot: DeviceSlice<f32>,
     d_moe_gate: DeviceSlice<f32>,
     d_moe_up: DeviceSlice<f32>,
@@ -556,6 +611,7 @@ pub struct Qwen4CudaEngine {
     d_moe_mid_rot: DeviceSlice<f32>,
     d_moe_down_slots: DeviceSlice<f32>,
     d_shexp_gate_s: DeviceSlice<f32>,
+    d_shexp_gate_s_one: DeviceSlice<f32>,
     d_shexp_g: DeviceSlice<f32>,
     d_shexp_u: DeviceSlice<f32>,
     d_shexp_m: DeviceSlice<f32>,
@@ -1700,6 +1756,20 @@ impl Qwen4CudaEngine {
             } else {
                 None
             };
+            let mut ckpt_ple_conv = Vec::with_capacity(MAX_QWEN4_DRAFT);
+            let mut ckpt_gdn_conv = Vec::with_capacity(MAX_QWEN4_DRAFT);
+            let mut ckpt_gdn_state = Vec::with_capacity(MAX_QWEN4_DRAFT);
+            for _ in 0..MAX_QWEN4_DRAFT {
+                ckpt_ple_conv.push(DeviceSlice::<f32>::scratch(ctx, ple_hist_elems)?);
+                let mut gc = Vec::with_capacity(gdn_n);
+                let mut gs = Vec::with_capacity(gdn_n);
+                for _ in 0..gdn_n {
+                    gc.push(DeviceSlice::<f32>::scratch(ctx, keep * conv_ch)?);
+                    gs.push(DeviceSlice::<f32>::scratch(ctx, nv * ssm_d * ssm_d)?);
+                }
+                ckpt_gdn_conv.push(gc);
+                ckpt_gdn_state.push(gs);
+            }
             Some(DevMtp {
                 layer_idx: mtp_il,
                 eh_proj,
@@ -1721,6 +1791,7 @@ impl Qwen4CudaEngine {
                     hadamard_in_signs,
                     hadamard_down_signs,
                 },
+                mtp_pos: 0,
                 k_cache: {
                     let b = DeviceSlice::<u16>::scratch(ctx, ctx_limit * nkv * hd)?;
                     b.zero_all_words()?;
@@ -1749,6 +1820,10 @@ impl Qwen4CudaEngine {
                     b.zero_all_words()?;
                     b
                 },
+                d_h_nextn_batch: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hc_dim)?,
+                ckpt_ple_conv,
+                ckpt_gdn_conv,
+                ckpt_gdn_state,
             })
         } else {
             None
@@ -1783,7 +1858,10 @@ impl Qwen4CudaEngine {
             .checked_mul(cfg.indexer_head_size)
             .ok_or(Refusal::Size)?
             .max(1);
-        let rope_elems = cfg.rope_dim.max(256);
+        let rope_stride = cfg.rope_dim.div_ceil(64) * 64;
+        let rope_table_host =
+            build_rope_table(cfg.rope_dim, rope_stride, ctx_limit, cfg.rope_freq_base);
+        let d_rope_table = DeviceSlice::upload(ctx, &rope_table_host)?;
         let moe_logit_elems = cfg.expert_count.max(1);
         let moe_topk_elems = k_used.max(16);
         let mut qsa_lora = Vec::with_capacity(qsa_n);
@@ -1817,7 +1895,7 @@ impl Qwen4CudaEngine {
             layers,
             mtp,
             qsa_lora,
-            d_lora_tmp: DeviceSlice::scratch(ctx, 256)?,
+            d_lora_tmp: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * 256)?,
             pos: 0,
             tokens_hist: Vec::new(),
             d_ple_conv_hist,
@@ -1827,63 +1905,74 @@ impl Qwen4CudaEngine {
             d_qsa_v_cache,
             d_idx_k_raw,
             d_idx_k_pooled,
-            d_tok_id: DeviceSlice::zeroed(ctx, 1)?,
-            d_rope_cs: DeviceSlice::scratch(ctx, rope_elems)?,
-            d_tok_emb: DeviceSlice::scratch(ctx, hidden)?,
-            d_res_hc: DeviceSlice::scratch(ctx, hc_dim)?,
-            d_xn: DeviceSlice::scratch(ctx, hc_dim)?,
-            d_hc_lo_inj: DeviceSlice::scratch(ctx, hc_lr + hc)?,
-            d_hc_lo: DeviceSlice::scratch(ctx, hc_lr)?,
-            d_hc_inj: DeviceSlice::scratch(ctx, hc)?,
-            d_hc_gate: DeviceSlice::scratch(ctx, hc_dim)?,
-            d_cur: DeviceSlice::scratch(ctx, hidden)?,
-            d_blk_out: DeviceSlice::scratch(ctx, hidden)?,
-            d_ple_emb: DeviceSlice::scratch(ctx, hidden)?,
-            d_ple_key: DeviceSlice::scratch(ctx, hc_dim)?,
-            d_ple_val: DeviceSlice::scratch(ctx, hidden)?,
+            d_tok_id: DeviceSlice::zeroed(ctx, MAX_QWEN4_BATCH)?,
+            rope_stride,
+            d_rope_table,
+            d_tok_emb: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hidden)?,
+            d_res_hc: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hc_dim)?,
+            d_xn: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hc_dim)?,
+            d_hc_lo_inj: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * (hc_lr + hc))?,
+            d_hc_lo_inj_one: DeviceSlice::scratch(ctx, hc_lr + hc)?,
+            d_hc_lo: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hc_lr)?,
+            d_hc_inj: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hc)?,
+            d_hc_inj_one: DeviceSlice::scratch(ctx, hc)?,
+            d_hc_gate: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hc_dim)?,
+            d_cur: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hidden)?,
+            d_blk_out: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hidden)?,
+            d_ple_emb: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hidden)?,
+            d_ple_key: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hc_dim)?,
+            d_ple_val: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hidden)?,
             d_ple_knorm: DeviceSlice::scratch(ctx, hc_dim)?,
             d_ple_qnorm: DeviceSlice::scratch(ctx, hc_dim)?,
             d_ple_gated: DeviceSlice::scratch(ctx, hc_dim)?,
             d_ple_cnorm: DeviceSlice::scratch(ctx, hc_dim)?,
-            d_gdn_qkvz: DeviceSlice::scratch(ctx, conv_ch + nv * ssm_d)?,
+            d_gdn_qkvz: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * (conv_ch + nv * ssm_d))?,
+            d_gdn_qkv_split: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * conv_ch)?,
+            d_gdn_z_split: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * nv * ssm_d)?,
             d_gdn_conv_out: DeviceSlice::scratch(ctx, conv_ch)?,
             d_gdn_q_norm: DeviceSlice::scratch(ctx, conv_ch)?,
             d_gdn_k_norm: DeviceSlice::scratch(ctx, conv_ch)?,
-            d_gdn_ba: DeviceSlice::scratch(ctx, 2 * nv)?,
-            d_gdn_beta_raw: DeviceSlice::scratch(ctx, nv)?,
-            d_gdn_alpha_raw: DeviceSlice::scratch(ctx, nv)?,
+            d_gdn_ba: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * 2 * nv)?,
+            d_gdn_ba_one: DeviceSlice::scratch(ctx, 2 * nv)?,
+            d_gdn_beta_raw: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * nv)?,
+            d_gdn_beta_raw_one: DeviceSlice::scratch(ctx, nv)?,
+            d_gdn_alpha_raw: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * nv)?,
+            d_gdn_alpha_raw_one: DeviceSlice::scratch(ctx, nv)?,
             d_gdn_beta: DeviceSlice::scratch(ctx, nv)?,
             d_gdn_decay: DeviceSlice::scratch(ctx, nv)?,
             d_gdn_y: DeviceSlice::scratch(ctx, nv * ssm_d)?,
-            d_gdn_ynorm: DeviceSlice::scratch(ctx, nv * ssm_d)?,
-            d_qsa_qg: DeviceSlice::scratch(ctx, nh * 2 * hd)?,
-            d_qsa_k_in: DeviceSlice::scratch(ctx, nkv * hd)?,
-            d_qsa_v_in: DeviceSlice::scratch(ctx, nkv * hd)?,
+            d_gdn_ynorm: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * nv * ssm_d)?,
+            d_qsa_qg: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * nh * 2 * hd)?,
+            d_qsa_k_in: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * nkv * hd)?,
+            d_qsa_v_in: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * nkv * hd)?,
             d_qsa_q: DeviceSlice::scratch(ctx, nh * hd)?,
             d_qsa_gate: DeviceSlice::scratch(ctx, nh * hd)?,
-            d_qsa_attn: DeviceSlice::scratch(ctx, nh * hd)?,
+            d_qsa_attn: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * nh * hd)?,
             d_idx_q_raw: DeviceSlice::scratch(ctx, idx_q_elems)?,
             d_idx_q_norm: DeviceSlice::scratch(ctx, idx_q_elems)?,
             d_idx_scores: DeviceSlice::scratch(ctx, max_blocks)?,
             d_idx_sel: DeviceSlice::scratch(ctx, max_sel)?,
-            d_moe_logits: DeviceSlice::scratch(ctx, moe_logit_elems)?,
-            d_moe_ids: DeviceSlice::scratch(ctx, moe_topk_elems)?,
-            d_moe_weights: DeviceSlice::scratch(ctx, moe_topk_elems)?,
-            d_moe_in_rot: DeviceSlice::scratch(ctx, hidden)?,
+            d_moe_logits: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * moe_logit_elems)?,
+            d_moe_ids: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * moe_topk_elems)?,
+            d_moe_ids_one: DeviceSlice::scratch(ctx, moe_topk_elems)?,
+            d_moe_weights: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * moe_topk_elems)?,
+            d_moe_weights_one: DeviceSlice::scratch(ctx, moe_topk_elems)?,
+            d_moe_in_rot: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hidden)?,
             d_moe_gate: DeviceSlice::scratch(ctx, k_used * exp_ffn)?,
             d_moe_up: DeviceSlice::scratch(ctx, k_used * exp_ffn)?,
             d_moe_mid: DeviceSlice::scratch(ctx, k_used * exp_ffn)?,
             d_moe_mid_rot: DeviceSlice::scratch(ctx, k_used * exp_ffn)?,
             d_moe_down_slots: DeviceSlice::scratch(ctx, k_used * hidden)?,
-            d_shexp_gate_s: DeviceSlice::scratch(ctx, 1)?,
-            d_shexp_g: DeviceSlice::scratch(ctx, sh_ffn)?,
-            d_shexp_u: DeviceSlice::scratch(ctx, sh_ffn)?,
-            d_shexp_m: DeviceSlice::scratch(ctx, sh_ffn)?,
-            d_shexp_out: DeviceSlice::scratch(ctx, hidden)?,
-            d_logits: DeviceSlice::scratch(ctx, vocab)?,
-            d_am_vals: DeviceSlice::scratch(ctx, am_blocks)?,
-            d_am_ids: DeviceSlice::scratch(ctx, am_blocks)?,
-            d_am_out_id: DeviceSlice::scratch(ctx, 1)?,
+            d_shexp_gate_s: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH)?,
+            d_shexp_gate_s_one: DeviceSlice::scratch(ctx, 1)?,
+            d_shexp_g: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * sh_ffn)?,
+            d_shexp_u: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * sh_ffn)?,
+            d_shexp_m: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * sh_ffn)?,
+            d_shexp_out: DeviceSlice::scratch(ctx, MAX_QWEN4_BATCH * hidden)?,
+            d_logits: DeviceSlice::scratch(ctx, MAX_QWEN4_VERIFY * vocab)?,
+            d_am_vals: DeviceSlice::scratch(ctx, MAX_QWEN4_VERIFY * am_blocks)?,
+            d_am_ids: DeviceSlice::scratch(ctx, MAX_QWEN4_VERIFY * am_blocks)?,
+            d_am_out_id: DeviceSlice::scratch(ctx, MAX_QWEN4_VERIFY)?,
             d_dummy_u8: DeviceSlice::zeroed(ctx, 64)?,
         })
     }
@@ -1936,7 +2025,8 @@ impl Qwen4CudaEngine {
         for b in &self.d_gdn_state {
             b.zero_all_words()?;
         }
-        if let Some(ref mtp) = self.mtp {
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.mtp_pos = 0;
             mtp.k_cache.zero_all_words()?;
             mtp.v_cache.zero_all_words()?;
             mtp.idx_k_raw.zero_all_words()?;
@@ -2107,6 +2197,82 @@ impl Qwen4CudaEngine {
         Ok(())
     }
 
+    fn supports_batch_alignment(&self) -> bool {
+        self.cfg.hidden_size.is_multiple_of(64)
+            && self.cfg.hc_low_rank.is_multiple_of(64)
+            && (self.cfg.attn_kv_heads * self.cfg.attn_head_dim).is_multiple_of(64)
+            && (self.cfg.attn_heads * self.cfg.attn_head_dim).is_multiple_of(64)
+            && self.cfg.ssm_inner_size.is_multiple_of(64)
+            && self.cfg.ssm_conv_channels().is_multiple_of(64)
+            && (self.cfg.shared_expert_ffn_dim == 0
+                || self.cfg.shared_expert_ffn_dim.is_multiple_of(64))
+    }
+
+    fn rope_slice(&self, pos: usize) -> Result<DeviceSlice<f32>, Refusal> {
+        self.d_rope_table
+            .subslice(pos * self.rope_stride, self.rope_stride)
+    }
+
+    fn copy_f32(
+        &self,
+        src: &DeviceSlice<f32>,
+        dst: &DeviceSlice<f32>,
+        src_off: usize,
+        dst_off: usize,
+        n: usize,
+    ) -> Result<(), Refusal> {
+        if n == 0 {
+            return Ok(());
+        }
+        let s_end = src_off.checked_add(n).ok_or(Refusal::Size)?;
+        let d_end = dst_off.checked_add(n).ok_or(Refusal::Size)?;
+        if s_end > src.len() || d_end > dst.len() {
+            return Err(bad("copy_f32 out of bounds"));
+        }
+        let n_u32 = u32_of(n)?;
+        self.ops_fn[OP_COPY_WORDS].launch_dims(
+            Some(&self.stream),
+            LaunchDims::linear(n_u32.div_ceil(256), 256),
+            &[
+                src.arg(),
+                dst.arg(),
+                Arg::U32(u32_of(src_off)?),
+                Arg::U32(u32_of(dst_off)?),
+                Arg::U32(n_u32),
+            ],
+        )
+    }
+
+    fn copy_u32(
+        &self,
+        src: &DeviceSlice<u32>,
+        dst: &DeviceSlice<u32>,
+        src_off: usize,
+        dst_off: usize,
+        n: usize,
+    ) -> Result<(), Refusal> {
+        if n == 0 {
+            return Ok(());
+        }
+        let s_end = src_off.checked_add(n).ok_or(Refusal::Size)?;
+        let d_end = dst_off.checked_add(n).ok_or(Refusal::Size)?;
+        if s_end > src.len() || d_end > dst.len() {
+            return Err(bad("copy_u32 out of bounds"));
+        }
+        let n_u32 = u32_of(n)?;
+        self.ops_fn[OP_COPY_WORDS].launch_dims(
+            Some(&self.stream),
+            LaunchDims::linear(n_u32.div_ceil(256), 256),
+            &[
+                src.arg(),
+                dst.arg(),
+                Arg::U32(u32_of(src_off)?),
+                Arg::U32(u32_of(dst_off)?),
+                Arg::U32(n_u32),
+            ],
+        )
+    }
+
     fn launch_matvec(
         &self,
         w: &DevMat,
@@ -2231,6 +2397,112 @@ impl Qwen4CudaEngine {
         }
     }
 
+    fn launch_matmul_batch(
+        &self,
+        w: &DevMat,
+        x: &DeviceSlice<f32>,
+        y: &DeviceSlice<f32>,
+        batch: usize,
+    ) -> Result<(), Refusal> {
+        if batch == 1 {
+            return self.launch_matvec(w, x, y);
+        }
+        if batch == 0 || batch > MAX_QWEN4_BATCH {
+            return Err(bad(format!("invalid batch size {batch}")));
+        }
+        let rows = u32_of(w.rows)?;
+        let cols = u32_of(w.cols)?;
+        let b_u32 = u32_of(batch)?;
+        match w.kind {
+            Qwen4QuantKind::F32 => self.ops_fn[OP_F32_GEMM].launch_dims(
+                Some(&self.stream),
+                LaunchDims {
+                    grid: [rows, b_u32, 1],
+                    block: [32, 1, 1],
+                    shared_mem_bytes: 0,
+                },
+                &[
+                    w.bytes.arg(),
+                    x.arg(),
+                    y.arg(),
+                    Arg::U32(rows),
+                    Arg::U32(cols),
+                    Arg::U32(b_u32),
+                ],
+            ),
+            Qwen4QuantKind::Q4K
+            | Qwen4QuantKind::Q5K
+            | Qwen4QuantKind::Q6K
+            | Qwen4QuantKind::Q8_0
+            | Qwen4QuantKind::F16
+            | Qwen4QuantKind::Bf16 => {
+                let kidx = match w.kind {
+                    Qwen4QuantKind::Q4K => NB_GEMM_Q4K,
+                    Qwen4QuantKind::Q5K => NB_GEMM_Q5K,
+                    Qwen4QuantKind::Q6K => NB_GEMM_Q6K,
+                    Qwen4QuantKind::Q8_0 => NB_GEMM_Q8_0,
+                    Qwen4QuantKind::F16 => NB_GEMM_F16,
+                    _ => NB_GEMM_BF16,
+                };
+                self.nb_quant_fn[kidx].launch_dims(
+                    Some(&self.stream),
+                    LaunchDims {
+                        grid: [rows.div_ceil(4), 1, b_u32.div_ceil(8)],
+                        block: [128, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        w.bytes.arg(),
+                        x.arg(),
+                        y.arg(),
+                        Arg::U32(rows),
+                        Arg::U32(cols),
+                        Arg::U32(b_u32),
+                    ],
+                )
+            }
+            Qwen4QuantKind::Q3K => {
+                let mut y_alias = y.subslice(0, batch * w.rows)?;
+                self.tq1_k.q3_k_gemv(
+                    &self.stream,
+                    &w.bytes,
+                    x,
+                    &mut y_alias,
+                    w.rows,
+                    w.cols,
+                    batch,
+                )
+            }
+            Qwen4QuantKind::Tq1_0 => {
+                let mut y_alias = y.subslice(0, batch * w.rows)?;
+                self.tq1_k.tq1_0_gemv(
+                    &self.stream,
+                    &w.bytes,
+                    x,
+                    &mut y_alias,
+                    w.rows,
+                    w.cols,
+                    batch,
+                )
+            }
+            Qwen4QuantKind::Iq2Xs
+            | Qwen4QuantKind::Iq2S
+            | Qwen4QuantKind::Iq3Xxs
+            | Qwen4QuantKind::Iq3S
+            | Qwen4QuantKind::Iq4Xs => {
+                let dummy = DevExps {
+                    kind: w.kind,
+                    rows: w.rows,
+                    cols: w.cols,
+                    expert_stride_bytes: 0,
+                    bytes: w.bytes.subslice(0, w.bytes.len())?,
+                };
+                self.launch_moe_exps(&dummy, x, &self.luts.zero_id, y, batch, true)
+            }
+            other => Err(bad(format!("unsupported batched matmul format {other:?}"))),
+        }
+    }
+
     fn launch_moe_exps(
         &self,
         exps: &DevExps,
@@ -2291,13 +2563,14 @@ impl Qwen4CudaEngine {
         )
     }
 
-    fn apply_lora_if_present(
+    fn apply_lora_batch(
         &self,
         pair: Option<&DevLoraPair>,
         x: &DeviceSlice<f32>,
         y: &DeviceSlice<f32>,
         in_dim: usize,
         out_dim: usize,
+        batch: usize,
     ) -> Result<(), Refusal> {
         let Some(p) = pair else {
             return Ok(());
@@ -2305,10 +2578,11 @@ impl Qwen4CudaEngine {
         let rank = u32_of(p.rank)?;
         let k = u32_of(in_dim)?;
         let m = u32_of(out_dim)?;
+        let b_u32 = u32_of(batch)?;
         self.nb_ops_fn[NB_OP_LORA_A].launch_dims(
             Some(&self.stream),
             LaunchDims {
-                grid: [rank, 1, 1],
+                grid: [rank, b_u32, 1],
                 block: [256, 1, 1],
                 shared_mem_bytes: 0,
             },
@@ -2316,7 +2590,7 @@ impl Qwen4CudaEngine {
                 x.arg(),
                 p.a.0.arg(),
                 self.d_lora_tmp.arg(),
-                Arg::U32(1),
+                Arg::U32(b_u32),
                 Arg::U32(k),
                 Arg::U32(rank),
                 Arg::F32(p.scale),
@@ -2325,7 +2599,7 @@ impl Qwen4CudaEngine {
         self.nb_ops_fn[NB_OP_LORA_B].launch_dims(
             Some(&self.stream),
             LaunchDims {
-                grid: [m.div_ceil(256), 1, 1],
+                grid: [m.div_ceil(256), b_u32, 1],
                 block: [256, 1, 1],
                 shared_mem_bytes: 0,
             },
@@ -2333,22 +2607,28 @@ impl Qwen4CudaEngine {
                 self.d_lora_tmp.arg(),
                 p.b.0.arg(),
                 y.arg(),
-                Arg::U32(1),
+                Arg::U32(b_u32),
                 Arg::U32(m),
                 Arg::U32(rank),
             ],
         )
     }
 
-    fn launch_embed(&self, token_id: u32) -> Result<(), Refusal> {
-        self.d_tok_id.write_prefix_words(&[token_id])?;
+    fn launch_embed_batch(&self, token_ids: &[u32]) -> Result<(), Refusal> {
+        let batch = token_ids.len();
+        if batch == 0 || batch > MAX_QWEN4_BATCH {
+            return Err(bad(format!("invalid embed batch {batch}")));
+        }
+        self.stream.synchronize()?;
+        self.d_tok_id.write_prefix_words(token_ids)?;
         let vocab = u32_of(self.cfg.vocab_size)?;
         let hidden = u32_of(self.cfg.hidden_size)?;
+        let b_u32 = u32_of(batch)?;
         match self.tok_embd.kind {
             Qwen4QuantKind::F32 => self.ops_fn[OP_EMBED_F32].launch_dims(
                 Some(&self.stream),
                 LaunchDims {
-                    grid: [hidden.div_ceil(256), 1, 1],
+                    grid: [hidden.div_ceil(256), b_u32, 1],
                     block: [256, 1, 1],
                     shared_mem_bytes: 0,
                 },
@@ -2358,13 +2638,13 @@ impl Qwen4CudaEngine {
                     self.d_tok_emb.arg(),
                     Arg::U32(vocab),
                     Arg::U32(hidden),
-                    Arg::U32(1),
+                    Arg::U32(b_u32),
                 ],
             ),
             Qwen4QuantKind::Iq4Nl => self.ops_fn[OP_EMBED_IQ4NL].launch_dims(
                 Some(&self.stream),
                 LaunchDims {
-                    grid: [hidden / 32, 1, 1],
+                    grid: [hidden / 32, b_u32, 1],
                     block: [32, 1, 1],
                     shared_mem_bytes: 0,
                 },
@@ -2375,11 +2655,11 @@ impl Qwen4CudaEngine {
                     self.luts.kvalues_iq4nl.arg(),
                     Arg::U32(vocab),
                     Arg::U32(hidden),
-                    Arg::U32(1),
+                    Arg::U32(b_u32),
                 ],
             ),
             Qwen4QuantKind::Q2K => {
-                let mut out_s = self.d_tok_emb.subslice(0, self.cfg.hidden_size)?;
+                let mut out_s = self.d_tok_emb.subslice(0, batch * self.cfg.hidden_size)?;
                 self.tq1_k.embed_lookup_q2_k(
                     &self.stream,
                     &self.tok_embd.bytes,
@@ -2387,7 +2667,7 @@ impl Qwen4CudaEngine {
                     &mut out_s,
                     self.cfg.vocab_size,
                     self.cfg.hidden_size,
-                    1,
+                    batch,
                 )
             }
             Qwen4QuantKind::Q4K
@@ -2414,7 +2694,7 @@ impl Qwen4CudaEngine {
                 self.nb_quant_fn[kidx].launch_dims(
                     Some(&self.stream),
                     LaunchDims {
-                        grid: [grid_x, 1, 1],
+                        grid: [grid_x, b_u32, 1],
                         block: [block_x, 1, 1],
                         shared_mem_bytes: 0,
                     },
@@ -2423,7 +2703,7 @@ impl Qwen4CudaEngine {
                         self.d_tok_id.arg(),
                         self.d_tok_emb.arg(),
                         Arg::U32(hidden),
-                        Arg::U32(1),
+                        Arg::U32(b_u32),
                         Arg::U32(vocab),
                     ],
                 )
@@ -2432,164 +2712,291 @@ impl Qwen4CudaEngine {
         }
     }
 
-    fn run_hc_mix(&self, hc_w: &DevHc, with_inject: bool) -> Result<(), Refusal> {
-        let hidden = u32_of(self.cfg.hidden_size)?;
-        let hc = u32_of(self.cfg.hc_mult)?;
-        let lr = u32_of(self.cfg.hc_low_rank)?;
-        let inv_hc = 1.0_f32 / (self.cfg.hc_mult as f32);
+    fn run_hc_mix_batch(
+        &self,
+        hc_w: &DevHc,
+        with_inject: bool,
+        batch: usize,
+        res_src: &DeviceSlice<f32>,
+    ) -> Result<(), Refusal> {
+        let hidden = self.cfg.hidden_size;
+        let hc = self.cfg.hc_mult;
+        let hc_dim = self.cfg.hc_dim();
+        let lr = self.cfg.hc_low_rank;
+        let hidden_u32 = u32_of(hidden)?;
+        let hc_u32 = u32_of(hc)?;
+        let lr_u32 = u32_of(lr)?;
+        let inv_hc = 1.0_f32 / (hc as f32);
 
-        self.ops_fn[OP_HC_NORM].launch_dims(
-            Some(&self.stream),
-            LaunchDims::linear(hc, 256),
-            &[
-                self.d_res_hc.arg(),
-                hc_w.norm.arg(),
-                self.d_xn.arg(),
-                Arg::U32(hidden),
-                Arg::U32(hc),
-                Arg::F32(self.cfg.rms_norm_eps),
-            ],
-        )?;
+        for b in 0..batch {
+            let res_b = res_src.subslice(b * hc_dim, hc_dim)?;
+            let xn_b = self.d_xn.subslice(b * hc_dim, hc_dim)?;
+            self.ops_fn[OP_HC_NORM].launch_dims(
+                Some(&self.stream),
+                LaunchDims::linear(hc_u32, 256),
+                &[
+                    res_b.arg(),
+                    hc_w.norm.arg(),
+                    xn_b.arg(),
+                    Arg::U32(hidden_u32),
+                    Arg::U32(hc_u32),
+                    Arg::F32(self.cfg.rms_norm_eps),
+                ],
+            )?;
+        }
 
         if let Some(ref di) = hc_w.down_inject {
-            self.launch_matvec(di, &self.d_xn, &self.d_hc_lo_inj)?;
-            let tot = lr + hc;
-            self.ops_fn[OP_HC_SPLIT_SILU].launch_dims(
-                Some(&self.stream),
-                LaunchDims::linear(tot.div_ceil(256), 256),
-                &[
-                    self.d_hc_lo_inj.arg(),
-                    self.d_hc_lo.arg(),
-                    self.d_hc_inj.arg(),
-                    Arg::U32(lr),
-                    Arg::U32(hc),
-                    Arg::F32(inv_hc),
-                ],
-            )?;
-        } else if let Some(ref down) = hc_w.down {
-            let lo_sub = self.d_hc_lo_inj.subslice(0, self.cfg.hc_low_rank)?;
-            self.launch_matvec(down, &self.d_xn, &lo_sub)?;
-            self.ops_fn[OP_HC_SPLIT_SILU].launch_dims(
-                Some(&self.stream),
-                LaunchDims::linear(lr.div_ceil(256), 256),
-                &[
-                    self.d_hc_lo_inj.arg(),
-                    self.d_hc_lo.arg(),
-                    self.d_hc_inj.arg(),
-                    Arg::U32(lr),
-                    Arg::U32(0),
-                    Arg::F32(inv_hc),
-                ],
-            )?;
-            if with_inject && let Some(ref inj) = hc_w.inject {
-                self.launch_matvec(inj, &self.d_xn, &self.d_hc_inj)?;
+            self.launch_matmul_batch(di, &self.d_xn, &self.d_hc_lo_inj, batch)?;
+            let tot = lr_u32 + hc_u32;
+            if batch == 1 {
                 self.ops_fn[OP_HC_SPLIT_SILU].launch_dims(
                     Some(&self.stream),
-                    LaunchDims::linear(hc.div_ceil(256), 256),
+                    LaunchDims::linear(tot.div_ceil(256), 256),
                     &[
-                        self.d_hc_inj.arg(),
+                        self.d_hc_lo_inj.arg(),
                         self.d_hc_lo.arg(),
                         self.d_hc_inj.arg(),
+                        Arg::U32(lr_u32),
+                        Arg::U32(hc_u32),
+                        Arg::F32(inv_hc),
+                    ],
+                )?;
+            } else {
+                let row_w = lr + hc;
+                for b in 0..batch {
+                    self.copy_f32(
+                        &self.d_hc_lo_inj,
+                        &self.d_hc_lo_inj_one,
+                        b * row_w,
+                        0,
+                        row_w,
+                    )?;
+                    let lo_b = self.d_hc_lo.subslice(b * lr, lr)?;
+                    self.ops_fn[OP_HC_SPLIT_SILU].launch_dims(
+                        Some(&self.stream),
+                        LaunchDims::linear(tot.div_ceil(256), 256),
+                        &[
+                            self.d_hc_lo_inj_one.arg(),
+                            lo_b.arg(),
+                            self.d_hc_inj_one.arg(),
+                            Arg::U32(lr_u32),
+                            Arg::U32(hc_u32),
+                            Arg::F32(inv_hc),
+                        ],
+                    )?;
+                    self.copy_f32(&self.d_hc_inj_one, &self.d_hc_inj, 0, b * hc, hc)?;
+                }
+            }
+        } else if let Some(ref down) = hc_w.down {
+            self.launch_matmul_batch(down, &self.d_xn, &self.d_hc_lo_inj, batch)?;
+            for b in 0..batch {
+                let src_b = self.d_hc_lo_inj.subslice(b * lr, lr)?;
+                let lo_b = self.d_hc_lo.subslice(b * lr, lr)?;
+                self.ops_fn[OP_HC_SPLIT_SILU].launch_dims(
+                    Some(&self.stream),
+                    LaunchDims::linear(lr_u32.div_ceil(256), 256),
+                    &[
+                        src_b.arg(),
+                        lo_b.arg(),
+                        self.d_hc_inj_one.arg(),
+                        Arg::U32(lr_u32),
                         Arg::U32(0),
-                        Arg::U32(hc),
                         Arg::F32(inv_hc),
                     ],
                 )?;
             }
+            if with_inject && let Some(ref inj) = hc_w.inject {
+                self.launch_matmul_batch(inj, &self.d_xn, &self.d_hc_inj, batch)?;
+                if batch == 1 {
+                    self.ops_fn[OP_HC_SPLIT_SILU].launch_dims(
+                        Some(&self.stream),
+                        LaunchDims::linear(hc_u32.div_ceil(256), 256),
+                        &[
+                            self.d_hc_inj.arg(),
+                            self.d_hc_lo.arg(),
+                            self.d_hc_inj.arg(),
+                            Arg::U32(0),
+                            Arg::U32(hc_u32),
+                            Arg::F32(inv_hc),
+                        ],
+                    )?;
+                } else {
+                    for b in 0..batch {
+                        self.copy_f32(&self.d_hc_inj, &self.d_hc_inj_one, b * hc, 0, hc)?;
+                        self.ops_fn[OP_HC_SPLIT_SILU].launch_dims(
+                            Some(&self.stream),
+                            LaunchDims::linear(hc_u32.div_ceil(256), 256),
+                            &[
+                                self.d_hc_inj_one.arg(),
+                                self.d_hc_lo.arg(),
+                                self.d_hc_inj_one.arg(),
+                                Arg::U32(0),
+                                Arg::U32(hc_u32),
+                                Arg::F32(inv_hc),
+                            ],
+                        )?;
+                        self.copy_f32(&self.d_hc_inj_one, &self.d_hc_inj, 0, b * hc, hc)?;
+                    }
+                }
+            }
         }
 
-        self.launch_matvec(&hc_w.up, &self.d_hc_lo, &self.d_hc_gate)?;
-        self.ops_fn[OP_HC_PRE_GATED].launch_dims(
-            Some(&self.stream),
-            LaunchDims::linear(hidden.div_ceil(256), 256),
-            &[
-                self.d_xn.arg(),
-                self.d_hc_gate.arg(),
-                self.d_cur.arg(),
-                Arg::U32(hidden),
-                Arg::U32(hc),
-                Arg::F32(inv_hc),
-            ],
-        )
+        self.launch_matmul_batch(&hc_w.up, &self.d_hc_lo, &self.d_hc_gate, batch)?;
+        for b in 0..batch {
+            let xn_b = self.d_xn.subslice(b * hc_dim, hc_dim)?;
+            let gate_b = self.d_hc_gate.subslice(b * hc_dim, hc_dim)?;
+            let cur_b = self.d_cur.subslice(b * hidden, hidden)?;
+            self.ops_fn[OP_HC_PRE_GATED].launch_dims(
+                Some(&self.stream),
+                LaunchDims::linear(hidden_u32.div_ceil(256), 256),
+                &[
+                    xn_b.arg(),
+                    gate_b.arg(),
+                    cur_b.arg(),
+                    Arg::U32(hidden_u32),
+                    Arg::U32(hc_u32),
+                    Arg::F32(inv_hc),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_hc_mix(&self, hc_w: &DevHc, with_inject: bool) -> Result<(), Refusal> {
+        self.run_hc_mix_batch(hc_w, with_inject, 1, &self.d_res_hc)
+    }
+
+    fn run_hc_combine_batch(&self, batch: usize) -> Result<(), Refusal> {
+        let hidden = self.cfg.hidden_size;
+        let hc = self.cfg.hc_mult;
+        let hc_dim = self.cfg.hc_dim();
+        let hidden_u32 = u32_of(hidden)?;
+        let hc_u32 = u32_of(hc)?;
+        for b in 0..batch {
+            let res_b = self.d_res_hc.subslice(b * hc_dim, hc_dim)?;
+            let out_b = self.d_blk_out.subslice(b * hidden, hidden)?;
+            let inj_arg = if batch == 1 {
+                self.d_hc_inj.arg()
+            } else {
+                self.copy_f32(&self.d_hc_inj, &self.d_hc_inj_one, b * hc, 0, hc)?;
+                self.d_hc_inj_one.arg()
+            };
+            self.ops_fn[OP_HC_POST_COMBINE].launch_dims(
+                Some(&self.stream),
+                LaunchDims {
+                    grid: [hidden_u32.div_ceil(256), hc_u32, 1],
+                    block: [256, 1, 1],
+                    shared_mem_bytes: 0,
+                },
+                &[
+                    res_b.arg(),
+                    out_b.arg(),
+                    inj_arg,
+                    Arg::U32(hidden_u32),
+                    Arg::U32(hc_u32),
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     fn run_hc_combine(&self) -> Result<(), Refusal> {
-        let hidden = u32_of(self.cfg.hidden_size)?;
-        let hc = u32_of(self.cfg.hc_mult)?;
-        self.ops_fn[OP_HC_POST_COMBINE].launch_dims(
-            Some(&self.stream),
-            LaunchDims {
-                grid: [hidden.div_ceil(256), hc, 1],
-                block: [256, 1, 1],
-                shared_mem_bytes: 0,
-            },
-            &[
-                self.d_res_hc.arg(),
-                self.d_blk_out.arg(),
-                self.d_hc_inj.arg(),
-                Arg::U32(hidden),
-                Arg::U32(hc),
-            ],
-        )
+        self.run_hc_combine_batch(1)
     }
 
-    /// Execute one forward token step, returning `(argmax_token_id, optional_logits)`.
-    pub fn step_token(
+    fn step_batch_inner(
         &mut self,
-        token_id: u32,
+        token_ids: &[u32],
+        lm_mode: LmHeadMode,
         need_logits: bool,
-    ) -> Result<(u32, Option<Vec<f32>>), Refusal> {
-        if self.pos >= self.ctx_limit {
-            return Err(bad(format!("context full at pos={}", self.pos)));
+        save_ckpts: bool,
+    ) -> Result<(Vec<u32>, Option<Vec<f32>>), Refusal> {
+        let batch = token_ids.len();
+        if batch == 0 || batch > MAX_QWEN4_BATCH {
+            return Err(bad(format!("invalid batch size {batch}")));
         }
-        if (token_id as usize) >= self.cfg.vocab_size {
-            return Err(bad(format!("token_id {token_id} >= vocab")));
+        if batch > 1 && !self.supports_batch_alignment() {
+            return Err(bad("model dimensions not aligned for batched execution"));
+        }
+        if lm_mode == LmHeadMode::All && batch > MAX_QWEN4_VERIFY {
+            return Err(bad(format!(
+                "LmHeadMode::All batch {batch} > MAX_QWEN4_VERIFY {MAX_QWEN4_VERIFY}"
+            )));
+        }
+        if save_ckpts && (self.mtp.is_none() || batch.saturating_sub(1) > MAX_QWEN4_DRAFT) {
+            return Err(bad("invalid checkpoint request for speculative verify"));
+        }
+        let end_pos = self.pos.checked_add(batch).ok_or(Refusal::Size)?;
+        if end_pos > self.ctx_limit {
+            return Err(bad(format!(
+                "context full: pos={} + batch={batch} > ctx_limit={}",
+                self.pos, self.ctx_limit
+            )));
+        }
+        for &tid in token_ids {
+            if (tid as usize) >= self.cfg.vocab_size {
+                return Err(bad(format!("token_id {tid} >= vocab")));
+            }
         }
 
         let hidden = self.cfg.hidden_size;
         let hc = self.cfg.hc_mult;
         let hc_dim = self.cfg.hc_dim();
-        let pos = self.pos;
+        let pos0 = self.pos;
+        let n_ckpts = if save_ckpts {
+            batch.saturating_sub(1)
+        } else {
+            0
+        };
 
-        // 1) Zero-VRAM host PLE pread gather (16 rows = ~1.15 KiB!).
+        // 1) Zero-VRAM host PLE pread gather across the batch.
         if let (Some(ple_cfg), Some(ple_reader)) = (&self.cfg.ple, &self.ple_reader) {
             let n_prev = ple_cfg.ngram_size - 1;
-            let mut prev = Vec::with_capacity(n_prev);
-            for s in 1..=n_prev {
-                if self.tokens_hist.len() >= s {
-                    prev.push(self.tokens_hist[self.tokens_hist.len() - s]);
-                }
-            }
+            let ple_w = ple_cfg.n_heads * ple_cfg.ple_dim;
+            let mut host_emb = vec![0.0_f32; batch * ple_w];
             let mut rows = vec![0_u32; ple_cfg.n_heads];
-            ple_cfg.hash_rows(token_id, &prev, &mut rows);
-            let mut host_emb = vec![0.0_f32; ple_cfg.n_heads * ple_cfg.ple_dim];
-            ple_reader.gather_rows_into(&rows, &mut host_emb)?;
+            let mut prev = Vec::with_capacity(n_prev);
+            for (b, &tid) in token_ids.iter().enumerate() {
+                prev.clear();
+                let cur_len = self.tokens_hist.len();
+                for s in 1..=n_prev {
+                    if cur_len >= s {
+                        prev.push(self.tokens_hist[cur_len - s]);
+                    }
+                }
+                ple_cfg.hash_rows(tid, &prev, &mut rows);
+                ple_reader.gather_rows_into(&rows, &mut host_emb[b * ple_w..(b + 1) * ple_w])?;
+                self.tokens_hist.push(tid);
+            }
+            self.stream.synchronize()?;
             self.d_ple_emb.write_prefix_words(&host_emb)?;
+        } else {
+            self.tokens_hist.extend_from_slice(token_ids);
         }
-        self.tokens_hist.push(token_id);
 
-        // 2) Precompute f64-exact RoPE cos/sin for current position (256 bytes).
-        let rope_cs = compute_rope_cs(self.cfg.rope_dim, pos, self.cfg.rope_freq_base);
-        self.d_rope_cs.write_prefix_words(&rope_cs)?;
-
-        // 3) Token embedding -> 4-stream HC init.
-        self.launch_embed(token_id)?;
-        self.ops_fn[OP_HC_INIT].launch_dims(
-            Some(&self.stream),
-            LaunchDims::linear(u32_of(hc_dim)?.div_ceil(256), 256),
-            &[
-                self.d_tok_emb.arg(),
-                self.d_res_hc.arg(),
-                Arg::U32(u32_of(hidden)?),
-                Arg::U32(u32_of(hc)?),
-            ],
-        )?;
+        // 2) Batched token embedding -> per-token 4-stream HC init.
+        self.launch_embed_batch(token_ids)?;
+        for b in 0..batch {
+            let emb_b = self.d_tok_emb.subslice(b * hidden, hidden)?;
+            let res_b = self.d_res_hc.subslice(b * hc_dim, hc_dim)?;
+            self.ops_fn[OP_HC_INIT].launch_dims(
+                Some(&self.stream),
+                LaunchDims::linear(u32_of(hc_dim)?.div_ceil(256), 256),
+                &[
+                    emb_b.arg(),
+                    res_b.arg(),
+                    Arg::U32(u32_of(hidden)?),
+                    Arg::U32(u32_of(hc)?),
+                ],
+            )?;
+        }
 
         let conv_ch = self.cfg.ssm_conv_channels();
         let keep = self.cfg.ssm_conv_kernel - 1;
         let nk = self.cfg.ssm_num_k_heads;
         let nv = self.cfg.ssm_num_v_heads;
         let ssm_d = self.cfg.ssm_state_size;
+        let ssm_inner = self.cfg.ssm_inner_size;
         let key_dim = nk * ssm_d;
         let q_l2_scale = 1.0_f32 / (ssm_d as f32).sqrt();
         let nh = self.cfg.attn_heads;
@@ -2607,377 +3014,489 @@ impl Qwen4CudaEngine {
             let layer = &self.layers[il];
 
             if let (Some(ple_w), Some(ple_cfg)) = (&layer.ple, &self.cfg.ple) {
-                self.launch_matvec(&ple_w.key, &self.d_ple_emb, &self.d_ple_key)?;
-                self.launch_matvec(&ple_w.value, &self.d_ple_emb, &self.d_ple_val)?;
-                self.ops_fn[OP_HC_NORM].launch_dims(
-                    Some(&self.stream),
-                    LaunchDims::linear(u32_of(hc)?, 256),
-                    &[
-                        self.d_ple_key.arg(),
-                        ple_w.norm_key.arg(),
-                        self.d_ple_knorm.arg(),
-                        Arg::U32(u32_of(hidden)?),
-                        Arg::U32(u32_of(hc)?),
-                        Arg::F32(self.cfg.rms_norm_eps),
-                    ],
-                )?;
-                self.ops_fn[OP_HC_NORM].launch_dims(
-                    Some(&self.stream),
-                    LaunchDims::linear(u32_of(hc)?, 256),
-                    &[
-                        self.d_res_hc.arg(),
-                        ple_w.norm_query.arg(),
-                        self.d_ple_qnorm.arg(),
-                        Arg::U32(u32_of(hidden)?),
-                        Arg::U32(u32_of(hc)?),
-                        Arg::F32(self.cfg.rms_norm_eps),
-                    ],
-                )?;
-                self.ops_fn[OP_PLE_GATE_VAL].launch_dims(
-                    Some(&self.stream),
-                    LaunchDims::linear(u32_of(hc)?, 256),
-                    &[
-                        self.d_ple_knorm.arg(),
-                        self.d_ple_qnorm.arg(),
-                        self.d_ple_val.arg(),
-                        self.d_ple_gated.arg(),
-                        Arg::U32(u32_of(hidden)?),
-                        Arg::U32(u32_of(hc)?),
-                    ],
-                )?;
-                self.ops_fn[OP_HC_NORM].launch_dims(
-                    Some(&self.stream),
-                    LaunchDims::linear(u32_of(hc)?, 256),
-                    &[
-                        self.d_ple_gated.arg(),
-                        ple_w.norm_conv.arg(),
-                        self.d_ple_cnorm.arg(),
-                        Arg::U32(u32_of(hidden)?),
-                        Arg::U32(u32_of(hc)?),
-                        Arg::F32(self.cfg.rms_norm_eps),
-                    ],
-                )?;
-                self.ops_fn[OP_PLE_CONV_ADD].launch_dims(
-                    Some(&self.stream),
-                    LaunchDims::linear(u32_of(hc_dim)?.div_ceil(256), 256),
-                    &[
-                        self.d_ple_cnorm.arg(),
-                        self.d_ple_conv_hist.arg(),
-                        ple_w.conv1d.arg(),
-                        self.d_ple_gated.arg(),
-                        self.d_res_hc.arg(),
-                        Arg::U32(u32_of(hc_dim)?),
-                        Arg::U32(u32_of(ple_cfg.conv_kernel)?),
-                        Arg::U32(u32_of(ple_cfg.ngram_size)?),
-                    ],
-                )?;
-            }
-
-            self.run_hc_mix(&layer.hc_attn, true)?;
-
-            match &layer.mixer {
-                DevMixer::Gdn(gdn) => {
-                    if let Some(ref wqkvz) = gdn.wqkv_z {
-                        self.launch_matvec(wqkvz, &self.d_cur, &self.d_gdn_qkvz)?;
-                    } else if let (Some(wqkv), Some(wz)) = (&gdn.wqkv, &gdn.wz) {
-                        let qkv_s = self.d_gdn_qkvz.subslice(0, conv_ch)?;
-                        let z_s = self.d_gdn_qkvz.subslice(conv_ch, self.cfg.ssm_inner_size)?;
-                        self.launch_matvec(wqkv, &self.d_cur, &qkv_s)?;
-                        self.launch_matvec(wz, &self.d_cur, &z_s)?;
-                    }
-                    let qkv_slice = self.d_gdn_qkvz.subslice(0, conv_ch)?;
-                    let z_slice = self.d_gdn_qkvz.subslice(conv_ch, self.cfg.ssm_inner_size)?;
-
-                    let (beta_raw_arg, alpha_raw_arg, alpha_off) =
-                        if let Some(ref wba) = gdn.beta_alpha {
-                            self.launch_matvec(wba, &self.d_cur, &self.d_gdn_ba)?;
-                            (self.d_gdn_ba.arg(), self.d_gdn_ba.arg(), u32_of(nv)?)
-                        } else if let (Some(wb), Some(wa)) = (&gdn.beta, &gdn.alpha) {
-                            self.launch_matvec(wb, &self.d_cur, &self.d_gdn_beta_raw)?;
-                            self.launch_matvec(wa, &self.d_cur, &self.d_gdn_alpha_raw)?;
-                            (self.d_gdn_beta_raw.arg(), self.d_gdn_alpha_raw.arg(), 0_u32)
-                        } else {
-                            return Err(bad("GDN missing both fused and split beta/alpha weights"));
-                        };
-
-                    self.ops_fn[OP_GDN_AB].launch_dims(
+                self.launch_matmul_batch(&ple_w.key, &self.d_ple_emb, &self.d_ple_key, batch)?;
+                self.launch_matmul_batch(&ple_w.value, &self.d_ple_emb, &self.d_ple_val, batch)?;
+                for b in 0..batch {
+                    let key_b = self.d_ple_key.subslice(b * hc_dim, hc_dim)?;
+                    let val_b = self.d_ple_val.subslice(b * hidden, hidden)?;
+                    let res_b = self.d_res_hc.subslice(b * hc_dim, hc_dim)?;
+                    self.ops_fn[OP_HC_NORM].launch_dims(
                         Some(&self.stream),
-                        LaunchDims::linear(u32_of(nv)?.div_ceil(32), 32),
+                        LaunchDims::linear(u32_of(hc)?, 256),
                         &[
-                            beta_raw_arg,
-                            alpha_raw_arg,
-                            Arg::U32(alpha_off),
-                            gdn.dt_bias.arg(),
-                            gdn.ssm_a.arg(),
-                            self.d_gdn_beta.arg(),
-                            self.d_gdn_decay.arg(),
-                            Arg::U32(u32_of(nv)?),
-                        ],
-                    )?;
-
-                    self.gdn_k.conv_silu(
-                        &self.stream,
-                        &qkv_slice,
-                        &self.d_gdn_conv_hist[gdn_slot],
-                        &gdn.conv1d,
-                        &self.d_gdn_conv_out,
-                        conv_ch,
-                        keep,
-                    )?;
-
-                    let q_raw = self.d_gdn_conv_out.subslice(0, key_dim)?;
-                    let k_raw = self.d_gdn_conv_out.subslice(key_dim, key_dim)?;
-                    let v_raw = self
-                        .d_gdn_conv_out
-                        .subslice(2 * key_dim, self.cfg.ssm_inner_size)?;
-                    let q_norm = self.d_gdn_q_norm.subslice(0, key_dim)?;
-                    let k_norm = self.d_gdn_k_norm.subslice(0, key_dim)?;
-
-                    self.gdn_k.qk_l2norm(
-                        &self.stream,
-                        &q_raw,
-                        &q_norm,
-                        nk,
-                        ssm_d,
-                        self.cfg.rms_norm_eps,
-                        q_l2_scale,
-                    )?;
-                    self.gdn_k.qk_l2norm(
-                        &self.stream,
-                        &k_raw,
-                        &k_norm,
-                        nk,
-                        ssm_d,
-                        self.cfg.rms_norm_eps,
-                        1.0,
-                    )?;
-                    self.ops_fn[OP_GDN_STEP].launch_dims(
-                        Some(&self.stream),
-                        LaunchDims {
-                            grid: [u32_of(ssm_d)?.div_ceil(4), u32_of(nv)?, 1],
-                            block: [128, 1, 1],
-                            shared_mem_bytes: 0,
-                        },
-                        &[
-                            self.d_gdn_state[gdn_slot].arg(),
-                            q_norm.arg(),
-                            k_norm.arg(),
-                            v_raw.arg(),
-                            self.d_gdn_decay.arg(),
-                            self.d_gdn_beta.arg(),
-                            self.d_gdn_y.arg(),
-                            Arg::U32(u32_of(nk)?),
-                            Arg::U32(u32_of(nv)?),
-                            Arg::U32(u32_of(ssm_d)?),
-                        ],
-                    )?;
-
-                    self.ops_fn[OP_GDN_NORM_SIG].launch_dims(
-                        Some(&self.stream),
-                        LaunchDims::linear(u32_of(nv)?, 32),
-                        &[
-                            self.d_gdn_y.arg(),
-                            z_slice.arg(),
-                            gdn.norm.arg(),
-                            self.d_gdn_ynorm.arg(),
-                            Arg::U32(u32_of(nv)?),
-                            Arg::U32(u32_of(ssm_d)?),
+                            key_b.arg(),
+                            ple_w.norm_key.arg(),
+                            self.d_ple_knorm.arg(),
+                            Arg::U32(u32_of(hidden)?),
+                            Arg::U32(u32_of(hc)?),
                             Arg::F32(self.cfg.rms_norm_eps),
                         ],
                     )?;
-                    self.launch_matvec(&gdn.out, &self.d_gdn_ynorm, &self.d_blk_out)?;
+                    self.ops_fn[OP_HC_NORM].launch_dims(
+                        Some(&self.stream),
+                        LaunchDims::linear(u32_of(hc)?, 256),
+                        &[
+                            res_b.arg(),
+                            ple_w.norm_query.arg(),
+                            self.d_ple_qnorm.arg(),
+                            Arg::U32(u32_of(hidden)?),
+                            Arg::U32(u32_of(hc)?),
+                            Arg::F32(self.cfg.rms_norm_eps),
+                        ],
+                    )?;
+                    self.ops_fn[OP_PLE_GATE_VAL].launch_dims(
+                        Some(&self.stream),
+                        LaunchDims::linear(u32_of(hc)?, 256),
+                        &[
+                            self.d_ple_knorm.arg(),
+                            self.d_ple_qnorm.arg(),
+                            val_b.arg(),
+                            self.d_ple_gated.arg(),
+                            Arg::U32(u32_of(hidden)?),
+                            Arg::U32(u32_of(hc)?),
+                        ],
+                    )?;
+                    self.ops_fn[OP_HC_NORM].launch_dims(
+                        Some(&self.stream),
+                        LaunchDims::linear(u32_of(hc)?, 256),
+                        &[
+                            self.d_ple_gated.arg(),
+                            ple_w.norm_conv.arg(),
+                            self.d_ple_cnorm.arg(),
+                            Arg::U32(u32_of(hidden)?),
+                            Arg::U32(u32_of(hc)?),
+                            Arg::F32(self.cfg.rms_norm_eps),
+                        ],
+                    )?;
+                    self.ops_fn[OP_PLE_CONV_ADD].launch_dims(
+                        Some(&self.stream),
+                        LaunchDims::linear(u32_of(hc_dim)?.div_ceil(256), 256),
+                        &[
+                            self.d_ple_cnorm.arg(),
+                            self.d_ple_conv_hist.arg(),
+                            ple_w.conv1d.arg(),
+                            self.d_ple_gated.arg(),
+                            res_b.arg(),
+                            Arg::U32(u32_of(hc_dim)?),
+                            Arg::U32(u32_of(ple_cfg.conv_kernel)?),
+                            Arg::U32(u32_of(ple_cfg.ngram_size)?),
+                        ],
+                    )?;
+                    if b < n_ckpts
+                        && let Some(ref mtp) = self.mtp
+                    {
+                        self.copy_f32(
+                            &self.d_ple_conv_hist,
+                            &mtp.ckpt_ple_conv[b],
+                            0,
+                            0,
+                            self.d_ple_conv_hist.len(),
+                        )?;
+                    }
+                }
+            }
+
+            self.run_hc_mix_batch(&layer.hc_attn, true, batch, &self.d_res_hc)?;
+
+            match &layer.mixer {
+                DevMixer::Gdn(gdn) => {
+                    let fused_qkvz = if let Some(ref wqkvz) = gdn.wqkv_z {
+                        self.launch_matmul_batch(wqkvz, &self.d_cur, &self.d_gdn_qkvz, batch)?;
+                        true
+                    } else if let (Some(wqkv), Some(wz)) = (&gdn.wqkv, &gdn.wz) {
+                        self.launch_matmul_batch(wqkv, &self.d_cur, &self.d_gdn_qkv_split, batch)?;
+                        self.launch_matmul_batch(wz, &self.d_cur, &self.d_gdn_z_split, batch)?;
+                        false
+                    } else {
+                        return Err(bad("GDN missing both fused and split qkv/gate weights"));
+                    };
+
+                    let fused_ba = if let Some(ref wba) = gdn.beta_alpha {
+                        self.launch_matmul_batch(wba, &self.d_cur, &self.d_gdn_ba, batch)?;
+                        true
+                    } else if let (Some(wb), Some(wa)) = (&gdn.beta, &gdn.alpha) {
+                        self.launch_matmul_batch(wb, &self.d_cur, &self.d_gdn_beta_raw, batch)?;
+                        self.launch_matmul_batch(wa, &self.d_cur, &self.d_gdn_alpha_raw, batch)?;
+                        false
+                    } else {
+                        return Err(bad("GDN missing both fused and split beta/alpha weights"));
+                    };
+
+                    let qkvz_stride = conv_ch + ssm_inner;
+                    for b in 0..batch {
+                        let (qkv_slice, z_slice) = if fused_qkvz {
+                            (
+                                self.d_gdn_qkvz.subslice(b * qkvz_stride, conv_ch)?,
+                                self.d_gdn_qkvz
+                                    .subslice(b * qkvz_stride + conv_ch, ssm_inner)?,
+                            )
+                        } else {
+                            (
+                                self.d_gdn_qkv_split.subslice(b * conv_ch, conv_ch)?,
+                                self.d_gdn_z_split.subslice(b * ssm_inner, ssm_inner)?,
+                            )
+                        };
+
+                        let (beta_raw_arg, alpha_raw_arg, alpha_off) = if fused_ba {
+                            if batch == 1 {
+                                (self.d_gdn_ba.arg(), self.d_gdn_ba.arg(), u32_of(nv)?)
+                            } else {
+                                self.copy_f32(
+                                    &self.d_gdn_ba,
+                                    &self.d_gdn_ba_one,
+                                    b * 2 * nv,
+                                    0,
+                                    2 * nv,
+                                )?;
+                                (
+                                    self.d_gdn_ba_one.arg(),
+                                    self.d_gdn_ba_one.arg(),
+                                    u32_of(nv)?,
+                                )
+                            }
+                        } else if batch == 1 {
+                            (self.d_gdn_beta_raw.arg(), self.d_gdn_alpha_raw.arg(), 0_u32)
+                        } else {
+                            self.copy_f32(
+                                &self.d_gdn_beta_raw,
+                                &self.d_gdn_beta_raw_one,
+                                b * nv,
+                                0,
+                                nv,
+                            )?;
+                            self.copy_f32(
+                                &self.d_gdn_alpha_raw,
+                                &self.d_gdn_alpha_raw_one,
+                                b * nv,
+                                0,
+                                nv,
+                            )?;
+                            (
+                                self.d_gdn_beta_raw_one.arg(),
+                                self.d_gdn_alpha_raw_one.arg(),
+                                0_u32,
+                            )
+                        };
+
+                        self.ops_fn[OP_GDN_AB].launch_dims(
+                            Some(&self.stream),
+                            LaunchDims::linear(u32_of(nv)?.div_ceil(32), 32),
+                            &[
+                                beta_raw_arg,
+                                alpha_raw_arg,
+                                Arg::U32(alpha_off),
+                                gdn.dt_bias.arg(),
+                                gdn.ssm_a.arg(),
+                                self.d_gdn_beta.arg(),
+                                self.d_gdn_decay.arg(),
+                                Arg::U32(u32_of(nv)?),
+                            ],
+                        )?;
+
+                        self.gdn_k.conv_silu(
+                            &self.stream,
+                            &qkv_slice,
+                            &self.d_gdn_conv_hist[gdn_slot],
+                            &gdn.conv1d,
+                            &self.d_gdn_conv_out,
+                            conv_ch,
+                            keep,
+                        )?;
+
+                        let q_raw = self.d_gdn_conv_out.subslice(0, key_dim)?;
+                        let k_raw = self.d_gdn_conv_out.subslice(key_dim, key_dim)?;
+                        let v_raw = self.d_gdn_conv_out.subslice(2 * key_dim, ssm_inner)?;
+                        let q_norm = self.d_gdn_q_norm.subslice(0, key_dim)?;
+                        let k_norm = self.d_gdn_k_norm.subslice(0, key_dim)?;
+
+                        self.gdn_k.qk_l2norm(
+                            &self.stream,
+                            &q_raw,
+                            &q_norm,
+                            nk,
+                            ssm_d,
+                            self.cfg.rms_norm_eps,
+                            q_l2_scale,
+                        )?;
+                        self.gdn_k.qk_l2norm(
+                            &self.stream,
+                            &k_raw,
+                            &k_norm,
+                            nk,
+                            ssm_d,
+                            self.cfg.rms_norm_eps,
+                            1.0,
+                        )?;
+                        self.ops_fn[OP_GDN_STEP].launch_dims(
+                            Some(&self.stream),
+                            LaunchDims {
+                                grid: [u32_of(ssm_d)?.div_ceil(4), u32_of(nv)?, 1],
+                                block: [128, 1, 1],
+                                shared_mem_bytes: 0,
+                            },
+                            &[
+                                self.d_gdn_state[gdn_slot].arg(),
+                                q_norm.arg(),
+                                k_norm.arg(),
+                                v_raw.arg(),
+                                self.d_gdn_decay.arg(),
+                                self.d_gdn_beta.arg(),
+                                self.d_gdn_y.arg(),
+                                Arg::U32(u32_of(nk)?),
+                                Arg::U32(u32_of(nv)?),
+                                Arg::U32(u32_of(ssm_d)?),
+                            ],
+                        )?;
+
+                        if b < n_ckpts
+                            && let Some(ref mtp) = self.mtp
+                        {
+                            self.copy_f32(
+                                &self.d_gdn_conv_hist[gdn_slot],
+                                &mtp.ckpt_gdn_conv[b][gdn_slot],
+                                0,
+                                0,
+                                self.d_gdn_conv_hist[gdn_slot].len(),
+                            )?;
+                            self.copy_f32(
+                                &self.d_gdn_state[gdn_slot],
+                                &mtp.ckpt_gdn_state[b][gdn_slot],
+                                0,
+                                0,
+                                self.d_gdn_state[gdn_slot].len(),
+                            )?;
+                        }
+
+                        let ynorm_b = self.d_gdn_ynorm.subslice(b * ssm_inner, ssm_inner)?;
+                        self.ops_fn[OP_GDN_NORM_SIG].launch_dims(
+                            Some(&self.stream),
+                            LaunchDims::linear(u32_of(nv)?, 32),
+                            &[
+                                self.d_gdn_y.arg(),
+                                z_slice.arg(),
+                                gdn.norm.arg(),
+                                ynorm_b.arg(),
+                                Arg::U32(u32_of(nv)?),
+                                Arg::U32(u32_of(ssm_d)?),
+                                Arg::F32(self.cfg.rms_norm_eps),
+                            ],
+                        )?;
+                    }
+                    self.launch_matmul_batch(&gdn.out, &self.d_gdn_ynorm, &self.d_blk_out, batch)?;
                     gdn_slot += 1;
                 }
                 DevMixer::Qsa(qsa) => {
                     let lora = &self.qsa_lora[qsa_slot];
-                    let mut use_sel = 0_u32;
-                    let mut n_attend = pos + 1;
-                    if kpool > 0 && self.cfg.compress_ratios[il] > 0 {
-                        let k_raw_slot =
-                            self.d_idx_k_raw[qsa_slot].subslice(pos * idx_dim, idx_dim)?;
-                        self.launch_matvec(&qsa.idx_k_proj, &self.d_cur, &k_raw_slot)?;
-                        let total = pos + 1;
-                        let n_blocks = total / kpool;
-                        if total.is_multiple_of(kpool) {
-                            let bidx = n_blocks - 1;
-                            let b_cs = compute_rope_cs(
-                                self.cfg.rope_dim,
-                                bidx * kpool,
-                                self.cfg.rope_freq_base,
-                            );
-                            self.stream.synchronize()?;
-                            self.d_rope_cs.write_prefix_words(&b_cs)?;
-                            self.ops_fn[OP_QSA_IDX_POOL].launch_dims(
-                                Some(&self.stream),
-                                LaunchDims::linear(1, 32),
-                                &[
-                                    self.d_idx_k_raw[qsa_slot].arg(),
-                                    qsa.idx_k_norm.arg(),
-                                    self.d_rope_cs.arg(),
-                                    self.d_idx_k_pooled[qsa_slot].arg(),
-                                    Arg::U32(u32_of(idx_dim)?),
-                                    Arg::U32(u32_of(kpool)?),
-                                    Arg::U32(u32_of(bidx)?),
-                                    Arg::U32(u32_of(self.cfg.rope_dim)?),
-                                    Arg::F32(self.cfg.rms_norm_eps),
-                                ],
-                            )?;
-                            self.stream.synchronize()?;
-                            self.d_rope_cs.write_prefix_words(&rope_cs)?;
-                        }
-                        let max_blocks = self.cfg.indexer_top_k / kpool;
-                        if n_blocks > max_blocks {
-                            let q_raw_s = self.d_idx_q_raw.subslice(0, n_idx_h * idx_dim)?;
-                            self.launch_matvec(&qsa.idx_q_proj, &self.d_cur, &q_raw_s)?;
-                            self.ops_fn[OP_QSA_IDX_Q_ROPE].launch_dims(
-                                Some(&self.stream),
-                                LaunchDims::linear(u32_of(n_idx_h)?, 32),
-                                &[
-                                    self.d_idx_q_raw.arg(),
-                                    qsa.idx_q_norm.arg(),
-                                    self.d_rope_cs.arg(),
-                                    self.d_idx_q_norm.arg(),
-                                    Arg::U32(u32_of(n_idx_h)?),
-                                    Arg::U32(u32_of(idx_dim)?),
-                                    Arg::U32(u32_of(self.cfg.rope_dim)?),
-                                    Arg::F32(self.cfg.rms_norm_eps),
-                                ],
-                            )?;
-                            self.ops_fn[OP_QSA_IDX_SCORE].launch_dims(
-                                Some(&self.stream),
-                                LaunchDims::linear(u32_of(n_blocks)?, 32),
-                                &[
-                                    self.d_idx_q_norm.arg(),
-                                    self.d_idx_k_pooled[qsa_slot].arg(),
-                                    self.d_idx_scores.arg(),
-                                    Arg::U32(u32_of(n_idx_h)?),
-                                    Arg::U32(u32_of(idx_dim)?),
-                                    Arg::U32(u32_of(n_blocks)?),
-                                    Arg::F32(1.0_f32 / (idx_dim as f32).sqrt()),
-                                ],
-                            )?;
-                            let h_scores =
-                                self.d_idx_scores
-                                    .read_words_range_on(&self.stream, 0, n_blocks)?;
-                            let mut ranked: Vec<(usize, f32)> =
-                                h_scores.into_iter().enumerate().collect();
-                            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                            let mut keep_pos = Vec::with_capacity(self.cfg.indexer_top_k + kpool);
-                            for &(b, _) in ranked.iter().take(max_blocks) {
-                                for m in 0..kpool {
-                                    keep_pos.push((b * kpool + m) as u32);
-                                }
-                            }
-                            for tail_p in (n_blocks * kpool)..total {
-                                keep_pos.push(tail_p as u32);
-                            }
-                            keep_pos.sort_unstable();
-                            n_attend = keep_pos.len();
-                            use_sel = 1;
-                            self.d_idx_sel.write_prefix_words(&keep_pos)?;
-                        }
+                    let has_idx = kpool > 0 && self.cfg.compress_ratios[il] > 0;
+                    if has_idx {
+                        let k_raw_batch =
+                            self.d_idx_k_raw[qsa_slot].subslice(pos0 * idx_dim, batch * idx_dim)?;
+                        self.launch_matmul_batch(
+                            &qsa.idx_k_proj,
+                            &self.d_cur,
+                            &k_raw_batch,
+                            batch,
+                        )?;
                     }
 
-                    self.launch_matvec(&qsa.wq, &self.d_cur, &self.d_qsa_qg)?;
-                    self.apply_lora_if_present(
+                    self.launch_matmul_batch(&qsa.wq, &self.d_cur, &self.d_qsa_qg, batch)?;
+                    self.apply_lora_batch(
                         lora.q.as_ref(),
                         &self.d_cur,
                         &self.d_qsa_qg,
                         hidden,
                         nh * 2 * hd,
+                        batch,
                     )?;
-                    self.launch_matvec(&qsa.wk, &self.d_cur, &self.d_qsa_k_in)?;
-                    self.apply_lora_if_present(
+                    self.launch_matmul_batch(&qsa.wk, &self.d_cur, &self.d_qsa_k_in, batch)?;
+                    self.apply_lora_batch(
                         lora.k.as_ref(),
                         &self.d_cur,
                         &self.d_qsa_k_in,
                         hidden,
                         nkv * hd,
+                        batch,
                     )?;
-                    self.launch_matvec(&qsa.wv, &self.d_cur, &self.d_qsa_v_in)?;
-                    self.apply_lora_if_present(
+                    self.launch_matmul_batch(&qsa.wv, &self.d_cur, &self.d_qsa_v_in, batch)?;
+                    self.apply_lora_batch(
                         lora.v.as_ref(),
                         &self.d_cur,
                         &self.d_qsa_v_in,
                         hidden,
                         nkv * hd,
+                        batch,
                     )?;
 
-                    self.ops_fn[OP_QSA_QGK_ROPE_KV].launch_dims(
-                        Some(&self.stream),
-                        LaunchDims::linear(u32_of(nh + nkv)?, 32),
-                        &[
-                            self.d_qsa_qg.arg(),
-                            self.d_qsa_k_in.arg(),
-                            self.d_qsa_v_in.arg(),
-                            qsa.q_norm.arg(),
-                            qsa.k_norm.arg(),
-                            self.d_rope_cs.arg(),
-                            self.d_qsa_q.arg(),
-                            self.d_qsa_gate.arg(),
-                            self.d_qsa_k_cache[qsa_slot].arg(),
-                            self.d_qsa_v_cache[qsa_slot].arg(),
-                            Arg::U32(u32_of(nh)?),
-                            Arg::U32(u32_of(nkv)?),
-                            Arg::U32(u32_of(hd)?),
-                            Arg::U32(u32_of(self.cfg.rope_dim)?),
-                            Arg::U32(u32_of(pos)?),
-                            Arg::F32(self.cfg.rms_norm_eps),
-                        ],
-                    )?;
+                    for b in 0..batch {
+                        let pos_b = pos0 + b;
+                        let rope_b = self.rope_slice(pos_b)?;
+                        let mut use_sel = 0_u32;
+                        let mut n_attend = pos_b + 1;
+                        if has_idx {
+                            let total = pos_b + 1;
+                            let n_blocks = total / kpool;
+                            if total.is_multiple_of(kpool) {
+                                let bidx = n_blocks - 1;
+                                let rope_pool = self.rope_slice(bidx * kpool)?;
+                                self.ops_fn[OP_QSA_IDX_POOL].launch_dims(
+                                    Some(&self.stream),
+                                    LaunchDims::linear(1, 32),
+                                    &[
+                                        self.d_idx_k_raw[qsa_slot].arg(),
+                                        qsa.idx_k_norm.arg(),
+                                        rope_pool.arg(),
+                                        self.d_idx_k_pooled[qsa_slot].arg(),
+                                        Arg::U32(u32_of(idx_dim)?),
+                                        Arg::U32(u32_of(kpool)?),
+                                        Arg::U32(u32_of(bidx)?),
+                                        Arg::U32(u32_of(self.cfg.rope_dim)?),
+                                        Arg::F32(self.cfg.rms_norm_eps),
+                                    ],
+                                )?;
+                            }
+                            let max_blocks = self.cfg.indexer_top_k / kpool;
+                            if n_blocks > max_blocks {
+                                let cur_b = self.d_cur.subslice(b * hidden, hidden)?;
+                                let q_raw_s = self.d_idx_q_raw.subslice(0, n_idx_h * idx_dim)?;
+                                self.launch_matvec(&qsa.idx_q_proj, &cur_b, &q_raw_s)?;
+                                self.ops_fn[OP_QSA_IDX_Q_ROPE].launch_dims(
+                                    Some(&self.stream),
+                                    LaunchDims::linear(u32_of(n_idx_h)?, 32),
+                                    &[
+                                        self.d_idx_q_raw.arg(),
+                                        qsa.idx_q_norm.arg(),
+                                        rope_b.arg(),
+                                        self.d_idx_q_norm.arg(),
+                                        Arg::U32(u32_of(n_idx_h)?),
+                                        Arg::U32(u32_of(idx_dim)?),
+                                        Arg::U32(u32_of(self.cfg.rope_dim)?),
+                                        Arg::F32(self.cfg.rms_norm_eps),
+                                    ],
+                                )?;
+                                self.ops_fn[OP_QSA_IDX_SCORE].launch_dims(
+                                    Some(&self.stream),
+                                    LaunchDims::linear(u32_of(n_blocks)?, 32),
+                                    &[
+                                        self.d_idx_q_norm.arg(),
+                                        self.d_idx_k_pooled[qsa_slot].arg(),
+                                        self.d_idx_scores.arg(),
+                                        Arg::U32(u32_of(n_idx_h)?),
+                                        Arg::U32(u32_of(idx_dim)?),
+                                        Arg::U32(u32_of(n_blocks)?),
+                                        Arg::F32(1.0_f32 / (idx_dim as f32).sqrt()),
+                                    ],
+                                )?;
+                                let h_scores = self.d_idx_scores.read_words_range_on(
+                                    &self.stream,
+                                    0,
+                                    n_blocks,
+                                )?;
+                                let mut ranked: Vec<(usize, f32)> =
+                                    h_scores.into_iter().enumerate().collect();
+                                ranked.sort_by(|a, b| {
+                                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                });
+                                let mut keep_pos =
+                                    Vec::with_capacity(self.cfg.indexer_top_k + kpool);
+                                for &(bk, _) in ranked.iter().take(max_blocks) {
+                                    for m in 0..kpool {
+                                        keep_pos.push((bk * kpool + m) as u32);
+                                    }
+                                }
+                                for tail_p in (n_blocks * kpool)..total {
+                                    keep_pos.push(tail_p as u32);
+                                }
+                                keep_pos.sort_unstable();
+                                n_attend = keep_pos.len();
+                                use_sel = 1;
+                                self.d_idx_sel.write_prefix_words(&keep_pos)?;
+                            }
+                        }
 
-                    self.ops_fn[OP_QSA_ATTN_GATED].launch_dims(
-                        Some(&self.stream),
-                        LaunchDims::linear(u32_of(nh)?, 128),
-                        &[
-                            self.d_qsa_q.arg(),
-                            self.d_qsa_gate.arg(),
-                            self.d_qsa_k_cache[qsa_slot].arg(),
-                            self.d_qsa_v_cache[qsa_slot].arg(),
-                            self.d_idx_sel.arg(),
-                            Arg::U32(u32_of(n_attend)?),
-                            self.d_qsa_attn.arg(),
-                            Arg::U32(u32_of(nh)?),
-                            Arg::U32(u32_of(nkv)?),
-                            Arg::U32(u32_of(hd)?),
-                            Arg::F32(qsa_scale),
-                            Arg::U32(use_sel),
-                        ],
-                    )?;
+                        let qg_b = self.d_qsa_qg.subslice(b * nh * 2 * hd, nh * 2 * hd)?;
+                        let kin_b = self.d_qsa_k_in.subslice(b * nkv * hd, nkv * hd)?;
+                        let vin_b = self.d_qsa_v_in.subslice(b * nkv * hd, nkv * hd)?;
+                        let attn_b = self.d_qsa_attn.subslice(b * nh * hd, nh * hd)?;
 
-                    self.launch_matvec(&qsa.wo, &self.d_qsa_attn, &self.d_blk_out)?;
-                    self.apply_lora_if_present(
+                        self.ops_fn[OP_QSA_QGK_ROPE_KV].launch_dims(
+                            Some(&self.stream),
+                            LaunchDims::linear(u32_of(nh + nkv)?, 32),
+                            &[
+                                qg_b.arg(),
+                                kin_b.arg(),
+                                vin_b.arg(),
+                                qsa.q_norm.arg(),
+                                qsa.k_norm.arg(),
+                                rope_b.arg(),
+                                self.d_qsa_q.arg(),
+                                self.d_qsa_gate.arg(),
+                                self.d_qsa_k_cache[qsa_slot].arg(),
+                                self.d_qsa_v_cache[qsa_slot].arg(),
+                                Arg::U32(u32_of(nh)?),
+                                Arg::U32(u32_of(nkv)?),
+                                Arg::U32(u32_of(hd)?),
+                                Arg::U32(u32_of(self.cfg.rope_dim)?),
+                                Arg::U32(u32_of(pos_b)?),
+                                Arg::F32(self.cfg.rms_norm_eps),
+                            ],
+                        )?;
+
+                        self.ops_fn[OP_QSA_ATTN_GATED].launch_dims(
+                            Some(&self.stream),
+                            LaunchDims::linear(u32_of(nh)?, 128),
+                            &[
+                                self.d_qsa_q.arg(),
+                                self.d_qsa_gate.arg(),
+                                self.d_qsa_k_cache[qsa_slot].arg(),
+                                self.d_qsa_v_cache[qsa_slot].arg(),
+                                self.d_idx_sel.arg(),
+                                Arg::U32(u32_of(n_attend)?),
+                                attn_b.arg(),
+                                Arg::U32(u32_of(nh)?),
+                                Arg::U32(u32_of(nkv)?),
+                                Arg::U32(u32_of(hd)?),
+                                Arg::F32(qsa_scale),
+                                Arg::U32(use_sel),
+                            ],
+                        )?;
+                    }
+
+                    self.launch_matmul_batch(&qsa.wo, &self.d_qsa_attn, &self.d_blk_out, batch)?;
+                    self.apply_lora_batch(
                         lora.o.as_ref(),
                         &self.d_qsa_attn,
                         &self.d_blk_out,
                         nh * hd,
                         hidden,
+                        batch,
                     )?;
                     qsa_slot += 1;
                 }
             }
 
-            self.run_hc_combine()?;
-            self.run_hc_mix(&layer.hc_ffn, true)?;
+            self.run_hc_combine_batch(batch)?;
+            self.run_hc_mix_batch(&layer.hc_ffn, true, batch, &self.d_res_hc)?;
 
             let moe = &layer.moe;
             let k_used = self.cfg.expert_used_count;
             let exp_ffn = self.cfg.expert_ffn_dim;
-            let router_out = self.d_moe_logits.subslice(0, self.cfg.expert_count)?;
-            self.launch_matvec(&moe.router, &self.d_cur, &router_out)?;
-            let ids_s = self.d_moe_ids.subslice(0, k_used)?;
-            let w_s = self.d_moe_weights.subslice(0, k_used)?;
+            let router_out = self
+                .d_moe_logits
+                .subslice(0, batch * self.cfg.expert_count)?;
+            self.launch_matmul_batch(&moe.router, &self.d_cur, &router_out, batch)?;
+            let ids_s = self.d_moe_ids.subslice(0, batch * k_used)?;
+            let w_s = self.d_moe_weights.subslice(0, batch * k_used)?;
             self.gdn_k.moe_router_topk_softmax(
                 &self.stream,
                 &router_out,
                 &ids_s,
                 &w_s,
-                1,
+                batch,
                 self.cfg.expert_count,
                 k_used,
             )?;
 
-            let moe_x_in =
+            let has_in_rot =
                 if let (Some(hcfg), Some(signs)) = (&self.cfg.hadamard, &moe.hadamard_in_signs) {
                     let blk = hcfg.block_size.min(hidden);
                     if blk == 512 {
@@ -2985,7 +3504,7 @@ impl Qwen4CudaEngine {
                         self.ops_fn[OP_FWHT_512].launch_dims(
                             Some(&self.stream),
                             LaunchDims {
-                                grid: [u32_of(hidden / 512)?, 1, 1],
+                                grid: [u32_of(hidden / 512)?, u32_of(batch)?, 1],
                                 block: [256, 1, 1],
                                 shared_mem_bytes: 0,
                             },
@@ -2994,59 +3513,136 @@ impl Qwen4CudaEngine {
                                 signs.arg(),
                                 self.d_moe_in_rot.arg(),
                                 Arg::U32(u32_of(hidden)?),
-                                Arg::U32(1),
+                                Arg::U32(u32_of(batch)?),
                                 Arg::U32(flags),
                             ],
                         )?;
                     } else {
-                        let mut rot_s = self.d_moe_in_rot.subslice(0, hidden)?;
+                        let mut rot_s = self.d_moe_in_rot.subslice(0, batch * hidden)?;
                         self.tq1_k.fwht_1024_mode(
                             &self.stream,
                             &self.d_cur,
                             signs,
                             &mut rot_s,
                             hidden,
-                            1,
+                            batch,
                             hcfg.sign_mode,
                             false,
                         )?;
                     }
-                    &self.d_moe_in_rot
+                    true
                 } else {
-                    &self.d_cur
+                    false
                 };
 
-            self.launch_moe_exps(
-                &moe.gate_exps,
-                moe_x_in,
-                &self.d_moe_ids,
-                &self.d_moe_gate,
-                k_used,
-                false,
-            )?;
-            self.launch_moe_exps(
-                &moe.up_exps,
-                moe_x_in,
-                &self.d_moe_ids,
-                &self.d_moe_up,
-                k_used,
-                false,
-            )?;
+            let mut has_shexp = 0_u32;
+            if let (Some(gi), Some(sg), Some(su), Some(sd)) = (
+                &moe.shexp_gate_inp,
+                &moe.shexp_gate,
+                &moe.shexp_up,
+                &moe.shexp_down,
+            ) {
+                has_shexp = 1;
+                if batch == 1 {
+                    self.ops_fn[OP_F32_GEMV].launch_dims(
+                        Some(&self.stream),
+                        LaunchDims::linear(1, 32),
+                        &[
+                            gi.arg(),
+                            self.d_cur.arg(),
+                            self.d_shexp_gate_s.arg(),
+                            Arg::U32(1),
+                            Arg::U32(u32_of(hidden)?),
+                        ],
+                    )?;
+                } else {
+                    self.ops_fn[OP_F32_GEMM].launch_dims(
+                        Some(&self.stream),
+                        LaunchDims {
+                            grid: [1, u32_of(batch)?, 1],
+                            block: [32, 1, 1],
+                            shared_mem_bytes: 0,
+                        },
+                        &[
+                            gi.arg(),
+                            self.d_cur.arg(),
+                            self.d_shexp_gate_s.arg(),
+                            Arg::U32(1),
+                            Arg::U32(u32_of(hidden)?),
+                            Arg::U32(u32_of(batch)?),
+                        ],
+                    )?;
+                }
+                self.launch_matmul_batch(sg, &self.d_cur, &self.d_shexp_g, batch)?;
+                self.launch_matmul_batch(su, &self.d_cur, &self.d_shexp_u, batch)?;
+                let sh_n = u32_of(batch * self.cfg.shared_expert_ffn_dim)?;
+                self.ops_fn[OP_MOE_SWIGLU].launch_dims(
+                    Some(&self.stream),
+                    LaunchDims::linear(sh_n.div_ceil(256), 256),
+                    &[
+                        self.d_shexp_g.arg(),
+                        self.d_shexp_u.arg(),
+                        self.d_shexp_m.arg(),
+                        Arg::U32(sh_n),
+                    ],
+                )?;
+                self.launch_matmul_batch(sd, &self.d_shexp_m, &self.d_shexp_out, batch)?;
+            }
 
+            let w_scale = if self.cfg.expert_weights_scale > 0.0 {
+                self.cfg.expert_weights_scale
+            } else {
+                1.0
+            };
             let mid_elems = u32_of(k_used * exp_ffn)?;
-            self.ops_fn[OP_MOE_SWIGLU].launch_dims(
-                Some(&self.stream),
-                LaunchDims::linear(mid_elems.div_ceil(256), 256),
-                &[
-                    self.d_moe_gate.arg(),
-                    self.d_moe_up.arg(),
-                    self.d_moe_mid.arg(),
-                    Arg::U32(mid_elems),
-                ],
-            )?;
 
-            let down_x_in =
-                if let (Some(hcfg), Some(signs)) = (&self.cfg.hadamard, &moe.hadamard_down_signs) {
+            for b in 0..batch {
+                let x_b = if has_in_rot {
+                    self.d_moe_in_rot.subslice(b * hidden, hidden)?
+                } else {
+                    self.d_cur.subslice(b * hidden, hidden)?
+                };
+                let (ids_b, w_b, sh_gate_arg) = if batch == 1 {
+                    (
+                        &self.d_moe_ids,
+                        &self.d_moe_weights,
+                        self.d_shexp_gate_s.arg(),
+                    )
+                } else {
+                    self.copy_u32(&self.d_moe_ids, &self.d_moe_ids_one, b * k_used, 0, k_used)?;
+                    self.copy_f32(
+                        &self.d_moe_weights,
+                        &self.d_moe_weights_one,
+                        b * k_used,
+                        0,
+                        k_used,
+                    )?;
+                    if has_shexp != 0 {
+                        self.copy_f32(&self.d_shexp_gate_s, &self.d_shexp_gate_s_one, b, 0, 1)?;
+                    }
+                    (
+                        &self.d_moe_ids_one,
+                        &self.d_moe_weights_one,
+                        self.d_shexp_gate_s_one.arg(),
+                    )
+                };
+
+                self.launch_moe_exps(&moe.gate_exps, &x_b, ids_b, &self.d_moe_gate, k_used, false)?;
+                self.launch_moe_exps(&moe.up_exps, &x_b, ids_b, &self.d_moe_up, k_used, false)?;
+                self.ops_fn[OP_MOE_SWIGLU].launch_dims(
+                    Some(&self.stream),
+                    LaunchDims::linear(mid_elems.div_ceil(256), 256),
+                    &[
+                        self.d_moe_gate.arg(),
+                        self.d_moe_up.arg(),
+                        self.d_moe_mid.arg(),
+                        Arg::U32(mid_elems),
+                    ],
+                )?;
+
+                let down_x_in = if let (Some(hcfg), Some(signs)) =
+                    (&self.cfg.hadamard, &moe.hadamard_down_signs)
+                {
                     let blk = hcfg.block_size.min(exp_ffn);
                     if blk == 512 {
                         let flags = hadamard_mode_flags(hcfg.sign_mode, false);
@@ -3084,141 +3680,267 @@ impl Qwen4CudaEngine {
                     &self.d_moe_mid
                 };
 
-            self.launch_moe_exps(
-                &moe.down_exps,
-                down_x_in,
-                &self.d_moe_ids,
-                &self.d_moe_down_slots,
-                k_used,
-                true,
-            )?;
+                self.launch_moe_exps(
+                    &moe.down_exps,
+                    down_x_in,
+                    ids_b,
+                    &self.d_moe_down_slots,
+                    k_used,
+                    true,
+                )?;
 
-            let mut has_shexp = 0_u32;
-            if let (Some(gi), Some(sg), Some(su), Some(sd)) = (
-                &moe.shexp_gate_inp,
-                &moe.shexp_gate,
-                &moe.shexp_up,
-                &moe.shexp_down,
-            ) {
-                has_shexp = 1;
-                self.ops_fn[OP_F32_GEMV].launch_dims(
+                let sh_out_b = self.d_shexp_out.subslice(b * hidden, hidden)?;
+                let blk_out_b = self.d_blk_out.subslice(b * hidden, hidden)?;
+                self.ops_fn[OP_MOE_COMBINE].launch_dims(
                     Some(&self.stream),
-                    LaunchDims::linear(1, 32),
+                    LaunchDims::linear(u32_of(hidden)?.div_ceil(256), 256),
                     &[
-                        gi.arg(),
-                        self.d_cur.arg(),
-                        self.d_shexp_gate_s.arg(),
-                        Arg::U32(1),
+                        self.d_moe_down_slots.arg(),
+                        w_b.arg(),
+                        sh_out_b.arg(),
+                        sh_gate_arg,
+                        blk_out_b.arg(),
                         Arg::U32(u32_of(hidden)?),
+                        Arg::U32(u32_of(k_used)?),
+                        Arg::U32(has_shexp),
+                        Arg::F32(w_scale),
                     ],
                 )?;
-                self.launch_matvec(sg, &self.d_cur, &self.d_shexp_g)?;
-                self.launch_matvec(su, &self.d_cur, &self.d_shexp_u)?;
-                let sh_n = u32_of(self.cfg.shared_expert_ffn_dim)?;
-                self.ops_fn[OP_MOE_SWIGLU].launch_dims(
-                    Some(&self.stream),
-                    LaunchDims::linear(sh_n.div_ceil(256), 256),
-                    &[
-                        self.d_shexp_g.arg(),
-                        self.d_shexp_u.arg(),
-                        self.d_shexp_m.arg(),
-                        Arg::U32(sh_n),
-                    ],
-                )?;
-                self.launch_matvec(sd, &self.d_shexp_m, &self.d_shexp_out)?;
             }
 
-            let w_scale = if self.cfg.expert_weights_scale > 0.0 {
-                self.cfg.expert_weights_scale
-            } else {
-                1.0
-            };
-            self.ops_fn[OP_MOE_COMBINE].launch_dims(
-                Some(&self.stream),
-                LaunchDims::linear(u32_of(hidden)?.div_ceil(256), 256),
-                &[
-                    self.d_moe_down_slots.arg(),
-                    self.d_moe_weights.arg(),
-                    self.d_shexp_out.arg(),
-                    self.d_shexp_gate_s.arg(),
-                    self.d_blk_out.arg(),
-                    Arg::U32(u32_of(hidden)?),
-                    Arg::U32(u32_of(k_used)?),
-                    Arg::U32(has_shexp),
-                    Arg::F32(w_scale),
-                ],
-            )?;
-
-            self.run_hc_combine()?;
+            self.run_hc_combine_batch(batch)?;
         }
 
-        self.pos += 1;
+        self.pos = end_pos;
 
         if let Some(ref mtp) = self.mtp {
-            // Preserve the pre-hc_head 4-stream trunk residual `h_nextn` for blk.40 MTP.
-            self.ops_fn[OP_HC_INIT].launch_dims(
-                Some(&self.stream),
-                LaunchDims::linear(u32_of(hc_dim)?.div_ceil(256), 256),
-                &[
-                    self.d_res_hc.arg(),
-                    mtp.d_h_nextn.arg(),
-                    Arg::U32(u32_of(hc_dim)?),
-                    Arg::U32(1),
-                ],
+            // Preserve every token's pre-hc_head 4-stream residual for blk.40 MTP.
+            self.copy_f32(&self.d_res_hc, &mtp.d_h_nextn_batch, 0, 0, batch * hc_dim)?;
+            self.copy_f32(
+                &self.d_res_hc,
+                &mtp.d_h_nextn,
+                (batch - 1) * hc_dim,
+                0,
+                hc_dim,
             )?;
         }
 
-        self.run_hc_mix(&self.hc_head, false)?;
-        self.launch_matvec(&self.output, &self.d_cur, &self.d_logits)?;
-
-        let vocab_u32 = u32_of(self.cfg.vocab_size)?;
-        let am_blocks = u32_of(self.cfg.vocab_size.div_ceil(VOCAB_CHUNK))?;
-        self.nb_ops_fn[NB_OP_ARGMAX1].launch_dims(
-            Some(&self.stream),
-            LaunchDims {
-                grid: [am_blocks, 1, 1],
-                block: [256, 1, 1],
-                shared_mem_bytes: 0,
-            },
-            &[
-                self.d_logits.arg(),
-                self.d_am_vals.arg(),
-                self.d_am_ids.arg(),
-                Arg::U32(vocab_u32),
-                Arg::U32(1),
-            ],
-        )?;
-        self.nb_ops_fn[NB_OP_ARGMAX2].launch_dims(
-            Some(&self.stream),
-            LaunchDims {
-                grid: [1, 1, 1],
-                block: [256, 1, 1],
-                shared_mem_bytes: 0,
-            },
-            &[
-                self.d_am_vals.arg(),
-                self.d_am_ids.arg(),
-                self.d_am_out_id.arg(),
-                Arg::U32(am_blocks),
-                Arg::U32(1),
-            ],
-        )?;
-
-        let best = self.d_am_out_id.read_words_range_on(&self.stream, 0, 1)?;
-        let logits_host = if need_logits {
-            Some(self.d_logits.read_on(&self.stream)?)
-        } else {
-            None
-        };
-        Ok((best[0], logits_host))
+        match lm_mode {
+            LmHeadMode::None => Ok((Vec::new(), None)),
+            LmHeadMode::LastOnly => {
+                let last_res = self.d_res_hc.subslice((batch - 1) * hc_dim, hc_dim)?;
+                self.run_hc_mix_batch(&self.hc_head, false, 1, &last_res)?;
+                self.launch_matvec(&self.output, &self.d_cur, &self.d_logits)?;
+                let vocab_u32 = u32_of(self.cfg.vocab_size)?;
+                let am_blocks = u32_of(self.cfg.vocab_size.div_ceil(VOCAB_CHUNK))?;
+                self.nb_ops_fn[NB_OP_ARGMAX1].launch_dims(
+                    Some(&self.stream),
+                    LaunchDims {
+                        grid: [am_blocks, 1, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        self.d_logits.arg(),
+                        self.d_am_vals.arg(),
+                        self.d_am_ids.arg(),
+                        Arg::U32(vocab_u32),
+                        Arg::U32(1),
+                    ],
+                )?;
+                self.nb_ops_fn[NB_OP_ARGMAX2].launch_dims(
+                    Some(&self.stream),
+                    LaunchDims {
+                        grid: [1, 1, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        self.d_am_vals.arg(),
+                        self.d_am_ids.arg(),
+                        self.d_am_out_id.arg(),
+                        Arg::U32(am_blocks),
+                        Arg::U32(1),
+                    ],
+                )?;
+                let best = self.d_am_out_id.read_words_range_on(&self.stream, 0, 1)?;
+                let logits_host = if need_logits {
+                    Some(
+                        self.d_logits
+                            .read_words_range_on(&self.stream, 0, self.cfg.vocab_size)?,
+                    )
+                } else {
+                    None
+                };
+                Ok((best, logits_host))
+            }
+            LmHeadMode::All => {
+                self.run_hc_mix_batch(&self.hc_head, false, batch, &self.d_res_hc)?;
+                self.launch_matmul_batch(&self.output, &self.d_cur, &self.d_logits, batch)?;
+                let vocab_u32 = u32_of(self.cfg.vocab_size)?;
+                let am_blocks = u32_of(self.cfg.vocab_size.div_ceil(VOCAB_CHUNK))?;
+                let b_u32 = u32_of(batch)?;
+                self.nb_ops_fn[NB_OP_ARGMAX1].launch_dims(
+                    Some(&self.stream),
+                    LaunchDims {
+                        grid: [am_blocks, b_u32, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        self.d_logits.arg(),
+                        self.d_am_vals.arg(),
+                        self.d_am_ids.arg(),
+                        Arg::U32(vocab_u32),
+                        Arg::U32(b_u32),
+                    ],
+                )?;
+                self.nb_ops_fn[NB_OP_ARGMAX2].launch_dims(
+                    Some(&self.stream),
+                    LaunchDims {
+                        grid: [b_u32, 1, 1],
+                        block: [256, 1, 1],
+                        shared_mem_bytes: 0,
+                    },
+                    &[
+                        self.d_am_vals.arg(),
+                        self.d_am_ids.arg(),
+                        self.d_am_out_id.arg(),
+                        Arg::U32(am_blocks),
+                        Arg::U32(b_u32),
+                    ],
+                )?;
+                let best = self
+                    .d_am_out_id
+                    .read_words_range_on(&self.stream, 0, batch)?;
+                let logits_host = if need_logits {
+                    Some(self.d_logits.read_words_range_on(
+                        &self.stream,
+                        (batch - 1) * self.cfg.vocab_size,
+                        self.cfg.vocab_size,
+                    )?)
+                } else {
+                    None
+                };
+                Ok((best, logits_host))
+            }
+        }
     }
 
-    /// Execute one native `blk.40` MTP draft step conditioned on `token_id` and the
-    /// saved 4-stream residual `h_nextn` at sequence position `mtp_pos`.
-    ///
-    /// Updates `mtp.d_h_nextn` with the MTP layer's post-MoE 4-stream residual so
-    /// consecutive calls chain naturally across multi-step draft proposals.
-    pub fn mtp_draft_step(&mut self, token_id: u32, mtp_pos: usize) -> Result<u32, Refusal> {
+    /// Execute one forward token step, returning `(argmax_token_id, optional_logits)`.
+    pub fn step_token(
+        &mut self,
+        token_id: u32,
+        need_logits: bool,
+    ) -> Result<(u32, Option<Vec<f32>>), Refusal> {
+        let (best, lg) = self.step_batch_inner(&[token_id], LmHeadMode::All, need_logits, false)?;
+        Ok((best[0], lg))
+    }
+
+    /// Prefill `tokens` in `B <= 8` batched chunks, skipping the `417 MiB` LM head on
+    /// non-final tokens and optionally priming embedded `blk.40` MTP KV caches on-stream.
+    pub fn prefill_tokens(
+        &mut self,
+        tokens: &[u32],
+        need_logits: bool,
+        prime_mtp: bool,
+    ) -> Result<(u32, Option<Vec<f32>>), Refusal> {
+        if tokens.is_empty() {
+            return Err(bad("prefill_tokens called with empty token slice"));
+        }
+        let end_pos = self.pos.checked_add(tokens.len()).ok_or(Refusal::Size)?;
+        if end_pos > self.ctx_limit {
+            return Err(bad(format!(
+                "prefill_tokens exceeds ctx_limit ({end_pos} > {})",
+                self.ctx_limit
+            )));
+        }
+        for &tid in tokens {
+            if (tid as usize) >= self.cfg.vocab_size {
+                return Err(bad(format!("token_id {tid} >= vocab")));
+            }
+        }
+
+        let do_prime = prime_mtp && self.mtp.is_some();
+        let chunk_cap = if self.supports_batch_alignment() {
+            MAX_QWEN4_BATCH
+        } else {
+            1
+        };
+        let hc_dim = self.cfg.hc_dim();
+        let mut last_pred = 0_u32;
+        let mut last_logits = None;
+        let mut offset = 0_usize;
+
+        while offset < tokens.len() {
+            let take = (tokens.len() - offset).min(chunk_cap);
+            let chunk = &tokens[offset..offset + take];
+            let is_last_chunk = offset + take == tokens.len();
+            let pos0 = self.pos;
+
+            if do_prime && pos0 > 0 && self.mtp.as_ref().is_some_and(|m| m.mtp_pos == pos0 - 1) {
+                let _ = self.mtp_step_inner(chunk[0], pos0 - 1, false, None, false)?;
+                if let Some(ref mut mtp) = self.mtp {
+                    mtp.mtp_pos = pos0;
+                }
+            }
+
+            let lm_mode = if is_last_chunk {
+                LmHeadMode::LastOnly
+            } else {
+                LmHeadMode::None
+            };
+            let (preds, lg) =
+                self.step_batch_inner(chunk, lm_mode, is_last_chunk && need_logits, false)?;
+            if is_last_chunk {
+                last_pred = preds[0];
+                last_logits = lg;
+            }
+
+            if do_prime {
+                for b in 0..(take.saturating_sub(1)) {
+                    let target_mtp_pos = pos0 + b;
+                    if self
+                        .mtp
+                        .as_ref()
+                        .is_some_and(|m| m.mtp_pos == target_mtp_pos)
+                    {
+                        let _ = self.mtp_step_inner(
+                            chunk[b + 1],
+                            target_mtp_pos,
+                            false,
+                            Some(b),
+                            false,
+                        )?;
+                        if let Some(ref mut mtp) = self.mtp {
+                            mtp.mtp_pos = target_mtp_pos + 1;
+                        }
+                    }
+                }
+                if let Some(ref mtp) = self.mtp {
+                    self.copy_f32(
+                        &mtp.d_h_nextn_batch,
+                        &mtp.d_h_nextn,
+                        (take - 1) * hc_dim,
+                        0,
+                        hc_dim,
+                    )?;
+                }
+            }
+
+            offset += take;
+        }
+        Ok((last_pred, last_logits))
+    }
+
+    fn mtp_step_inner(
+        &mut self,
+        token_id: u32,
+        mtp_pos: usize,
+        compute_logits: bool,
+        h_batch_slot: Option<usize>,
+        update_h_nextn: bool,
+    ) -> Result<u32, Refusal> {
         if self.mtp.is_none() {
             return Err(bad("blk.40 MTP weights not loaded"));
         }
@@ -3243,11 +3965,15 @@ impl Qwen4CudaEngine {
         let n_idx_h = self.cfg.indexer_n_head;
         let kpool = self.cfg.indexer_kpool;
 
-        let rope_cs = compute_rope_cs(self.cfg.rope_dim, mtp_pos, self.cfg.rope_freq_base);
-        self.d_rope_cs.write_prefix_words(&rope_cs)?;
-        self.launch_embed(token_id)?;
+        let rope_cur = self.rope_slice(mtp_pos)?;
+        self.launch_embed_batch(&[token_id])?;
 
         let mtp = self.mtp.as_ref().ok_or_else(|| bad("missing mtp"))?;
+        let h_src = if let Some(slot) = h_batch_slot {
+            mtp.d_h_nextn_batch.subslice(slot * hc_dim, hc_dim)?
+        } else {
+            mtp.d_h_nextn.subslice(0, hc_dim)?
+        };
 
         // 1) e_norm = RMSNorm(tok_emb, enorm); h_norm = grouped_RMSNorm(h_nextn, hnorm)
         self.ops_fn[OP_HC_NORM].launch_dims(
@@ -3266,7 +3992,7 @@ impl Qwen4CudaEngine {
             Some(&self.stream),
             LaunchDims::linear(u32_of(hc)?, 256),
             &[
-                mtp.d_h_nextn.arg(),
+                h_src.arg(),
                 mtp.hnorm.arg(),
                 mtp.d_hnorm.arg(),
                 Arg::U32(u32_of(hidden)?),
@@ -3289,10 +4015,15 @@ impl Qwen4CudaEngine {
                 Arg::U32(u32_of(hc)?),
             ],
         )?;
-        for c in 0..hc {
-            let eh_c = mtp.d_eh.subslice(c * 2 * hidden, 2 * hidden)?;
-            let res_c = self.d_res_hc.subslice(c * hidden, hidden)?;
-            self.launch_matvec(&mtp.eh_proj, &eh_c, &res_c)?;
+        // Batched eh_proj across all `hc` (4) streams in one GEMM launch.
+        if hc <= MAX_QWEN4_BATCH && self.supports_batch_alignment() {
+            self.launch_matmul_batch(&mtp.eh_proj, &mtp.d_eh, &self.d_res_hc, hc)?;
+        } else {
+            for c in 0..hc {
+                let eh_c = mtp.d_eh.subslice(c * 2 * hidden, 2 * hidden)?;
+                let res_c = self.d_res_hc.subslice(c * hidden, hidden)?;
+                self.launch_matvec(&mtp.eh_proj, &eh_c, &res_c)?;
+            }
         }
 
         // 2) Pre-QSA HC mix + QSA sparse/dense self-attention
@@ -3315,17 +4046,14 @@ impl Qwen4CudaEngine {
             let n_blocks = total / kpool;
             if total.is_multiple_of(kpool) {
                 let bidx = n_blocks - 1;
-                let b_cs =
-                    compute_rope_cs(self.cfg.rope_dim, bidx * kpool, self.cfg.rope_freq_base);
-                self.stream.synchronize()?;
-                self.d_rope_cs.write_prefix_words(&b_cs)?;
+                let rope_pool = self.rope_slice(bidx * kpool)?;
                 self.ops_fn[OP_QSA_IDX_POOL].launch_dims(
                     Some(&self.stream),
                     LaunchDims::linear(1, 32),
                     &[
                         mtp.idx_k_raw.arg(),
                         mtp.qsa.idx_k_norm.arg(),
-                        self.d_rope_cs.arg(),
+                        rope_pool.arg(),
                         mtp.idx_k_pooled.arg(),
                         Arg::U32(u32_of(idx_dim)?),
                         Arg::U32(u32_of(kpool)?),
@@ -3334,11 +4062,9 @@ impl Qwen4CudaEngine {
                         Arg::F32(self.cfg.rms_norm_eps),
                     ],
                 )?;
-                self.stream.synchronize()?;
-                self.d_rope_cs.write_prefix_words(&rope_cs)?;
             }
             let max_blocks = self.cfg.indexer_top_k / kpool;
-            if n_blocks > max_blocks {
+            if (compute_logits || update_h_nextn) && n_blocks > max_blocks {
                 let q_raw_s = self.d_idx_q_raw.subslice(0, n_idx_h * idx_dim)?;
                 self.launch_matvec(&mtp.qsa.idx_q_proj, &self.d_cur, &q_raw_s)?;
                 self.ops_fn[OP_QSA_IDX_Q_ROPE].launch_dims(
@@ -3347,7 +4073,7 @@ impl Qwen4CudaEngine {
                     &[
                         self.d_idx_q_raw.arg(),
                         mtp.qsa.idx_q_norm.arg(),
-                        self.d_rope_cs.arg(),
+                        rope_cur.arg(),
                         self.d_idx_q_norm.arg(),
                         Arg::U32(u32_of(n_idx_h)?),
                         Arg::U32(u32_of(idx_dim)?),
@@ -3374,9 +4100,9 @@ impl Qwen4CudaEngine {
                 let mut ranked: Vec<(usize, f32)> = h_scores.into_iter().enumerate().collect();
                 ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 let mut keep_pos = Vec::with_capacity(self.cfg.indexer_top_k + kpool);
-                for &(b, _) in ranked.iter().take(max_blocks) {
+                for &(bk, _) in ranked.iter().take(max_blocks) {
                     for m in 0..kpool {
-                        keep_pos.push((b * kpool + m) as u32);
+                        keep_pos.push((bk * kpool + m) as u32);
                     }
                 }
                 for tail_p in (n_blocks * kpool)..total {
@@ -3401,7 +4127,7 @@ impl Qwen4CudaEngine {
                 self.d_qsa_v_in.arg(),
                 mtp.qsa.q_norm.arg(),
                 mtp.qsa.k_norm.arg(),
-                self.d_rope_cs.arg(),
+                rope_cur.arg(),
                 self.d_qsa_q.arg(),
                 self.d_qsa_gate.arg(),
                 mtp.k_cache.arg(),
@@ -3414,6 +4140,12 @@ impl Qwen4CudaEngine {
                 Arg::F32(self.cfg.rms_norm_eps),
             ],
         )?;
+        if !compute_logits && !update_h_nextn {
+            // Prefill / refresh KV priming only: QSA K/V and indexer K are already
+            // committed at `mtp_pos`; skip QSA attention, MoE, and the 417 MiB LM head!
+            return Ok(0);
+        }
+
         self.ops_fn[OP_QSA_ATTN_GATED].launch_dims(
             Some(&self.stream),
             LaunchDims::linear(u32_of(nh)?, 128),
@@ -3620,16 +4352,12 @@ impl Qwen4CudaEngine {
         self.run_hc_combine()?;
 
         // 4) Update h_nextn for chained draft steps, then MTP hc_head + LM head argmax.
-        self.ops_fn[OP_HC_INIT].launch_dims(
-            Some(&self.stream),
-            LaunchDims::linear(u32_of(hc_dim)?.div_ceil(256), 256),
-            &[
-                self.d_res_hc.arg(),
-                mtp.d_h_nextn.arg(),
-                Arg::U32(u32_of(hc_dim)?),
-                Arg::U32(1),
-            ],
-        )?;
+        if update_h_nextn {
+            self.copy_f32(&self.d_res_hc, &mtp.d_h_nextn, 0, 0, hc_dim)?;
+        }
+        if !compute_logits {
+            return Ok(0);
+        }
         self.run_hc_mix(&mtp.hc_head, false)?;
         self.launch_matvec(&self.output, &self.d_cur, &self.d_logits)?;
 
@@ -3669,6 +4397,15 @@ impl Qwen4CudaEngine {
         Ok(best[0])
     }
 
+    /// Execute one native `blk.40` MTP draft step conditioned on `token_id` and the
+    /// saved 4-stream residual `h_nextn` at sequence position `mtp_pos`.
+    ///
+    /// Updates `mtp.d_h_nextn` with the MTP layer's post-MoE 4-stream residual so
+    /// consecutive calls chain naturally across multi-step draft proposals.
+    pub fn mtp_draft_step(&mut self, token_id: u32, mtp_pos: usize) -> Result<u32, Refusal> {
+        self.mtp_step_inner(token_id, mtp_pos, true, None, true)
+    }
+
     /// Execute one native `blk.40` MTP draft step and also return full-vocabulary logits.
     pub fn mtp_draft_step_with_logits(
         &mut self,
@@ -3676,8 +4413,344 @@ impl Qwen4CudaEngine {
         mtp_pos: usize,
     ) -> Result<(u32, Vec<f32>), Refusal> {
         let best = self.mtp_draft_step(token_id, mtp_pos)?;
-        let logits = self.d_logits.read_on(&self.stream)?;
+        let logits = self
+            .d_logits
+            .read_words_range_on(&self.stream, 0, self.cfg.vocab_size)?;
         Ok((best, logits))
+    }
+
+    /// Execute one lossless greedy speculative round using embedded `blk.40` MTP
+    /// (`draft_len` in `0..=4`), returning `(emitted_tokens, n_drafted, n_accepted)`.
+    ///
+    /// `anchor_token` is the already-emitted token not yet fed to the trunk. Any
+    /// draft matching `stop_tokens` halts drafting before feeding EOS into the
+    /// trunk so post-generation prefix snapshots stay cleanly aligned at EOS.
+    pub fn step_speculative_greedy(
+        &mut self,
+        anchor_token: u32,
+        draft_len: usize,
+        stop_tokens: &[u32],
+    ) -> Result<(Vec<u32>, usize, usize), Refusal> {
+        if self.pos >= self.ctx_limit {
+            return Err(bad(format!("context full at pos={}", self.pos)));
+        }
+        if (anchor_token as usize) >= self.cfg.vocab_size {
+            return Err(bad(format!("token_id {anchor_token} >= vocab")));
+        }
+
+        let max_d = draft_len
+            .min(MAX_QWEN4_DRAFT)
+            .min(self.ctx_limit.saturating_sub(self.pos + 1));
+        let mtp_synced = self
+            .mtp
+            .as_ref()
+            .is_some_and(|m| self.pos > 0 && m.mtp_pos == self.pos - 1);
+
+        if max_d == 0 || !mtp_synced || !self.supports_batch_alignment() {
+            let (pred, _) = self.step_token(anchor_token, false)?;
+            return Ok((vec![pred], 0, 0));
+        }
+
+        let base_pos = self.pos;
+        let hc_dim = self.cfg.hc_dim();
+
+        // 1) Draft up to `max_d` non-stop proposals with embedded `blk.40` MTP.
+        let mut drafts = Vec::with_capacity(max_d);
+        let mut cur = anchor_token;
+        for j in 0..max_d {
+            let next_d = self.mtp_step_inner(cur, base_pos - 1 + j, true, None, true)?;
+            if stop_tokens.contains(&next_d) {
+                break;
+            }
+            drafts.push(next_d);
+            cur = next_d;
+        }
+        let eff_d = drafts.len();
+        if eff_d == 0 {
+            // MTP predicted a stop token right after `anchor_token`; slot `base_pos - 1`
+            // already holds exact `(anchor_token, h_{base_pos-1})`.
+            let (pred, _) = self.step_token(anchor_token, false)?;
+            if let Some(ref mut mtp) = self.mtp {
+                mtp.mtp_pos = base_pos;
+            }
+            return Ok((vec![pred], 0, 0));
+        }
+
+        // 2) Batched trunk verify on `[anchor_token, drafts[0..eff_d]]` (`B = 1 + eff_d <= 5`)
+        //    with on-GPU recurrent checkpoints saved after slots `0..eff_d`.
+        let mut verify_toks = Vec::with_capacity(1 + eff_d);
+        verify_toks.push(anchor_token);
+        verify_toks.extend_from_slice(&drafts);
+        let (preds, _) = self.step_batch_inner(&verify_toks, LmHeadMode::All, false, true)?;
+
+        // 3) Exact greedy verification: accept longest matching non-stop prefix + correction/bonus.
+        let n_accept = (0..eff_d)
+            .take_while(|&k| preds[k] == drafts[k] && !stop_tokens.contains(&drafts[k]))
+            .count();
+        let mut out = Vec::with_capacity(n_accept + 1);
+        out.extend_from_slice(&drafts[..n_accept]);
+        out.push(preds[n_accept]);
+
+        // 4) Roll back recurrent GDN + PLE state and `d_h_nextn` on GPU if fewer than `eff_d`
+        //    drafts matched (`step_batch_inner` already wrote `d_h_nextn` for `n_accept == eff_d`).
+        if n_accept < eff_d {
+            if let Some(ref mtp) = self.mtp {
+                self.copy_f32(
+                    &mtp.ckpt_ple_conv[n_accept],
+                    &self.d_ple_conv_hist,
+                    0,
+                    0,
+                    self.d_ple_conv_hist.len(),
+                )?;
+                for s in 0..self.d_gdn_conv_hist.len() {
+                    self.copy_f32(
+                        &mtp.ckpt_gdn_conv[n_accept][s],
+                        &self.d_gdn_conv_hist[s],
+                        0,
+                        0,
+                        self.d_gdn_conv_hist[s].len(),
+                    )?;
+                    self.copy_f32(
+                        &mtp.ckpt_gdn_state[n_accept][s],
+                        &self.d_gdn_state[s],
+                        0,
+                        0,
+                        self.d_gdn_state[s].len(),
+                    )?;
+                }
+                self.copy_f32(
+                    &mtp.d_h_nextn_batch,
+                    &mtp.d_h_nextn,
+                    n_accept * hc_dim,
+                    0,
+                    hc_dim,
+                )?;
+            }
+            self.pos = base_pos + n_accept + 1;
+            self.tokens_hist.truncate(self.pos);
+        }
+
+        // 5) Refresh MTP KV slots `base_pos .. base_pos + n_accept` using true trunk hidden
+        //    states (slot `base_pos - 1` already has exact `(anchor_token, h_{base_pos-1})`),
+        //    skipping QSA attention/MoE/LM-head.
+        for (k, &tok) in drafts.iter().take(n_accept).enumerate() {
+            let _ = self.mtp_step_inner(tok, base_pos + k, false, Some(k), false)?;
+        }
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.mtp_pos = base_pos + n_accept;
+        }
+
+        Ok((out, eff_d, n_accept))
+    }
+
+    /// Export a host-RAM snapshot of every live recurrent (`PLE` + `GDN`), `QSA` KV/indexer,
+    /// and optional `blk.40` `MTP` cache slice at the current sequence position `self.pos`.
+    pub fn export_state_snapshot(&self) -> Result<Qwen4StateSnapshot, Refusal> {
+        let pos = self.pos;
+        let kv_elems = pos
+            .checked_mul(self.cfg.attn_kv_heads)
+            .and_then(|v| v.checked_mul(self.cfg.attn_head_dim))
+            .ok_or(Refusal::Size)?;
+        let idx_elems = pos
+            .checked_mul(self.cfg.indexer_head_size)
+            .ok_or(Refusal::Size)?;
+        let blocks = pos.checked_div(self.cfg.indexer_kpool).unwrap_or(0);
+        let pool_elems = blocks
+            .checked_mul(self.cfg.indexer_head_size)
+            .ok_or(Refusal::Size)?;
+
+        let ple_conv_hist = self.d_ple_conv_hist.read_on(&self.stream)?;
+        let mut gdn_conv_hist = Vec::with_capacity(self.d_gdn_conv_hist.len());
+        let mut gdn_state = Vec::with_capacity(self.d_gdn_state.len());
+        for s in 0..self.d_gdn_conv_hist.len() {
+            gdn_conv_hist.push(self.d_gdn_conv_hist[s].read_on(&self.stream)?);
+            gdn_state.push(self.d_gdn_state[s].read_on(&self.stream)?);
+        }
+
+        let mut qsa_k_cache = Vec::with_capacity(self.d_qsa_k_cache.len());
+        let mut qsa_v_cache = Vec::with_capacity(self.d_qsa_v_cache.len());
+        let mut idx_k_raw = Vec::with_capacity(self.d_idx_k_raw.len());
+        let mut idx_k_pooled = Vec::with_capacity(self.d_idx_k_pooled.len());
+        for s in 0..self.d_qsa_k_cache.len() {
+            qsa_k_cache.push(self.d_qsa_k_cache[s].read_words_range_on(
+                &self.stream,
+                0,
+                kv_elems,
+            )?);
+            qsa_v_cache.push(self.d_qsa_v_cache[s].read_words_range_on(
+                &self.stream,
+                0,
+                kv_elems,
+            )?);
+            idx_k_raw.push(self.d_idx_k_raw[s].read_words_range_on(&self.stream, 0, idx_elems)?);
+            idx_k_pooled.push(self.d_idx_k_pooled[s].read_words_range_on(
+                &self.stream,
+                0,
+                pool_elems,
+            )?);
+        }
+
+        let mtp = if let Some(ref m) = self.mtp {
+            let mpos = m.mtp_pos;
+            let mkv = mpos
+                .checked_mul(self.cfg.attn_kv_heads)
+                .and_then(|v| v.checked_mul(self.cfg.attn_head_dim))
+                .ok_or(Refusal::Size)?;
+            let midx = mpos
+                .checked_mul(self.cfg.indexer_head_size)
+                .ok_or(Refusal::Size)?;
+            let mblk = mpos.checked_div(self.cfg.indexer_kpool).unwrap_or(0);
+            let mpool = mblk
+                .checked_mul(self.cfg.indexer_head_size)
+                .ok_or(Refusal::Size)?;
+            Some(Qwen4MtpSnapshot {
+                h_nextn: m.d_h_nextn.read_on(&self.stream)?,
+                mtp_pos: mpos,
+                k_cache: m.k_cache.read_words_range_on(&self.stream, 0, mkv)?,
+                v_cache: m.v_cache.read_words_range_on(&self.stream, 0, mkv)?,
+                idx_k_raw: m.idx_k_raw.read_words_range_on(&self.stream, 0, midx)?,
+                idx_k_pooled: m.idx_k_pooled.read_words_range_on(&self.stream, 0, mpool)?,
+            })
+        } else {
+            None
+        };
+
+        Ok(Qwen4StateSnapshot {
+            pos,
+            tokens_hist: self.tokens_hist.clone(),
+            ple_conv_hist,
+            gdn_conv_hist,
+            gdn_state,
+            qsa_k_cache,
+            qsa_v_cache,
+            idx_k_raw,
+            idx_k_pooled,
+            mtp,
+        })
+    }
+
+    /// Restore a validated [`Qwen4StateSnapshot`] onto CUDA (fail-closed before mutating state).
+    pub fn import_state_snapshot(&mut self, snap: &Qwen4StateSnapshot) -> Result<(), Refusal> {
+        let pos = snap.pos;
+        if pos > self.ctx_limit || snap.tokens_hist.len() != pos {
+            return Err(bad(
+                "snapshot pos/tokens_hist mismatch or exceeds ctx_limit",
+            ));
+        }
+        if snap
+            .tokens_hist
+            .iter()
+            .any(|&t| (t as usize) >= self.cfg.vocab_size)
+        {
+            return Err(bad("snapshot contains out-of-range token id"));
+        }
+        if snap.ple_conv_hist.len() != self.d_ple_conv_hist.len() {
+            return Err(bad("snapshot ple_conv_hist length mismatch"));
+        }
+        let gdn_n = self.d_gdn_conv_hist.len();
+        let qsa_n = self.d_qsa_k_cache.len();
+        if snap.gdn_conv_hist.len() != gdn_n || snap.gdn_state.len() != gdn_n {
+            return Err(bad("snapshot GDN layer count mismatch"));
+        }
+        for s in 0..gdn_n {
+            if snap.gdn_conv_hist[s].len() != self.d_gdn_conv_hist[s].len()
+                || snap.gdn_state[s].len() != self.d_gdn_state[s].len()
+            {
+                return Err(bad("snapshot GDN buffer length mismatch"));
+            }
+        }
+        let kv_elems = pos
+            .checked_mul(self.cfg.attn_kv_heads)
+            .and_then(|v| v.checked_mul(self.cfg.attn_head_dim))
+            .ok_or(Refusal::Size)?;
+        let idx_elems = pos
+            .checked_mul(self.cfg.indexer_head_size)
+            .ok_or(Refusal::Size)?;
+        let blocks = pos.checked_div(self.cfg.indexer_kpool).unwrap_or(0);
+        let pool_elems = blocks
+            .checked_mul(self.cfg.indexer_head_size)
+            .ok_or(Refusal::Size)?;
+        if snap.qsa_k_cache.len() != qsa_n
+            || snap.qsa_v_cache.len() != qsa_n
+            || snap.idx_k_raw.len() != qsa_n
+            || snap.idx_k_pooled.len() != qsa_n
+        {
+            return Err(bad("snapshot QSA layer count mismatch"));
+        }
+        for s in 0..qsa_n {
+            if snap.qsa_k_cache[s].len() != kv_elems
+                || snap.qsa_v_cache[s].len() != kv_elems
+                || snap.idx_k_raw[s].len() != idx_elems
+                || snap.idx_k_pooled[s].len() != pool_elems
+            {
+                return Err(bad("snapshot QSA slice length mismatch"));
+            }
+        }
+        if let (Some(m_dev), Some(m_snap)) = (&self.mtp, &snap.mtp) {
+            if m_snap.mtp_pos > pos || m_snap.h_nextn.len() != m_dev.d_h_nextn.len() {
+                return Err(bad("snapshot MTP pos or h_nextn length mismatch"));
+            }
+            let mkv = m_snap
+                .mtp_pos
+                .checked_mul(self.cfg.attn_kv_heads)
+                .and_then(|v| v.checked_mul(self.cfg.attn_head_dim))
+                .ok_or(Refusal::Size)?;
+            let midx = m_snap
+                .mtp_pos
+                .checked_mul(self.cfg.indexer_head_size)
+                .ok_or(Refusal::Size)?;
+            let mblk = m_snap
+                .mtp_pos
+                .checked_div(self.cfg.indexer_kpool)
+                .unwrap_or(0);
+            let mpool = mblk
+                .checked_mul(self.cfg.indexer_head_size)
+                .ok_or(Refusal::Size)?;
+            if m_snap.k_cache.len() != mkv
+                || m_snap.v_cache.len() != mkv
+                || m_snap.idx_k_raw.len() != midx
+                || m_snap.idx_k_pooled.len() != mpool
+            {
+                return Err(bad("snapshot MTP KV/indexer slice length mismatch"));
+            }
+        }
+
+        // All checks passed: synchronize stream and upload validated buffers.
+        self.stream.synchronize()?;
+        self.d_ple_conv_hist
+            .write_prefix_words(&snap.ple_conv_hist)?;
+        for s in 0..gdn_n {
+            self.d_gdn_conv_hist[s].write_prefix_words(&snap.gdn_conv_hist[s])?;
+            self.d_gdn_state[s].write_prefix_words(&snap.gdn_state[s])?;
+        }
+        for s in 0..qsa_n {
+            self.d_qsa_k_cache[s].write_prefix_words(&snap.qsa_k_cache[s])?;
+            self.d_qsa_v_cache[s].write_prefix_words(&snap.qsa_v_cache[s])?;
+            self.d_idx_k_raw[s].write_prefix_words(&snap.idx_k_raw[s])?;
+            self.d_idx_k_pooled[s].write_prefix_words(&snap.idx_k_pooled[s])?;
+        }
+        if let Some(ref mut m_dev) = self.mtp {
+            if let Some(ref m_snap) = snap.mtp {
+                m_dev.d_h_nextn.write_prefix_words(&m_snap.h_nextn)?;
+                m_dev.k_cache.write_prefix_words(&m_snap.k_cache)?;
+                m_dev.v_cache.write_prefix_words(&m_snap.v_cache)?;
+                m_dev.idx_k_raw.write_prefix_words(&m_snap.idx_k_raw)?;
+                m_dev
+                    .idx_k_pooled
+                    .write_prefix_words(&m_snap.idx_k_pooled)?;
+                m_dev.mtp_pos = m_snap.mtp_pos;
+            } else {
+                m_dev.mtp_pos = 0;
+                m_dev.d_h_nextn.zero_all_words()?;
+                m_dev.k_cache.zero_all_words()?;
+                m_dev.v_cache.zero_all_words()?;
+                m_dev.idx_k_raw.zero_all_words()?;
+                m_dev.idx_k_pooled.zero_all_words()?;
+            }
+        }
+        self.pos = pos;
+        self.tokens_hist.clone_from(&snap.tokens_hist);
+        Ok(())
     }
 }
 

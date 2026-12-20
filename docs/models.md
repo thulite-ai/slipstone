@@ -25,7 +25,7 @@ curl -fL --retry 3 -o models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
 
 | Artifact | Upstream repo | Filename / folder | Download | Disk after repack | Required? |
 |---|---|---|---:|---:|---|
-| **Qwen4-35B-A3B** (split GGUF, `qwen4exp`) | `unsloth/Qwen4-35B-A3B-GGUF` | `UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf` (+ shard 2) | `22.7 GiB` | `22.7 GiB` (direct; PLE streamed via `pread`) | CUDA verified live; Metal 4 verified on synthetic 4L+MTP fixture |
+| **Qwen4-35B-A3B** (split GGUF, `qwen4exp`) | `unsloth/Qwen4-35B-A3B-GGUF` | `UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf` (+ shard 2) | `22.7 GiB` | `22.7 GiB` (direct; PLE streamed via `pread`) | CUDA & Apple Metal 4 verified live |
 | **Ternary-Bonsai-2.5-27B** (MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` | `5.8 GiB` | `5.8 GiB` (direct) | CUDA / Metal 4 Bonsai |
 | **Ternary-Bonsai-2.5-27B** (no MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` | `5.6 GiB` | `5.6 GiB` (direct) | Optional (CUDA / Metal 4 non-MTP) |
 | **Loyal 6GB** (`TQ1_0` + `explicit-post`) | `LoyalAI/loyal-6gb` | `loyal-6gb.gguf` | `5.74 GiB` (`6.16 GB`) | `5.74 GiB` (direct) | CUDA / Metal 4 Loyal 6GB |
@@ -41,7 +41,7 @@ curl -fL --retry 3 -o models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
 
 ## 0. Qwen4-35B-A3B (NVIDIA CUDA and Apple Metal 4)
 
-`Qwen4-35B-A3B` (`general.architecture = "qwen4exp"`) loads directly from multi-shard split GGUFs (`...-00001-of-00002.gguf`, automatically discovering sibling shards with `O_NOFOLLOW` fail-closed validation). The `20.48B`-parameter `blk.1` Per-Layer Embedding (PLE / Engram) table stays on disk/OS page cache and streams via positional host `pread` (`0` GPU VRAM). CUDA is verified live on `UD-IQ2_XS` (`11.60 GiB` VRAM at `ctx = 2048` on RTX 5070 Ti, `93.5–99.0 tok/s`); both CUDA and Apple Silicon Metal 4 are verified against the `f64` CPU oracle on synthetic `TQ1_0` + `prism.hadamard explicit-post` + `SLIPENGR` overlay + `blk.4` MTP checkpoints.
+`Qwen4-35B-A3B` (`general.architecture = "qwen4exp"`) loads directly from multi-shard split GGUFs (`...-00001-of-00002.gguf`, automatically discovering sibling shards with `O_NOFOLLOW` fail-closed validation). The `20.48B`-parameter `blk.1` Per-Layer Embedding (PLE / Engram) table stays on disk/OS page cache and streams via positional host `pread` (`0` GPU VRAM). Both NVIDIA CUDA (`11.60 GiB` trunk / `12.05 GiB` `--mtp` at `ctx = 2048` on RTX 5070 Ti: `170.3–173.5 tok/s` prefill, `102.9 tok/s` trunk / `108.0 tok/s` `--mtp` `d=1` decode at `96.9%` accept) and Apple Silicon Metal 4 (`11.72 GiB` trunk / `12.43 GiB` `--mtp` GPU buffers on Apple M6: `47.3–54.9 tok/s` prefill, `29.8–32.8 tok/s` trunk / `28.2 tok/s` `--mtp` `d=1` with `48/48` bit-exact trunk-vs-MTP parity) are verified live on `UD-IQ2_XS` as well as against the `f64` CPU oracle on synthetic `TQ1_0` + `prism.hadamard explicit-post` + `SLIPENGR` overlay + `blk.4` MTP checkpoints.
 
 ```sh
 hf download unsloth/Qwen4-35B-A3B-GGUF \
@@ -50,13 +50,14 @@ hf download unsloth/Qwen4-35B-A3B-GGUF \
 
 slipstone serve \
   --model models/qwen4-35b-a3b/UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf \
-  --ctx-size 8192
+  --ctx-size 8192 --mtp --prefix-slots 4
 ```
 
 Optional Qwen4 flags (`run`, `serve`, `bench` across CUDA and Metal 4):
+- `--mtp` and `--draft-len <0..=4>` (default `1` when `--mtp` is set): enables live lossless greedy speculative decoding via the embedded `blk.40` MTP layer (`+464 MiB` CUDA / `+722 MiB` Metal 4 at `ctx = 2048` on `UD-IQ2_XS`), automatically falling back to single-token decode under `--deterministic`, `logprobs`, non-greedy sampling, or JSON Schema guidance.
+- `--prefix-slots <N>` (default `4`), `--prefix-ram-mib <N>` (default `1024`), and `--public-system-cache` (`serve` only): scope-isolated in-RAM prefix snapshot cache (`X-Slipstone-Scope`, `X-Slipstone-Cache-Policy`, adapter-digest and `--deterministic` scope folding, post-generation full-turn snapshot upgrades).
 - `--engram-overlay <file.slipengr>`: optional owner-only (`0700`/`0600`) `SLIPENGR` Sovereign Engram Overlay applying sparse additive row deltas to `blk.1` PLE embeddings (`<= 256 MiB`, fail-closed single-fd read).
 - `--adapter-dir <dir>` and `--max-adapters <1..=64>` (`serve` only): per-request hot-swap QSA LoRA (`X-Slipstone-Adapter`, owner-only `0700` PEFT safetensors or GGUF LoRA, rank `1..=64`, physically zeroized on clear/drop).
-- `--mtp`: preloads the embedded `blk.40` MTP layer weights (`+464 MiB` VRAM on `UD-IQ2_XS`) for engine-level `mtp_draft_step` API use (`serve` and `run` currently decode trunk-only).
 - `--deterministic`: forces greedy single-token `SamePath` execution (`X-Slipstone-Deterministic: tier=family`).
 - `--scan-policy <off|warn|strict>`: runs `slipstone scan` pre-flight metadata auditing before opening weights.
 

@@ -24,7 +24,9 @@ pub mod reference;
 pub mod serve;
 pub mod split;
 
-pub use config::{Qwen4Config, Qwen4HadamardConfig, Qwen4PleConfig};
+pub use config::{
+    Qwen4Config, Qwen4HadamardConfig, Qwen4MtpSnapshot, Qwen4PleConfig, Qwen4StateSnapshot,
+};
 pub use quant::Qwen4QuantKind;
 pub use split::{PleTableReader, SovereignEngramOverlay, SplitGguf, SplitTensorInfo};
 
@@ -1366,5 +1368,369 @@ mod tests {
         eprintln!("Synthetic QSA hot-swap LoRA Metal 4 6-tok max_diff={max_lora_diff:.6}");
         gpu.clear_lora();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn synthetic_v013_batch_prefill_mtp_spec_and_snapshots_cuda() {
+        let Ok(cuda_lib) = crate::ffi::cuda::Cuda::load() else {
+            return;
+        };
+        let Ok(dev) = cuda_lib.device(0) else {
+            return;
+        };
+        let ctx = dev.context().unwrap();
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("slipstone-qwen4-v013-cuda-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let (shard0, overlay) = emit_rust_synthetic_qwen4_fixture(&tmp_dir, 1024);
+
+        let ref_model = reference::Qwen4RefModel::from_split_gguf(&shard0, Some(&overlay)).unwrap();
+        let mut gpu =
+            cuda::Qwen4CudaEngine::load_with_opts(&ctx, &shard0, 128, Some(&overlay), true)
+                .unwrap();
+
+        // 1) Sequential `B = 1` baseline over 23 prompt tokens + 12 greedy decode tokens.
+        let prompt: Vec<u32> = (0..23).map(|i| ((i * 19 + 7) % 120) as u32).collect();
+        let mut ref_state = reference::Qwen4RefState::new(&ref_model.cfg);
+        let mut ref_last_logits = Vec::new();
+        for &tid in &prompt {
+            let (rl, _) = ref_model.step(&mut ref_state, tid).unwrap();
+            ref_last_logits = rl;
+        }
+        let mut seq_first_arg = 0_u32;
+        let mut seq_first_logits = Vec::new();
+        for (i, &tid) in prompt.iter().enumerate() {
+            let is_last = i + 1 == prompt.len();
+            let (arg, lg) = gpu.step_token(tid, is_last).unwrap();
+            if is_last {
+                seq_first_arg = arg;
+                seq_first_logits = lg.unwrap();
+            }
+        }
+        let mut seq_gen = vec![seq_first_arg];
+        let mut cur = seq_first_arg;
+        for _ in 0..11 {
+            let (nxt, _) = gpu.step_token(cur, false).unwrap();
+            seq_gen.push(nxt);
+            cur = nxt;
+        }
+
+        // 2) Batched prefill (`B = 8` chunks: 8 + 8 + 7) with MTP KV priming:
+        //    must match sequential `B = 1` AND `f64` CPU oracle!
+        gpu.reset().unwrap();
+        let (batch_arg, batch_lg) = gpu.prefill_tokens(&prompt, true, true).unwrap();
+        let batch_lg = batch_lg.unwrap();
+        let diff_vs_seq = seq_first_logits
+            .iter()
+            .zip(batch_lg.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let diff_vs_ref = ref_last_logits
+            .iter()
+            .zip(batch_lg.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert_eq!(batch_arg, seq_first_arg, "batched prefill argmax mismatch");
+        assert!(
+            diff_vs_seq < 1e-4,
+            "batched prefill vs B=1 CUDA max_diff={diff_vs_seq}"
+        );
+        assert!(
+            diff_vs_ref < 2e-3,
+            "batched prefill vs CPU oracle max_diff={diff_vs_ref}"
+        );
+
+        // 3) Export snapshot right after primed prefill (pos = 23, mtp_pos = 22).
+        let snap = gpu.export_state_snapshot().unwrap();
+        assert_eq!(snap.pos, 23);
+        assert_eq!(snap.mtp.as_ref().unwrap().mtp_pos, 22);
+        assert!(snap.approx_bytes() > 0);
+
+        // 4) Lossless native `blk.4` MTP speculative greedy decode (`draft_len = 3`):
+        //    must produce the EXACT same 12-token greedy sequence as standalone `step_token`!
+        let mut spec_gen = vec![batch_arg];
+        let mut cur_s = batch_arg;
+        let mut total_drafted = 0_usize;
+        let mut total_accepted = 0_usize;
+        while spec_gen.len() < seq_gen.len() {
+            let rem = seq_gen.len() - spec_gen.len();
+            let d = 3_usize.min(rem.saturating_sub(1)).max(1);
+            let (chunk, drafted, accepted) = gpu.step_speculative_greedy(cur_s, d, &[]).unwrap();
+            total_drafted += drafted;
+            total_accepted += accepted;
+            for &t in &chunk {
+                if spec_gen.len() < seq_gen.len() {
+                    spec_gen.push(t);
+                }
+            }
+            cur_s = *chunk.last().unwrap();
+        }
+        assert!(total_drafted > 0, "expected speculative drafts to execute");
+        assert_eq!(
+            spec_gen, seq_gen,
+            "MTP speculative greedy decode must match B=1 token-for-token"
+        );
+        eprintln!(
+            "Synthetic CUDA v0.13 batched prefill (diff={diff_vs_seq:.6}) + MTP spec 12/12 EXACT (accepted={total_accepted}/{total_drafted})"
+        );
+
+        // 5) Snapshot fail-closed validation + exact restore & speculative continuation.
+        let mut bad_snap = snap.clone();
+        bad_snap.pos = 999;
+        assert!(gpu.import_state_snapshot(&bad_snap).is_err());
+        let mut bad_tok = snap.clone();
+        bad_tok.tokens_hist[0] = 99_999;
+        assert!(gpu.import_state_snapshot(&bad_tok).is_err());
+        let mut bad_kv = snap.clone();
+        bad_kv.qsa_k_cache[0].pop();
+        assert!(gpu.import_state_snapshot(&bad_kv).is_err());
+
+        gpu.reset().unwrap();
+        gpu.import_state_snapshot(&snap).unwrap();
+        assert_eq!(gpu.pos(), 23);
+        let mut restored_gen = vec![batch_arg];
+        let mut cur_r = batch_arg;
+        while restored_gen.len() < seq_gen.len() {
+            let (chunk, _, _) = gpu.step_speculative_greedy(cur_r, 3, &[]).unwrap();
+            for &t in &chunk {
+                if restored_gen.len() < seq_gen.len() {
+                    restored_gen.push(t);
+                }
+            }
+            cur_r = *chunk.last().unwrap();
+        }
+        assert_eq!(
+            restored_gen, seq_gen,
+            "restored snapshot + MTP spec must reproduce identical sequence"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn synthetic_v013_batch_prefill_mtp_spec_and_snapshots_metal() {
+        let Ok(dev) = crate::ffi::metal::Device::open() else {
+            assert!(
+                std::env::var_os("SLIPSTONE_REQUIRE_METAL").is_none(),
+                "SLIPSTONE_REQUIRE_METAL is set but Metal device open failed"
+            );
+            return;
+        };
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("slipstone-qwen4-v013-metal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let (shard0, overlay) = emit_rust_synthetic_qwen4_fixture(&tmp_dir, 1024);
+
+        let ref_model = reference::Qwen4RefModel::from_split_gguf(&shard0, Some(&overlay)).unwrap();
+        let mut gpu =
+            metal::Qwen4MetalEngine::load_with_opts(dev, &shard0, 128, Some(&overlay), true)
+                .unwrap();
+
+        let prompt: Vec<u32> = (0..23).map(|i| ((i * 19 + 7) % 120) as u32).collect();
+        let mut ref_state = reference::Qwen4RefState::new(&ref_model.cfg);
+        let mut ref_last_logits = Vec::new();
+        for &tid in &prompt {
+            let (rl, _) = ref_model.step(&mut ref_state, tid).unwrap();
+            ref_last_logits = rl;
+        }
+        let mut seq_first_arg = 0_u32;
+        let mut seq_first_logits = Vec::new();
+        for (i, &tid) in prompt.iter().enumerate() {
+            let is_last = i + 1 == prompt.len();
+            let (arg, lg) = gpu.step_token(tid, is_last).unwrap();
+            if is_last {
+                seq_first_arg = arg;
+                seq_first_logits = lg.unwrap();
+            }
+        }
+        let mut seq_gen = vec![seq_first_arg];
+        let mut cur = seq_first_arg;
+        for _ in 0..11 {
+            let (nxt, _) = gpu.step_token(cur, false).unwrap();
+            seq_gen.push(nxt);
+            cur = nxt;
+        }
+
+        gpu.reset().unwrap();
+        let (batch_arg, batch_lg) = gpu.prefill_tokens(&prompt, true, true).unwrap();
+        let batch_lg = batch_lg.unwrap();
+        let diff_vs_seq = seq_first_logits
+            .iter()
+            .zip(batch_lg.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let diff_vs_ref = ref_last_logits
+            .iter()
+            .zip(batch_lg.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert_eq!(
+            batch_arg, seq_first_arg,
+            "Metal batched prefill argmax mismatch"
+        );
+        assert!(
+            diff_vs_seq < 5e-4,
+            "Metal batched prefill vs B=1 max_diff={diff_vs_seq}"
+        );
+        assert!(
+            diff_vs_ref < 2e-3,
+            "Metal batched prefill vs CPU oracle max_diff={diff_vs_ref}"
+        );
+
+        let snap = gpu.export_state_snapshot().unwrap();
+        assert_eq!(snap.pos, 23);
+        assert_eq!(snap.mtp.as_ref().unwrap().mtp_pos, 22);
+
+        let mut spec_gen = vec![batch_arg];
+        let mut cur_s = batch_arg;
+        let mut total_drafted = 0_usize;
+        let mut total_accepted = 0_usize;
+        while spec_gen.len() < seq_gen.len() {
+            let rem = seq_gen.len() - spec_gen.len();
+            let d = 3_usize.min(rem.saturating_sub(1)).max(1);
+            let (chunk, drafted, accepted) = gpu.step_speculative_greedy(cur_s, d, &[]).unwrap();
+            total_drafted += drafted;
+            total_accepted += accepted;
+            for &t in &chunk {
+                if spec_gen.len() < seq_gen.len() {
+                    spec_gen.push(t);
+                }
+            }
+            cur_s = *chunk.last().unwrap();
+        }
+        assert!(total_drafted > 0);
+        assert_eq!(
+            spec_gen, seq_gen,
+            "Metal 4 MTP speculative greedy decode must match B=1 token-for-token"
+        );
+        eprintln!(
+            "Synthetic Metal 4 v0.13 batched prefill (diff={diff_vs_seq:.6}) + MTP spec 12/12 EXACT (accepted={total_accepted}/{total_drafted})"
+        );
+
+        let mut bad_snap = snap.clone();
+        bad_snap.pos = 999;
+        assert!(gpu.import_state_snapshot(&bad_snap).is_err());
+        gpu.reset().unwrap();
+        gpu.import_state_snapshot(&snap).unwrap();
+        let mut restored_gen = vec![batch_arg];
+        let mut cur_r = batch_arg;
+        while restored_gen.len() < seq_gen.len() {
+            let (chunk, _, _) = gpu.step_speculative_greedy(cur_r, 3, &[]).unwrap();
+            for &t in &chunk {
+                if restored_gen.len() < seq_gen.len() {
+                    restored_gen.push(t);
+                }
+            }
+            cur_r = *chunk.last().unwrap();
+        }
+        assert_eq!(
+            restored_gen, seq_gen,
+            "Metal 4 restored snapshot + MTP spec must reproduce identical sequence"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires SLIPSTONE_TEST_QWEN4_GGUF and CUDA GPU for live v0.13.0 MTP & prefix parity"]
+    fn live_cuda_qwen4_35b_v013_mtp_spec_and_prefix_parity() {
+        let Some(p) = std::env::var_os("SLIPSTONE_TEST_QWEN4_GGUF") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(p);
+        let cuda_lib = crate::ffi::cuda::Cuda::load().unwrap();
+        let dev = cuda_lib.device(0).unwrap();
+        let ctx = dev.context().unwrap();
+
+        let tok = BonsaiTokenizer::from_gguf(&path).unwrap();
+        let segs = serve::render_qwen4_single_turn_segments(
+            "Write a concise, idiomatic pure-safe Rust function that computes an iterative binary search over a sorted slice.",
+            "off",
+        );
+        let prompt_ids = tok.encode_segments(&segs);
+        let mut eng = cuda::Qwen4CudaEngine::load_with_opts(&ctx, &path, 2048, None, true).unwrap();
+
+        // 1) Baseline sequential B=1 prefill + 64 greedy decode tokens.
+        let mut seq_first = 0_u32;
+        let mut seq_lg = Vec::new();
+        for (i, &tid) in prompt_ids.iter().enumerate() {
+            let is_last = i + 1 == prompt_ids.len();
+            let (arg, lg) = eng.step_token(tid, is_last).unwrap();
+            if is_last {
+                seq_first = arg;
+                seq_lg = lg.unwrap();
+            }
+        }
+        let mut seq_out = vec![seq_first];
+        let mut cur = seq_first;
+        while seq_out.len() < 64 {
+            let (nxt, _) = eng.step_token(cur, false).unwrap();
+            seq_out.push(nxt);
+            cur = nxt;
+        }
+
+        // 2) Batched prefill (B=8) + native blk.40 MTP speculative decode (draft_len=3).
+        eng.reset().unwrap();
+        let t_pre = std::time::Instant::now();
+        let (batch_first, batch_lg) = eng.prefill_tokens(&prompt_ids, true, true).unwrap();
+        let pre_s = t_pre.elapsed().as_secs_f64();
+        let batch_lg = batch_lg.unwrap();
+        let max_diff = seq_lg
+            .iter()
+            .zip(batch_lg.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert_eq!(
+            batch_first, seq_first,
+            "live batched prefill argmax mismatch"
+        );
+        assert!(max_diff < 5e-3, "live batched prefill max_diff={max_diff}");
+
+        let snap = eng.export_state_snapshot().unwrap();
+        let t_dec = std::time::Instant::now();
+        let mut spec_out = vec![batch_first];
+        let mut cur_s = batch_first;
+        let mut drafted = 0_usize;
+        let mut accepted = 0_usize;
+        while spec_out.len() < 64 {
+            let rem = 64 - spec_out.len();
+            let d = 3_usize.min(rem.saturating_sub(1)).max(1);
+            let (chunk, dr, ac) = eng.step_speculative_greedy(cur_s, d, &[]).unwrap();
+            drafted += dr;
+            accepted += ac;
+            for &t in &chunk {
+                if spec_out.len() < 64 {
+                    spec_out.push(t);
+                }
+            }
+            cur_s = *chunk.last().unwrap();
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        assert_eq!(
+            spec_out, seq_out,
+            "live 64/64 greedy MTP speculative tokens must match B=1 bit-for-bit!"
+        );
+
+        // 3) Snapshot restore + speculative continuation.
+        eng.reset().unwrap();
+        eng.import_state_snapshot(&snap).unwrap();
+        let (chunk_r, _, _) = eng.step_speculative_greedy(batch_first, 3, &[]).unwrap();
+        for (idx, &tok_id) in chunk_r.iter().enumerate() {
+            assert_eq!(
+                tok_id,
+                seq_out[1 + idx],
+                "restored snapshot mismatch at token {}",
+                1 + idx
+            );
+        }
+        eprintln!(
+            "LIVE Qwen4-35B-A3B v0.13 CUDA PASS: 64/64 bit-exact MTP parity! prefill={:.1} tok/s (diff={max_diff:.6}), decode={:.1} tok/s, accept={accepted}/{drafted} ({:.1}%)",
+            prompt_ids.len() as f64 / pre_s.max(1e-6),
+            64.0 / dec_s.max(1e-6),
+            100.0 * (accepted as f64) / (drafted.max(1) as f64)
+        );
     }
 }

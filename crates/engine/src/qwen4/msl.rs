@@ -69,9 +69,10 @@ pub const ENTRIES: &[&str] = &[
     "q4m_mtp_eh_concat_f32",
     "q4m_argmax_stage1_f32",
     "q4m_argmax_stage2_f32",
+    "q4m_copy_words_f32",
 ];
 
-/// Metal Shading Language source for all 43 `Qwen4-35B-A3B` / `Thulite 35B-A3B` kernels.
+/// Metal Shading Language source for all 44 `Qwen4-35B-A3B` / `Thulite 35B-A3B` kernels.
 pub const SOURCE: &str = r"#include <metal_stdlib>
 using namespace metal;
 
@@ -1737,5 +1738,21 @@ kernel void q4m_argmax_stage2_f32(
         }
         out_best[0] = fi;
     }
+}
+
+struct Q4CopyParams {
+    uint src_off;
+    uint dst_off;
+    uint n;
+};
+
+kernel void q4m_copy_words_f32(
+    const device uint* src [[buffer(0)]],
+    device uint* dst [[buffer(1)]],
+    constant Q4CopyParams& p [[buffer(2)]],
+    uint idx [[thread_position_in_grid]])
+{
+    if (idx >= p.n) return;
+    dst[ulong(p.dst_off) + ulong(idx)] = src[ulong(p.src_off) + ulong(idx)];
 }
 ";

@@ -741,6 +741,130 @@ impl Qwen4Config {
         }
         Some(self.is_recurrent[..layer].iter().filter(|&&r| r).count())
     }
+
+    /// Estimate host RAM bytes required by [`Qwen4StateSnapshot`] at `pos`.
+    #[must_use]
+    pub fn estimate_snapshot_bytes(&self, pos: usize, with_mtp: bool) -> usize {
+        let ple_elems = self.ple.as_ref().map_or(1, |p| {
+            p.conv_kernel.saturating_sub(1) * p.ngram_size * self.hc_dim()
+        });
+        let keep = self.ssm_conv_kernel.saturating_sub(1);
+        let gdn_n = self.gdn_trunk_count();
+        let qsa_n = self.qsa_trunk_count();
+        let gdn_conv = gdn_n
+            .saturating_mul(keep)
+            .saturating_mul(self.ssm_conv_channels())
+            .saturating_mul(4);
+        let gdn_st = gdn_n
+            .saturating_mul(self.ssm_num_v_heads)
+            .saturating_mul(self.ssm_state_size)
+            .saturating_mul(self.ssm_state_size)
+            .saturating_mul(4);
+        let kv_per_layer = pos
+            .saturating_mul(self.attn_kv_heads)
+            .saturating_mul(self.attn_head_dim)
+            .saturating_mul(4); // K(u16) + V(u16) = 4 bytes per elem
+        let idx_raw_per_layer = pos.saturating_mul(self.indexer_head_size).saturating_mul(4);
+        let blocks = pos.checked_div(self.indexer_kpool).unwrap_or(0);
+        let idx_pool_per_layer = blocks
+            .saturating_mul(self.indexer_head_size)
+            .saturating_mul(4);
+        let qsa_tot = qsa_n.saturating_mul(
+            kv_per_layer
+                .saturating_add(idx_raw_per_layer)
+                .saturating_add(idx_pool_per_layer),
+        );
+        let mtp_tot = if with_mtp {
+            self.hc_dim()
+                .saturating_mul(4)
+                .saturating_add(kv_per_layer)
+                .saturating_add(idx_raw_per_layer)
+                .saturating_add(idx_pool_per_layer)
+        } else {
+            0
+        };
+        ple_elems
+            .saturating_mul(4)
+            .saturating_add(pos.saturating_mul(4))
+            .saturating_add(gdn_conv)
+            .saturating_add(gdn_st)
+            .saturating_add(qsa_tot)
+            .saturating_add(mtp_tot)
+    }
+}
+
+/// Optional `blk.40` MTP cache slice inside [`Qwen4StateSnapshot`].
+#[derive(Clone, Debug)]
+pub struct Qwen4MtpSnapshot {
+    /// Trunk hidden state `h_nextn` (`[hc_dim]`) at `pos - 1`.
+    pub h_nextn: Vec<f32>,
+    /// Number of valid MTP KV entries (`0..=pos`).
+    pub mtp_pos: usize,
+    /// MTP FP16 K cache (`0..mtp_pos`).
+    pub k_cache: Vec<u16>,
+    /// MTP FP16 V cache (`0..mtp_pos`).
+    pub v_cache: Vec<u16>,
+    /// MTP raw indexer K (`0..mtp_pos`).
+    pub idx_k_raw: Vec<f32>,
+    /// MTP pooled indexer K (`0..(mtp_pos / kpool)`).
+    pub idx_k_pooled: Vec<f32>,
+}
+
+/// Host-RAM snapshot of all live recurrent (`PLE` + `GDN`), `QSA` KV/indexer,
+/// and optional `blk.40` `MTP` caches at sequence position `pos`.
+#[derive(Clone, Debug)]
+pub struct Qwen4StateSnapshot {
+    /// Sequence position (`tokens_hist.len()`).
+    pub pos: usize,
+    /// Token history `0..pos`.
+    pub tokens_hist: Vec<u32>,
+    /// `blk.1` PLE conv history.
+    pub ple_conv_hist: Vec<f32>,
+    /// Per-GDN-layer conv1d history.
+    pub gdn_conv_hist: Vec<Vec<f32>>,
+    /// Per-GDN-layer recurrent state matrix.
+    pub gdn_state: Vec<Vec<f32>>,
+    /// Per-QSA-layer FP16 K cache (`0..pos`).
+    pub qsa_k_cache: Vec<Vec<u16>>,
+    /// Per-QSA-layer FP16 V cache (`0..pos`).
+    pub qsa_v_cache: Vec<Vec<u16>>,
+    /// Per-QSA-layer raw indexer K cache (`0..pos`).
+    pub idx_k_raw: Vec<Vec<f32>>,
+    /// Per-QSA-layer pooled indexer K cache (`0..(pos / kpool)`).
+    pub idx_k_pooled: Vec<Vec<f32>>,
+    /// Optional `blk.40` MTP cache snapshot.
+    pub mtp: Option<Qwen4MtpSnapshot>,
+}
+
+impl Qwen4StateSnapshot {
+    /// Approximate heap bytes occupied by this snapshot.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        let f32_bytes =
+            |vs: &[Vec<f32>]| vs.iter().map(|v| v.len().saturating_mul(4)).sum::<usize>();
+        let u16_bytes =
+            |vs: &[Vec<u16>]| vs.iter().map(|v| v.len().saturating_mul(2)).sum::<usize>();
+        let mtp_b = self.mtp.as_ref().map_or(0, |m| {
+            m.h_nextn
+                .len()
+                .saturating_mul(4)
+                .saturating_add(m.k_cache.len().saturating_mul(2))
+                .saturating_add(m.v_cache.len().saturating_mul(2))
+                .saturating_add(m.idx_k_raw.len().saturating_mul(4))
+                .saturating_add(m.idx_k_pooled.len().saturating_mul(4))
+        });
+        self.tokens_hist
+            .len()
+            .saturating_mul(4)
+            .saturating_add(self.ple_conv_hist.len().saturating_mul(4))
+            .saturating_add(f32_bytes(&self.gdn_conv_hist))
+            .saturating_add(f32_bytes(&self.gdn_state))
+            .saturating_add(u16_bytes(&self.qsa_k_cache))
+            .saturating_add(u16_bytes(&self.qsa_v_cache))
+            .saturating_add(f32_bytes(&self.idx_k_raw))
+            .saturating_add(f32_bytes(&self.idx_k_pooled))
+            .saturating_add(mtp_b)
+    }
 }
 
 #[cfg(test)]

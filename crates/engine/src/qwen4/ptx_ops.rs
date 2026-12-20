@@ -2335,6 +2335,133 @@ MTPC_ST:
 MTPC_EXIT:
 	ret;
 }
+
+// 23) q4_f32_gemm_f32(w, x, y, rows, cols, batch)
+//     Batched F32 matrix multiply: y[b, row] = dot(w[row, :], x[b, :]).
+//     Exact same warp-butterfly FMA order as q4_f32_gemv_f32.
+//     grid = (rows, batch, 1), block = (32, 1, 1).
+.visible .entry q4_f32_gemm_f32(
+	.param .u64 p_w,
+	.param .u64 p_x,
+	.param .u64 p_y,
+	.param .u32 p_rows,
+	.param .u32 p_cols,
+	.param .u32 p_batch
+)
+{
+	.reg .pred 	%p<3>;
+	.reg .b32 	%r<10>;
+	.reg .f32 	%f<6>;
+	.reg .b64 	%rd<13>;
+
+	ld.param.u64 	%rd1, [p_w];
+	ld.param.u64 	%rd2, [p_x];
+	ld.param.u64 	%rd3, [p_y];
+	ld.param.u32 	%r1, [p_rows];
+	ld.param.u32 	%r2, [p_cols];
+	ld.param.u32 	%r7, [p_batch];
+	cvta.to.global.u64 	%rd1, %rd1;
+	cvta.to.global.u64 	%rd2, %rd2;
+	cvta.to.global.u64 	%rd3, %rd3;
+
+	mov.u32 	%r3, %ctaid.x;
+	mov.u32 	%r6, %ctaid.y;
+	mov.u32 	%r4, %tid.x;
+	setp.ge.u32 	%p1, %r3, %r1;
+	@%p1 bra 	F32GM_EXIT;
+	setp.ge.u32 	%p1, %r6, %r7;
+	@%p1 bra 	F32GM_EXIT;
+
+	mul.wide.u32 	%rd4, %r3, %r2;
+	shl.b64 	%rd4, %rd4, 2;
+	add.s64 	%rd5, %rd1, %rd4;
+
+	mul.wide.u32 	%rd10, %r6, %r2;
+	shl.b64 	%rd10, %rd10, 2;
+	add.s64 	%rd11, %rd2, %rd10;
+
+	mov.f32 	%f1, 0f00000000;
+	mov.u32 	%r5, %r4;
+F32GM_LOOP:
+	setp.ge.u32 	%p2, %r5, %r2;
+	@%p2 bra 	F32GM_REDUCE;
+	mul.wide.u32 	%rd6, %r5, 4;
+	add.s64 	%rd7, %rd5, %rd6;
+	ld.global.f32 	%f2, [%rd7];
+	add.s64 	%rd8, %rd11, %rd6;
+	ld.global.f32 	%f3, [%rd8];
+	fma.rn.f32 	%f1, %f2, %f3, %f1;
+	add.u32 	%r5, %r5, 32;
+	bra 	F32GM_LOOP;
+F32GM_REDUCE:
+	shfl.sync.bfly.b32 	%f4, %f1, 16, 31, -1;
+	add.f32 	%f1, %f1, %f4;
+	shfl.sync.bfly.b32 	%f4, %f1, 8, 31, -1;
+	add.f32 	%f1, %f1, %f4;
+	shfl.sync.bfly.b32 	%f4, %f1, 4, 31, -1;
+	add.f32 	%f1, %f1, %f4;
+	shfl.sync.bfly.b32 	%f4, %f1, 2, 31, -1;
+	add.f32 	%f1, %f1, %f4;
+	shfl.sync.bfly.b32 	%f4, %f1, 1, 31, -1;
+	add.f32 	%f1, %f1, %f4;
+
+	setp.ne.u32 	%p2, %r4, 0;
+	@%p2 bra 	F32GM_EXIT;
+	mul.wide.u32 	%rd12, %r6, %r1;
+	cvt.u64.u32 	%rd9, %r3;
+	add.u64 	%rd9, %rd12, %rd9;
+	shl.b64 	%rd9, %rd9, 2;
+	add.s64 	%rd9, %rd3, %rd9;
+	st.global.f32 	[%rd9], %f1;
+F32GM_EXIT:
+	ret;
+}
+
+// 24) q4_copy_words_f32(src, dst, src_off, dst_off, n)
+//     Copies n 32-bit words (f32/u32) at arbitrary 4-byte offsets on-stream.
+//     grid = (ceil(n / 256), 1, 1), block = (256, 1, 1).
+.visible .entry q4_copy_words_f32(
+	.param .u64 p_src,
+	.param .u64 p_dst,
+	.param .u32 p_src_off,
+	.param .u32 p_dst_off,
+	.param .u32 p_n
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<9>;
+	.reg .b64 	%rd<9>;
+
+	ld.param.u64 	%rd1, [p_src];
+	ld.param.u64 	%rd2, [p_dst];
+	ld.param.u32 	%r1, [p_src_off];
+	ld.param.u32 	%r2, [p_dst_off];
+	ld.param.u32 	%r3, [p_n];
+	cvta.to.global.u64 	%rd1, %rd1;
+	cvta.to.global.u64 	%rd2, %rd2;
+
+	mov.u32 	%r4, %ctaid.x;
+	mov.u32 	%r5, %ntid.x;
+	mov.u32 	%r6, %tid.x;
+	mad.lo.u32 	%r7, %r4, %r5, %r6;
+	setp.ge.u32 	%p1, %r7, %r3;
+	@%p1 bra 	CPW_EXIT;
+
+	cvt.u64.u32 	%rd3, %r1;
+	cvt.u64.u32 	%rd4, %r7;
+	add.u64 	%rd5, %rd3, %rd4;
+	shl.b64 	%rd5, %rd5, 2;
+	add.s64 	%rd5, %rd1, %rd5;
+	ld.global.b32 	%r8, [%rd5];
+
+	cvt.u64.u32 	%rd6, %r2;
+	add.u64 	%rd7, %rd6, %rd4;
+	shl.b64 	%rd7, %rd7, 2;
+	add.s64 	%rd7, %rd2, %rd7;
+	st.global.b32 	[%rd7], %r8;
+CPW_EXIT:
+	ret;
+}
 ";
 
 /// Declared PTX kernel entry names in [`TEXT`], in exact source order.
@@ -2361,4 +2488,6 @@ pub const ENTRIES: &[&str] = &[
     "q4_gdn_step_f32",
     "q4_embed_f32",
     "q4_mtp_eh_concat_f32",
+    "q4_f32_gemm_f32",
+    "q4_copy_words_f32",
 ];
