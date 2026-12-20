@@ -78,7 +78,11 @@ fn all_msl_modules_pass_static_invariants_and_entry_parity() {
             nanbeige::msl::SOURCE,
             nanbeige::msl::ENTRIES,
         ),
-        ("qwen4::msl::SOURCE", qwen4::msl::SOURCE, qwen4::msl::ENTRIES),
+        (
+            "qwen4::msl::SOURCE",
+            qwen4::msl::SOURCE,
+            qwen4::msl::ENTRIES,
+        ),
     ];
 
     let mut total_kernels = 0_usize;

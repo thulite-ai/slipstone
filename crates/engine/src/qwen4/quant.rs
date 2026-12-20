@@ -237,7 +237,11 @@ pub fn dequant_block_iq2_xs(b: &[u8], out: &mut [f32]) {
             let dl = db[l / 2];
             let base = ib32 * 32 + l * 8;
             for j in 0..8 {
-                let s = if (signs & (1_u8 << j)) != 0 { -1.0 } else { 1.0 };
+                let s = if (signs & (1_u8 << j)) != 0 {
+                    -1.0
+                } else {
+                    1.0
+                };
                 out[base + j] = dl * f32::from(grid[j]) * s;
             }
         }
@@ -296,7 +300,11 @@ pub fn dequant_block_iq3_xxs(b: &[u8], out: &mut [f32]) {
             let g2 = IQ3XXS_GRID[usize::from(qs[2 * l + 1])].to_le_bytes();
             let base = ib32 * 32 + l * 8;
             for j in 0..4 {
-                let s1 = if (signs & (1_u8 << j)) != 0 { -1.0 } else { 1.0 };
+                let s1 = if (signs & (1_u8 << j)) != 0 {
+                    -1.0
+                } else {
+                    1.0
+                };
                 let s2 = if (signs & (1_u8 << (j + 4))) != 0 {
                     -1.0
                 } else {
@@ -353,7 +361,10 @@ pub fn dequant_block_iq3_s(b: &[u8], out: &mut [f32]) {
 ///
 /// # Errors
 /// Returns [`Refusal::Shape`] if `raw.len()` or `out.len()` disagrees with `(kind, cols)`.
-#[allow(clippy::too_many_lines, reason = "dispatches all 16 GGML quant formats")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "dispatches all 16 GGML quant formats"
+)]
 pub fn dequant_row(
     kind: Qwen4QuantKind,
     raw: &[u8],

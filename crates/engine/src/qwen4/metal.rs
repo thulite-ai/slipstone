@@ -463,8 +463,12 @@ fn load_mat(
             info.tensor.dims()
         )));
     }
-    let kind = Qwen4QuantKind::from_ggml(info.tensor.ggml_type())
-        .ok_or_else(|| bad(format!("unsupported type {:?} for {name}", info.tensor.ggml_type())))?;
+    let kind = Qwen4QuantKind::from_ggml(info.tensor.ggml_type()).ok_or_else(|| {
+        bad(format!(
+            "unsupported type {:?} for {name}",
+            info.tensor.ggml_type()
+        ))
+    })?;
     let buf = upload_bytes(dev, &raw, total)?;
     Ok(MetalMat {
         kind,
@@ -495,8 +499,12 @@ fn load_exps(
             info.tensor.dims()
         )));
     }
-    let kind = Qwen4QuantKind::from_ggml(info.tensor.ggml_type())
-        .ok_or_else(|| bad(format!("unsupported type {:?} for {name}", info.tensor.ggml_type())))?;
+    let kind = Qwen4QuantKind::from_ggml(info.tensor.ggml_type()).ok_or_else(|| {
+        bad(format!(
+            "unsupported type {:?} for {name}",
+            info.tensor.ggml_type()
+        ))
+    })?;
     let rb = kind
         .row_bytes(want_cols)
         .ok_or_else(|| bad(format!("bad row width for {name}")))?;
@@ -542,7 +550,9 @@ fn moe_pipe_idx(kind: Qwen4QuantKind) -> Result<usize, Refusal> {
         Qwen4QuantKind::F16 => Ok(P_MOE_F16),
         Qwen4QuantKind::Bf16 => Ok(P_MOE_BF16),
         Qwen4QuantKind::F32 => Ok(P_MOE_F32),
-        other @ Qwen4QuantKind::Iq4Nl => Err(bad(format!("unsupported Metal GEMV format {other:?}"))),
+        other @ Qwen4QuantKind::Iq4Nl => {
+            Err(bad(format!("unsupported Metal GEMV format {other:?}")))
+        }
     }
 }
 
@@ -639,60 +649,261 @@ impl Qwen4MetalEngine {
         let emb_kind = Qwen4QuantKind::from_ggml(emb_info.tensor.ggml_type())
             .ok_or_else(|| bad("unsupported token_embd format"))?;
         let keep_emb_host = !matches!(emb_kind, Qwen4QuantKind::Iq4Nl | Qwen4QuantKind::F32);
-        let tok_embd = load_mat(&dev, &split, "token_embd.weight", hidden, vocab, keep_emb_host, &mut total)?;
+        let tok_embd = load_mat(
+            &dev,
+            &split,
+            "token_embd.weight",
+            hidden,
+            vocab,
+            keep_emb_host,
+            &mut total,
+        )?;
         let output = load_mat(&dev, &split, out_name, hidden, vocab, false, &mut total)?;
         let hc_head = MetalHc {
             norm: load_f32_buf(&dev, &split, "output_hc_norm.weight", hc_dim, &mut total)?,
             down_inject: None,
-            down: Some(load_mat(&dev, &split, "output_hc_down.weight", hc_dim, hc_lr, false, &mut total)?),
+            down: Some(load_mat(
+                &dev,
+                &split,
+                "output_hc_down.weight",
+                hc_dim,
+                hc_lr,
+                false,
+                &mut total,
+            )?),
             inject: None,
-            up: load_mat(&dev, &split, "output_hc_up.weight", hc_lr, hc_dim, false, &mut total)?,
+            up: load_mat(
+                &dev,
+                &split,
+                "output_hc_up.weight",
+                hc_lr,
+                hc_dim,
+                false,
+                &mut total,
+            )?,
         };
 
-        let load_hc_block = |il: usize, prefix: &str, total: &mut u64| -> Result<MetalHc, Refusal> {
-            let norm = load_f32_buf(&dev, &split, &format!("blk.{il}.{prefix}_norm.weight"), hc_dim, total)?;
-            let di = format!("blk.{il}.{prefix}_down_inject.weight");
-            let (down_inject, down, inject) = if split.tensor(&di).is_some() {
-                (Some(load_mat(&dev, &split, &di, hc_dim, hc_lr + hc, false, total)?), None, None)
-            } else {
-                (
-                    None,
-                    Some(load_mat(&dev, &split, &format!("blk.{il}.{prefix}_down.weight"), hc_dim, hc_lr, false, total)?),
-                    Some(load_mat(&dev, &split, &format!("blk.{il}.{prefix}_inject.weight"), hc_dim, hc, false, total)?),
-                )
+        let load_hc_block =
+            |il: usize, prefix: &str, total: &mut u64| -> Result<MetalHc, Refusal> {
+                let norm = load_f32_buf(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.{prefix}_norm.weight"),
+                    hc_dim,
+                    total,
+                )?;
+                let di = format!("blk.{il}.{prefix}_down_inject.weight");
+                let (down_inject, down, inject) = if split.tensor(&di).is_some() {
+                    (
+                        Some(load_mat(
+                            &dev,
+                            &split,
+                            &di,
+                            hc_dim,
+                            hc_lr + hc,
+                            false,
+                            total,
+                        )?),
+                        None,
+                        None,
+                    )
+                } else {
+                    (
+                        None,
+                        Some(load_mat(
+                            &dev,
+                            &split,
+                            &format!("blk.{il}.{prefix}_down.weight"),
+                            hc_dim,
+                            hc_lr,
+                            false,
+                            total,
+                        )?),
+                        Some(load_mat(
+                            &dev,
+                            &split,
+                            &format!("blk.{il}.{prefix}_inject.weight"),
+                            hc_dim,
+                            hc,
+                            false,
+                            total,
+                        )?),
+                    )
+                };
+                let up = load_mat(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.{prefix}_up.weight"),
+                    hc_lr,
+                    hc_dim,
+                    false,
+                    total,
+                )?;
+                Ok(MetalHc {
+                    norm,
+                    down_inject,
+                    down,
+                    inject,
+                    up,
+                })
             };
-            let up = load_mat(&dev, &split, &format!("blk.{il}.{prefix}_up.weight"), hc_lr, hc_dim, false, total)?;
-            Ok(MetalHc { norm, down_inject, down, inject, up })
-        };
 
         let load_qsa_block = |il: usize, total: &mut u64| -> Result<MetalQsa, Refusal> {
             Ok(MetalQsa {
-                wq: load_mat(&dev, &split, &format!("blk.{il}.attn_q.weight"), hidden, nh * 2 * hd, false, total)?,
-                wk: load_mat(&dev, &split, &format!("blk.{il}.attn_k.weight"), hidden, nkv * hd, false, total)?,
-                wv: load_mat(&dev, &split, &format!("blk.{il}.attn_v.weight"), hidden, nkv * hd, false, total)?,
-                wo: load_mat(&dev, &split, &format!("blk.{il}.attn_output.weight"), nh * hd, hidden, false, total)?,
-                q_norm: load_f32_buf(&dev, &split, &format!("blk.{il}.attn_q_norm.weight"), hd, total)?,
-                k_norm: load_f32_buf(&dev, &split, &format!("blk.{il}.attn_k_norm.weight"), hd, total)?,
-                idx_q_proj: load_mat(&dev, &split, &format!("blk.{il}.indexer.q_proj.weight"), hidden, cfg.indexer_n_head * cfg.indexer_head_size, false, total)?,
-                idx_k_proj: load_mat(&dev, &split, &format!("blk.{il}.indexer.k_proj.weight"), hidden, cfg.indexer_head_size, false, total)?,
-                idx_q_norm: load_f32_buf(&dev, &split, &format!("blk.{il}.indexer.q_norm.weight"), cfg.indexer_head_size, total)?,
-                idx_k_norm: load_f32_buf(&dev, &split, &format!("blk.{il}.indexer.k_norm.weight"), cfg.indexer_head_size, total)?,
+                wq: load_mat(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.attn_q.weight"),
+                    hidden,
+                    nh * 2 * hd,
+                    false,
+                    total,
+                )?,
+                wk: load_mat(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.attn_k.weight"),
+                    hidden,
+                    nkv * hd,
+                    false,
+                    total,
+                )?,
+                wv: load_mat(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.attn_v.weight"),
+                    hidden,
+                    nkv * hd,
+                    false,
+                    total,
+                )?,
+                wo: load_mat(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.attn_output.weight"),
+                    nh * hd,
+                    hidden,
+                    false,
+                    total,
+                )?,
+                q_norm: load_f32_buf(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.attn_q_norm.weight"),
+                    hd,
+                    total,
+                )?,
+                k_norm: load_f32_buf(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.attn_k_norm.weight"),
+                    hd,
+                    total,
+                )?,
+                idx_q_proj: load_mat(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.indexer.q_proj.weight"),
+                    hidden,
+                    cfg.indexer_n_head * cfg.indexer_head_size,
+                    false,
+                    total,
+                )?,
+                idx_k_proj: load_mat(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.indexer.k_proj.weight"),
+                    hidden,
+                    cfg.indexer_head_size,
+                    false,
+                    total,
+                )?,
+                idx_q_norm: load_f32_buf(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.indexer.q_norm.weight"),
+                    cfg.indexer_head_size,
+                    total,
+                )?,
+                idx_k_norm: load_f32_buf(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.indexer.k_norm.weight"),
+                    cfg.indexer_head_size,
+                    total,
+                )?,
             })
         };
 
         let load_moe_block = |il: usize, total: &mut u64| -> Result<MetalMoe, Refusal> {
-            let router = load_mat(&dev, &split, &format!("blk.{il}.ffn_gate_inp.weight"), hidden, cfg.expert_count, false, total)?;
-            let gate_exps = load_exps(&dev, &split, &format!("blk.{il}.ffn_gate_exps.weight"), hidden, cfg.expert_ffn_dim, cfg.expert_count, total)?;
-            let up_exps = load_exps(&dev, &split, &format!("blk.{il}.ffn_up_exps.weight"), hidden, cfg.expert_ffn_dim, cfg.expert_count, total)?;
-            let down_exps = load_exps(&dev, &split, &format!("blk.{il}.ffn_down_exps.weight"), cfg.expert_ffn_dim, hidden, cfg.expert_count, total)?;
+            let router = load_mat(
+                &dev,
+                &split,
+                &format!("blk.{il}.ffn_gate_inp.weight"),
+                hidden,
+                cfg.expert_count,
+                false,
+                total,
+            )?;
+            let gate_exps = load_exps(
+                &dev,
+                &split,
+                &format!("blk.{il}.ffn_gate_exps.weight"),
+                hidden,
+                cfg.expert_ffn_dim,
+                cfg.expert_count,
+                total,
+            )?;
+            let up_exps = load_exps(
+                &dev,
+                &split,
+                &format!("blk.{il}.ffn_up_exps.weight"),
+                hidden,
+                cfg.expert_ffn_dim,
+                cfg.expert_count,
+                total,
+            )?;
+            let down_exps = load_exps(
+                &dev,
+                &split,
+                &format!("blk.{il}.ffn_down_exps.weight"),
+                cfg.expert_ffn_dim,
+                hidden,
+                cfg.expert_count,
+                total,
+            )?;
             let sh_inp = format!("blk.{il}.ffn_gate_inp_shexp.weight");
             let (shexp_gate_inp, shexp_gate, shexp_up, shexp_down) =
                 if cfg.shared_expert_ffn_dim > 0 && split.tensor(&sh_inp).is_some() {
                     (
                         Some(load_f32_buf(&dev, &split, &sh_inp, hidden, total)?),
-                        Some(load_mat(&dev, &split, &format!("blk.{il}.ffn_gate_shexp.weight"), hidden, cfg.shared_expert_ffn_dim, false, total)?),
-                        Some(load_mat(&dev, &split, &format!("blk.{il}.ffn_up_shexp.weight"), hidden, cfg.shared_expert_ffn_dim, false, total)?),
-                        Some(load_mat(&dev, &split, &format!("blk.{il}.ffn_down_shexp.weight"), cfg.shared_expert_ffn_dim, hidden, false, total)?),
+                        Some(load_mat(
+                            &dev,
+                            &split,
+                            &format!("blk.{il}.ffn_gate_shexp.weight"),
+                            hidden,
+                            cfg.shared_expert_ffn_dim,
+                            false,
+                            total,
+                        )?),
+                        Some(load_mat(
+                            &dev,
+                            &split,
+                            &format!("blk.{il}.ffn_up_shexp.weight"),
+                            hidden,
+                            cfg.shared_expert_ffn_dim,
+                            false,
+                            total,
+                        )?),
+                        Some(load_mat(
+                            &dev,
+                            &split,
+                            &format!("blk.{il}.ffn_down_shexp.weight"),
+                            cfg.shared_expert_ffn_dim,
+                            hidden,
+                            false,
+                            total,
+                        )?),
                     )
                 } else {
                     (None, None, None, None)
@@ -705,7 +916,13 @@ impl Qwen4MetalEngine {
             };
             let hd_s = format!("blk.{il}.hadamard_moe_down.signs");
             let hadamard_down_signs = if split.tensor(&hd_s).is_some() {
-                Some(load_f32_buf(&dev, &split, &hd_s, cfg.expert_ffn_dim, total)?)
+                Some(load_f32_buf(
+                    &dev,
+                    &split,
+                    &hd_s,
+                    cfg.expert_ffn_dim,
+                    total,
+                )?)
             } else {
                 None
             };
@@ -729,12 +946,52 @@ impl Qwen4MetalEngine {
                 && pcfg.layer == il
             {
                 Some(MetalPle {
-                    key: load_mat(&dev, &split, &format!("blk.{il}.ple_key.weight"), hidden, hc_dim, false, &mut total)?,
-                    value: load_mat(&dev, &split, &format!("blk.{il}.ple_value.weight"), hidden, hidden, false, &mut total)?,
-                    norm_key: load_f32_buf(&dev, &split, &format!("blk.{il}.ple_norm_key.weight"), hc_dim, &mut total)?,
-                    norm_query: load_f32_buf(&dev, &split, &format!("blk.{il}.ple_norm_query.weight"), hc_dim, &mut total)?,
-                    norm_conv: load_f32_buf(&dev, &split, &format!("blk.{il}.ple_norm_conv.weight"), hc_dim, &mut total)?,
-                    conv1d: load_f32_buf(&dev, &split, &format!("blk.{il}.ple_conv1d.weight"), pcfg.conv_kernel * hc_dim, &mut total)?,
+                    key: load_mat(
+                        &dev,
+                        &split,
+                        &format!("blk.{il}.ple_key.weight"),
+                        hidden,
+                        hc_dim,
+                        false,
+                        &mut total,
+                    )?,
+                    value: load_mat(
+                        &dev,
+                        &split,
+                        &format!("blk.{il}.ple_value.weight"),
+                        hidden,
+                        hidden,
+                        false,
+                        &mut total,
+                    )?,
+                    norm_key: load_f32_buf(
+                        &dev,
+                        &split,
+                        &format!("blk.{il}.ple_norm_key.weight"),
+                        hc_dim,
+                        &mut total,
+                    )?,
+                    norm_query: load_f32_buf(
+                        &dev,
+                        &split,
+                        &format!("blk.{il}.ple_norm_query.weight"),
+                        hc_dim,
+                        &mut total,
+                    )?,
+                    norm_conv: load_f32_buf(
+                        &dev,
+                        &split,
+                        &format!("blk.{il}.ple_norm_conv.weight"),
+                        hc_dim,
+                        &mut total,
+                    )?,
+                    conv1d: load_f32_buf(
+                        &dev,
+                        &split,
+                        &format!("blk.{il}.ple_conv1d.weight"),
+                        pcfg.conv_kernel * hc_dim,
+                        &mut total,
+                    )?,
                 })
             } else {
                 None
@@ -744,59 +1001,191 @@ impl Qwen4MetalEngine {
             let mixer = if cfg.is_recurrent[il] {
                 let qkvz = format!("blk.{il}.attn_qkv_gate.weight");
                 let (wqkv_z, wqkv, wz) = if split.tensor(&qkvz).is_some() {
-                    (Some(load_mat(&dev, &split, &qkvz, hidden, conv_ch + cfg.ssm_inner_size, false, &mut total)?), None, None)
+                    (
+                        Some(load_mat(
+                            &dev,
+                            &split,
+                            &qkvz,
+                            hidden,
+                            conv_ch + cfg.ssm_inner_size,
+                            false,
+                            &mut total,
+                        )?),
+                        None,
+                        None,
+                    )
                 } else {
                     (
                         None,
-                        Some(load_mat(&dev, &split, &format!("blk.{il}.attn_qkv.weight"), hidden, conv_ch, false, &mut total)?),
-                        Some(load_mat(&dev, &split, &format!("blk.{il}.attn_gate.weight"), hidden, cfg.ssm_inner_size, false, &mut total)?),
+                        Some(load_mat(
+                            &dev,
+                            &split,
+                            &format!("blk.{il}.attn_qkv.weight"),
+                            hidden,
+                            conv_ch,
+                            false,
+                            &mut total,
+                        )?),
+                        Some(load_mat(
+                            &dev,
+                            &split,
+                            &format!("blk.{il}.attn_gate.weight"),
+                            hidden,
+                            cfg.ssm_inner_size,
+                            false,
+                            &mut total,
+                        )?),
                     )
                 };
                 let ba = format!("blk.{il}.ssm_beta_alpha.weight");
                 let (beta_alpha, beta, alpha) = if split.tensor(&ba).is_some() {
-                    (Some(load_mat(&dev, &split, &ba, hidden, 2 * nv, false, &mut total)?), None, None)
+                    (
+                        Some(load_mat(
+                            &dev,
+                            &split,
+                            &ba,
+                            hidden,
+                            2 * nv,
+                            false,
+                            &mut total,
+                        )?),
+                        None,
+                        None,
+                    )
                 } else {
                     (
                         None,
-                        Some(load_mat(&dev, &split, &format!("blk.{il}.ssm_beta.weight"), hidden, nv, false, &mut total)?),
-                        Some(load_mat(&dev, &split, &format!("blk.{il}.ssm_alpha.weight"), hidden, nv, false, &mut total)?),
+                        Some(load_mat(
+                            &dev,
+                            &split,
+                            &format!("blk.{il}.ssm_beta.weight"),
+                            hidden,
+                            nv,
+                            false,
+                            &mut total,
+                        )?),
+                        Some(load_mat(
+                            &dev,
+                            &split,
+                            &format!("blk.{il}.ssm_alpha.weight"),
+                            hidden,
+                            nv,
+                            false,
+                            &mut total,
+                        )?),
                     )
                 };
                 MetalMixer::Gdn(MetalGdn {
                     wqkv_z,
                     wqkv,
                     wz,
-                    conv1d: load_f32_buf(&dev, &split, &format!("blk.{il}.ssm_conv1d.weight"), cfg.ssm_conv_kernel * conv_ch, &mut total)?,
-                    dt_bias: load_f32_buf(&dev, &split, &format!("blk.{il}.ssm_dt.bias"), nv, &mut total)?,
+                    conv1d: load_f32_buf(
+                        &dev,
+                        &split,
+                        &format!("blk.{il}.ssm_conv1d.weight"),
+                        cfg.ssm_conv_kernel * conv_ch,
+                        &mut total,
+                    )?,
+                    dt_bias: load_f32_buf(
+                        &dev,
+                        &split,
+                        &format!("blk.{il}.ssm_dt.bias"),
+                        nv,
+                        &mut total,
+                    )?,
                     ssm_a: load_f32_buf(&dev, &split, &format!("blk.{il}.ssm_a"), nv, &mut total)?,
                     beta_alpha,
                     beta,
                     alpha,
-                    norm: load_f32_buf(&dev, &split, &format!("blk.{il}.ssm_norm.weight"), ssm_d, &mut total)?,
-                    out: load_mat(&dev, &split, &format!("blk.{il}.ssm_out.weight"), cfg.ssm_inner_size, hidden, false, &mut total)?,
+                    norm: load_f32_buf(
+                        &dev,
+                        &split,
+                        &format!("blk.{il}.ssm_norm.weight"),
+                        ssm_d,
+                        &mut total,
+                    )?,
+                    out: load_mat(
+                        &dev,
+                        &split,
+                        &format!("blk.{il}.ssm_out.weight"),
+                        cfg.ssm_inner_size,
+                        hidden,
+                        false,
+                        &mut total,
+                    )?,
                 })
             } else {
                 MetalMixer::Qsa(load_qsa_block(il, &mut total)?)
             };
             let moe = load_moe_block(il, &mut total)?;
-            layers.push(MetalLayer { ple, hc_attn, mixer, hc_ffn, moe });
+            layers.push(MetalLayer {
+                ple,
+                hc_attn,
+                mixer,
+                hc_ffn,
+                moe,
+            });
         }
 
-        let max_blocks = ctx_limit.checked_div(cfg.indexer_kpool).map_or(1, |q| q + 1);
+        let max_blocks = ctx_limit
+            .checked_div(cfg.indexer_kpool)
+            .map_or(1, |q| q + 1);
 
         let mtp = if load_mtp && cfg.mtp_layers > 0 {
             let il = cfg.trunk_layers;
             Some(MetalMtp {
                 layer_idx: il,
-                eh_proj: load_mat(&dev, &split, &format!("blk.{il}.nextn.eh_proj.weight"), 2 * hidden, hidden, false, &mut total)?,
-                enorm: load_f32_buf(&dev, &split, &format!("blk.{il}.nextn.enorm.weight"), hidden, &mut total)?,
-                hnorm: load_f32_buf(&dev, &split, &format!("blk.{il}.nextn.hnorm.weight"), hc_dim, &mut total)?,
+                eh_proj: load_mat(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.nextn.eh_proj.weight"),
+                    2 * hidden,
+                    hidden,
+                    false,
+                    &mut total,
+                )?,
+                enorm: load_f32_buf(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.nextn.enorm.weight"),
+                    hidden,
+                    &mut total,
+                )?,
+                hnorm: load_f32_buf(
+                    &dev,
+                    &split,
+                    &format!("blk.{il}.nextn.hnorm.weight"),
+                    hc_dim,
+                    &mut total,
+                )?,
                 hc_head: MetalHc {
-                    norm: load_f32_buf(&dev, &split, &format!("blk.{il}.nextn.hc_head_norm.weight"), hc_dim, &mut total)?,
+                    norm: load_f32_buf(
+                        &dev,
+                        &split,
+                        &format!("blk.{il}.nextn.hc_head_norm.weight"),
+                        hc_dim,
+                        &mut total,
+                    )?,
                     down_inject: None,
-                    down: Some(load_mat(&dev, &split, &format!("blk.{il}.nextn.hc_head_down.weight"), hc_dim, hc_lr, false, &mut total)?),
+                    down: Some(load_mat(
+                        &dev,
+                        &split,
+                        &format!("blk.{il}.nextn.hc_head_down.weight"),
+                        hc_dim,
+                        hc_lr,
+                        false,
+                        &mut total,
+                    )?),
                     inject: None,
-                    up: load_mat(&dev, &split, &format!("blk.{il}.nextn.hc_head_up.weight"), hc_lr, hc_dim, false, &mut total)?,
+                    up: load_mat(
+                        &dev,
+                        &split,
+                        &format!("blk.{il}.nextn.hc_head_up.weight"),
+                        hc_lr,
+                        hc_dim,
+                        false,
+                        &mut total,
+                    )?,
                 },
                 hc_attn: load_hc_block(il, "hc_attn", &mut total)?,
                 qsa: load_qsa_block(il, &mut total)?,
@@ -838,10 +1227,9 @@ impl Qwen4MetalEngine {
         let gdn_n = cfg.gdn_trunk_count();
         let qsa_n = cfg.qsa_trunk_count();
         let keep = cfg.ssm_conv_kernel.saturating_sub(1);
-        let ple_hist_elems = cfg
-            .ple
-            .as_ref()
-            .map_or(1, |p| p.conv_kernel.saturating_sub(1) * p.ngram_size * hc_dim);
+        let ple_hist_elems = cfg.ple.as_ref().map_or(1, |p| {
+            p.conv_kernel.saturating_sub(1) * p.ngram_size * hc_dim
+        });
         let d_ple_conv_hist = alloc_buf(&dev, ple_hist_elems * 4, &mut total)?;
         d_ple_conv_hist.zero()?;
 
@@ -863,8 +1251,16 @@ impl Qwen4MetalEngine {
         for _ in 0..qsa_n {
             d_qsa_k_cache.push(alloc_buf(&dev, ctx_limit * nkv * hd * 2, &mut total)?);
             d_qsa_v_cache.push(alloc_buf(&dev, ctx_limit * nkv * hd * 2, &mut total)?);
-            d_idx_k_raw.push(alloc_buf(&dev, ctx_limit * cfg.indexer_head_size * 4, &mut total)?);
-            d_idx_k_pooled.push(alloc_buf(&dev, max_blocks * cfg.indexer_head_size * 4, &mut total)?);
+            d_idx_k_raw.push(alloc_buf(
+                &dev,
+                ctx_limit * cfg.indexer_head_size * 4,
+                &mut total,
+            )?);
+            d_idx_k_pooled.push(alloc_buf(
+                &dev,
+                max_blocks * cfg.indexer_head_size * 4,
+                &mut total,
+            )?);
         }
 
         let am_blocks = vocab.div_ceil(VOCAB_CHUNK);
@@ -1124,7 +1520,9 @@ impl Qwen4MetalEngine {
             )));
         }
         if !a_host.iter().all(|v| v.is_finite()) || !b_host.iter().all(|v| v.is_finite()) {
-            return Err(bad(format!("QSA LoRA target {target:?} contains non-finite weights")));
+            return Err(bad(format!(
+                "QSA LoRA target {target:?} contains non-finite weights"
+            )));
         }
         let mut sink = 0_u64;
         let a = ZeroizingMetalBuf(upload_f32s(&self.dev, a_host, &mut sink)?);
@@ -1208,7 +1606,10 @@ impl Qwen4MetalEngine {
             .collect();
         let mut sink = 0_u64;
         for pair in &adapter.pairs {
-            let slot = self.cfg.qsa_slot(pair.layer).ok_or_else(|| bad("qsa slot"))?;
+            let slot = self
+                .cfg
+                .qsa_slot(pair.layer)
+                .ok_or_else(|| bad("qsa slot"))?;
             let a = ZeroizingMetalBuf(upload_f32s(&self.dev, &pair.a, &mut sink)?);
             let b = ZeroizingMetalBuf(upload_f32s(&self.dev, &pair.b, &mut sink)?);
             let dev_pair = MetalLoraPair {
@@ -1397,8 +1798,14 @@ impl Qwen4MetalEngine {
                     .host_raw
                     .as_ref()
                     .ok_or_else(|| bad("missing host embedding copy"))?;
-                let rb = other.row_bytes(hidden).ok_or_else(|| bad("bad emb row bytes"))?;
-                let tid = if (token_id as usize) < vocab { token_id as usize } else { 0 };
+                let rb = other
+                    .row_bytes(hidden)
+                    .ok_or_else(|| bad("bad emb row bytes"))?;
+                let tid = if (token_id as usize) < vocab {
+                    token_id as usize
+                } else {
+                    0
+                };
                 let mut row = vec![0.0_f32; hidden];
                 dequant_row(other, &raw[tid * rb..(tid + 1) * rb], hidden, &mut row)?;
                 upload_f32s_into(&self.d_tok_emb, &row)
@@ -1532,9 +1939,15 @@ impl Qwen4MetalEngine {
             threadgroup_mem: &[],
         })?;
 
-        let moe_x = if let (Some(hcfg), Some(signs)) = (&self.cfg.hadamard, &moe.hadamard_in_signs) {
+        let moe_x = if let (Some(hcfg), Some(signs)) = (&self.cfg.hadamard, &moe.hadamard_in_signs)
+        {
             let blk = hcfg.block_size.min(hidden);
-            let pf = pack_u32s(&[u32_of(hidden)?, 1, u32_of(blk)?, hadamard_flags(hcfg.sign_mode)]);
+            let pf = pack_u32s(&[
+                u32_of(hidden)?,
+                1,
+                u32_of(blk)?,
+                hadamard_flags(hcfg.sign_mode),
+            ]);
             batch.dispatch(&RawDispatch {
                 pipeline: &self.pipes[P_FWHT_MODE],
                 grid: [u32_of(hidden / blk)?, 1, 1],
@@ -1552,8 +1965,24 @@ impl Qwen4MetalEngine {
             &self.d_cur
         };
 
-        self.enc_moe_exps(batch, &moe.gate_exps, moe_x, &self.d_moe_ids, &self.d_moe_gate, k_used, false)?;
-        self.enc_moe_exps(batch, &moe.up_exps, moe_x, &self.d_moe_ids, &self.d_moe_up, k_used, false)?;
+        self.enc_moe_exps(
+            batch,
+            &moe.gate_exps,
+            moe_x,
+            &self.d_moe_ids,
+            &self.d_moe_gate,
+            k_used,
+            false,
+        )?;
+        self.enc_moe_exps(
+            batch,
+            &moe.up_exps,
+            moe_x,
+            &self.d_moe_ids,
+            &self.d_moe_up,
+            k_used,
+            false,
+        )?;
         let mid_n = u32_of(k_used * exp_ffn)?;
         batch.dispatch(&RawDispatch {
             pipeline: &self.pipes[P_MOE_SWIGLU],
@@ -1568,26 +1997,44 @@ impl Qwen4MetalEngine {
             threadgroup_mem: &[],
         })?;
 
-        let down_x = if let (Some(hcfg), Some(signs)) = (&self.cfg.hadamard, &moe.hadamard_down_signs) {
-            let blk = if exp_ffn == 512 { 512 } else { hcfg.block_size.min(exp_ffn) };
-            let pf = pack_u32s(&[u32_of(exp_ffn)?, u32_of(k_used)?, u32_of(blk)?, hadamard_flags(hcfg.sign_mode)]);
-            batch.dispatch(&RawDispatch {
-                pipeline: &self.pipes[P_FWHT_MODE],
-                grid: [u32_of(exp_ffn / blk)?, u32_of(k_used)?, 1],
-                block: [u32_of(blk / 2)?, 1, 1],
-                args: &[
-                    Arg::Buffer(&self.d_moe_mid),
-                    Arg::Buffer(signs),
-                    Arg::Buffer(&self.d_moe_mid_rot),
-                    Arg::Bytes(&pf),
-                ],
-                threadgroup_mem: &[],
-            })?;
-            &self.d_moe_mid_rot
-        } else {
-            &self.d_moe_mid
-        };
-        self.enc_moe_exps(batch, &moe.down_exps, down_x, &self.d_moe_ids, &self.d_moe_down_slots, k_used, true)?;
+        let down_x =
+            if let (Some(hcfg), Some(signs)) = (&self.cfg.hadamard, &moe.hadamard_down_signs) {
+                let blk = if exp_ffn == 512 {
+                    512
+                } else {
+                    hcfg.block_size.min(exp_ffn)
+                };
+                let pf = pack_u32s(&[
+                    u32_of(exp_ffn)?,
+                    u32_of(k_used)?,
+                    u32_of(blk)?,
+                    hadamard_flags(hcfg.sign_mode),
+                ]);
+                batch.dispatch(&RawDispatch {
+                    pipeline: &self.pipes[P_FWHT_MODE],
+                    grid: [u32_of(exp_ffn / blk)?, u32_of(k_used)?, 1],
+                    block: [u32_of(blk / 2)?, 1, 1],
+                    args: &[
+                        Arg::Buffer(&self.d_moe_mid),
+                        Arg::Buffer(signs),
+                        Arg::Buffer(&self.d_moe_mid_rot),
+                        Arg::Bytes(&pf),
+                    ],
+                    threadgroup_mem: &[],
+                })?;
+                &self.d_moe_mid_rot
+            } else {
+                &self.d_moe_mid
+            };
+        self.enc_moe_exps(
+            batch,
+            &moe.down_exps,
+            down_x,
+            &self.d_moe_ids,
+            &self.d_moe_down_slots,
+            k_used,
+            true,
+        )?;
 
         let mut has_shexp = 0_u32;
         if let (Some(gi), Some(sg), Some(su), Some(sd)) = (
@@ -1763,7 +2210,11 @@ impl Qwen4MetalEngine {
             if let (Some(ple_w), Some(ple_cfg)) = (&layer.ple, &self.cfg.ple) {
                 self.enc_matvec(&mut batch, &ple_w.key, &self.d_ple_emb, &self.d_ple_key)?;
                 self.enc_matvec(&mut batch, &ple_w.value, &self.d_ple_emb, &self.d_ple_val)?;
-                let p_gn = pack_u32s(&[u32_of(hidden)?, u32_of(hc)?, self.cfg.rms_norm_eps.to_bits()]);
+                let p_gn = pack_u32s(&[
+                    u32_of(hidden)?,
+                    u32_of(hc)?,
+                    self.cfg.rms_norm_eps.to_bits(),
+                ]);
                 batch.dispatch(&RawDispatch {
                     pipeline: &self.pipes[P_HC_NORM],
                     grid: [u32_of(hc)?, 1, 1],
@@ -1843,13 +2294,27 @@ impl Qwen4MetalEngine {
                         self.enc_matvec(&mut batch, wqkvz, &self.d_cur, &self.d_gdn_qkvz)?;
                     } else if let (Some(wqkv), Some(wz)) = (&gdn.wqkv, &gdn.wz) {
                         self.enc_matvec(&mut batch, wqkv, &self.d_cur, &self.d_gdn_qkvz)?;
-                        self.enc_matvec_off(&mut batch, wz, &self.d_cur, 0, &self.d_gdn_qkvz, conv_ch * 4)?;
+                        self.enc_matvec_off(
+                            &mut batch,
+                            wz,
+                            &self.d_cur,
+                            0,
+                            &self.d_gdn_qkvz,
+                            conv_ch * 4,
+                        )?;
                     }
                     if let Some(ref wba) = gdn.beta_alpha {
                         self.enc_matvec(&mut batch, wba, &self.d_cur, &self.d_gdn_ba)?;
                     } else if let (Some(wb), Some(wa)) = (&gdn.beta, &gdn.alpha) {
                         self.enc_matvec(&mut batch, wb, &self.d_cur, &self.d_gdn_ba)?;
-                        self.enc_matvec_off(&mut batch, wa, &self.d_cur, 0, &self.d_gdn_ba, nv * 4)?;
+                        self.enc_matvec_off(
+                            &mut batch,
+                            wa,
+                            &self.d_cur,
+                            0,
+                            &self.d_gdn_ba,
+                            nv * 4,
+                        )?;
                     }
 
                     batch.dispatch(&RawDispatch {
@@ -1935,7 +2400,8 @@ impl Qwen4MetalEngine {
                         threadgroup_mem: &[],
                     })?;
 
-                    let p_ns = pack_u32s(&[u32_of(nv)?, u32_of(ssm_d)?, self.cfg.rms_norm_eps.to_bits()]);
+                    let p_ns =
+                        pack_u32s(&[u32_of(nv)?, u32_of(ssm_d)?, self.cfg.rms_norm_eps.to_bits()]);
                     batch.dispatch(&RawDispatch {
                         pipeline: &self.pipes[P_GDN_NORM_SIG],
                         grid: [u32_of(nv)?, 1, 1],
@@ -1970,7 +2436,11 @@ impl Qwen4MetalEngine {
                         let n_blocks = total / kpool;
                         if total.is_multiple_of(kpool) {
                             let bidx = n_blocks - 1;
-                            let b_cs = compute_rope_cs(self.cfg.rope_dim, bidx * kpool, self.cfg.rope_freq_base);
+                            let b_cs = compute_rope_cs(
+                                self.cfg.rope_dim,
+                                bidx * kpool,
+                                self.cfg.rope_freq_base,
+                            );
                             let _ = batch.finish()?;
                             upload_f32s_into(&self.d_rope_cs, &b_cs)?;
                             let mut b_pool = self.dev.batch()?;
@@ -2000,7 +2470,12 @@ impl Qwen4MetalEngine {
                         }
                         let max_blocks = self.cfg.indexer_top_k / kpool;
                         if n_blocks > max_blocks {
-                            self.enc_matvec(&mut batch, &qsa.idx_q_proj, &self.d_cur, &self.d_idx_q_raw)?;
+                            self.enc_matvec(
+                                &mut batch,
+                                &qsa.idx_q_proj,
+                                &self.d_cur,
+                                &self.d_idx_q_raw,
+                            )?;
                             let p_iq = pack_u32s(&[
                                 u32_of(n_idx_h)?,
                                 u32_of(idx_dim)?,
@@ -2040,7 +2515,8 @@ impl Qwen4MetalEngine {
                             })?;
                             let _ = batch.finish()?;
                             let h_scores = download_f32s(&self.d_idx_scores, n_blocks)?;
-                            let mut ranked: Vec<(usize, f32)> = h_scores.into_iter().enumerate().collect();
+                            let mut ranked: Vec<(usize, f32)> =
+                                h_scores.into_iter().enumerate().collect();
                             ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                             let mut keep_pos = Vec::with_capacity(self.cfg.indexer_top_k + kpool);
                             for &(b, _) in ranked.iter().take(max_blocks) {
@@ -2060,11 +2536,32 @@ impl Qwen4MetalEngine {
                     }
 
                     self.enc_matvec(&mut batch, &qsa.wq, &self.d_cur, &self.d_qsa_qg)?;
-                    self.enc_lora(&mut batch, lora.q.as_ref(), &self.d_cur, &self.d_qsa_qg, hidden, nh * 2 * hd)?;
+                    self.enc_lora(
+                        &mut batch,
+                        lora.q.as_ref(),
+                        &self.d_cur,
+                        &self.d_qsa_qg,
+                        hidden,
+                        nh * 2 * hd,
+                    )?;
                     self.enc_matvec(&mut batch, &qsa.wk, &self.d_cur, &self.d_qsa_k_in)?;
-                    self.enc_lora(&mut batch, lora.k.as_ref(), &self.d_cur, &self.d_qsa_k_in, hidden, nkv * hd)?;
+                    self.enc_lora(
+                        &mut batch,
+                        lora.k.as_ref(),
+                        &self.d_cur,
+                        &self.d_qsa_k_in,
+                        hidden,
+                        nkv * hd,
+                    )?;
                     self.enc_matvec(&mut batch, &qsa.wv, &self.d_cur, &self.d_qsa_v_in)?;
-                    self.enc_lora(&mut batch, lora.v.as_ref(), &self.d_cur, &self.d_qsa_v_in, hidden, nkv * hd)?;
+                    self.enc_lora(
+                        &mut batch,
+                        lora.v.as_ref(),
+                        &self.d_cur,
+                        &self.d_qsa_v_in,
+                        hidden,
+                        nkv * hd,
+                    )?;
 
                     let p_rk = pack_u32s(&[
                         u32_of(nh)?,
@@ -2119,7 +2616,14 @@ impl Qwen4MetalEngine {
                     })?;
 
                     self.enc_matvec(&mut batch, &qsa.wo, &self.d_qsa_attn, &self.d_blk_out)?;
-                    self.enc_lora(&mut batch, lora.o.as_ref(), &self.d_qsa_attn, &self.d_blk_out, nh * hd, hidden)?;
+                    self.enc_lora(
+                        &mut batch,
+                        lora.o.as_ref(),
+                        &self.d_qsa_attn,
+                        &self.d_blk_out,
+                        nh * hd,
+                        hidden,
+                    )?;
                     qsa_slot += 1;
                 }
             }
@@ -2167,10 +2671,16 @@ impl Qwen4MetalEngine {
             return Err(bad("blk.40 MTP weights not loaded"));
         }
         if mtp_pos >= self.ctx_limit {
-            return Err(bad(format!("MTP pos {mtp_pos} >= ctx_limit {}", self.ctx_limit)));
+            return Err(bad(format!(
+                "MTP pos {mtp_pos} >= ctx_limit {}",
+                self.ctx_limit
+            )));
         }
         if (token_id as usize) >= self.cfg.vocab_size {
-            return Err(bad(format!("MTP token_id {token_id} >= vocab {}", self.cfg.vocab_size)));
+            return Err(bad(format!(
+                "MTP token_id {token_id} >= vocab {}",
+                self.cfg.vocab_size
+            )));
         }
         let hidden = self.cfg.hidden_size;
         let hc = self.cfg.hc_mult;
@@ -2203,7 +2713,11 @@ impl Qwen4MetalEngine {
             ],
             threadgroup_mem: &[],
         })?;
-        let p_hn = pack_u32s(&[u32_of(hidden)?, u32_of(hc)?, self.cfg.rms_norm_eps.to_bits()]);
+        let p_hn = pack_u32s(&[
+            u32_of(hidden)?,
+            u32_of(hc)?,
+            self.cfg.rms_norm_eps.to_bits(),
+        ]);
         batch.dispatch(&RawDispatch {
             pipeline: &self.pipes[P_HC_NORM],
             grid: [u32_of(hc)?, 1, 1],
@@ -2243,17 +2757,39 @@ impl Qwen4MetalEngine {
         self.enc_hc_mix(&mut batch, &mtp.hc_attn, true)?;
         let mut use_sel = 0_u32;
         let mut n_attend = mtp_pos + 1;
-        if kpool > 0 && self.cfg.compress_ratios.get(mtp.layer_idx).copied().unwrap_or(0) > 0 {
-            self.enc_matvec_off(&mut batch, &mtp.qsa.idx_k_proj, &self.d_cur, 0, &mtp.idx_k_raw, mtp_pos * idx_dim * 4)?;
+        if kpool > 0
+            && self
+                .cfg
+                .compress_ratios
+                .get(mtp.layer_idx)
+                .copied()
+                .unwrap_or(0)
+                > 0
+        {
+            self.enc_matvec_off(
+                &mut batch,
+                &mtp.qsa.idx_k_proj,
+                &self.d_cur,
+                0,
+                &mtp.idx_k_raw,
+                mtp_pos * idx_dim * 4,
+            )?;
             let total = mtp_pos + 1;
             let n_blocks = total / kpool;
             if total.is_multiple_of(kpool) {
                 let bidx = n_blocks - 1;
-                let b_cs = compute_rope_cs(self.cfg.rope_dim, bidx * kpool, self.cfg.rope_freq_base);
+                let b_cs =
+                    compute_rope_cs(self.cfg.rope_dim, bidx * kpool, self.cfg.rope_freq_base);
                 let _ = batch.finish()?;
                 upload_f32s_into(&self.d_rope_cs, &b_cs)?;
                 let mut bp = self.dev.batch()?;
-                let p_pool = pack_u32s(&[u32_of(idx_dim)?, u32_of(kpool)?, u32_of(bidx)?, u32_of(self.cfg.rope_dim)?, self.cfg.rms_norm_eps.to_bits()]);
+                let p_pool = pack_u32s(&[
+                    u32_of(idx_dim)?,
+                    u32_of(kpool)?,
+                    u32_of(bidx)?,
+                    u32_of(self.cfg.rope_dim)?,
+                    self.cfg.rms_norm_eps.to_bits(),
+                ]);
                 bp.dispatch(&RawDispatch {
                     pipeline: &self.pipes[P_QSA_IDX_POOL],
                     grid: [1, 1, 1],
@@ -2273,8 +2809,18 @@ impl Qwen4MetalEngine {
             }
             let max_blocks = self.cfg.indexer_top_k / kpool;
             if n_blocks > max_blocks {
-                self.enc_matvec(&mut batch, &mtp.qsa.idx_q_proj, &self.d_cur, &self.d_idx_q_raw)?;
-                let p_iq = pack_u32s(&[u32_of(n_idx_h)?, u32_of(idx_dim)?, u32_of(self.cfg.rope_dim)?, self.cfg.rms_norm_eps.to_bits()]);
+                self.enc_matvec(
+                    &mut batch,
+                    &mtp.qsa.idx_q_proj,
+                    &self.d_cur,
+                    &self.d_idx_q_raw,
+                )?;
+                let p_iq = pack_u32s(&[
+                    u32_of(n_idx_h)?,
+                    u32_of(idx_dim)?,
+                    u32_of(self.cfg.rope_dim)?,
+                    self.cfg.rms_norm_eps.to_bits(),
+                ]);
                 batch.dispatch(&RawDispatch {
                     pipeline: &self.pipes[P_QSA_IDX_Q_ROPE],
                     grid: [u32_of(n_idx_h)?, 1, 1],
@@ -2288,7 +2834,12 @@ impl Qwen4MetalEngine {
                     ],
                     threadgroup_mem: &[],
                 })?;
-                let p_sc = pack_u32s(&[u32_of(n_idx_h)?, u32_of(idx_dim)?, u32_of(n_blocks)?, (1.0_f32 / (idx_dim as f32).sqrt()).to_bits()]);
+                let p_sc = pack_u32s(&[
+                    u32_of(n_idx_h)?,
+                    u32_of(idx_dim)?,
+                    u32_of(n_blocks)?,
+                    (1.0_f32 / (idx_dim as f32).sqrt()).to_bits(),
+                ]);
                 batch.dispatch(&RawDispatch {
                     pipeline: &self.pipes[P_QSA_IDX_SCORE],
                     grid: [u32_of(n_blocks)?, 1, 1],
@@ -2325,7 +2876,14 @@ impl Qwen4MetalEngine {
         self.enc_matvec(&mut batch, &mtp.qsa.wq, &self.d_cur, &self.d_qsa_qg)?;
         self.enc_matvec(&mut batch, &mtp.qsa.wk, &self.d_cur, &self.d_qsa_k_in)?;
         self.enc_matvec(&mut batch, &mtp.qsa.wv, &self.d_cur, &self.d_qsa_v_in)?;
-        let p_rk = pack_u32s(&[u32_of(nh)?, u32_of(nkv)?, u32_of(hd)?, u32_of(self.cfg.rope_dim)?, u32_of(mtp_pos)?, self.cfg.rms_norm_eps.to_bits()]);
+        let p_rk = pack_u32s(&[
+            u32_of(nh)?,
+            u32_of(nkv)?,
+            u32_of(hd)?,
+            u32_of(self.cfg.rope_dim)?,
+            u32_of(mtp_pos)?,
+            self.cfg.rms_norm_eps.to_bits(),
+        ]);
         batch.dispatch(&RawDispatch {
             pipeline: &self.pipes[P_QSA_QGK_ROPE_KV],
             grid: [u32_of(nh + nkv)?, 1, 1],
@@ -2345,7 +2903,14 @@ impl Qwen4MetalEngine {
             ],
             threadgroup_mem: &[],
         })?;
-        let p_at = pack_u32s(&[u32_of(n_attend)?, u32_of(nh)?, u32_of(nkv)?, u32_of(hd)?, qsa_scale.to_bits(), use_sel]);
+        let p_at = pack_u32s(&[
+            u32_of(n_attend)?,
+            u32_of(nh)?,
+            u32_of(nkv)?,
+            u32_of(hd)?,
+            qsa_scale.to_bits(),
+            use_sel,
+        ]);
         batch.dispatch(&RawDispatch {
             pipeline: &self.pipes[P_QSA_ATTN_GATED],
             grid: [u32_of(nh)?, 1, 1],

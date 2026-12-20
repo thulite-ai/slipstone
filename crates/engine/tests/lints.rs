@@ -479,14 +479,8 @@ const FORBIDDING: &[(&str, &str)] = &[
         "qwen4/reference.rs",
         include_str!("../src/qwen4/reference.rs"),
     ),
-    (
-        "qwen4/ptx_ops.rs",
-        include_str!("../src/qwen4/ptx_ops.rs"),
-    ),
-    (
-        "qwen4/ptx_moe.rs",
-        include_str!("../src/qwen4/ptx_moe.rs"),
-    ),
+    ("qwen4/ptx_ops.rs", include_str!("../src/qwen4/ptx_ops.rs")),
+    ("qwen4/ptx_moe.rs", include_str!("../src/qwen4/ptx_moe.rs")),
     ("qwen4/cuda.rs", include_str!("../src/qwen4/cuda.rs")),
     ("qwen4/msl.rs", include_str!("../src/qwen4/msl.rs")),
     ("qwen4/metal.rs", include_str!("../src/qwen4/metal.rs")),

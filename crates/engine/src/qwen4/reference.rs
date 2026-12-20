@@ -455,7 +455,8 @@ impl Qwen4RefModel {
                     key: load_mat(&format!("blk.{il}.ple_key.weight"), hc_dim, hidden)?,
                     value: load_mat(&format!("blk.{il}.ple_value.weight"), hidden, hidden)?,
                     norm_key: split.read_tensor_f32(&format!("blk.{il}.ple_norm_key.weight"))?,
-                    norm_query: split.read_tensor_f32(&format!("blk.{il}.ple_norm_query.weight"))?,
+                    norm_query: split
+                        .read_tensor_f32(&format!("blk.{il}.ple_norm_query.weight"))?,
                     norm_conv: split.read_tensor_f32(&format!("blk.{il}.ple_norm_conv.weight"))?,
                     conv1d: split.read_tensor_f32(&format!("blk.{il}.ple_conv1d.weight"))?,
                 })
@@ -577,8 +578,10 @@ impl Qwen4RefModel {
                         cfg.indexer_head_size,
                         hidden,
                     )?,
-                    idx_q_norm: split.read_tensor_f32(&format!("blk.{il}.indexer.q_norm.weight"))?,
-                    idx_k_norm: split.read_tensor_f32(&format!("blk.{il}.indexer.k_norm.weight"))?,
+                    idx_q_norm: split
+                        .read_tensor_f32(&format!("blk.{il}.indexer.q_norm.weight"))?,
+                    idx_k_norm: split
+                        .read_tensor_f32(&format!("blk.{il}.indexer.k_norm.weight"))?,
                 })
             };
 
@@ -734,12 +737,20 @@ impl Qwen4RefModel {
             };
             Some(RefMtpWeights {
                 layer_idx: il,
-                eh_proj: load_mat(&format!("blk.{il}.nextn.eh_proj.weight"), hidden, 2 * hidden)?,
+                eh_proj: load_mat(
+                    &format!("blk.{il}.nextn.eh_proj.weight"),
+                    hidden,
+                    2 * hidden,
+                )?,
                 enorm: split.read_tensor_f32(&format!("blk.{il}.nextn.enorm.weight"))?,
                 hnorm: split.read_tensor_f32(&format!("blk.{il}.nextn.hnorm.weight"))?,
                 hc_head: RefHcWeights {
                     norm: split.read_tensor_f32(&format!("blk.{il}.nextn.hc_head_norm.weight"))?,
-                    down: load_mat(&format!("blk.{il}.nextn.hc_head_down.weight"), hc_lr, hc_dim)?,
+                    down: load_mat(
+                        &format!("blk.{il}.nextn.hc_head_down.weight"),
+                        hc_lr,
+                        hc_dim,
+                    )?,
                     up: load_mat(&format!("blk.{il}.nextn.hc_head_up.weight"), hc_dim, hc_lr)?,
                     inject: None,
                 },
@@ -761,8 +772,10 @@ impl Qwen4RefModel {
                         cfg.indexer_head_size,
                         hidden,
                     )?,
-                    idx_q_norm: split.read_tensor_f32(&format!("blk.{il}.indexer.q_norm.weight"))?,
-                    idx_k_norm: split.read_tensor_f32(&format!("blk.{il}.indexer.k_norm.weight"))?,
+                    idx_q_norm: split
+                        .read_tensor_f32(&format!("blk.{il}.indexer.q_norm.weight"))?,
+                    idx_k_norm: split
+                        .read_tensor_f32(&format!("blk.{il}.indexer.k_norm.weight"))?,
                 },
                 hc_ffn: load_hc_mtp("hc_ffn")?,
                 moe: RefMoeWeights {
@@ -966,12 +979,19 @@ pub fn hc_mix_ref(
 }
 
 /// Execute `build_hc_combine`: `res_hc[c, j] += block_out[j] * (2 * sigmoid(inject[c]))`.
-pub fn hc_combine_ref(res_hc: &mut [f32], block_out: &[f32], inject: &[f32], hc: usize, hidden: usize) {
+pub fn hc_combine_ref(
+    res_hc: &mut [f32],
+    block_out: &[f32],
+    inject: &[f32],
+    hc: usize,
+    hidden: usize,
+) {
     for c in 0..hc {
         let scale = 2.0 * sigmoid_f64(f64::from(inject[c]));
         let base = c * hidden;
         for j in 0..hidden {
-            res_hc[base + j] = (f64::from(res_hc[base + j]) + f64::from(block_out[j]) * scale) as f32;
+            res_hc[base + j] =
+                (f64::from(res_hc[base + j]) + f64::from(block_out[j]) * scale) as f32;
         }
     }
 }
@@ -1001,26 +1021,27 @@ impl Qwen4RefModel {
         }
 
         // Gather PLE embedding before mutating `state.tokens`.
-        let ple_emb: Option<Vec<f32>> = if let (Some(ple_cfg), Some(table)) = (&cfg.ple, &self.ple_table) {
-            let n_prev = ple_cfg.ngram_size - 1;
-            let mut prev = Vec::with_capacity(n_prev);
-            for s in 1..=n_prev {
-                if state.tokens.len() >= s {
-                    prev.push(state.tokens[state.tokens.len() - s]);
+        let ple_emb: Option<Vec<f32>> =
+            if let (Some(ple_cfg), Some(table)) = (&cfg.ple, &self.ple_table) {
+                let n_prev = ple_cfg.ngram_size - 1;
+                let mut prev = Vec::with_capacity(n_prev);
+                for s in 1..=n_prev {
+                    if state.tokens.len() >= s {
+                        prev.push(state.tokens[state.tokens.len() - s]);
+                    }
                 }
-            }
-            let mut rows = vec![0_u32; ple_cfg.n_heads];
-            ple_cfg.hash_rows(token_id, &prev, &mut rows);
-            let mut emb = vec![0.0_f32; ple_cfg.n_heads * ple_cfg.ple_dim];
-            for (h, &r) in rows.iter().enumerate() {
-                let row = r as usize;
-                let src = &table.data[row * ple_cfg.ple_dim..(row + 1) * ple_cfg.ple_dim];
-                emb[h * ple_cfg.ple_dim..(h + 1) * ple_cfg.ple_dim].copy_from_slice(src);
-            }
-            Some(emb)
-        } else {
-            None
-        };
+                let mut rows = vec![0_u32; ple_cfg.n_heads];
+                ple_cfg.hash_rows(token_id, &prev, &mut rows);
+                let mut emb = vec![0.0_f32; ple_cfg.n_heads * ple_cfg.ple_dim];
+                for (h, &r) in rows.iter().enumerate() {
+                    let row = r as usize;
+                    let src = &table.data[row * ple_cfg.ple_dim..(row + 1) * ple_cfg.ple_dim];
+                    emb[h * ple_cfg.ple_dim..(h + 1) * ple_cfg.ple_dim].copy_from_slice(src);
+                }
+                Some(emb)
+            } else {
+                None
+            };
         state.tokens.push(token_id);
 
         // Input embedding broadcast across `hc` residual streams.
@@ -1039,8 +1060,10 @@ impl Qwen4RefModel {
             if let (Some(ple_w), Some(ple_cfg), Some(emb)) = (&layer.ple, &cfg.ple, &ple_emb) {
                 let key_raw = ple_w.key.matvec(emb);
                 let val = ple_w.value.matvec(emb);
-                let key = grouped_rms_norm_ref(&key_raw, &ple_w.norm_key, hc, hidden, cfg.rms_norm_eps);
-                let query = grouped_rms_norm_ref(&res_hc, &ple_w.norm_query, hc, hidden, cfg.rms_norm_eps);
+                let key =
+                    grouped_rms_norm_ref(&key_raw, &ple_w.norm_key, hc, hidden, cfg.rms_norm_eps);
+                let query =
+                    grouped_rms_norm_ref(&res_hc, &ple_w.norm_query, hc, hidden, cfg.rms_norm_eps);
 
                 let inv_sqrt = 1.0_f64 / (hidden as f64).sqrt();
                 let mut gated = vec![0.0_f32; hc_dim];
@@ -1065,7 +1088,8 @@ impl Qwen4RefModel {
                     }
                 }
 
-                let normalized = grouped_rms_norm_ref(&gated, &ple_w.norm_conv, hc, hidden, cfg.rms_norm_eps);
+                let normalized =
+                    grouped_rms_norm_ref(&gated, &ple_w.norm_conv, hc, hidden, cfg.rms_norm_eps);
                 let kern = ple_cfg.conv_kernel;
                 let dil = ple_cfg.ngram_size;
                 let hist_len = (kern - 1) * dil;
@@ -1093,13 +1117,17 @@ impl Qwen4RefModel {
                     state.ple_conv_hist[tail..tail + hc_dim].copy_from_slice(&normalized);
                 }
                 for i in 0..hc_dim {
-                    res_hc[i] = (f64::from(res_hc[i]) + f64::from(gated[i]) + f64::from(conv_out[i])) as f32;
+                    res_hc[i] = (f64::from(res_hc[i])
+                        + f64::from(gated[i])
+                        + f64::from(conv_out[i])) as f32;
                 }
             }
 
             // Pre-mixer Hyper-Connection.
-            let (cur, attn_inject) = hc_mix_ref(&res_hc, &layer.hc_attn, hc, hidden, cfg.rms_norm_eps);
-            let attn_inject = attn_inject.ok_or_else(|| shape("qwen4 ref", "missing attn inject"))?;
+            let (cur, attn_inject) =
+                hc_mix_ref(&res_hc, &layer.hc_attn, hc, hidden, cfg.rms_norm_eps);
+            let attn_inject =
+                attn_inject.ok_or_else(|| shape("qwen4 ref", "missing attn inject"))?;
 
             let mixer_out = match &layer.mixer {
                 RefMixer::Gdn(gdn) => {
@@ -1116,7 +1144,8 @@ impl Qwen4RefModel {
             hc_combine_ref(&mut res_hc, &mixer_out, &attn_inject, hc, hidden);
 
             // Pre-MoE Hyper-Connection.
-            let (ffn_in, ffn_inject) = hc_mix_ref(&res_hc, &layer.hc_ffn, hc, hidden, cfg.rms_norm_eps);
+            let (ffn_in, ffn_inject) =
+                hc_mix_ref(&res_hc, &layer.hc_ffn, hc, hidden, cfg.rms_norm_eps);
             let ffn_inject = ffn_inject.ok_or_else(|| shape("qwen4 ref", "missing ffn inject"))?;
             let ffn_out = self.step_moe(&layer.moe, &ffn_in);
             hc_combine_ref(&mut res_hc, &ffn_out, &ffn_inject, hc, hidden);
@@ -1185,8 +1214,10 @@ impl Qwen4RefModel {
         }
 
         let (cur, attn_inject) = hc_mix_ref(&res_hc, &mtp.hc_attn, hc, hidden, cfg.rms_norm_eps);
-        let attn_inject = attn_inject.ok_or_else(|| shape("qwen4 ref", "missing mtp attn inject"))?;
-        let attn_out = self.step_qsa(&mtp.qsa, &cur, mtp_pos, mtp.layer_idx, mtp_qsa_slot, state)?;
+        let attn_inject =
+            attn_inject.ok_or_else(|| shape("qwen4 ref", "missing mtp attn inject"))?;
+        let attn_out =
+            self.step_qsa(&mtp.qsa, &cur, mtp_pos, mtp.layer_idx, mtp_qsa_slot, state)?;
         hc_combine_ref(&mut res_hc, &attn_out, &attn_inject, hc, hidden);
 
         let (ffn_in, ffn_inject) = hc_mix_ref(&res_hc, &mtp.hc_ffn, hc, hidden, cfg.rms_norm_eps);
@@ -1520,18 +1551,23 @@ impl Qwen4RefModel {
         }
         probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let topk = &probs[..k_used.min(n_exp)];
-        let sum_k: f64 = topk.iter().map(|(_, p)| *p).sum::<f64>().max(6.103_515_625e-5);
+        let sum_k: f64 = topk
+            .iter()
+            .map(|(_, p)| *p)
+            .sum::<f64>()
+            .max(6.103_515_625e-5);
         let scale = if cfg.expert_weights_scale > 0.0 {
             f64::from(cfg.expert_weights_scale)
         } else {
             1.0
         };
 
-        let moe_in: Vec<f32> = if let (Some(hcfg), Some(signs)) = (&cfg.hadamard, &w.hadamard_in_signs) {
-            fwht_ref(cur, signs, hcfg.block_size.min(hidden), hcfg.sign_mode)
-        } else {
-            cur.to_vec()
-        };
+        let moe_in: Vec<f32> =
+            if let (Some(hcfg), Some(signs)) = (&cfg.hadamard, &w.hadamard_in_signs) {
+                fwht_ref(cur, signs, hcfg.block_size.min(hidden), hcfg.sign_mode)
+            } else {
+                cur.to_vec()
+            };
 
         let mut out = vec![0.0_f64; hidden];
         for &(eid, p) in topk {
@@ -1542,8 +1578,13 @@ impl Qwen4RefModel {
             for i in 0..g.len() {
                 mid[i] = (silu_f64(f64::from(g[i])) * f64::from(u[i])) as f32;
             }
-            let down_in = if let (Some(hcfg), Some(signs)) = (&cfg.hadamard, &w.hadamard_down_signs) {
-                let blk = if mid.len() == 512 { 512 } else { hcfg.block_size };
+            let down_in = if let (Some(hcfg), Some(signs)) = (&cfg.hadamard, &w.hadamard_down_signs)
+            {
+                let blk = if mid.len() == 512 {
+                    512
+                } else {
+                    hcfg.block_size
+                };
                 fwht_ref(&mid, signs, blk, hcfg.sign_mode)
             } else {
                 mid

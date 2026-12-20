@@ -45,13 +45,9 @@ use crate::gdn::bonsai_sample::SampleParams;
 use crate::gdn::bonsai_serve::{BonsaiServeOpts, join_segments, split_inline_think};
 use crate::gdn::bonsai_tok::BonsaiTokenizer;
 use crate::inkling2::schema::AnswerGuide;
-use crate::inkling2::serve::{
-    Generated, HttpError, Model, PromptDialect, StreamSinkEvent, Turn,
-};
+use crate::inkling2::serve::{Generated, HttpError, Model, PromptDialect, StreamSinkEvent, Turn};
 use crate::lora::{LoraAdapter, LoraAdapterStore, validate_adapter_selector};
-use crate::sampling::{
-    History, SamplingOptions, compute_token_logprob, sample_guided_scores,
-};
+use crate::sampling::{History, SamplingOptions, compute_token_logprob, sample_guided_scores};
 
 const QWEN4_TOOLS_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
 const QWEN4_TOOLS_TAIL: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
@@ -412,10 +408,7 @@ pub fn render_qwen4_delta_segments(
 /// user text strictly isolated inside [`PromptSegment::Text`] (preventing control-token
 /// spoofing) and native Qwen4 effort framing (`"xhigh" | "high" | "low" | "off"`).
 #[must_use]
-pub fn render_qwen4_single_turn_segments(
-    user_prompt: &str,
-    effort: &str,
-) -> Vec<PromptSegment> {
+pub fn render_qwen4_single_turn_segments(user_prompt: &str, effort: &str) -> Vec<PromptSegment> {
     let norm = qwen4_effort_str(Some(effort));
     let mut segs = Vec::new();
     push_ctrl(&mut segs, "<|im_start|>system\nReasoning effort is set to ");
@@ -710,9 +703,9 @@ impl<B: Qwen4Backend> Qwen4ServeModel<B> {
         if self.deterministic {
             self.opts.seed.unwrap_or(0)
         } else {
-            self.opts.seed.unwrap_or_else(|| {
-                0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(self.request_counter)
-            })
+            self.opts
+                .seed
+                .unwrap_or_else(|| 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(self.request_counter))
         }
     }
 
@@ -928,9 +921,7 @@ impl<B: Qwen4Backend> Model for Qwen4ServeModel<B> {
     ) -> Result<Generated, String> {
         self.generate_cancellable(prompt, max, guide, think, &mut |ev| match ev {
             StreamSinkEvent::Poll => true,
-            StreamSinkEvent::Token(b, sp) | StreamSinkEvent::TokenLogprob(b, sp, _) => {
-                emit(b, sp)
-            }
+            StreamSinkEvent::Token(b, sp) | StreamSinkEvent::TokenLogprob(b, sp, _) => emit(b, sp),
             StreamSinkEvent::WrapBytes(b) => emit(b, Some(false)),
         })
     }
@@ -961,9 +952,8 @@ impl<B: Qwen4Backend> Model for Qwen4ServeModel<B> {
 
         let seed = self.resolve_seed();
         let (sampler, _) = self.render_opts.resolve_sampler(self.sampling, seed);
-        let need_logits = !sampler.plain_greedy()
-            || guide.is_some()
-            || self.logprobs_top_k.is_some();
+        let need_logits =
+            !sampler.plain_greedy() || guide.is_some() || self.logprobs_top_k.is_some();
 
         // Prefill prompt tokens with disconnect polling every 4 tokens.
         let mut last_arg = 0_u32;
@@ -1034,9 +1024,7 @@ impl<B: Qwen4Backend> Model for Qwen4ServeModel<B> {
             }
 
             // Pick next token (guided only after thinking closes, else sampled or greedy).
-            let chosen = if !in_think
-                && let Some(g) = guide.as_deref_mut()
-            {
+            let chosen = if !in_think && let Some(g) = guide.as_deref_mut() {
                 let lg = last_logits
                     .as_deref()
                     .ok_or_else(|| "missing logits for guided generation".to_owned())?;
@@ -1150,8 +1138,7 @@ impl<B: Qwen4Backend> Model for Qwen4ServeModel<B> {
 mod tests {
     use super::*;
     use slipstone_text::api::{
-        ToolCall, ToolCallFunction, ToolCallFunctionArguments, ToolFunction,
-        ToolFunctionParameters,
+        ToolCall, ToolCallFunction, ToolCallFunctionArguments, ToolFunction, ToolFunctionParameters,
     };
     use slipstone_text::go_json::Any;
 

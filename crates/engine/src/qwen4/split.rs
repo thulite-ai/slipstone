@@ -61,7 +61,11 @@ fn open_regular_nofollow(path: &Path) -> Result<File, Refusal> {
 }
 
 /// Resolve sibling split path `...-0000{idx+1}-of-0000{count}.gguf` from shard 0.
-fn resolve_split_path(first_path: &Path, split_idx: usize, split_count: usize) -> Result<PathBuf, Refusal> {
+fn resolve_split_path(
+    first_path: &Path,
+    split_idx: usize,
+    split_count: usize,
+) -> Result<PathBuf, Refusal> {
     let fname = first_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -183,7 +187,10 @@ impl SplitGguf {
                     tensor: info.clone(),
                 };
                 if tensors.insert(info.name().to_owned(), entry).is_some() {
-                    return Err(bad(format!("duplicate tensor {} across splits", info.name())));
+                    return Err(bad(format!(
+                        "duplicate tensor {} across splits",
+                        info.name()
+                    )));
                 }
             }
         }
@@ -383,8 +390,7 @@ impl SplitGguf {
                                     break;
                                 }
                                 let off = (ci as u64) * CHUNK_BYTES;
-                                let Ok(take) =
-                                    usize::try_from((file_len - off).min(CHUNK_BYTES))
+                                let Ok(take) = usize::try_from((file_len - off).min(CHUNK_BYTES))
                                 else {
                                     if let Ok(mut g) = first_err.lock() {
                                         let _ = g.get_or_insert(Refusal::Size);
@@ -622,12 +628,8 @@ impl SovereignEngramOverlay {
         let mut deltas = HashMap::with_capacity(count);
         for i in 0..count {
             let off = 20 + i * rec_bytes;
-            let row = u32::from_le_bytes([
-                bytes[off],
-                bytes[off + 1],
-                bytes[off + 2],
-                bytes[off + 3],
-            ]);
+            let row =
+                u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
             if (row as usize) >= max_rows {
                 return Err(bad(format!("overlay row {row} >= table rows {max_rows}")));
             }
@@ -698,7 +700,10 @@ impl std::fmt::Debug for PleTableReader {
             .field("ple_dim", &self.ple_dim)
             .field("rows", &self.rows)
             .field("scale", &self.scale)
-            .field("overlay_rows", &self.overlay.as_ref().map(SovereignEngramOverlay::len))
+            .field(
+                "overlay_rows",
+                &self.overlay.as_ref().map(SovereignEngramOverlay::len),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -716,10 +721,7 @@ impl PleTableReader {
             .checked_mul(self.ple_dim)
             .ok_or(Refusal::Size)?;
         if out.len() != want {
-            return Err(bad(format!(
-                "ple gather out len {} != {want}",
-                out.len()
-            )));
+            return Err(bad(format!("ple gather out len {} != {want}", out.len())));
         }
         let mut raw = vec![0_u8; self.row_bytes];
         for (i, &row_idx) in row_indices.iter().enumerate() {
@@ -729,7 +731,11 @@ impl PleTableReader {
             }
             let off = self
                 .base_offset
-                .checked_add((r as u64).checked_mul(self.row_bytes as u64).ok_or(Refusal::Size)?)
+                .checked_add(
+                    (r as u64)
+                        .checked_mul(self.row_bytes as u64)
+                        .ok_or(Refusal::Size)?,
+                )
                 .ok_or(Refusal::Size)?;
             #[cfg(unix)]
             self.file

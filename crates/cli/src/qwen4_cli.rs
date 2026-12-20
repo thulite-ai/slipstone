@@ -67,7 +67,14 @@ fn open_backend(
     load_mtp: bool,
     cuda_driver: Option<&Path>,
     compute_digest: bool,
-) -> Result<(slipstone_engine::qwen4::serve::Qwen4CudaBackend, u64, String), String> {
+) -> Result<
+    (
+        slipstone_engine::qwen4::serve::Qwen4CudaBackend,
+        u64,
+        String,
+    ),
+    String,
+> {
     use slipstone_engine::ffi::cuda::Cuda;
     use slipstone_engine::qwen4::cuda::Qwen4CudaEngine;
     use slipstone_engine::qwen4::serve::Qwen4CudaBackend;
@@ -102,7 +109,14 @@ fn open_backend(
     load_mtp: bool,
     _cuda_driver: Option<&Path>,
     compute_digest: bool,
-) -> Result<(slipstone_engine::qwen4::serve::Qwen4MetalBackend, u64, String), String> {
+) -> Result<
+    (
+        slipstone_engine::qwen4::serve::Qwen4MetalBackend,
+        u64,
+        String,
+    ),
+    String,
+> {
     use slipstone_engine::ffi::metal::Device;
     use slipstone_engine::qwen4::metal::Qwen4MetalEngine;
     use slipstone_engine::qwen4::serve::Qwen4MetalBackend;
@@ -132,9 +146,7 @@ pub(crate) fn dispatch(
     _out_json: Option<&str>,
     _scan_policy: ScanPolicy,
 ) -> ExitCode {
-    eprintln!(
-        "slipstone {command}: Qwen4-35B-A3B requires Linux CUDA or Apple Silicon Metal 4"
-    );
+    eprintln!("slipstone {command}: Qwen4-35B-A3B requires Linux CUDA or Apple Silicon Metal 4");
     ExitCode::from(2)
 }
 
@@ -150,7 +162,9 @@ pub(crate) fn dispatch(
         "serve" => serve_cmd(args),
         "bench" => bench_cmd(args, out_json),
         _ => {
-            eprintln!("slipstone {command}: unsupported for Qwen4-35B-A3B (use run, serve, bench, or scan)");
+            eprintln!(
+                "slipstone {command}: unsupported for Qwen4-35B-A3B (use run, serve, bench, or scan)"
+            );
             ExitCode::from(2)
         }
     }
@@ -440,7 +454,9 @@ fn serve_cmd(args: &[String]) -> ExitCode {
                     .filter(|p| p.is_finite() && (-2.0..=2.0).contains(p))
                     .map(|p| presence_penalty = p)
                     .ok_or_else(|| {
-                        format!("invalid --presence-penalty {v:?} (expected finite float in -2.0..=2.0)")
+                        format!(
+                            "invalid --presence-penalty {v:?} (expected finite float in -2.0..=2.0)"
+                        )
                     })
             }),
             "--seed" => need().and_then(|v| {

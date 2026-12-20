@@ -595,8 +595,12 @@ fn check_mat_spec(
             info.tensor.dims()
         )));
     }
-    let kind = Qwen4QuantKind::from_ggml(info.tensor.ggml_type())
-        .ok_or_else(|| bad(format!("unsupported type {:?} for {name}", info.tensor.ggml_type())))?;
+    let kind = Qwen4QuantKind::from_ggml(info.tensor.ggml_type()).ok_or_else(|| {
+        bad(format!(
+            "unsupported type {:?} for {name}",
+            info.tensor.ggml_type()
+        ))
+    })?;
     let nbytes = usize::try_from(
         info.tensor
             .bytes()
@@ -626,8 +630,12 @@ fn check_exps_spec(
             info.tensor.dims()
         )));
     }
-    let kind = Qwen4QuantKind::from_ggml(info.tensor.ggml_type())
-        .ok_or_else(|| bad(format!("unsupported type {:?} for {name}", info.tensor.ggml_type())))?;
+    let kind = Qwen4QuantKind::from_ggml(info.tensor.ggml_type()).ok_or_else(|| {
+        bad(format!(
+            "unsupported type {:?} for {name}",
+            info.tensor.ggml_type()
+        ))
+    })?;
     let rb = kind
         .row_bytes(want_cols)
         .ok_or_else(|| bad(format!("bad row width for {name}")))?;
@@ -769,12 +777,11 @@ impl Qwen4CudaEngine {
             planned_bytes.set(planned_bytes.get().saturating_add(nb as u64));
             plan.reserve(nb)
         };
-        let plan_f32 =
-            |plan: &mut DeviceArenaPlan, name: &str, n: usize| -> Result<(), Refusal> {
-                let elems = check_f32_spec(&split, name, n)?;
-                planned_bytes.set(planned_bytes.get().saturating_add((elems * 4) as u64));
-                plan.reserve_elems::<f32>(elems)
-            };
+        let plan_f32 = |plan: &mut DeviceArenaPlan, name: &str, n: usize| -> Result<(), Refusal> {
+            let elems = check_f32_spec(&split, name, n)?;
+            planned_bytes.set(planned_bytes.get().saturating_add((elems * 4) as u64));
+            plan.reserve_elems::<f32>(elems)
+        };
 
         plan_mat(&mut plan, "token_embd.weight", hidden, vocab)?;
         plan_mat(&mut plan, out_name, hidden, vocab)?;
@@ -786,10 +793,24 @@ impl Qwen4CudaEngine {
             if let Some(ref pcfg) = cfg.ple
                 && pcfg.layer == il
             {
-                plan_mat(&mut plan, &format!("blk.{il}.ple_key.weight"), hidden, hc_dim)?;
-                plan_mat(&mut plan, &format!("blk.{il}.ple_value.weight"), hidden, hidden)?;
+                plan_mat(
+                    &mut plan,
+                    &format!("blk.{il}.ple_key.weight"),
+                    hidden,
+                    hc_dim,
+                )?;
+                plan_mat(
+                    &mut plan,
+                    &format!("blk.{il}.ple_value.weight"),
+                    hidden,
+                    hidden,
+                )?;
                 plan_f32(&mut plan, &format!("blk.{il}.ple_norm_key.weight"), hc_dim)?;
-                plan_f32(&mut plan, &format!("blk.{il}.ple_norm_query.weight"), hc_dim)?;
+                plan_f32(
+                    &mut plan,
+                    &format!("blk.{il}.ple_norm_query.weight"),
+                    hc_dim,
+                )?;
                 plan_f32(&mut plan, &format!("blk.{il}.ple_norm_conv.weight"), hc_dim)?;
                 plan_f32(
                     &mut plan,
@@ -803,17 +824,37 @@ impl Qwen4CudaEngine {
                 if split.tensor(&di).is_some() {
                     plan_mat(&mut plan, &di, hc_dim, hc_lr + hc)?;
                 } else {
-                    plan_mat(&mut plan, &format!("blk.{il}.{prefix}_down.weight"), hc_dim, hc_lr)?;
-                    plan_mat(&mut plan, &format!("blk.{il}.{prefix}_inject.weight"), hc_dim, hc)?;
+                    plan_mat(
+                        &mut plan,
+                        &format!("blk.{il}.{prefix}_down.weight"),
+                        hc_dim,
+                        hc_lr,
+                    )?;
+                    plan_mat(
+                        &mut plan,
+                        &format!("blk.{il}.{prefix}_inject.weight"),
+                        hc_dim,
+                        hc,
+                    )?;
                 }
-                plan_mat(&mut plan, &format!("blk.{il}.{prefix}_up.weight"), hc_lr, hc_dim)?;
+                plan_mat(
+                    &mut plan,
+                    &format!("blk.{il}.{prefix}_up.weight"),
+                    hc_lr,
+                    hc_dim,
+                )?;
             }
             if cfg.is_recurrent[il] {
                 let qkvz = format!("blk.{il}.attn_qkv_gate.weight");
                 if split.tensor(&qkvz).is_some() {
                     plan_mat(&mut plan, &qkvz, hidden, conv_ch + cfg.ssm_inner_size)?;
                 } else {
-                    plan_mat(&mut plan, &format!("blk.{il}.attn_qkv.weight"), hidden, conv_ch)?;
+                    plan_mat(
+                        &mut plan,
+                        &format!("blk.{il}.attn_qkv.weight"),
+                        hidden,
+                        conv_ch,
+                    )?;
                     plan_mat(
                         &mut plan,
                         &format!("blk.{il}.attn_gate.weight"),
@@ -843,10 +884,30 @@ impl Qwen4CudaEngine {
                     hidden,
                 )?;
             } else {
-                plan_mat(&mut plan, &format!("blk.{il}.attn_q.weight"), hidden, nh * 2 * hd)?;
-                plan_mat(&mut plan, &format!("blk.{il}.attn_k.weight"), hidden, nkv * hd)?;
-                plan_mat(&mut plan, &format!("blk.{il}.attn_v.weight"), hidden, nkv * hd)?;
-                plan_mat(&mut plan, &format!("blk.{il}.attn_output.weight"), nh * hd, hidden)?;
+                plan_mat(
+                    &mut plan,
+                    &format!("blk.{il}.attn_q.weight"),
+                    hidden,
+                    nh * 2 * hd,
+                )?;
+                plan_mat(
+                    &mut plan,
+                    &format!("blk.{il}.attn_k.weight"),
+                    hidden,
+                    nkv * hd,
+                )?;
+                plan_mat(
+                    &mut plan,
+                    &format!("blk.{il}.attn_v.weight"),
+                    hidden,
+                    nkv * hd,
+                )?;
+                plan_mat(
+                    &mut plan,
+                    &format!("blk.{il}.attn_output.weight"),
+                    nh * hd,
+                    hidden,
+                )?;
                 plan_f32(&mut plan, &format!("blk.{il}.attn_q_norm.weight"), hd)?;
                 plan_f32(&mut plan, &format!("blk.{il}.attn_k_norm.weight"), hd)?;
                 plan_mat(
@@ -872,7 +933,12 @@ impl Qwen4CudaEngine {
                     cfg.indexer_head_size,
                 )?;
             }
-            plan_mat(&mut plan, &format!("blk.{il}.ffn_gate_inp.weight"), hidden, cfg.expert_count)?;
+            plan_mat(
+                &mut plan,
+                &format!("blk.{il}.ffn_gate_inp.weight"),
+                hidden,
+                cfg.expert_count,
+            )?;
             plan_exps(
                 &mut plan,
                 &format!("blk.{il}.ffn_gate_exps.weight"),
@@ -929,27 +995,93 @@ impl Qwen4CudaEngine {
         let want_mtp = load_mtp && cfg.mtp_layers > 0;
         let mtp_il = cfg.trunk_layers;
         if want_mtp {
-            plan_mat(&mut plan, &format!("blk.{mtp_il}.nextn.eh_proj.weight"), 2 * hidden, hidden)?;
-            plan_f32(&mut plan, &format!("blk.{mtp_il}.nextn.enorm.weight"), hidden)?;
-            plan_f32(&mut plan, &format!("blk.{mtp_il}.nextn.hnorm.weight"), hc_dim)?;
-            plan_f32(&mut plan, &format!("blk.{mtp_il}.nextn.hc_head_norm.weight"), hc_dim)?;
-            plan_mat(&mut plan, &format!("blk.{mtp_il}.nextn.hc_head_down.weight"), hc_dim, hc_lr)?;
-            plan_mat(&mut plan, &format!("blk.{mtp_il}.nextn.hc_head_up.weight"), hc_lr, hc_dim)?;
+            plan_mat(
+                &mut plan,
+                &format!("blk.{mtp_il}.nextn.eh_proj.weight"),
+                2 * hidden,
+                hidden,
+            )?;
+            plan_f32(
+                &mut plan,
+                &format!("blk.{mtp_il}.nextn.enorm.weight"),
+                hidden,
+            )?;
+            plan_f32(
+                &mut plan,
+                &format!("blk.{mtp_il}.nextn.hnorm.weight"),
+                hc_dim,
+            )?;
+            plan_f32(
+                &mut plan,
+                &format!("blk.{mtp_il}.nextn.hc_head_norm.weight"),
+                hc_dim,
+            )?;
+            plan_mat(
+                &mut plan,
+                &format!("blk.{mtp_il}.nextn.hc_head_down.weight"),
+                hc_dim,
+                hc_lr,
+            )?;
+            plan_mat(
+                &mut plan,
+                &format!("blk.{mtp_il}.nextn.hc_head_up.weight"),
+                hc_lr,
+                hc_dim,
+            )?;
             for prefix in ["hc_attn", "hc_ffn"] {
-                plan_f32(&mut plan, &format!("blk.{mtp_il}.{prefix}_norm.weight"), hc_dim)?;
+                plan_f32(
+                    &mut plan,
+                    &format!("blk.{mtp_il}.{prefix}_norm.weight"),
+                    hc_dim,
+                )?;
                 let di = format!("blk.{mtp_il}.{prefix}_down_inject.weight");
                 if split.tensor(&di).is_some() {
                     plan_mat(&mut plan, &di, hc_dim, hc_lr + hc)?;
                 } else {
-                    plan_mat(&mut plan, &format!("blk.{mtp_il}.{prefix}_down.weight"), hc_dim, hc_lr)?;
-                    plan_mat(&mut plan, &format!("blk.{mtp_il}.{prefix}_inject.weight"), hc_dim, hc)?;
+                    plan_mat(
+                        &mut plan,
+                        &format!("blk.{mtp_il}.{prefix}_down.weight"),
+                        hc_dim,
+                        hc_lr,
+                    )?;
+                    plan_mat(
+                        &mut plan,
+                        &format!("blk.{mtp_il}.{prefix}_inject.weight"),
+                        hc_dim,
+                        hc,
+                    )?;
                 }
-                plan_mat(&mut plan, &format!("blk.{mtp_il}.{prefix}_up.weight"), hc_lr, hc_dim)?;
+                plan_mat(
+                    &mut plan,
+                    &format!("blk.{mtp_il}.{prefix}_up.weight"),
+                    hc_lr,
+                    hc_dim,
+                )?;
             }
-            plan_mat(&mut plan, &format!("blk.{mtp_il}.attn_q.weight"), hidden, nh * 2 * hd)?;
-            plan_mat(&mut plan, &format!("blk.{mtp_il}.attn_k.weight"), hidden, nkv * hd)?;
-            plan_mat(&mut plan, &format!("blk.{mtp_il}.attn_v.weight"), hidden, nkv * hd)?;
-            plan_mat(&mut plan, &format!("blk.{mtp_il}.attn_output.weight"), nh * hd, hidden)?;
+            plan_mat(
+                &mut plan,
+                &format!("blk.{mtp_il}.attn_q.weight"),
+                hidden,
+                nh * 2 * hd,
+            )?;
+            plan_mat(
+                &mut plan,
+                &format!("blk.{mtp_il}.attn_k.weight"),
+                hidden,
+                nkv * hd,
+            )?;
+            plan_mat(
+                &mut plan,
+                &format!("blk.{mtp_il}.attn_v.weight"),
+                hidden,
+                nkv * hd,
+            )?;
+            plan_mat(
+                &mut plan,
+                &format!("blk.{mtp_il}.attn_output.weight"),
+                nh * hd,
+                hidden,
+            )?;
             plan_f32(&mut plan, &format!("blk.{mtp_il}.attn_q_norm.weight"), hd)?;
             plan_f32(&mut plan, &format!("blk.{mtp_il}.attn_k_norm.weight"), hd)?;
             plan_mat(
@@ -964,18 +1096,64 @@ impl Qwen4CudaEngine {
                 hidden,
                 cfg.indexer_head_size,
             )?;
-            plan_f32(&mut plan, &format!("blk.{mtp_il}.indexer.q_norm.weight"), cfg.indexer_head_size)?;
-            plan_f32(&mut plan, &format!("blk.{mtp_il}.indexer.k_norm.weight"), cfg.indexer_head_size)?;
-            plan_mat(&mut plan, &format!("blk.{mtp_il}.ffn_gate_inp.weight"), hidden, cfg.expert_count)?;
-            plan_exps(&mut plan, &format!("blk.{mtp_il}.ffn_gate_exps.weight"), hidden, cfg.expert_ffn_dim, cfg.expert_count)?;
-            plan_exps(&mut plan, &format!("blk.{mtp_il}.ffn_up_exps.weight"), hidden, cfg.expert_ffn_dim, cfg.expert_count)?;
-            plan_exps(&mut plan, &format!("blk.{mtp_il}.ffn_down_exps.weight"), cfg.expert_ffn_dim, hidden, cfg.expert_count)?;
+            plan_f32(
+                &mut plan,
+                &format!("blk.{mtp_il}.indexer.q_norm.weight"),
+                cfg.indexer_head_size,
+            )?;
+            plan_f32(
+                &mut plan,
+                &format!("blk.{mtp_il}.indexer.k_norm.weight"),
+                cfg.indexer_head_size,
+            )?;
+            plan_mat(
+                &mut plan,
+                &format!("blk.{mtp_il}.ffn_gate_inp.weight"),
+                hidden,
+                cfg.expert_count,
+            )?;
+            plan_exps(
+                &mut plan,
+                &format!("blk.{mtp_il}.ffn_gate_exps.weight"),
+                hidden,
+                cfg.expert_ffn_dim,
+                cfg.expert_count,
+            )?;
+            plan_exps(
+                &mut plan,
+                &format!("blk.{mtp_il}.ffn_up_exps.weight"),
+                hidden,
+                cfg.expert_ffn_dim,
+                cfg.expert_count,
+            )?;
+            plan_exps(
+                &mut plan,
+                &format!("blk.{mtp_il}.ffn_down_exps.weight"),
+                cfg.expert_ffn_dim,
+                hidden,
+                cfg.expert_count,
+            )?;
             let sh_inp = format!("blk.{mtp_il}.ffn_gate_inp_shexp.weight");
             if cfg.shared_expert_ffn_dim > 0 && split.tensor(&sh_inp).is_some() {
                 plan_f32(&mut plan, &sh_inp, hidden)?;
-                plan_mat(&mut plan, &format!("blk.{mtp_il}.ffn_gate_shexp.weight"), hidden, cfg.shared_expert_ffn_dim)?;
-                plan_mat(&mut plan, &format!("blk.{mtp_il}.ffn_up_shexp.weight"), hidden, cfg.shared_expert_ffn_dim)?;
-                plan_mat(&mut plan, &format!("blk.{mtp_il}.ffn_down_shexp.weight"), cfg.shared_expert_ffn_dim, hidden)?;
+                plan_mat(
+                    &mut plan,
+                    &format!("blk.{mtp_il}.ffn_gate_shexp.weight"),
+                    hidden,
+                    cfg.shared_expert_ffn_dim,
+                )?;
+                plan_mat(
+                    &mut plan,
+                    &format!("blk.{mtp_il}.ffn_up_shexp.weight"),
+                    hidden,
+                    cfg.shared_expert_ffn_dim,
+                )?;
+                plan_mat(
+                    &mut plan,
+                    &format!("blk.{mtp_il}.ffn_down_shexp.weight"),
+                    cfg.shared_expert_ffn_dim,
+                    hidden,
+                )?;
             }
             let hi = format!("blk.{mtp_il}.hadamard_moe_in.signs");
             if split.tensor(&hi).is_some() {
@@ -1021,17 +1199,23 @@ impl Qwen4CudaEngine {
                 bytes,
             })
         };
-        let upload_f32 = |arena: &mut DeviceArena, name: &str| -> Result<DeviceSlice<f32>, Refusal> {
-            let v = split.read_tensor_f32(name)?;
-            arena.upload(&v)
-        };
+        let upload_f32 =
+            |arena: &mut DeviceArena, name: &str| -> Result<DeviceSlice<f32>, Refusal> {
+                let v = split.read_tensor_f32(name)?;
+                arena.upload(&v)
+            };
 
         let tok_embd = upload_mat(&mut arena, "token_embd.weight", hidden, vocab)?;
         let output = upload_mat(&mut arena, out_name, hidden, vocab)?;
         let hc_head = DevHc {
             norm: upload_f32(&mut arena, "output_hc_norm.weight")?,
             down_inject: None,
-            down: Some(upload_mat(&mut arena, "output_hc_down.weight", hc_dim, hc_lr)?),
+            down: Some(upload_mat(
+                &mut arena,
+                "output_hc_down.weight",
+                hc_dim,
+                hc_lr,
+            )?),
             inject: None,
             up: upload_mat(&mut arena, "output_hc_up.weight", hc_lr, hc_dim)?,
         };
@@ -1042,8 +1226,18 @@ impl Qwen4CudaEngine {
                 && pcfg.layer == il
             {
                 Some(DevPle {
-                    key: upload_mat(&mut arena, &format!("blk.{il}.ple_key.weight"), hidden, hc_dim)?,
-                    value: upload_mat(&mut arena, &format!("blk.{il}.ple_value.weight"), hidden, hidden)?,
+                    key: upload_mat(
+                        &mut arena,
+                        &format!("blk.{il}.ple_key.weight"),
+                        hidden,
+                        hc_dim,
+                    )?,
+                    value: upload_mat(
+                        &mut arena,
+                        &format!("blk.{il}.ple_value.weight"),
+                        hidden,
+                        hidden,
+                    )?,
                     norm_key: upload_f32(&mut arena, &format!("blk.{il}.ple_norm_key.weight"))?,
                     norm_query: upload_f32(&mut arena, &format!("blk.{il}.ple_norm_query.weight"))?,
                     norm_conv: upload_f32(&mut arena, &format!("blk.{il}.ple_norm_conv.weight"))?,
@@ -1057,7 +1251,11 @@ impl Qwen4CudaEngine {
                 let norm = upload_f32(arena, &format!("blk.{il}.{prefix}_norm.weight"))?;
                 let di = format!("blk.{il}.{prefix}_down_inject.weight");
                 let (down_inject, down, inject) = if split.tensor(&di).is_some() {
-                    (Some(upload_mat(arena, &di, hc_dim, hc_lr + hc)?), None, None)
+                    (
+                        Some(upload_mat(arena, &di, hc_dim, hc_lr + hc)?),
+                        None,
+                        None,
+                    )
                 } else {
                     (
                         None,
@@ -1075,7 +1273,12 @@ impl Qwen4CudaEngine {
                         )?),
                     )
                 };
-                let up = upload_mat(arena, &format!("blk.{il}.{prefix}_up.weight"), hc_lr, hc_dim)?;
+                let up = upload_mat(
+                    arena,
+                    &format!("blk.{il}.{prefix}_up.weight"),
+                    hc_lr,
+                    hc_dim,
+                )?;
                 Ok(DevHc {
                     norm,
                     down_inject,
@@ -1123,12 +1326,26 @@ impl Qwen4CudaEngine {
                 let ssm_a = upload_f32(&mut arena, &format!("blk.{il}.ssm_a"))?;
                 let ba = format!("blk.{il}.ssm_beta_alpha.weight");
                 let (beta_alpha, beta, alpha) = if split.tensor(&ba).is_some() {
-                    (Some(upload_mat(&mut arena, &ba, hidden, 2 * nv)?), None, None)
+                    (
+                        Some(upload_mat(&mut arena, &ba, hidden, 2 * nv)?),
+                        None,
+                        None,
+                    )
                 } else {
                     (
                         None,
-                        Some(upload_mat(&mut arena, &format!("blk.{il}.ssm_beta.weight"), hidden, nv)?),
-                        Some(upload_mat(&mut arena, &format!("blk.{il}.ssm_alpha.weight"), hidden, nv)?),
+                        Some(upload_mat(
+                            &mut arena,
+                            &format!("blk.{il}.ssm_beta.weight"),
+                            hidden,
+                            nv,
+                        )?),
+                        Some(upload_mat(
+                            &mut arena,
+                            &format!("blk.{il}.ssm_alpha.weight"),
+                            hidden,
+                            nv,
+                        )?),
                     )
                 };
                 let norm = upload_f32(&mut arena, &format!("blk.{il}.ssm_norm.weight"))?;
@@ -1153,10 +1370,30 @@ impl Qwen4CudaEngine {
                 })
             } else {
                 DevMixer::Qsa(DevQsa {
-                    wq: upload_mat(&mut arena, &format!("blk.{il}.attn_q.weight"), hidden, nh * 2 * hd)?,
-                    wk: upload_mat(&mut arena, &format!("blk.{il}.attn_k.weight"), hidden, nkv * hd)?,
-                    wv: upload_mat(&mut arena, &format!("blk.{il}.attn_v.weight"), hidden, nkv * hd)?,
-                    wo: upload_mat(&mut arena, &format!("blk.{il}.attn_output.weight"), nh * hd, hidden)?,
+                    wq: upload_mat(
+                        &mut arena,
+                        &format!("blk.{il}.attn_q.weight"),
+                        hidden,
+                        nh * 2 * hd,
+                    )?,
+                    wk: upload_mat(
+                        &mut arena,
+                        &format!("blk.{il}.attn_k.weight"),
+                        hidden,
+                        nkv * hd,
+                    )?,
+                    wv: upload_mat(
+                        &mut arena,
+                        &format!("blk.{il}.attn_v.weight"),
+                        hidden,
+                        nkv * hd,
+                    )?,
+                    wo: upload_mat(
+                        &mut arena,
+                        &format!("blk.{il}.attn_output.weight"),
+                        nh * hd,
+                        hidden,
+                    )?,
                     q_norm: upload_f32(&mut arena, &format!("blk.{il}.attn_q_norm.weight"))?,
                     k_norm: upload_f32(&mut arena, &format!("blk.{il}.attn_k_norm.weight"))?,
                     idx_q_proj: upload_mat(
@@ -1269,10 +1506,9 @@ impl Qwen4CudaEngine {
         let gdn_n = cfg.gdn_trunk_count();
         let qsa_n = cfg.qsa_trunk_count();
         let keep = cfg.ssm_conv_kernel.saturating_sub(1);
-        let ple_hist_elems = cfg
-            .ple
-            .as_ref()
-            .map_or(1, |p| (p.conv_kernel.saturating_sub(1)) * p.ngram_size * hc_dim);
+        let ple_hist_elems = cfg.ple.as_ref().map_or(1, |p| {
+            (p.conv_kernel.saturating_sub(1)) * p.ngram_size * hc_dim
+        });
         let d_ple_conv_hist = DeviceSlice::<f32>::zeroed(ctx, ple_hist_elems)?;
 
         let mut d_gdn_conv_hist = Vec::with_capacity(gdn_n);
@@ -1281,68 +1517,189 @@ impl Qwen4CudaEngine {
             d_gdn_conv_hist.push(DeviceSlice::<f32>::zeroed(ctx, keep * conv_ch)?);
             d_gdn_state.push(DeviceSlice::<f32>::zeroed(ctx, nv * ssm_d * ssm_d)?);
         }
-        let max_blocks = ctx_limit.checked_div(cfg.indexer_kpool).map_or(1, |q| q + 1);
+        let max_blocks = ctx_limit
+            .checked_div(cfg.indexer_kpool)
+            .map_or(1, |q| q + 1);
 
         let mtp = if want_mtp {
             let load_mtp_hc = |arena: &mut DeviceArena, prefix: &str| -> Result<DevHc, Refusal> {
                 let norm = upload_f32(arena, &format!("blk.{mtp_il}.{prefix}_norm.weight"))?;
                 let di = format!("blk.{mtp_il}.{prefix}_down_inject.weight");
                 let (down_inject, down, inject) = if split.tensor(&di).is_some() {
-                    (Some(upload_mat(arena, &di, hc_dim, hc_lr + hc)?), None, None)
+                    (
+                        Some(upload_mat(arena, &di, hc_dim, hc_lr + hc)?),
+                        None,
+                        None,
+                    )
                 } else {
                     (
                         None,
-                        Some(upload_mat(arena, &format!("blk.{mtp_il}.{prefix}_down.weight"), hc_dim, hc_lr)?),
-                        Some(upload_mat(arena, &format!("blk.{mtp_il}.{prefix}_inject.weight"), hc_dim, hc)?),
+                        Some(upload_mat(
+                            arena,
+                            &format!("blk.{mtp_il}.{prefix}_down.weight"),
+                            hc_dim,
+                            hc_lr,
+                        )?),
+                        Some(upload_mat(
+                            arena,
+                            &format!("blk.{mtp_il}.{prefix}_inject.weight"),
+                            hc_dim,
+                            hc,
+                        )?),
                     )
                 };
-                let up = upload_mat(arena, &format!("blk.{mtp_il}.{prefix}_up.weight"), hc_lr, hc_dim)?;
-                Ok(DevHc { norm, down_inject, down, inject, up })
+                let up = upload_mat(
+                    arena,
+                    &format!("blk.{mtp_il}.{prefix}_up.weight"),
+                    hc_lr,
+                    hc_dim,
+                )?;
+                Ok(DevHc {
+                    norm,
+                    down_inject,
+                    down,
+                    inject,
+                    up,
+                })
             };
-            let eh_proj = upload_mat(&mut arena, &format!("blk.{mtp_il}.nextn.eh_proj.weight"), 2 * hidden, hidden)?;
+            let eh_proj = upload_mat(
+                &mut arena,
+                &format!("blk.{mtp_il}.nextn.eh_proj.weight"),
+                2 * hidden,
+                hidden,
+            )?;
             let enorm = upload_f32(&mut arena, &format!("blk.{mtp_il}.nextn.enorm.weight"))?;
             let hnorm = upload_f32(&mut arena, &format!("blk.{mtp_il}.nextn.hnorm.weight"))?;
             let mtp_hc_head = DevHc {
-                norm: upload_f32(&mut arena, &format!("blk.{mtp_il}.nextn.hc_head_norm.weight"))?,
+                norm: upload_f32(
+                    &mut arena,
+                    &format!("blk.{mtp_il}.nextn.hc_head_norm.weight"),
+                )?,
                 down_inject: None,
-                down: Some(upload_mat(&mut arena, &format!("blk.{mtp_il}.nextn.hc_head_down.weight"), hc_dim, hc_lr)?),
+                down: Some(upload_mat(
+                    &mut arena,
+                    &format!("blk.{mtp_il}.nextn.hc_head_down.weight"),
+                    hc_dim,
+                    hc_lr,
+                )?),
                 inject: None,
-                up: upload_mat(&mut arena, &format!("blk.{mtp_il}.nextn.hc_head_up.weight"), hc_lr, hc_dim)?,
+                up: upload_mat(
+                    &mut arena,
+                    &format!("blk.{mtp_il}.nextn.hc_head_up.weight"),
+                    hc_lr,
+                    hc_dim,
+                )?,
             };
             let hc_attn = load_mtp_hc(&mut arena, "hc_attn")?;
             let hc_ffn = load_mtp_hc(&mut arena, "hc_ffn")?;
             let qsa = DevQsa {
-                wq: upload_mat(&mut arena, &format!("blk.{mtp_il}.attn_q.weight"), hidden, nh * 2 * hd)?,
-                wk: upload_mat(&mut arena, &format!("blk.{mtp_il}.attn_k.weight"), hidden, nkv * hd)?,
-                wv: upload_mat(&mut arena, &format!("blk.{mtp_il}.attn_v.weight"), hidden, nkv * hd)?,
-                wo: upload_mat(&mut arena, &format!("blk.{mtp_il}.attn_output.weight"), nh * hd, hidden)?,
+                wq: upload_mat(
+                    &mut arena,
+                    &format!("blk.{mtp_il}.attn_q.weight"),
+                    hidden,
+                    nh * 2 * hd,
+                )?,
+                wk: upload_mat(
+                    &mut arena,
+                    &format!("blk.{mtp_il}.attn_k.weight"),
+                    hidden,
+                    nkv * hd,
+                )?,
+                wv: upload_mat(
+                    &mut arena,
+                    &format!("blk.{mtp_il}.attn_v.weight"),
+                    hidden,
+                    nkv * hd,
+                )?,
+                wo: upload_mat(
+                    &mut arena,
+                    &format!("blk.{mtp_il}.attn_output.weight"),
+                    nh * hd,
+                    hidden,
+                )?,
                 q_norm: upload_f32(&mut arena, &format!("blk.{mtp_il}.attn_q_norm.weight"))?,
                 k_norm: upload_f32(&mut arena, &format!("blk.{mtp_il}.attn_k_norm.weight"))?,
-                idx_q_proj: upload_mat(&mut arena, &format!("blk.{mtp_il}.indexer.q_proj.weight"), hidden, cfg.indexer_n_head * cfg.indexer_head_size)?,
-                idx_k_proj: upload_mat(&mut arena, &format!("blk.{mtp_il}.indexer.k_proj.weight"), hidden, cfg.indexer_head_size)?,
+                idx_q_proj: upload_mat(
+                    &mut arena,
+                    &format!("blk.{mtp_il}.indexer.q_proj.weight"),
+                    hidden,
+                    cfg.indexer_n_head * cfg.indexer_head_size,
+                )?,
+                idx_k_proj: upload_mat(
+                    &mut arena,
+                    &format!("blk.{mtp_il}.indexer.k_proj.weight"),
+                    hidden,
+                    cfg.indexer_head_size,
+                )?,
                 idx_q_norm: upload_f32(&mut arena, &format!("blk.{mtp_il}.indexer.q_norm.weight"))?,
                 idx_k_norm: upload_f32(&mut arena, &format!("blk.{mtp_il}.indexer.k_norm.weight"))?,
             };
-            let router = upload_mat(&mut arena, &format!("blk.{mtp_il}.ffn_gate_inp.weight"), hidden, cfg.expert_count)?;
-            let gate_exps = upload_exps(&mut arena, &format!("blk.{mtp_il}.ffn_gate_exps.weight"), hidden, cfg.expert_ffn_dim, cfg.expert_count)?;
-            let up_exps = upload_exps(&mut arena, &format!("blk.{mtp_il}.ffn_up_exps.weight"), hidden, cfg.expert_ffn_dim, cfg.expert_count)?;
-            let down_exps = upload_exps(&mut arena, &format!("blk.{mtp_il}.ffn_down_exps.weight"), cfg.expert_ffn_dim, hidden, cfg.expert_count)?;
+            let router = upload_mat(
+                &mut arena,
+                &format!("blk.{mtp_il}.ffn_gate_inp.weight"),
+                hidden,
+                cfg.expert_count,
+            )?;
+            let gate_exps = upload_exps(
+                &mut arena,
+                &format!("blk.{mtp_il}.ffn_gate_exps.weight"),
+                hidden,
+                cfg.expert_ffn_dim,
+                cfg.expert_count,
+            )?;
+            let up_exps = upload_exps(
+                &mut arena,
+                &format!("blk.{mtp_il}.ffn_up_exps.weight"),
+                hidden,
+                cfg.expert_ffn_dim,
+                cfg.expert_count,
+            )?;
+            let down_exps = upload_exps(
+                &mut arena,
+                &format!("blk.{mtp_il}.ffn_down_exps.weight"),
+                cfg.expert_ffn_dim,
+                hidden,
+                cfg.expert_count,
+            )?;
             let sh_inp_n = format!("blk.{mtp_il}.ffn_gate_inp_shexp.weight");
             let (shexp_gate_inp, shexp_gate, shexp_up, shexp_down) =
                 if cfg.shared_expert_ffn_dim > 0 && split.tensor(&sh_inp_n).is_some() {
                     (
                         Some(upload_f32(&mut arena, &sh_inp_n)?),
-                        Some(upload_mat(&mut arena, &format!("blk.{mtp_il}.ffn_gate_shexp.weight"), hidden, cfg.shared_expert_ffn_dim)?),
-                        Some(upload_mat(&mut arena, &format!("blk.{mtp_il}.ffn_up_shexp.weight"), hidden, cfg.shared_expert_ffn_dim)?),
-                        Some(upload_mat(&mut arena, &format!("blk.{mtp_il}.ffn_down_shexp.weight"), cfg.shared_expert_ffn_dim, hidden)?),
+                        Some(upload_mat(
+                            &mut arena,
+                            &format!("blk.{mtp_il}.ffn_gate_shexp.weight"),
+                            hidden,
+                            cfg.shared_expert_ffn_dim,
+                        )?),
+                        Some(upload_mat(
+                            &mut arena,
+                            &format!("blk.{mtp_il}.ffn_up_shexp.weight"),
+                            hidden,
+                            cfg.shared_expert_ffn_dim,
+                        )?),
+                        Some(upload_mat(
+                            &mut arena,
+                            &format!("blk.{mtp_il}.ffn_down_shexp.weight"),
+                            cfg.shared_expert_ffn_dim,
+                            hidden,
+                        )?),
                     )
                 } else {
                     (None, None, None, None)
                 };
             let hi = format!("blk.{mtp_il}.hadamard_moe_in.signs");
-            let hadamard_in_signs = if split.tensor(&hi).is_some() { Some(upload_f32(&mut arena, &hi)?) } else { None };
+            let hadamard_in_signs = if split.tensor(&hi).is_some() {
+                Some(upload_f32(&mut arena, &hi)?)
+            } else {
+                None
+            };
             let hd_s = format!("blk.{mtp_il}.hadamard_moe_down.signs");
-            let hadamard_down_signs = if split.tensor(&hd_s).is_some() { Some(upload_f32(&mut arena, &hd_s)?) } else { None };
+            let hadamard_down_signs = if split.tensor(&hd_s).is_some() {
+                Some(upload_f32(&mut arena, &hd_s)?)
+            } else {
+                None
+            };
             Some(DevMtp {
                 layer_idx: mtp_il,
                 eh_proj,
@@ -1669,7 +2026,10 @@ impl Qwen4CudaEngine {
             .map(|_| DevQsaLora::default())
             .collect();
         for pair in &adapter.pairs {
-            let slot = self.cfg.qsa_slot(pair.layer).ok_or_else(|| bad("qsa slot"))?;
+            let slot = self
+                .cfg
+                .qsa_slot(pair.layer)
+                .ok_or_else(|| bad("qsa slot"))?;
             let a = ZeroizingDevF32(DeviceSlice::upload(&self.ctx, &pair.a)?);
             let b = ZeroizingDevF32(DeviceSlice::upload(&self.ctx, &pair.b)?);
             let dev = DevLoraPair {
@@ -1729,7 +2089,9 @@ impl Qwen4CudaEngine {
             )));
         }
         if !a_host.iter().all(|v| v.is_finite()) || !b_host.iter().all(|v| v.is_finite()) {
-            return Err(bad(format!("QSA LoRA target {target:?} contains non-finite weights")));
+            return Err(bad(format!(
+                "QSA LoRA target {target:?} contains non-finite weights"
+            )));
         }
         let a = ZeroizingDevF32(DeviceSlice::upload(ctx, a_host)?);
         let b = ZeroizingDevF32(DeviceSlice::upload(ctx, b_host)?);
@@ -1757,27 +2119,57 @@ impl Qwen4CudaEngine {
             Qwen4QuantKind::F32 => self.ops_fn[OP_F32_GEMV].launch_dims(
                 Some(&self.stream),
                 LaunchDims::linear(rows, 32),
-                &[w.bytes.arg(), x.arg(), y.arg(), Arg::U32(rows), Arg::U32(cols)],
+                &[
+                    w.bytes.arg(),
+                    x.arg(),
+                    y.arg(),
+                    Arg::U32(rows),
+                    Arg::U32(cols),
+                ],
             ),
             Qwen4QuantKind::Q4K => self.nb_quant_fn[NB_GEMV_Q4K].launch_dims(
                 Some(&self.stream),
                 LaunchDims::linear(rows.div_ceil(4), 128),
-                &[w.bytes.arg(), x.arg(), y.arg(), Arg::U32(rows), Arg::U32(cols)],
+                &[
+                    w.bytes.arg(),
+                    x.arg(),
+                    y.arg(),
+                    Arg::U32(rows),
+                    Arg::U32(cols),
+                ],
             ),
             Qwen4QuantKind::Q5K => self.nb_quant_fn[NB_GEMV_Q5K].launch_dims(
                 Some(&self.stream),
                 LaunchDims::linear(rows.div_ceil(4), 128),
-                &[w.bytes.arg(), x.arg(), y.arg(), Arg::U32(rows), Arg::U32(cols)],
+                &[
+                    w.bytes.arg(),
+                    x.arg(),
+                    y.arg(),
+                    Arg::U32(rows),
+                    Arg::U32(cols),
+                ],
             ),
             Qwen4QuantKind::Q6K => self.nb_quant_fn[NB_GEMV_Q6K].launch_dims(
                 Some(&self.stream),
                 LaunchDims::linear(rows.div_ceil(4), 128),
-                &[w.bytes.arg(), x.arg(), y.arg(), Arg::U32(rows), Arg::U32(cols)],
+                &[
+                    w.bytes.arg(),
+                    x.arg(),
+                    y.arg(),
+                    Arg::U32(rows),
+                    Arg::U32(cols),
+                ],
             ),
             Qwen4QuantKind::Q8_0 => self.nb_quant_fn[NB_GEMV_Q8_0].launch_dims(
                 Some(&self.stream),
                 LaunchDims::linear(rows.div_ceil(4), 128),
-                &[w.bytes.arg(), x.arg(), y.arg(), Arg::U32(rows), Arg::U32(cols)],
+                &[
+                    w.bytes.arg(),
+                    x.arg(),
+                    y.arg(),
+                    Arg::U32(rows),
+                    Arg::U32(cols),
+                ],
             ),
             Qwen4QuantKind::F16 => self.nb_quant_fn[NB_GEMM_F16].launch_dims(
                 Some(&self.stream),
@@ -2401,7 +2793,8 @@ impl Qwen4CudaEngine {
                     let mut use_sel = 0_u32;
                     let mut n_attend = pos + 1;
                     if kpool > 0 && self.cfg.compress_ratios[il] > 0 {
-                        let k_raw_slot = self.d_idx_k_raw[qsa_slot].subslice(pos * idx_dim, idx_dim)?;
+                        let k_raw_slot =
+                            self.d_idx_k_raw[qsa_slot].subslice(pos * idx_dim, idx_dim)?;
                         self.launch_matvec(&qsa.idx_k_proj, &self.d_cur, &k_raw_slot)?;
                         let total = pos + 1;
                         let n_blocks = total / kpool;
@@ -2463,9 +2856,9 @@ impl Qwen4CudaEngine {
                                     Arg::F32(1.0_f32 / (idx_dim as f32).sqrt()),
                                 ],
                             )?;
-                            let h_scores = self
-                                .d_idx_scores
-                                .read_words_range_on(&self.stream, 0, n_blocks)?;
+                            let h_scores =
+                                self.d_idx_scores
+                                    .read_words_range_on(&self.stream, 0, n_blocks)?;
                             let mut ranked: Vec<(usize, f32)> =
                                 h_scores.into_iter().enumerate().collect();
                             ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -2830,7 +3223,10 @@ impl Qwen4CudaEngine {
             return Err(bad("blk.40 MTP weights not loaded"));
         }
         if mtp_pos >= self.ctx_limit {
-            return Err(bad(format!("MTP pos {mtp_pos} >= ctx_limit {}", self.ctx_limit)));
+            return Err(bad(format!(
+                "MTP pos {mtp_pos} >= ctx_limit {}",
+                self.ctx_limit
+            )));
         }
         if (token_id as usize) >= self.cfg.vocab_size {
             return Err(bad(format!("MTP token_id {token_id} >= vocab")));
@@ -2904,14 +3300,23 @@ impl Qwen4CudaEngine {
 
         let mut use_sel = 0_u32;
         let mut n_attend = mtp_pos + 1;
-        if kpool > 0 && self.cfg.compress_ratios.get(mtp.layer_idx).copied().unwrap_or(0) > 0 {
+        if kpool > 0
+            && self
+                .cfg
+                .compress_ratios
+                .get(mtp.layer_idx)
+                .copied()
+                .unwrap_or(0)
+                > 0
+        {
             let k_raw_slot = mtp.idx_k_raw.subslice(mtp_pos * idx_dim, idx_dim)?;
             self.launch_matvec(&mtp.qsa.idx_k_proj, &self.d_cur, &k_raw_slot)?;
             let total = mtp_pos + 1;
             let n_blocks = total / kpool;
             if total.is_multiple_of(kpool) {
                 let bidx = n_blocks - 1;
-                let b_cs = compute_rope_cs(self.cfg.rope_dim, bidx * kpool, self.cfg.rope_freq_base);
+                let b_cs =
+                    compute_rope_cs(self.cfg.rope_dim, bidx * kpool, self.cfg.rope_freq_base);
                 self.stream.synchronize()?;
                 self.d_rope_cs.write_prefix_words(&b_cs)?;
                 self.ops_fn[OP_QSA_IDX_POOL].launch_dims(
@@ -2963,7 +3368,9 @@ impl Qwen4CudaEngine {
                         Arg::F32(1.0_f32 / (idx_dim as f32).sqrt()),
                     ],
                 )?;
-                let h_scores = self.d_idx_scores.read_words_range_on(&self.stream, 0, n_blocks)?;
+                let h_scores = self
+                    .d_idx_scores
+                    .read_words_range_on(&self.stream, 0, n_blocks)?;
                 let mut ranked: Vec<(usize, f32)> = h_scores.into_iter().enumerate().collect();
                 ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 let mut keep_pos = Vec::with_capacity(self.cfg.indexer_top_k + kpool);
@@ -3083,8 +3490,22 @@ impl Qwen4CudaEngine {
             } else {
                 &self.d_cur
             };
-        self.launch_moe_exps(&mtp.moe.gate_exps, mtp_moe_x_in, &self.d_moe_ids, &self.d_moe_gate, k_used, false)?;
-        self.launch_moe_exps(&mtp.moe.up_exps, mtp_moe_x_in, &self.d_moe_ids, &self.d_moe_up, k_used, false)?;
+        self.launch_moe_exps(
+            &mtp.moe.gate_exps,
+            mtp_moe_x_in,
+            &self.d_moe_ids,
+            &self.d_moe_gate,
+            k_used,
+            false,
+        )?;
+        self.launch_moe_exps(
+            &mtp.moe.up_exps,
+            mtp_moe_x_in,
+            &self.d_moe_ids,
+            &self.d_moe_up,
+            k_used,
+            false,
+        )?;
         let mid_elems = u32_of(k_used * exp_ffn)?;
         self.ops_fn[OP_MOE_SWIGLU].launch_dims(
             Some(&self.stream),
@@ -3134,7 +3555,14 @@ impl Qwen4CudaEngine {
             } else {
                 &self.d_moe_mid
             };
-        self.launch_moe_exps(&mtp.moe.down_exps, mtp_down_x_in, &self.d_moe_ids, &self.d_moe_down_slots, k_used, true)?;
+        self.launch_moe_exps(
+            &mtp.moe.down_exps,
+            mtp_down_x_in,
+            &self.d_moe_ids,
+            &self.d_moe_down_slots,
+            k_used,
+            true,
+        )?;
         let mut has_shexp = 0_u32;
         if let (Some(gi), Some(sg), Some(su), Some(sd)) = (
             &mtp.moe.shexp_gate_inp,

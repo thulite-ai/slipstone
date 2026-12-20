@@ -356,21 +356,21 @@ impl Qwen4Config {
             return Err(bad("QSA indexer parameters must be non-zero"));
         }
 
-        let compress_ratios: Vec<usize> =
-            if g.meta("qwen4exp.attention.compress_ratios").is_some() {
-                let arr = meta_u64_vec(split, "qwen4exp.attention.compress_ratios")?;
-                if arr.len() != block_count {
-                    return Err(bad(format!(
-                        "attention.compress_ratios len {} != {block_count}",
-                        arr.len()
-                    )));
-                }
-                arr.into_iter()
-                    .map(|v| usize::try_from(v).map_err(|_| bad("compress_ratio overflow")))
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                vec![0; block_count]
-            };
+        let compress_ratios: Vec<usize> = if g.meta("qwen4exp.attention.compress_ratios").is_some()
+        {
+            let arr = meta_u64_vec(split, "qwen4exp.attention.compress_ratios")?;
+            if arr.len() != block_count {
+                return Err(bad(format!(
+                    "attention.compress_ratios len {} != {block_count}",
+                    arr.len()
+                )));
+            }
+            arr.into_iter()
+                .map(|v| usize::try_from(v).map_err(|_| bad("compress_ratio overflow")))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            vec![0; block_count]
+        };
         let mut indexer_kpool = 0_usize;
         for &r in &compress_ratios {
             if r == 0 {
@@ -383,8 +383,7 @@ impl Qwen4Config {
             }
             indexer_kpool = r;
         }
-        if indexer_kpool == 1
-            || (indexer_kpool > 0 && !indexer_top_k.is_multiple_of(indexer_kpool))
+        if indexer_kpool == 1 || (indexer_kpool > 0 && !indexer_top_k.is_multiple_of(indexer_kpool))
         {
             return Err(bad(format!(
                 "invalid QSA compress_ratio={indexer_kpool} for top_k={indexer_top_k}"
@@ -414,8 +413,7 @@ impl Qwen4Config {
             let image_token_id = if g.meta("qwen4exp.ple.image_token_id").is_some() {
                 let raw = meta_uint(g, "qwen4exp.ple.image_token_id")
                     .ok_or_else(|| bad("malformed qwen4exp.ple.image_token_id"))?;
-                let v = u32::try_from(raw)
-                    .map_err(|_| bad("ple.image_token_id overflow"))?;
+                let v = u32::try_from(raw).map_err(|_| bad("ple.image_token_id overflow"))?;
                 if v == 0 { eos_token_id } else { v }
             } else {
                 eos_token_id
@@ -452,7 +450,8 @@ impl Qwen4Config {
                 let end = off
                     .checked_add(vs)
                     .ok_or_else(|| bad(format!("PLE head {h} offset+vocab overflow")))?;
-                if vs == 0 || off > i32::MAX as u64 || vs > i32::MAX as u64 || end > i32::MAX as u64 {
+                if vs == 0 || off > i32::MAX as u64 || vs > i32::MAX as u64 || end > i32::MAX as u64
+                {
                     return Err(bad(format!("PLE head {h} range out of i32 bounds")));
                 }
                 head_offsets.push(off as u32);
@@ -480,8 +479,8 @@ impl Qwen4Config {
         let hadamard = if g.meta("prism.hadamard.block_size").is_some() {
             let bs_raw = meta_uint(g, "prism.hadamard.block_size")
                 .ok_or_else(|| bad("malformed prism.hadamard.block_size"))?;
-            let bs = usize::try_from(bs_raw)
-                .map_err(|_| bad("prism.hadamard.block_size overflow"))?;
+            let bs =
+                usize::try_from(bs_raw).map_err(|_| bad("prism.hadamard.block_size overflow"))?;
             let mode = if g.meta("prism.hadamard.sign_mode").is_some() {
                 match g.meta_str("prism.hadamard.sign_mode") {
                     Some("identity") => HadamardSignMode::Identity,
@@ -566,7 +565,9 @@ impl Qwen4Config {
             || self.is_recurrent.len() != self.block_count
             || self.compress_ratios.len() != self.block_count
         {
-            return Err(bad("invalid trunk_layers / mtp_layers / layer vector length"));
+            return Err(bad(
+                "invalid trunk_layers / mtp_layers / layer vector length",
+            ));
         }
         if self.hidden_size == 0 || self.vocab_size == 0 || self.context_length == 0 {
             return Err(bad("zero hidden_size, vocab_size, or context_length"));
@@ -672,7 +673,9 @@ impl Qwen4Config {
         }
         if let Some(ref hcfg) = self.hadamard {
             if hcfg.block_size != 512 && hcfg.block_size != 1024 {
-                return Err(bad("unsupported hadamard block_size (expected 512 or 1024)"));
+                return Err(bad(
+                    "unsupported hadamard block_size (expected 512 or 1024)",
+                ));
             }
             let in_blk = hcfg.block_size.min(self.hidden_size);
             if (in_blk != 512 && in_blk != 1024) || !self.hidden_size.is_multiple_of(in_blk) {
@@ -680,7 +683,8 @@ impl Qwen4Config {
             }
             if self.expert_ffn_dim > 0 {
                 let dn_blk = hcfg.block_size.min(self.expert_ffn_dim);
-                if (dn_blk != 512 && dn_blk != 1024) || !self.expert_ffn_dim.is_multiple_of(dn_blk) {
+                if (dn_blk != 512 && dn_blk != 1024) || !self.expert_ffn_dim.is_multiple_of(dn_blk)
+                {
                     return Err(bad("expert_ffn_dim incompatible with hadamard block_size"));
                 }
             }
@@ -726,12 +730,7 @@ impl Qwen4Config {
         if layer >= self.trunk_layers || self.is_recurrent[layer] {
             return None;
         }
-        Some(
-            self.is_recurrent[..layer]
-                .iter()
-                .filter(|&&r| !r)
-                .count(),
-        )
+        Some(self.is_recurrent[..layer].iter().filter(|&&r| !r).count())
     }
 
     /// Map a trunk layer index to its dense GDN recurrent slot (`0..gdn_trunk_count()`).

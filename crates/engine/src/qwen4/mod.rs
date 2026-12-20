@@ -99,7 +99,11 @@ mod tests {
             248_045, 846, 198, 3710, 369, 279, 6511, 314, 9338, 30, 21134, 303, 799, 2716, 11316,
             13, 248_046, 198, 248_045, 74455, 198, 248_068, 271, 248_069, 271,
         ];
-        assert_eq!(got.as_slice(), expected, "Qwen4 tokenizer mismatch vs llama.cpp");
+        assert_eq!(
+            got.as_slice(),
+            expected,
+            "Qwen4 tokenizer mismatch vs llama.cpp"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -119,7 +123,10 @@ mod tests {
 
         let t_load = Instant::now();
         let mut eng = cuda::Qwen4CudaEngine::load(&ctx, &p, 2048, None).unwrap();
-        eprintln!("Qwen4-35B-A3B loaded in {:.2}s", t_load.elapsed().as_secs_f64());
+        eprintln!(
+            "Qwen4-35B-A3B loaded in {:.2}s",
+            t_load.elapsed().as_secs_f64()
+        );
 
         let tok = BonsaiTokenizer::from_gguf(&p).unwrap();
         let prompt = "<|im_start|>user\nWhat is the capital of France? Answer in one short sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
@@ -144,7 +151,10 @@ mod tests {
         );
 
         let logits = step0_logits.unwrap();
-        assert!(logits.iter().all(|v| v.is_finite()), "non-finite live logits");
+        assert!(
+            logits.iter().all(|v| v.is_finite()),
+            "non-finite live logits"
+        );
         let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let lse = max_l
             + logits
@@ -156,7 +166,11 @@ mod tests {
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
         eprintln!("Step-0 top-5:");
         for &(id, lg) in ranked.iter().take(5) {
-            eprintln!("  id={id} tok={:?} logprob={:.6}", tok.decode(&[id as u32]), lg - lse);
+            eprintln!(
+                "  id={id} tok={:?} logprob={:.6}",
+                tok.decode(&[id as u32]),
+                lg - lse
+            );
         }
 
         let t_gen = Instant::now();
@@ -181,7 +195,10 @@ mod tests {
             out_ids.len() as f64 / gen_s.max(1e-6),
             reply
         );
-        assert_eq!(ranked[0].0, 760, "step-0 argmax mismatch vs llama.cpp-qwen4");
+        assert_eq!(
+            ranked[0].0, 760,
+            "step-0 argmax mismatch vs llama.cpp-qwen4"
+        );
         assert_eq!(reply, "The capital of France is Paris.");
     }
 
@@ -425,50 +442,195 @@ mod tests {
             }
         }
 
-        b.push_f32("token_embd.weight".into(), vec![hidden as u64, vocab as u64], 0.1, false);
-        b.push_f32("output.weight".into(), vec![hidden as u64, vocab as u64], 0.1, false);
-        b.push_f32("output_hc_norm.weight".into(), vec![hc_dim as u64], 0.0, true);
-        b.push_f32("output_hc_down.weight".into(), vec![hc_dim as u64, hc_lr as u64], 0.03, false);
-        b.push_f32("output_hc_up.weight".into(), vec![hc_lr as u64, hc_dim as u64], 0.03, false);
+        b.push_f32(
+            "token_embd.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            0.1,
+            false,
+        );
+        b.push_f32(
+            "output.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            0.1,
+            false,
+        );
+        b.push_f32(
+            "output_hc_norm.weight".into(),
+            vec![hc_dim as u64],
+            0.0,
+            true,
+        );
+        b.push_f32(
+            "output_hc_down.weight".into(),
+            vec![hc_dim as u64, hc_lr as u64],
+            0.03,
+            false,
+        );
+        b.push_f32(
+            "output_hc_up.weight".into(),
+            vec![hc_lr as u64, hc_dim as u64],
+            0.03,
+            false,
+        );
 
         for il in 0..=trunk_layers {
             if il == mtp_il {
-                b.push_f32(format!("blk.{il}.nextn.eh_proj.weight"), vec![(2 * hidden) as u64, hidden as u64], 0.03, false);
-                b.push_f32(format!("blk.{il}.nextn.enorm.weight"), vec![hidden as u64], 0.0, true);
-                b.push_f32(format!("blk.{il}.nextn.hnorm.weight"), vec![hc_dim as u64], 0.0, true);
-                b.push_f32(format!("blk.{il}.nextn.hc_head_norm.weight"), vec![hc_dim as u64], 0.0, true);
-                b.push_f32(format!("blk.{il}.nextn.hc_head_down.weight"), vec![hc_dim as u64, hc_lr as u64], 0.03, false);
-                b.push_f32(format!("blk.{il}.nextn.hc_head_up.weight"), vec![hc_lr as u64, hc_dim as u64], 0.03, false);
+                b.push_f32(
+                    format!("blk.{il}.nextn.eh_proj.weight"),
+                    vec![(2 * hidden) as u64, hidden as u64],
+                    0.03,
+                    false,
+                );
+                b.push_f32(
+                    format!("blk.{il}.nextn.enorm.weight"),
+                    vec![hidden as u64],
+                    0.0,
+                    true,
+                );
+                b.push_f32(
+                    format!("blk.{il}.nextn.hnorm.weight"),
+                    vec![hc_dim as u64],
+                    0.0,
+                    true,
+                );
+                b.push_f32(
+                    format!("blk.{il}.nextn.hc_head_norm.weight"),
+                    vec![hc_dim as u64],
+                    0.0,
+                    true,
+                );
+                b.push_f32(
+                    format!("blk.{il}.nextn.hc_head_down.weight"),
+                    vec![hc_dim as u64, hc_lr as u64],
+                    0.03,
+                    false,
+                );
+                b.push_f32(
+                    format!("blk.{il}.nextn.hc_head_up.weight"),
+                    vec![hc_lr as u64, hc_dim as u64],
+                    0.03,
+                    false,
+                );
             }
             for pref in ["hc_attn", "hc_ffn"] {
-                b.push_f32(format!("blk.{il}.{pref}_norm.weight"), vec![hc_dim as u64], 0.0, true);
+                b.push_f32(
+                    format!("blk.{il}.{pref}_norm.weight"),
+                    vec![hc_dim as u64],
+                    0.0,
+                    true,
+                );
                 b.push_f32(
                     format!("blk.{il}.{pref}_down_inject.weight"),
                     vec![hc_dim as u64, (hc_lr + hc) as u64],
                     0.03,
                     false,
                 );
-                b.push_f32(format!("blk.{il}.{pref}_up.weight"), vec![hc_lr as u64, hc_dim as u64], 0.03, false);
+                b.push_f32(
+                    format!("blk.{il}.{pref}_up.weight"),
+                    vec![hc_lr as u64, hc_dim as u64],
+                    0.03,
+                    false,
+                );
             }
             if il == 1 {
-                b.push_f32("blk.1.ple_key.weight".into(), vec![hidden as u64, hc_dim as u64], 0.03, false);
-                b.push_f32("blk.1.ple_value.weight".into(), vec![hidden as u64, hidden as u64], 0.03, false);
-                b.push_f32("blk.1.ple_norm_key.weight".into(), vec![hc_dim as u64], 0.0, true);
-                b.push_f32("blk.1.ple_norm_query.weight".into(), vec![hc_dim as u64], 0.0, true);
-                b.push_f32("blk.1.ple_norm_conv.weight".into(), vec![hc_dim as u64], 0.0, true);
-                b.push_f32("blk.1.ple_conv1d.weight".into(), vec![ple_ck as u64, hc_dim as u64], 0.05, false);
+                b.push_f32(
+                    "blk.1.ple_key.weight".into(),
+                    vec![hidden as u64, hc_dim as u64],
+                    0.03,
+                    false,
+                );
+                b.push_f32(
+                    "blk.1.ple_value.weight".into(),
+                    vec![hidden as u64, hidden as u64],
+                    0.03,
+                    false,
+                );
+                b.push_f32(
+                    "blk.1.ple_norm_key.weight".into(),
+                    vec![hc_dim as u64],
+                    0.0,
+                    true,
+                );
+                b.push_f32(
+                    "blk.1.ple_norm_query.weight".into(),
+                    vec![hc_dim as u64],
+                    0.0,
+                    true,
+                );
+                b.push_f32(
+                    "blk.1.ple_norm_conv.weight".into(),
+                    vec![hc_dim as u64],
+                    0.0,
+                    true,
+                );
+                b.push_f32(
+                    "blk.1.ple_conv1d.weight".into(),
+                    vec![ple_ck as u64, hc_dim as u64],
+                    0.05,
+                    false,
+                );
             }
             if il == 3 || il == mtp_il {
-                b.push_f32(format!("blk.{il}.attn_q.weight"), vec![hidden as u64, (nh * 2 * hd) as u64], 0.03, false);
-                b.push_f32(format!("blk.{il}.attn_k.weight"), vec![hidden as u64, (nkv * hd) as u64], 0.03, false);
-                b.push_f32(format!("blk.{il}.attn_v.weight"), vec![hidden as u64, (nkv * hd) as u64], 0.03, false);
-                b.push_f32(format!("blk.{il}.attn_output.weight"), vec![(nh * hd) as u64, hidden as u64], 0.03, false);
-                b.push_f32(format!("blk.{il}.attn_q_norm.weight"), vec![hd as u64], 0.0, true);
-                b.push_f32(format!("blk.{il}.attn_k_norm.weight"), vec![hd as u64], 0.0, true);
-                b.push_f32(format!("blk.{il}.indexer.q_proj.weight"), vec![hidden as u64, (idx_h * idx_d) as u64], 0.03, false);
-                b.push_f32(format!("blk.{il}.indexer.k_proj.weight"), vec![hidden as u64, idx_d as u64], 0.03, false);
-                b.push_f32(format!("blk.{il}.indexer.q_norm.weight"), vec![idx_d as u64], 0.0, true);
-                b.push_f32(format!("blk.{il}.indexer.k_norm.weight"), vec![idx_d as u64], 0.0, true);
+                b.push_f32(
+                    format!("blk.{il}.attn_q.weight"),
+                    vec![hidden as u64, (nh * 2 * hd) as u64],
+                    0.03,
+                    false,
+                );
+                b.push_f32(
+                    format!("blk.{il}.attn_k.weight"),
+                    vec![hidden as u64, (nkv * hd) as u64],
+                    0.03,
+                    false,
+                );
+                b.push_f32(
+                    format!("blk.{il}.attn_v.weight"),
+                    vec![hidden as u64, (nkv * hd) as u64],
+                    0.03,
+                    false,
+                );
+                b.push_f32(
+                    format!("blk.{il}.attn_output.weight"),
+                    vec![(nh * hd) as u64, hidden as u64],
+                    0.03,
+                    false,
+                );
+                b.push_f32(
+                    format!("blk.{il}.attn_q_norm.weight"),
+                    vec![hd as u64],
+                    0.0,
+                    true,
+                );
+                b.push_f32(
+                    format!("blk.{il}.attn_k_norm.weight"),
+                    vec![hd as u64],
+                    0.0,
+                    true,
+                );
+                b.push_f32(
+                    format!("blk.{il}.indexer.q_proj.weight"),
+                    vec![hidden as u64, (idx_h * idx_d) as u64],
+                    0.03,
+                    false,
+                );
+                b.push_f32(
+                    format!("blk.{il}.indexer.k_proj.weight"),
+                    vec![hidden as u64, idx_d as u64],
+                    0.03,
+                    false,
+                );
+                b.push_f32(
+                    format!("blk.{il}.indexer.q_norm.weight"),
+                    vec![idx_d as u64],
+                    0.0,
+                    true,
+                );
+                b.push_f32(
+                    format!("blk.{il}.indexer.k_norm.weight"),
+                    vec![idx_d as u64],
+                    0.0,
+                    true,
+                );
             } else {
                 b.push_f32(
                     format!("blk.{il}.attn_qkv_gate.weight"),
@@ -476,32 +638,114 @@ mod tests {
                     0.03,
                     false,
                 );
-                b.push_f32(format!("blk.{il}.ssm_conv1d.weight"), vec![conv_k as u64, conv_ch as u64], 0.05, false);
+                b.push_f32(
+                    format!("blk.{il}.ssm_conv1d.weight"),
+                    vec![conv_k as u64, conv_ch as u64],
+                    0.05,
+                    false,
+                );
                 b.push_f32(format!("blk.{il}.ssm_dt.bias"), vec![nv as u64], 0.1, false);
                 let a_vals: Vec<f32> = (0..nv).map(|_| -b.next_f32(0.4).abs() - 0.1).collect();
                 b.push_f32_vec(format!("blk.{il}.ssm_a"), vec![nv as u64], &a_vals);
                 if il == 1 {
                     // Exercise split ssm_beta + ssm_alpha path alongside fused layers 0 & 2.
-                    b.push_f32(format!("blk.{il}.ssm_beta.weight"), vec![hidden as u64, nv as u64], 0.03, false);
-                    b.push_f32(format!("blk.{il}.ssm_alpha.weight"), vec![hidden as u64, nv as u64], 0.03, false);
+                    b.push_f32(
+                        format!("blk.{il}.ssm_beta.weight"),
+                        vec![hidden as u64, nv as u64],
+                        0.03,
+                        false,
+                    );
+                    b.push_f32(
+                        format!("blk.{il}.ssm_alpha.weight"),
+                        vec![hidden as u64, nv as u64],
+                        0.03,
+                        false,
+                    );
                 } else {
-                    b.push_f32(format!("blk.{il}.ssm_beta_alpha.weight"), vec![hidden as u64, (2 * nv) as u64], 0.03, false);
+                    b.push_f32(
+                        format!("blk.{il}.ssm_beta_alpha.weight"),
+                        vec![hidden as u64, (2 * nv) as u64],
+                        0.03,
+                        false,
+                    );
                 }
-                b.push_f32(format!("blk.{il}.ssm_norm.weight"), vec![ssm_d as u64], 0.0, true);
-                b.push_f32(format!("blk.{il}.ssm_out.weight"), vec![(nv * ssm_d) as u64, hidden as u64], 0.03, false);
+                b.push_f32(
+                    format!("blk.{il}.ssm_norm.weight"),
+                    vec![ssm_d as u64],
+                    0.0,
+                    true,
+                );
+                b.push_f32(
+                    format!("blk.{il}.ssm_out.weight"),
+                    vec![(nv * ssm_d) as u64, hidden as u64],
+                    0.03,
+                    false,
+                );
             }
-            b.push_f32(format!("blk.{il}.ffn_gate_inp.weight"), vec![hidden as u64, n_exp as u64], 0.05, false);
-            let signs_in: Vec<f32> = (0..hidden).map(|j| if (j + il) % 2 == 0 { 1.0 } else { -1.0 }).collect();
-            let signs_down: Vec<f32> = (0..exp_ffn).map(|j| if (j + il) % 3 == 0 { -1.0 } else { 1.0 }).collect();
-            b.push_f32_vec(format!("blk.{il}.hadamard_moe_in.signs"), vec![hidden as u64], &signs_in);
-            b.push_f32_vec(format!("blk.{il}.hadamard_moe_down.signs"), vec![exp_ffn as u64], &signs_down);
-            b.push_tq1_exps(format!("blk.{il}.ffn_gate_exps.weight"), hidden, exp_ffn, n_exp);
-            b.push_tq1_exps(format!("blk.{il}.ffn_up_exps.weight"), hidden, exp_ffn, n_exp);
-            b.push_tq1_exps(format!("blk.{il}.ffn_down_exps.weight"), exp_ffn, hidden, n_exp);
-            b.push_f32(format!("blk.{il}.ffn_gate_inp_shexp.weight"), vec![hidden as u64], 0.05, false);
-            b.push_f32(format!("blk.{il}.ffn_gate_shexp.weight"), vec![hidden as u64, sh_ffn as u64], 0.04, false);
-            b.push_f32(format!("blk.{il}.ffn_up_shexp.weight"), vec![hidden as u64, sh_ffn as u64], 0.04, false);
-            b.push_f32(format!("blk.{il}.ffn_down_shexp.weight"), vec![sh_ffn as u64, hidden as u64], 0.04, false);
+            b.push_f32(
+                format!("blk.{il}.ffn_gate_inp.weight"),
+                vec![hidden as u64, n_exp as u64],
+                0.05,
+                false,
+            );
+            let signs_in: Vec<f32> = (0..hidden)
+                .map(|j| if (j + il) % 2 == 0 { 1.0 } else { -1.0 })
+                .collect();
+            let signs_down: Vec<f32> = (0..exp_ffn)
+                .map(|j| if (j + il) % 3 == 0 { -1.0 } else { 1.0 })
+                .collect();
+            b.push_f32_vec(
+                format!("blk.{il}.hadamard_moe_in.signs"),
+                vec![hidden as u64],
+                &signs_in,
+            );
+            b.push_f32_vec(
+                format!("blk.{il}.hadamard_moe_down.signs"),
+                vec![exp_ffn as u64],
+                &signs_down,
+            );
+            b.push_tq1_exps(
+                format!("blk.{il}.ffn_gate_exps.weight"),
+                hidden,
+                exp_ffn,
+                n_exp,
+            );
+            b.push_tq1_exps(
+                format!("blk.{il}.ffn_up_exps.weight"),
+                hidden,
+                exp_ffn,
+                n_exp,
+            );
+            b.push_tq1_exps(
+                format!("blk.{il}.ffn_down_exps.weight"),
+                exp_ffn,
+                hidden,
+                n_exp,
+            );
+            b.push_f32(
+                format!("blk.{il}.ffn_gate_inp_shexp.weight"),
+                vec![hidden as u64],
+                0.05,
+                false,
+            );
+            b.push_f32(
+                format!("blk.{il}.ffn_gate_shexp.weight"),
+                vec![hidden as u64, sh_ffn as u64],
+                0.04,
+                false,
+            );
+            b.push_f32(
+                format!("blk.{il}.ffn_up_shexp.weight"),
+                vec![hidden as u64, sh_ffn as u64],
+                0.04,
+                false,
+            );
+            b.push_f32(
+                format!("blk.{il}.ffn_down_shexp.weight"),
+                vec![sh_ffn as u64, hidden as u64],
+                0.04,
+                false,
+            );
         }
 
         // Include non-unit per_layer_token_embd.scale (0.85) in shard 1 alongside PLE table.
@@ -517,7 +761,10 @@ mod tests {
             ("qwen4exp.attention.key_length", Kv::U32(hd as u32)),
             ("qwen4exp.attention.value_length", Kv::U32(hd as u32)),
             ("qwen4exp.rope.dimension_count", Kv::U32(rope_dim as u32)),
-            ("qwen4exp.rope.dimension_sections", Kv::ArrU32(vec![11, 11, 10, 0])),
+            (
+                "qwen4exp.rope.dimension_sections",
+                Kv::ArrU32(vec![11, 11, 10, 0]),
+            ),
             ("qwen4exp.rope.freq_base", Kv::F32(10_000_000.0)),
             ("qwen4exp.attention.layer_norm_rms_epsilon", Kv::F32(1e-6)),
             ("qwen4exp.hyper_connection.count", Kv::U32(hc as u32)),
@@ -526,8 +773,14 @@ mod tests {
                 "qwen4exp.attention.recurrent_layers",
                 Kv::ArrBool(vec![true, true, true, false, false]),
             ),
-            ("qwen4exp.attention.indexer.head_count", Kv::U32(idx_h as u32)),
-            ("qwen4exp.attention.indexer.key_length", Kv::U32(idx_d as u32)),
+            (
+                "qwen4exp.attention.indexer.head_count",
+                Kv::U32(idx_h as u32),
+            ),
+            (
+                "qwen4exp.attention.indexer.key_length",
+                Kv::U32(idx_d as u32),
+            ),
             ("qwen4exp.attention.indexer.top_k", Kv::U32(idx_topk as u32)),
             (
                 "qwen4exp.attention.compress_ratios",
@@ -540,8 +793,14 @@ mod tests {
             ("qwen4exp.ssm.inner_size", Kv::U32((nv * ssm_d) as u32)),
             ("qwen4exp.expert_count", Kv::U32(n_exp as u32)),
             ("qwen4exp.expert_used_count", Kv::U32(k_used as u32)),
-            ("qwen4exp.expert_feed_forward_length", Kv::U32(exp_ffn as u32)),
-            ("qwen4exp.expert_shared_feed_forward_length", Kv::U32(sh_ffn as u32)),
+            (
+                "qwen4exp.expert_feed_forward_length",
+                Kv::U32(exp_ffn as u32),
+            ),
+            (
+                "qwen4exp.expert_shared_feed_forward_length",
+                Kv::U32(sh_ffn as u32),
+            ),
             ("qwen4exp.expert_weights_scale", Kv::F32(1.75)),
             ("qwen4exp.ple.layers", Kv::ArrU32(vec![1])),
             ("qwen4exp.ple.ngram_size", Kv::U32(ple_ngram as u32)),
@@ -549,14 +808,30 @@ mod tests {
             ("qwen4exp.ple.conv_kernel", Kv::U32(ple_ck as u32)),
             ("qwen4exp.ple.eos_token_id", Kv::U32(2)),
             ("qwen4exp.ple.image_token_id", Kv::U32(3)),
-            ("qwen4exp.embedding_length_per_layer_input", Kv::U32(ple_dim as u32)),
+            (
+                "qwen4exp.embedding_length_per_layer_input",
+                Kv::U32(ple_dim as u32),
+            ),
             (
                 "qwen4exp.ple.layer_multipliers",
-                Kv::ArrU64(vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071]),
+                Kv::ArrU64(vec![
+                    23_703_573_157_769,
+                    20_109_073_645_365,
+                    8_052_911_324_071,
+                ]),
             ),
-            ("qwen4exp.ple.head_offsets", Kv::ArrU64(ple_offsets.to_vec())),
-            ("qwen4exp.ple.head_vocab_sizes", Kv::ArrU64(ple_vocabs.to_vec())),
-            ("prism.hadamard.block_size", Kv::U32(hadamard_block_size as u32)),
+            (
+                "qwen4exp.ple.head_offsets",
+                Kv::ArrU64(ple_offsets.to_vec()),
+            ),
+            (
+                "qwen4exp.ple.head_vocab_sizes",
+                Kv::ArrU64(ple_vocabs.to_vec()),
+            ),
+            (
+                "prism.hadamard.block_size",
+                Kv::U32(hadamard_block_size as u32),
+            ),
             ("prism.hadamard.sign_mode", Kv::Str("explicit-post")),
             ("split.no", Kv::U32(0)),
             ("split.count", Kv::U32(2)),
@@ -615,10 +890,8 @@ mod tests {
 
     #[test]
     fn synthetic_split_gguf_config_fingerprint_ple_and_cpu_ref() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "slipstone-qwen4-cpu-synth-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("slipstone-qwen4-cpu-synth-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let (shard0, overlay) = emit_rust_synthetic_qwen4_fixture(&tmp_dir, 1024);
 
@@ -654,7 +927,10 @@ mod tests {
         let (m1, h1) = ref_model.step_mtp(&mut st, 11, 0, &last_h).unwrap();
         let (m2, _) = ref_model.step_mtp(&mut st, 22, 1, &h1).unwrap();
         let (m1_repeat, _) = ref_model.step_mtp(&mut st, 11, 0, &last_h).unwrap();
-        assert_eq!(m1, m1_repeat, "repeating mtp_pos=0 must overwrite slot 0 without stale KV");
+        assert_eq!(
+            m1, m1_repeat,
+            "repeating mtp_pos=0 must overwrite slot 0 without stale KV"
+        );
         assert!(m1.iter().all(|v| v.is_finite()));
         assert!(m2.iter().all(|v| v.is_finite()));
         assert_eq!(last_logits.len(), cfg.vocab_size);
@@ -672,13 +948,15 @@ mod tests {
         };
         let ctx = dev.context().unwrap();
 
-        let tmp_dir = std::env::temp_dir().join(format!("slipstone-qwen4-synth-{}", std::process::id()));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("slipstone-qwen4-synth-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let (shard0, overlay) = emit_rust_synthetic_qwen4_fixture(&tmp_dir, 1024);
 
         // 1) Base TQ1_0 + explicit-post Hadamard + PLE (scale=0.85) + Overlay + split ssm_beta/alpha
         //    + expert_weights_scale=1.75 + QSA sparse top-k with non-empty tail (23 = 5*4 + 3 tokens!)
-        let mut ref_model = reference::Qwen4RefModel::from_split_gguf(&shard0, Some(&overlay)).unwrap();
+        let mut ref_model =
+            reference::Qwen4RefModel::from_split_gguf(&shard0, Some(&overlay)).unwrap();
         let mut ref_state = reference::Qwen4RefState::new(&ref_model.cfg);
         let mut gpu =
             cuda::Qwen4CudaEngine::load_for_serve(&ctx, &shard0, 64, Some(&overlay), true).unwrap();
@@ -693,7 +971,8 @@ mod tests {
             let (gpu_arg, gpu_logits_opt) = gpu.step_token(tid, true).unwrap();
             let gpu_logits = gpu_logits_opt.unwrap();
             assert!(
-                ref_logits.iter().all(|v| v.is_finite()) && gpu_logits.iter().all(|v| v.is_finite()),
+                ref_logits.iter().all(|v| v.is_finite())
+                    && gpu_logits.iter().all(|v| v.is_finite()),
                 "step {step}: non-finite logits detected"
             );
             let ref_arg = ref_logits
@@ -717,18 +996,39 @@ mod tests {
             assert_eq!(gpu_arg, ref_arg, "step {step} argmax mismatch");
             last_ref_h = h_nextn;
         }
-        eprintln!("Synthetic 4L TQ1_0+Hadamard+PLE+Overlay+QSA-sparse(tail) CUDA 23-tok max_diff={max_diff:.6}");
+        eprintln!(
+            "Synthetic 4L TQ1_0+Hadamard+PLE+Overlay+QSA-sparse(tail) CUDA 23-tok max_diff={max_diff:.6}"
+        );
 
         // 2) Chained 2-step blk.4 MTP full-logits parity + OOB token rejection + reset() reproducibility.
-        assert!(gpu.mtp_draft_step(9999, 0).is_err(), "OOB MTP token must fail closed");
-        let (ref_m1, ref_next_h1) = ref_model.step_mtp(&mut ref_state, 15, 0, &last_ref_h).unwrap();
+        assert!(
+            gpu.mtp_draft_step(9999, 0).is_err(),
+            "OOB MTP token must fail closed"
+        );
+        let (ref_m1, ref_next_h1) = ref_model
+            .step_mtp(&mut ref_state, 15, 0, &last_ref_h)
+            .unwrap();
         let (gpu_m1_arg, gpu_m1) = gpu.mtp_draft_step_with_logits(15, 0).unwrap();
-        let (ref_m2, _) = ref_model.step_mtp(&mut ref_state, 33, 1, &ref_next_h1).unwrap();
+        let (ref_m2, _) = ref_model
+            .step_mtp(&mut ref_state, 33, 1, &ref_next_h1)
+            .unwrap();
         let (gpu_m2_arg, gpu_m2) = gpu.mtp_draft_step_with_logits(33, 1).unwrap();
-        for (k, (rl, gl, ga)) in [(1, (&ref_m1, &gpu_m1, gpu_m1_arg)), (2, (&ref_m2, &gpu_m2, gpu_m2_arg))] {
+        for (k, (rl, gl, ga)) in [
+            (1, (&ref_m1, &gpu_m1, gpu_m1_arg)),
+            (2, (&ref_m2, &gpu_m2, gpu_m2_arg)),
+        ] {
             assert!(rl.iter().all(|v| v.is_finite()) && gl.iter().all(|v| v.is_finite()));
-            let d = rl.iter().zip(gl.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
-            let ra = rl.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            let d = rl
+                .iter()
+                .zip(gl.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let ra = rl
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
             assert!(d < 2e-3, "CUDA MTP step {k} max_diff={d}");
             assert_eq!(ga, ra, "CUDA MTP step {k} argmax mismatch");
         }
@@ -740,7 +1040,10 @@ mod tests {
             let _ = gpu.step_token(tid, false).unwrap();
         }
         let (_, gpu_m1_repeat) = gpu.mtp_draft_step_with_logits(15, 0).unwrap();
-        assert_eq!(gpu_m1, gpu_m1_repeat, "CUDA reset() must reproduce identical MTP logits");
+        assert_eq!(
+            gpu_m1, gpu_m1_repeat,
+            "CUDA reset() must reproduce identical MTP logits"
+        );
 
         // 3) Negative LoRA bounds & finiteness checks + hot-swap rank-4 QSA LoRA (Q/K/V/O) parity.
         let cfg = ref_model.cfg.clone();
@@ -750,8 +1053,22 @@ mod tests {
         let o_in = cfg.attn_heads * cfg.attn_head_dim;
         let rank = 4_usize;
         let scale = 0.5_f32;
-        assert!(gpu.set_qsa_lora(&ctx, 3, "q", rank, scale, &[0.0_f32; 8], &[0.0_f32; 8]).is_err());
-        assert!(gpu.set_qsa_lora(&ctx, 3, "q", rank, f32::NAN, &vec![0.0_f32; rank * hidden], &vec![0.0_f32; q_out * rank]).is_err());
+        assert!(
+            gpu.set_qsa_lora(&ctx, 3, "q", rank, scale, &[0.0_f32; 8], &[0.0_f32; 8])
+                .is_err()
+        );
+        assert!(
+            gpu.set_qsa_lora(
+                &ctx,
+                3,
+                "q",
+                rank,
+                f32::NAN,
+                &vec![0.0_f32; rank * hidden],
+                &vec![0.0_f32; q_out * rank]
+            )
+            .is_err()
+        );
 
         let make_vec = |n: usize, salt: usize| -> Vec<f32> {
             (0..n)
@@ -768,16 +1085,40 @@ mod tests {
         let ob = make_vec(hidden * rank, 8);
 
         gpu.reset().unwrap();
-        gpu.set_qsa_lora(&ctx, 3, "q", rank, scale, &qa, &qb).unwrap();
-        gpu.set_qsa_lora(&ctx, 3, "k", rank, scale, &ka, &kb).unwrap();
-        gpu.set_qsa_lora(&ctx, 3, "v", rank, scale, &va, &vb).unwrap();
-        gpu.set_qsa_lora(&ctx, 3, "o", rank, scale, &oa, &ob).unwrap();
+        gpu.set_qsa_lora(&ctx, 3, "q", rank, scale, &qa, &qb)
+            .unwrap();
+        gpu.set_qsa_lora(&ctx, 3, "k", rank, scale, &ka, &kb)
+            .unwrap();
+        gpu.set_qsa_lora(&ctx, 3, "v", rank, scale, &va, &vb)
+            .unwrap();
+        gpu.set_qsa_lora(&ctx, 3, "o", rank, scale, &oa, &ob)
+            .unwrap();
 
         ref_model.qsa_lora[0] = reference::RefQsaLora {
-            q: Some(reference::RefLoraPair { rank, scale, a: qa, b: qb }),
-            k: Some(reference::RefLoraPair { rank, scale, a: ka, b: kb }),
-            v: Some(reference::RefLoraPair { rank, scale, a: va, b: vb }),
-            o: Some(reference::RefLoraPair { rank, scale, a: oa, b: ob }),
+            q: Some(reference::RefLoraPair {
+                rank,
+                scale,
+                a: qa,
+                b: qb,
+            }),
+            k: Some(reference::RefLoraPair {
+                rank,
+                scale,
+                a: ka,
+                b: kb,
+            }),
+            v: Some(reference::RefLoraPair {
+                rank,
+                scale,
+                a: va,
+                b: vb,
+            }),
+            o: Some(reference::RefLoraPair {
+                rank,
+                scale,
+                a: oa,
+                b: ob,
+            }),
         };
         let mut lora_state = reference::Qwen4RefState::new(&ref_model.cfg);
         let mut max_lora_diff = 0.0_f32;
@@ -804,19 +1145,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
         // 4) Verify prism.hadamard.block_size = 512 across hidden = 1024 (2 blocks of 512).
-        let tmp_dir_512 = std::env::temp_dir().join(format!("slipstone-qwen4-synth512-{}", std::process::id()));
+        let tmp_dir_512 =
+            std::env::temp_dir().join(format!("slipstone-qwen4-synth512-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir_512);
         let (shard0_512, overlay_512) = emit_rust_synthetic_qwen4_fixture(&tmp_dir_512, 512);
-        let ref512 = reference::Qwen4RefModel::from_split_gguf(&shard0_512, Some(&overlay_512)).unwrap();
+        let ref512 =
+            reference::Qwen4RefModel::from_split_gguf(&shard0_512, Some(&overlay_512)).unwrap();
         let mut st512 = reference::Qwen4RefState::new(&ref512.cfg);
-        let mut gpu512 = cuda::Qwen4CudaEngine::load(&ctx, &shard0_512, 32, Some(&overlay_512)).unwrap();
+        let mut gpu512 =
+            cuda::Qwen4CudaEngine::load(&ctx, &shard0_512, 32, Some(&overlay_512)).unwrap();
         let mut max512 = 0.0_f32;
         for &tid in &tokens[..4] {
             let (rl, _) = ref512.step(&mut st512, tid).unwrap();
             let (_, gl) = gpu512.step_token(tid, true).unwrap();
             let gl = gl.unwrap();
             assert!(rl.iter().all(|v| v.is_finite()) && gl.iter().all(|v| v.is_finite()));
-            let d = rl.iter().zip(gl.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            let d = rl
+                .iter()
+                .zip(gl.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
             max512 = max512.max(d);
         }
         assert!(max512 < 2e-3, "CUDA 512-wide Hadamard max_diff={max512}");
@@ -830,14 +1178,17 @@ mod tests {
         let Ok(dev) = crate::ffi::metal::Device::open() else {
             return;
         };
-        let tmp_dir = std::env::temp_dir().join(format!("slipstone-qwen4-metal-{}", std::process::id()));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("slipstone-qwen4-metal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let (shard0, overlay) = emit_rust_synthetic_qwen4_fixture(&tmp_dir, 1024);
 
-        let mut ref_model = reference::Qwen4RefModel::from_split_gguf(&shard0, Some(&overlay)).unwrap();
+        let mut ref_model =
+            reference::Qwen4RefModel::from_split_gguf(&shard0, Some(&overlay)).unwrap();
         let mut ref_state = reference::Qwen4RefState::new(&ref_model.cfg);
         let mut gpu =
-            metal::Qwen4MetalEngine::load_for_serve(dev, &shard0, 64, Some(&overlay), true).unwrap();
+            metal::Qwen4MetalEngine::load_for_serve(dev, &shard0, 64, Some(&overlay), true)
+                .unwrap();
         assert!(gpu.has_mtp());
         assert!(gpu.model_fingerprint().is_some());
 
@@ -849,7 +1200,8 @@ mod tests {
             let (gpu_arg, gpu_logits_opt) = gpu.step_token(tid, true).unwrap();
             let gpu_logits = gpu_logits_opt.unwrap();
             assert!(
-                ref_logits.iter().all(|v| v.is_finite()) && gpu_logits.iter().all(|v| v.is_finite()),
+                ref_logits.iter().all(|v| v.is_finite())
+                    && gpu_logits.iter().all(|v| v.is_finite()),
                 "step {step}: non-finite Metal logits detected"
             );
             let ref_arg = ref_logits
@@ -873,18 +1225,39 @@ mod tests {
             assert_eq!(gpu_arg, ref_arg, "step {step} Metal 4 argmax mismatch");
             last_ref_h = h_nextn;
         }
-        eprintln!("Synthetic 4L TQ1_0+Hadamard+PLE+Overlay+QSA-sparse(tail) Metal 4 23-tok max_diff={max_diff:.6}");
+        eprintln!(
+            "Synthetic 4L TQ1_0+Hadamard+PLE+Overlay+QSA-sparse(tail) Metal 4 23-tok max_diff={max_diff:.6}"
+        );
 
         // Chained 2-step blk.4 MTP full-logits parity + OOB rejection + reset() reproducibility.
-        assert!(gpu.mtp_draft_step(9999, 0).is_err(), "OOB MTP token must fail closed");
-        let (ref_m1, ref_next_h1) = ref_model.step_mtp(&mut ref_state, 15, 0, &last_ref_h).unwrap();
+        assert!(
+            gpu.mtp_draft_step(9999, 0).is_err(),
+            "OOB MTP token must fail closed"
+        );
+        let (ref_m1, ref_next_h1) = ref_model
+            .step_mtp(&mut ref_state, 15, 0, &last_ref_h)
+            .unwrap();
         let (gpu_m1_arg, gpu_m1) = gpu.mtp_draft_step_with_logits(15, 0).unwrap();
-        let (ref_m2, _) = ref_model.step_mtp(&mut ref_state, 33, 1, &ref_next_h1).unwrap();
+        let (ref_m2, _) = ref_model
+            .step_mtp(&mut ref_state, 33, 1, &ref_next_h1)
+            .unwrap();
         let (gpu_m2_arg, gpu_m2) = gpu.mtp_draft_step_with_logits(33, 1).unwrap();
-        for (k, (rl, gl, ga)) in [(1, (&ref_m1, &gpu_m1, gpu_m1_arg)), (2, (&ref_m2, &gpu_m2, gpu_m2_arg))] {
+        for (k, (rl, gl, ga)) in [
+            (1, (&ref_m1, &gpu_m1, gpu_m1_arg)),
+            (2, (&ref_m2, &gpu_m2, gpu_m2_arg)),
+        ] {
             assert!(rl.iter().all(|v| v.is_finite()) && gl.iter().all(|v| v.is_finite()));
-            let d = rl.iter().zip(gl.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
-            let ra = rl.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+            let d = rl
+                .iter()
+                .zip(gl.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let ra = rl
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
             assert!(d < 2e-3, "Metal 4 MTP step {k} max_diff={d}");
             assert_eq!(ga, ra, "Metal 4 MTP step {k} argmax mismatch");
         }
@@ -895,7 +1268,10 @@ mod tests {
             let _ = gpu.step_token(tid, false).unwrap();
         }
         let (_, gpu_m1_repeat) = gpu.mtp_draft_step_with_logits(15, 0).unwrap();
-        assert_eq!(gpu_m1, gpu_m1_repeat, "Metal 4 reset() must reproduce identical MTP logits");
+        assert_eq!(
+            gpu_m1, gpu_m1_repeat,
+            "Metal 4 reset() must reproduce identical MTP logits"
+        );
 
         // Negative LoRA bounds & finiteness checks + hot-swap rank-4 QSA LoRA on Metal 4.
         let cfg = ref_model.cfg.clone();
@@ -905,8 +1281,21 @@ mod tests {
         let o_in = cfg.attn_heads * cfg.attn_head_dim;
         let rank = 4_usize;
         let scale = 0.5_f32;
-        assert!(gpu.set_qsa_lora(3, "q", rank, scale, &[0.0_f32; 8], &[0.0_f32; 8]).is_err());
-        assert!(gpu.set_qsa_lora(3, "q", rank, f32::NAN, &vec![0.0_f32; rank * hidden], &vec![0.0_f32; q_out * rank]).is_err());
+        assert!(
+            gpu.set_qsa_lora(3, "q", rank, scale, &[0.0_f32; 8], &[0.0_f32; 8])
+                .is_err()
+        );
+        assert!(
+            gpu.set_qsa_lora(
+                3,
+                "q",
+                rank,
+                f32::NAN,
+                &vec![0.0_f32; rank * hidden],
+                &vec![0.0_f32; q_out * rank]
+            )
+            .is_err()
+        );
 
         let make_vec = |n: usize, salt: usize| -> Vec<f32> {
             (0..n)
@@ -929,10 +1318,30 @@ mod tests {
         gpu.set_qsa_lora(3, "o", rank, scale, &oa, &ob).unwrap();
 
         ref_model.qsa_lora[0] = reference::RefQsaLora {
-            q: Some(reference::RefLoraPair { rank, scale, a: qa, b: qb }),
-            k: Some(reference::RefLoraPair { rank, scale, a: ka, b: kb }),
-            v: Some(reference::RefLoraPair { rank, scale, a: va, b: vb }),
-            o: Some(reference::RefLoraPair { rank, scale, a: oa, b: ob }),
+            q: Some(reference::RefLoraPair {
+                rank,
+                scale,
+                a: qa,
+                b: qb,
+            }),
+            k: Some(reference::RefLoraPair {
+                rank,
+                scale,
+                a: ka,
+                b: kb,
+            }),
+            v: Some(reference::RefLoraPair {
+                rank,
+                scale,
+                a: va,
+                b: vb,
+            }),
+            o: Some(reference::RefLoraPair {
+                rank,
+                scale,
+                a: oa,
+                b: ob,
+            }),
         };
         let mut lora_state = reference::Qwen4RefState::new(&ref_model.cfg);
         let mut max_lora_diff = 0.0_f32;
