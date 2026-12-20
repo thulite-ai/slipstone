@@ -7,10 +7,12 @@
 //! - **Zero-VRAM host `pread` `tok_embeddings`** (`6 KiB`/token read directly
 //!   from the open `O_NOFOLLOW` safetensors shard, saving `1.50 GiB` of VRAM).
 //! - **MXFP8 / BF16 GPU-resident text spine** (`~6.85 GiB` with on-the-fly
-//!   `qscale_weight` -> MXFP8 compression, or `~7.90 GiB` in pure BF16) packed
-//!   into 256-byte-aligned `SlabArena` slabs (`<= 1 GiB`).
+//!   `qscale_weight` -> MXFP8 compression, or `~9.61 GiB` in pure BF16) packed
+//!   into 256-byte-aligned `SlabArena` slabs (`<= 1 GiB` per slab, with
+//!   dedicated slabs for single oversized tensors such as the `1.50 GiB` BF16
+//!   `output.weight` LM head).
 //! - **Bounded GPU VRAM Expert LRU Cache (`--expert-vram-mib`)** holding up to
-//!   `~1,600+` hot MXFP4 routed experts (`3.1875 MiB` each) in GDDR7.
+//!   `~2,000+` hot MXFP4 routed experts (`3.1875 MiB` each) in GDDR7.
 //! - **Shortcut MoE Async PCIe 5.0 DMA Prefetch:** top-10 router scores execute
 //!   *before* the block's GDP/SDSA mixer; any LRU cache-miss experts are `pread`
 //!   into page-locked [`PinnedBytes`] and uploaded via `cuMemcpyHtoDAsync_v2` on
@@ -48,7 +50,8 @@ use crate::ffi::cuda::{
 };
 use crate::inkling2::{EntrySpec, parse_entries, shape};
 
-/// 256-byte-aligned multi-slab (`<= 1 GiB`) device weight arena builder.
+/// 256-byte-aligned multi-slab device weight arena builder (`<= 1 GiB` slabs,
+/// giving any single tensor larger than `slab_cap` its own dedicated slab).
 struct SlabPlan {
     slab_cap: usize,
     slab_sizes: Vec<usize>,
@@ -633,17 +636,20 @@ impl ExpertLruCache {
         copy_stream: &Stream,
         copy_done: &Event,
     ) -> Result<(Vec<usize>, bool), Refusal> {
-        self.tick = self.tick.wrapping_add(1);
-        let cur_tick = self.tick;
+        let next_tick = self.tick.wrapping_add(1);
 
-        // First mark all hits so eviction NEVER touches any expert in `topk_ids`!
+        // Phase 1: Identify hits and misses without mutating any slot metadata
+        // or LRU map yet. `reserved` prevents victim selection from touching
+        // any hit slot or any victim already assigned in this call.
+        let mut reserved = vec![false; self.slots.len()];
         let mut slot_ids = vec![usize::MAX; topk_ids.len()];
-        let mut miss_positions = Vec::new();
+        let mut hit_slots: Vec<usize> = Vec::with_capacity(topk_ids.len());
+        let mut miss_positions: Vec<(usize, usize)> = Vec::new();
         for (k_pos, &eid) in topk_ids.iter().enumerate() {
             let key = (moe_table_id, eid);
             if let Some(&slot_idx) = self.key_to_slot.get(&key) {
-                self.slots[slot_idx].last_used = cur_tick;
-                self.stats.hits += 1;
+                reserved[slot_idx] = true;
+                hit_slots.push(slot_idx);
                 slot_ids[k_pos] = slot_idx;
             } else {
                 miss_positions.push((k_pos, eid));
@@ -651,6 +657,11 @@ impl ExpertLruCache {
         }
 
         if miss_positions.is_empty() {
+            self.tick = next_tick;
+            for &slot_idx in &hit_slots {
+                self.slots[slot_idx].last_used = next_tick;
+            }
+            self.stats.hits += hit_slots.len() as u64;
             return Ok((slot_ids, false));
         }
 
@@ -660,39 +671,49 @@ impl ExpertLruCache {
         let o3 = o2 + self.w1_s_bytes;
         let o4 = o3 + self.w2_bytes;
 
-        // 1) Reserve/evict VRAM LRU slots first so all victims are chosen deterministically.
-        let mut assigned_slots = Vec::with_capacity(miss_positions.len());
+        // Phase 2: Choose victim/free slots deterministically without modifying
+        // `slots` or `key_to_slot` yet. Deduplicate identical miss IDs if any.
+        let mut assigned_slots: Vec<(usize, usize)> = Vec::with_capacity(miss_positions.len());
         for &(k_pos, eid) in &miss_positions {
-            let slot_idx = if let Some(free_idx) = self.slots.iter().position(|s| s.key.is_none()) {
-                self.stats.resident_slots += 1;
+            if let Some(&(existing_slot, _)) = assigned_slots.iter().find(|&&(_, e)| e == eid) {
+                slot_ids[k_pos] = existing_slot;
+                continue;
+            }
+            let slot_idx = if let Some(free_idx) = self
+                .slots
+                .iter()
+                .enumerate()
+                .position(|(i, s)| !reserved[i] && s.key.is_none())
+            {
                 free_idx
             } else {
                 let (victim_idx, _) = self
                     .slots
                     .iter()
                     .enumerate()
-                    .filter(|(_, s)| s.last_used < cur_tick)
+                    .filter(|&(i, _)| !reserved[i])
                     .min_by_key(|(_, s)| s.last_used)
                     .ok_or_else(|| shape("expert-lru", "no evictable VRAM expert slot"))?;
-                if let Some(old_key) = self.slots[victim_idx].key.take() {
-                    self.key_to_slot.remove(&old_key);
-                }
                 victim_idx
             };
-            self.slots[slot_idx].key = Some((moe_table_id, eid));
-            self.slots[slot_idx].last_used = cur_tick;
-            self.key_to_slot.insert((moe_table_id, eid), slot_idx);
+            reserved[slot_idx] = true;
             slot_ids[k_pos] = slot_idx;
             assigned_slots.push((slot_idx, eid));
         }
 
-        // 2) Load all missed experts from disk/RAM into disjoint host scratches — IN PARALLEL
-        //    via `std::thread::scope` when 2+ Archive experts miss!
+        // Phase 3: Load all missed experts from disk/RAM into disjoint host
+        // scratches before touching any GPU buffer or cache mapping. On any
+        // error here, existing VRAM slots and `key_to_slot` remain 100% intact!
         let n_miss = assigned_slots.len();
-        let table = &expert_sources[moe_table_id];
+        let table = expert_sources
+            .get(moe_table_id)
+            .ok_or_else(|| shape("expert-lru", "moe_table_id out of range"))?;
         let scratches = &mut self.host_scratches[..n_miss];
         let read_one = |dst: &mut [u8], eid: usize| -> Result<(), Refusal> {
-            match &table[eid] {
+            let src = table
+                .get(eid)
+                .ok_or_else(|| shape("expert-lru", "expert_id out of range"))?;
+            match src {
                 ExpertSource::Archive { w1, w1_s, w2, w2_s } => {
                     let arch = archive
                         .ok_or_else(|| shape("expert-lru", "missing archive for disk expert"))?;
@@ -741,26 +762,73 @@ impl ExpertLruCache {
             }
         }
 
-        // 3) Copy into page-locked staging and queue async PCIe DMA on `copy_stream`!
-        for (stage_idx, &(slot_idx, _eid)) in assigned_slots.iter().enumerate() {
-            let pin = &self.pinned_staging[stage_idx];
-            pin.write(0, &self.host_scratches[stage_idx][..packed_bytes])?;
-            let slot = &self.slots[slot_idx];
-            slot.w1
-                .upload_async(copy_stream, 0, (pin, o1), self.w1_bytes)?;
-            slot.w1_s
-                .upload_async(copy_stream, 0, (pin, o2), self.w1_s_bytes)?;
-            slot.w2
-                .upload_async(copy_stream, 0, (pin, o3), self.w2_bytes)?;
-            slot.w2_s
-                .upload_async(copy_stream, 0, (pin, o4), self.w2_s_bytes)?;
+        // Phase 4: Copy into page-locked staging and queue async PCIe DMA on
+        // `copy_stream`. Track every slot whose device buffers were touched so
+        // any failure invalidates those slots instead of leaving stale mappings!
+        let mut touched_slots: Vec<usize> = Vec::with_capacity(n_miss);
+        let upload_res: Result<(), Refusal> = (|| {
+            for (stage_idx, &(slot_idx, _eid)) in assigned_slots.iter().enumerate() {
+                let pin = &self.pinned_staging[stage_idx];
+                pin.write(0, &self.host_scratches[stage_idx][..packed_bytes])?;
+                touched_slots.push(slot_idx);
+                let slot = &self.slots[slot_idx];
+                slot.w1
+                    .upload_async(copy_stream, 0, (pin, o1), self.w1_bytes)?;
+                slot.w1_s
+                    .upload_async(copy_stream, 0, (pin, o2), self.w1_s_bytes)?;
+                slot.w2
+                    .upload_async(copy_stream, 0, (pin, o3), self.w2_bytes)?;
+                slot.w2_s
+                    .upload_async(copy_stream, 0, (pin, o4), self.w2_s_bytes)?;
+            }
+            copy_done.record_on(copy_stream)?;
+            Ok(())
+        })();
+
+        if let Err(err) = upload_res {
+            let _ = copy_stream.synchronize();
+            for slot_idx in touched_slots {
+                if let Some(old_key) = self.slots[slot_idx].key.take() {
+                    self.key_to_slot.remove(&old_key);
+                    self.stats.resident_slots = self.stats.resident_slots.saturating_sub(1);
+                }
+                self.slots[slot_idx].last_used = 0;
+            }
+            return Err(err);
+        }
+
+        // Phase 5: Commit metadata ONLY after all host reads, GPU uploads, and
+        // event recording succeeded.
+        self.tick = next_tick;
+        for &slot_idx in &hit_slots {
+            self.slots[slot_idx].last_used = next_tick;
+        }
+        self.stats.hits += hit_slots.len() as u64;
+        for &(slot_idx, eid) in &assigned_slots {
+            if let Some(old_key) = self.slots[slot_idx].key.take() {
+                self.key_to_slot.remove(&old_key);
+            } else {
+                self.stats.resident_slots += 1;
+            }
+            let new_key = (moe_table_id, eid);
+            self.slots[slot_idx].key = Some(new_key);
+            self.slots[slot_idx].last_used = next_tick;
+            self.key_to_slot.insert(new_key, slot_idx);
             self.stats.misses += 1;
             self.stats.bytes_transferred += packed_bytes as u64;
         }
-
-        copy_done.record_on(copy_stream)?;
         Ok((slot_ids, true))
     }
+}
+
+fn zero_f32_words(buf: &Buffer, total_words: usize, scratch: &[f32]) -> Result<(), Refusal> {
+    let mut done = 0_usize;
+    while done < total_words {
+        let take = (total_words - done).min(scratch.len());
+        buf.upload_words(done * 4, &scratch[..take])?;
+        done += take;
+    }
+    Ok(())
 }
 
 struct DevGdpState {
@@ -776,10 +844,8 @@ struct DevMqaCache {
 
 /// Complete live NVIDIA CUDA runtime for **`NemoChonk-Nano-95B-A7B`**.
 pub struct NemoChonkCudaEngine {
-    /// Validated model hyperparameters.
-    pub cfg: NemoChonkConfig,
-    /// Allocated maximum context capacity.
-    pub max_ctx: usize,
+    cfg: NemoChonkConfig,
+    max_ctx: usize,
     ctx: Context,
     kernels: NemoChonkCudaKernels,
     compute_stream: Stream,
@@ -799,6 +865,9 @@ pub struct NemoChonkCudaEngine {
     // Mutable recurrent + KV state
     pos: usize,
     mtp_pos: usize,
+    mtp_valid_len: usize,
+    mqa_dirty_rows: usize,
+    mtp_dirty_rows: usize,
     gdp_states: Vec<DevGdpState>,
     mqa_caches: Vec<DevMqaCache>,
     mtp_mqa_cache: Option<DevMqaCache>,
@@ -872,10 +941,28 @@ impl fmt::Debug for NemoChonkCudaEngine {
 }
 
 impl NemoChonkCudaEngine {
+    /// Validated model hyperparameters.
+    #[must_use]
+    pub const fn cfg(&self) -> &NemoChonkConfig {
+        &self.cfg
+    }
+
+    /// Allocated maximum context capacity.
+    #[must_use]
+    pub const fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+
     /// Current token position in the KV / GDP recurrent state.
     #[must_use]
     pub const fn pos(&self) -> usize {
         self.pos
+    }
+
+    /// Current valid MTP KV position.
+    #[must_use]
+    pub const fn mtp_pos(&self) -> usize {
+        self.mtp_pos
     }
 
     /// Snapshot of the bounded GPU VRAM Expert LRU cache telemetry.
@@ -901,6 +988,16 @@ impl NemoChonkCudaEngine {
     /// Build a live CUDA engine directly from an in-memory [`RefModel`] (used for
     /// exact CPU-vs-CUDA numerical parity verification across every kernel!).
     pub fn from_ref_model(ctx: Context, model: &RefModel, max_ctx: usize) -> Result<Self, Refusal> {
+        if max_ctx == 0 || max_ctx > model.cfg.max_position_embeddings {
+            return Err(shape(
+                "nemochonk-ctx",
+                format!(
+                    "max_ctx {max_ctx} out of range 1..={}",
+                    model.cfg.max_position_embeddings
+                ),
+            ));
+        }
+        model.validate().map_err(|e| shape("nemochonk-ref", e))?;
         let cfg = model.cfg.clone();
         let kernels = NemoChonkCudaKernels::load(&ctx)?;
         let compute_stream = ctx.stream()?;
@@ -1298,6 +1395,18 @@ impl NemoChonkCudaEngine {
     pub fn load_dir(ctx: Context, dir: &Path, opts: NemoChonkCudaOpts) -> Result<Self, Refusal> {
         let archive = NemoChonkArchive::open(dir).map_err(|e| shape("nemochonk-load", e))?;
         let cfg = archive.cfg.clone();
+        if opts.max_ctx == 0 || opts.max_ctx > cfg.max_position_embeddings {
+            return Err(shape(
+                "nemochonk-ctx",
+                format!(
+                    "max_ctx {} out of range 1..={}",
+                    opts.max_ctx, cfg.max_position_embeddings
+                ),
+            ));
+        }
+        archive
+            .validate_checkpoint_tensors(opts.load_mtp)
+            .map_err(|e| shape("nemochonk-load", e))?;
         let kernels = NemoChonkCudaKernels::load(&ctx)?;
         let compute_stream = ctx.stream()?;
         let copy_stream = ctx.stream()?;
@@ -2439,20 +2548,42 @@ impl NemoChonkCudaEngine {
         // accurately subtracting KV + GDP state + activation scratch + 1 GiB driver safety headroom!
         let expert_bytes = cfg.bytes_per_mxfp4_expert().max(1);
         let conv_dim = cfg.gdp_q_dim() + cfg.gdp_k_dim() + cfg.gdp_v_dim();
-        let gdp_state_bytes = cfg.num_gdp_layers
-            * (((cfg.gdp_conv_kernel - 1) * conv_dim)
-                + cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim)
-            * 4;
+        let gdp_per_layer_elems = (cfg.gdp_conv_kernel - 1)
+            .checked_mul(conv_dim)
+            .and_then(|c| {
+                cfg.gdp_n_v_heads
+                    .checked_mul(cfg.gdp_v_head_dim)
+                    .and_then(|v| v.checked_mul(cfg.gdp_qk_head_dim))
+                    .and_then(|s| c.checked_add(s))
+            })
+            .ok_or(Refusal::Size)?;
+        let gdp_state_bytes = cfg
+            .num_gdp_layers
+            .checked_mul(gdp_per_layer_elems)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(Refusal::Size)?;
         let mqa_layers = cfg.num_attn_layers + usize::from(mtp.is_some());
-        let mqa_cache_bytes = mqa_layers * opts.max_ctx * (cfg.head_dim * 2 + cfg.dsa_head_dim) * 4;
-        let state_reserve = gdp_state_bytes + mqa_cache_bytes + 64 * 1024 * 1024;
+        let mqa_cache_bytes = mqa_layers
+            .checked_mul(opts.max_ctx)
+            .and_then(|n| n.checked_mul(cfg.head_dim * 2 + cfg.dsa_head_dim))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(Refusal::Size)?;
+        let state_reserve = gdp_state_bytes
+            .checked_add(mqa_cache_bytes)
+            .and_then(|n| n.checked_add(64 * 1024 * 1024))
+            .ok_or(Refusal::Size)?;
         let target_bytes = if opts.expert_vram_mib > 0 {
             opts.expert_vram_mib.saturating_mul(1024 * 1024)
         } else {
             let (free_vram, _total) = ctx.memory()?;
-            free_vram.saturating_sub(state_reserve + 1024 * 1024 * 1024)
+            free_vram.saturating_sub(state_reserve.saturating_add(1024 * 1024 * 1024))
         };
-        let lru_slots = (target_bytes / expert_bytes).max(cfg.moe_top_k);
+        let max_total_experts = expert_sources
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>()
+            .max(cfg.moe_top_k);
+        let lru_slots = (target_bytes / expert_bytes).clamp(cfg.moe_top_k, max_total_experts);
         let expert_cache = ExpertLruCache::new(&ctx, &cfg, lru_slots)?;
 
         let readout_buf = arena.buf(readout_id)?;
@@ -2508,19 +2639,34 @@ impl NemoChonkCudaEngine {
         let conv_len = cfg.gdp_conv_kernel - 1;
         let ssm_len = cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim;
 
+        let kv_buf_bytes = max_ctx
+            .checked_mul(cfg.head_dim)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(Refusal::Size)?;
+        let idx_buf_bytes = max_ctx
+            .checked_mul(cfg.dsa_head_dim)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(Refusal::Size)?;
+        let idx_scores_bytes = max_ctx.checked_mul(4).ok_or(Refusal::Size)?;
+
         let mut gdp_states = Vec::with_capacity(cfg.num_gdp_layers);
         for _ in 0..cfg.num_gdp_layers {
-            let conv_buf = ctx.alloc(conv_len * conv_dim * 4)?;
-            let ssm = ctx.alloc(ssm_len * 4)?;
+            let conv_buf = ctx.alloc(
+                conv_len
+                    .checked_mul(conv_dim)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or(Refusal::Size)?,
+            )?;
+            let ssm = ctx.alloc(ssm_len.checked_mul(4).ok_or(Refusal::Size)?)?;
             gdp_states.push(DevGdpState { conv_buf, ssm });
         }
         let mut mqa_caches = Vec::with_capacity(cfg.num_attn_layers);
         for blk in &blocks {
             if blk.spec.mixer == MixerKind::SparseMqa {
-                let k = ctx.alloc(max_ctx * cfg.head_dim * 4)?;
-                let v = ctx.alloc(max_ctx * cfg.head_dim * 4)?;
+                let k = ctx.alloc(kv_buf_bytes)?;
+                let v = ctx.alloc(kv_buf_bytes)?;
                 let idx_k = if blk.spec.has_indexer {
-                    Some(ctx.alloc(max_ctx * cfg.dsa_head_dim * 4)?)
+                    Some(ctx.alloc(idx_buf_bytes)?)
                 } else {
                     None
                 };
@@ -2529,9 +2675,9 @@ impl NemoChonkCudaEngine {
         }
         let mtp_mqa_cache = if mtp.is_some() {
             Some(DevMqaCache {
-                k: ctx.alloc(max_ctx * cfg.head_dim * 4)?,
-                v: ctx.alloc(max_ctx * cfg.head_dim * 4)?,
-                idx_k: Some(ctx.alloc(max_ctx * cfg.dsa_head_dim * 4)?),
+                k: ctx.alloc(kv_buf_bytes)?,
+                v: ctx.alloc(kv_buf_bytes)?,
+                idx_k: Some(ctx.alloc(idx_buf_bytes)?),
             })
         } else {
             None
@@ -2574,7 +2720,7 @@ impl NemoChonkCudaEngine {
             idx_k_raw: ctx.alloc(cfg.dsa_head_dim * 4)?,
             idx_k: ctx.alloc(cfg.dsa_head_dim * 4)?,
             idx_w: ctx.alloc(cfg.dsa_n_heads * 4)?,
-            idx_scores: ctx.alloc(max_ctx * 4)?,
+            idx_scores: ctx.alloc(idx_scores_bytes)?,
             idx_topk_ids: ctx.alloc(cfg.dsa_topk.max(1) * 4)?,
             mlp_h: ctx.alloc(max_mlp_h * 4)?,
             router_logits: ctx.alloc(cfg.moe_num_experts * 4)?,
@@ -2609,6 +2755,9 @@ impl NemoChonkCudaEngine {
             expert_cache,
             pos: 0,
             mtp_pos: 0,
+            mtp_valid_len: 0,
+            mqa_dirty_rows: max_ctx,
+            mtp_dirty_rows: max_ctx,
             gdp_states,
             mqa_caches,
             mtp_mqa_cache,
@@ -2617,21 +2766,48 @@ impl NemoChonkCudaEngine {
         Ok(eng)
     }
 
-    /// Zero all GDP recurrent + conv1d states and reset sequence position to `0`.
+    /// Zero all GDP recurrent + conv1d states, all written Sparse MQA KV and
+    /// DSA indexer caches, MTP KV cache, and trunk/MTP hidden buffers, and
+    /// reset sequence positions to `0`.
     pub fn reset(&mut self) -> Result<(), Refusal> {
-        let conv_dim = self.cfg.gdp_q_dim() + self.cfg.gdp_k_dim() + self.cfg.gdp_v_dim();
-        let conv_zeros = vec![0.0_f32; (self.cfg.gdp_conv_kernel - 1) * conv_dim];
-        let ssm_zeros =
-            vec![
-                0.0_f32;
-                self.cfg.gdp_n_v_heads * self.cfg.gdp_v_head_dim * self.cfg.gdp_qk_head_dim
-            ];
+        self.compute_stream.synchronize()?;
+        let zero_chunk = vec![0.0_f32; 262_144]; // 1 MiB bounded host scratch
+        let conv_words = (self.cfg.gdp_conv_kernel - 1)
+            * (self.cfg.gdp_q_dim() + self.cfg.gdp_k_dim() + self.cfg.gdp_v_dim());
+        let ssm_words = self.cfg.gdp_n_v_heads * self.cfg.gdp_v_head_dim * self.cfg.gdp_qk_head_dim;
         for gs in &self.gdp_states {
-            gs.conv_buf.upload_words(0, &conv_zeros)?;
-            gs.ssm.upload_words(0, &ssm_zeros)?;
+            zero_f32_words(&gs.conv_buf, conv_words, &zero_chunk)?;
+            zero_f32_words(&gs.ssm, ssm_words, &zero_chunk)?;
         }
+        if self.mqa_dirty_rows > 0 {
+            let kv_words = self.mqa_dirty_rows * self.cfg.head_dim;
+            let idx_words = self.mqa_dirty_rows * self.cfg.dsa_head_dim;
+            for mc in &self.mqa_caches {
+                zero_f32_words(&mc.k, kv_words, &zero_chunk)?;
+                zero_f32_words(&mc.v, kv_words, &zero_chunk)?;
+                if let Some(ik) = &mc.idx_k {
+                    zero_f32_words(ik, idx_words, &zero_chunk)?;
+                }
+            }
+        }
+        if self.mtp_dirty_rows > 0
+            && let Some(mc) = &self.mtp_mqa_cache
+        {
+            let kv_words = self.mtp_dirty_rows * self.cfg.head_dim;
+            let idx_words = self.mtp_dirty_rows * self.cfg.dsa_head_dim;
+            zero_f32_words(&mc.k, kv_words, &zero_chunk)?;
+            zero_f32_words(&mc.v, kv_words, &zero_chunk)?;
+            if let Some(ik) = &mc.idx_k {
+                zero_f32_words(ik, idx_words, &zero_chunk)?;
+            }
+        }
+        zero_f32_words(&self.hidden_out, self.cfg.dim, &zero_chunk)?;
+        zero_f32_words(&self.mtp_hidden, self.cfg.dim, &zero_chunk)?;
         self.pos = 0;
         self.mtp_pos = 0;
+        self.mtp_valid_len = 0;
+        self.mqa_dirty_rows = 0;
+        self.mtp_dirty_rows = 0;
         Ok(())
     }
 
@@ -2670,6 +2846,11 @@ impl NemoChonkCudaEngine {
     }
 
     fn run_sparse_mqa(&mut self, mqa_idx_or_mtp: Option<usize>, pos: usize) -> Result<(), Refusal> {
+        if mqa_idx_or_mtp.is_some() {
+            self.mqa_dirty_rows = self.mqa_dirty_rows.max(pos + 1);
+        } else {
+            self.mtp_dirty_rows = self.mtp_dirty_rows.max(pos + 1);
+        }
         let (mqa_w, cache) = if let Some(block_idx) = mqa_idx_or_mtp {
             let blk = &self.blocks[block_idx];
             let a_idx = blk
@@ -3351,22 +3532,24 @@ impl NemoChonkCudaEngine {
             }
         }
 
-        // 3) Final Wide Residual readout + RMSNorm -> hidden_out -> optional LM head logits!
+        // 3) Final Wide Residual readout + RMSNorm -> hidden_out (always kept
+        //    up to date so `prefill_token` followed by `snapshot` or `mtp_step`
+        //    matches `step`!), then optional LM head logits.
+        self.kernels.wide_read_rmsnorm.launch_on(
+            Some(&self.compute_stream),
+            1,
+            256,
+            &[
+                Arg::Buffer(&self.streams_buf),
+                Arg::Buffer(&self.readout_logit),
+                Arg::Buffer(&self.final_norm),
+                Arg::Buffer(&self.hidden_out),
+                Arg::U32(dim),
+                Arg::U32(ns),
+                Arg::F32(eps),
+            ],
+        )?;
         if compute_logits {
-            self.kernels.wide_read_rmsnorm.launch_on(
-                Some(&self.compute_stream),
-                1,
-                256,
-                &[
-                    Arg::Buffer(&self.streams_buf),
-                    Arg::Buffer(&self.readout_logit),
-                    Arg::Buffer(&self.final_norm),
-                    Arg::Buffer(&self.hidden_out),
-                    Arg::U32(dim),
-                    Arg::U32(ns),
-                    Arg::F32(eps),
-                ],
-            )?;
             self.lm_head.launch_gemv(
                 &self.kernels,
                 &self.compute_stream,
@@ -3669,18 +3852,21 @@ impl NemoChonkCudaEngine {
         let mut logits = vec![0.0_f32; self.cfg.vocab_size];
         self.logits_out.download_words(0, &mut logits)?;
         self.mtp_pos += 1;
+        self.mtp_valid_len = self.mtp_pos;
         Ok(logits)
     }
 
-    /// Rewind the MTP KV position (used after speculative verify rejects trailing drafts).
+    /// Rewind the MTP KV position (clamped to `mtp_valid_len` so callers can
+    /// never jump forward over unwritten MTP KV rows).
     pub fn set_mtp_pos(&mut self, pos: usize) {
-        self.mtp_pos = pos.min(self.max_ctx);
+        self.mtp_pos = pos.min(self.mtp_valid_len);
+        self.mtp_valid_len = self.mtp_pos;
     }
 
     /// Capture a complete, portable RAM snapshot of the trunk GDP recurrent state,
     /// Sparse MQA KV + DSA indexer caches (`0..pos`), MTP KV cache (`0..mtp_pos`),
-    /// and latest trunk hidden state (used for scope-isolated prefix caching and
-    /// lossless Depth-3 MTP speculative rewind!).
+    /// and latest trunk/MTP hidden states (used for scope-isolated prefix caching
+    /// and lossless Depth-3 MTP speculative rewind).
     pub fn snapshot(&mut self) -> Result<crate::nemochonk::NemoChonkStateSnapshot, Refusal> {
         self.compute_stream.synchronize()?;
         let conv_len = (self.cfg.gdp_conv_kernel - 1)
@@ -3749,6 +3935,8 @@ impl NemoChonkCudaEngine {
 
         let mut last_hidden = vec![0.0_f32; self.cfg.dim];
         self.hidden_out.download_words(0, &mut last_hidden)?;
+        let mut mtp_hidden = vec![0.0_f32; self.cfg.dim];
+        self.mtp_hidden.download_words(0, &mut mtp_hidden)?;
 
         Ok(crate::nemochonk::NemoChonkStateSnapshot {
             pos: self.pos,
@@ -3762,11 +3950,13 @@ impl NemoChonkCudaEngine {
             mtp_v,
             mtp_idx_k,
             last_hidden,
+            mtp_hidden,
         })
     }
 
     /// Restore a previously captured [`crate::nemochonk::NemoChonkStateSnapshot`]
-    /// bit-for-bit, validating every shape and context bound fail-closed.
+    /// bit-for-bit, validating every shape, optional cache presence, and context
+    /// bound fail-closed BEFORE mutating any GPU buffer.
     pub fn rewind(
         &mut self,
         snap: &crate::nemochonk::NemoChonkStateSnapshot,
@@ -3783,9 +3973,82 @@ impl NemoChonkCudaEngine {
             || snap.mqa_v.len() != self.mqa_caches.len()
             || snap.mqa_idx_k.len() != self.mqa_caches.len()
             || snap.last_hidden.len() != self.cfg.dim
+            || snap.mtp_hidden.len() != self.cfg.dim
         {
             return Err(shape("nemochonk-rewind", "snapshot layer count mismatch"));
         }
+        let conv_len = (self.cfg.gdp_conv_kernel - 1)
+            * (self.cfg.gdp_q_dim() + self.cfg.gdp_k_dim() + self.cfg.gdp_v_dim());
+        let ssm_len = self.cfg.gdp_n_v_heads * self.cfg.gdp_v_head_dim * self.cfg.gdp_qk_head_dim;
+        for i in 0..self.gdp_states.len() {
+            if snap.gdp_conv[i].len() != conv_len || snap.gdp_ssm[i].len() != ssm_len {
+                return Err(shape(
+                    "nemochonk-rewind",
+                    "snapshot GDP state length mismatch",
+                ));
+            }
+        }
+        let kv_words = snap
+            .pos
+            .checked_mul(self.cfg.head_dim)
+            .ok_or(Refusal::Size)?;
+        let idx_words = snap
+            .pos
+            .checked_mul(self.cfg.dsa_head_dim)
+            .ok_or(Refusal::Size)?;
+        for (i, mc) in self.mqa_caches.iter().enumerate() {
+            if snap.mqa_k[i].len() != kv_words || snap.mqa_v[i].len() != kv_words {
+                return Err(shape("nemochonk-rewind", "snapshot MQA KV length mismatch"));
+            }
+            match (&mc.idx_k, &snap.mqa_idx_k[i]) {
+                (Some(_), Some(ik)) if ik.len() == idx_words => {}
+                (None, None) => {}
+                _ => {
+                    return Err(shape(
+                        "nemochonk-rewind",
+                        "snapshot MQA indexer cache mismatch",
+                    ));
+                }
+            }
+        }
+        let mtp_kv_words = snap
+            .mtp_pos
+            .checked_mul(self.cfg.head_dim)
+            .ok_or(Refusal::Size)?;
+        let mtp_idx_words = snap
+            .mtp_pos
+            .checked_mul(self.cfg.dsa_head_dim)
+            .ok_or(Refusal::Size)?;
+        match (
+            &self.mtp_mqa_cache,
+            &snap.mtp_k,
+            &snap.mtp_v,
+            &snap.mtp_idx_k,
+        ) {
+            (Some(mc), Some(k), Some(v), ik_opt) => {
+                if k.len() != mtp_kv_words || v.len() != mtp_kv_words {
+                    return Err(shape("nemochonk-rewind", "snapshot MTP KV length mismatch"));
+                }
+                match (&mc.idx_k, ik_opt) {
+                    (Some(_), Some(ik)) if ik.len() == mtp_idx_words => {}
+                    (None, None) => {}
+                    _ => {
+                        return Err(shape(
+                            "nemochonk-rewind",
+                            "snapshot MTP indexer cache mismatch",
+                        ));
+                    }
+                }
+            }
+            (None, None, None, None) if snap.mtp_pos == 0 => {}
+            _ => {
+                return Err(shape(
+                    "nemochonk-rewind",
+                    "snapshot MTP cache presence mismatch",
+                ));
+            }
+        }
+
         self.compute_stream.synchronize()?;
         for (i, gs) in self.gdp_states.iter().enumerate() {
             gs.conv_buf.upload_words(0, &snap.gdp_conv[i])?;
@@ -3816,14 +4079,18 @@ impl NemoChonkCudaEngine {
             }
         }
         self.hidden_out.upload_words(0, &snap.last_hidden)?;
+        self.mtp_hidden.upload_words(0, &snap.mtp_hidden)?;
         self.pos = snap.pos;
         self.mtp_pos = snap.mtp_pos;
+        self.mtp_valid_len = snap.mtp_pos;
+        self.mqa_dirty_rows = self.mqa_dirty_rows.max(snap.pos);
+        self.mtp_dirty_rows = self.mtp_dirty_rows.max(snap.mtp_pos);
         Ok(())
     }
 
-    /// Capture only the GDP recurrent state + `pos` / `mtp_pos` / `last_hidden` for
-    /// fast speculative rollback (MQA KV caches are append-only so rewinding `pos`
-    /// never requires touching prior KV rows!).
+    /// Capture only the GDP recurrent state + `pos` / `mtp_pos` / `last_hidden` /
+    /// `mtp_hidden` for fast speculative rollback (MQA KV caches are append-only so
+    /// rewinding `pos` never requires touching prior KV rows).
     pub fn snapshot_speculative(
         &mut self,
     ) -> Result<crate::nemochonk::NemoChonkSpecSnapshot, Refusal> {
@@ -3843,20 +4110,30 @@ impl NemoChonkCudaEngine {
         }
         let mut last_hidden = vec![0.0_f32; self.cfg.dim];
         self.hidden_out.download_words(0, &mut last_hidden)?;
+        let mut mtp_hidden = vec![0.0_f32; self.cfg.dim];
+        self.mtp_hidden.download_words(0, &mut mtp_hidden)?;
         Ok(crate::nemochonk::NemoChonkSpecSnapshot {
             pos: self.pos,
             mtp_pos: self.mtp_pos,
             gdp_conv,
             gdp_ssm,
             last_hidden,
+            mtp_hidden,
         })
     }
 
-    /// Restore a [`crate::nemochonk::NemoChonkSpecSnapshot`] after speculative rejection.
+    /// Restore a [`crate::nemochonk::NemoChonkSpecSnapshot`] after speculative
+    /// rejection, refusing forward jumps beyond already-written KV rows.
     pub fn rewind_speculative(
         &mut self,
         snap: &crate::nemochonk::NemoChonkSpecSnapshot,
     ) -> Result<(), Refusal> {
+        if snap.pos > self.pos || snap.mtp_pos > self.mtp_valid_len {
+            return Err(shape(
+                "nemochonk-spec-rewind",
+                "speculative snapshot cannot jump forward past valid KV rows",
+            ));
+        }
         if snap.pos > self.max_ctx || snap.mtp_pos > self.max_ctx {
             return Err(shape(
                 "nemochonk-spec-rewind",
@@ -3866,11 +4143,23 @@ impl NemoChonkCudaEngine {
         if snap.gdp_conv.len() != self.gdp_states.len()
             || snap.gdp_ssm.len() != self.gdp_states.len()
             || snap.last_hidden.len() != self.cfg.dim
+            || snap.mtp_hidden.len() != self.cfg.dim
         {
             return Err(shape(
                 "nemochonk-spec-rewind",
                 "snapshot layer count mismatch",
             ));
+        }
+        let conv_len = (self.cfg.gdp_conv_kernel - 1)
+            * (self.cfg.gdp_q_dim() + self.cfg.gdp_k_dim() + self.cfg.gdp_v_dim());
+        let ssm_len = self.cfg.gdp_n_v_heads * self.cfg.gdp_v_head_dim * self.cfg.gdp_qk_head_dim;
+        for i in 0..self.gdp_states.len() {
+            if snap.gdp_conv[i].len() != conv_len || snap.gdp_ssm[i].len() != ssm_len {
+                return Err(shape(
+                    "nemochonk-spec-rewind",
+                    "snapshot GDP state length mismatch",
+                ));
+            }
         }
         self.compute_stream.synchronize()?;
         for (i, gs) in self.gdp_states.iter().enumerate() {
@@ -3878,8 +4167,10 @@ impl NemoChonkCudaEngine {
             gs.ssm.upload_words(0, &snap.gdp_ssm[i])?;
         }
         self.hidden_out.upload_words(0, &snap.last_hidden)?;
+        self.mtp_hidden.upload_words(0, &snap.mtp_hidden)?;
         self.pos = snap.pos;
         self.mtp_pos = snap.mtp_pos;
+        self.mtp_valid_len = snap.mtp_pos;
         Ok(())
     }
 }
@@ -3965,6 +4256,45 @@ mod tests {
         gpu.rewind(&snap).unwrap();
         let after_b = gpu.step(11).unwrap();
         assert_eq!(after_a, after_b, "CUDA snapshot/rewind must be bit-exact!");
+
+        // Verify chained MTP snapshot/rewind preserves `mtp_hidden` and rejects
+        // forward speculative jumps or malformed snapshots fail-closed.
+        let mtp_snap = gpu.snapshot().unwrap();
+        let m1 = gpu.mtp_step(9, false).unwrap();
+        gpu.rewind(&mtp_snap).unwrap();
+        let m2 = gpu.mtp_step(9, false).unwrap();
+        assert_eq!(
+            m1, m2,
+            "CUDA chained MTP snapshot/rewind must be bit-exact!"
+        );
+
+        let mut bad_snap = mtp_snap.clone();
+        bad_snap.mqa_k[0].pop();
+        assert!(gpu.rewind(&bad_snap).is_err());
+
+        gpu.set_mtp_pos(999);
+        assert_eq!(gpu.mtp_pos(), mtp_snap.mtp_pos + 1);
+
+        // Verify `prefill_token` updates `hidden_out` identically to `step`.
+        let mut gpu_pre = NemoChonkCudaEngine::from_ref_model(
+            Cuda::load().unwrap().device(0).unwrap().context().unwrap(),
+            &model,
+            32,
+        )
+        .unwrap();
+        for &tok in &prompt {
+            gpu_pre.prefill_token(tok).unwrap();
+        }
+        gpu.reset().unwrap();
+        for &tok in &prompt {
+            let _ = gpu.step(tok).unwrap();
+        }
+        let d_from_pre = gpu_pre.mtp_step(4, true).unwrap();
+        let d_from_step = gpu.mtp_step(4, true).unwrap();
+        assert_eq!(
+            d_from_pre, d_from_step,
+            "prefill_token must produce identical hidden_out to step"
+        );
     }
 
     #[test]

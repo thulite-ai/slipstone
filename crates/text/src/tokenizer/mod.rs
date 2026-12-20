@@ -79,6 +79,18 @@ pub mod classes {
     pub fn is_space(c: char) -> bool {
         unicode::is_space(c)
     }
+
+    /// Tekken v15 upper/title/modifier/other letter or mark (`[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`).
+    #[must_use]
+    pub fn is_tekken_upper_like(c: char) -> bool {
+        unicode::is_tekken_upper_like(c)
+    }
+
+    /// Tekken v15 lower/modifier/other letter or mark (`[\p{Ll}\p{Lm}\p{Lo}\p{M}]`).
+    #[must_use]
+    pub fn is_tekken_lower_like(c: char) -> bool {
+        unicode::is_tekken_lower_like(c)
+    }
 }
 
 /// `TokenizerType`: the tokenization algorithm.

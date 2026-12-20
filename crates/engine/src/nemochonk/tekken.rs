@@ -25,18 +25,27 @@
     reason = "Byte-level BPE table lookup and Unicode pre-tokenizer state machine"
 )]
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 use std::io::Read as _;
 use std::path::Path;
 
 use slipstone_text::go_json;
+use slipstone_text::tokenizer::classes::{
+    is_letter, is_number, is_space, is_tekken_lower_like, is_tekken_upper_like,
+};
 
 use super::config::{as_array, as_bool, as_object, as_str, json_to_u64, obj_get};
 use crate::ffi::sys;
 
 /// Maximum permitted `tekken.json` file size (96 MiB; Nano's is ~32 MiB).
 const MAX_TEKKEN_JSON_BYTES: u64 = 96 * 1024 * 1024;
+
+/// Maximum byte length merged in a single BPE piece before splitting on a
+/// UTF-8 character boundary (bounds worst-case merge memory on adversarial
+/// multi-megabyte single-token runs).
+const MAX_BPE_PIECE_BYTES: usize = 4096;
 
 /// Well-known Tekken v15 special / control token IDs.
 pub mod tok_id {
@@ -94,7 +103,7 @@ pub enum ReasoningEffort {
 
 impl ReasoningEffort {
     /// Parse a CLI or API `reasoning_effort` string (`"none"`/`"off"`, `"low"`,
-    /// `"medium"`->`"high"`, `"high"`, `"max"`).
+    /// `"medium"`->`"high"`, `"high"`, `"max"`/`"xhigh"`).
     ///
     /// # Errors
     ///
@@ -104,9 +113,9 @@ impl ReasoningEffort {
             "none" | "off" => Ok(Self::None),
             "low" => Ok(Self::Low),
             "medium" | "high" => Ok(Self::High),
-            "max" => Ok(Self::Max),
+            "max" | "xhigh" => Ok(Self::Max),
             other => Err(format!(
-                "unsupported reasoning_effort {other:?} (expected none, low, high, or max)"
+                "unsupported reasoning_effort {other:?} (expected none, low, high, max, or xhigh)"
             )),
         }
     }
@@ -157,7 +166,7 @@ impl TekkenTokenizer {
     /// Returns an error if the file is missing, too large, malformed JSON, or
     /// missing required `config` / `vocab` / `special_tokens` sections.
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let mut f = sys::open_nofollow_readonly(path)
+        let f = sys::open_nofollow_readonly(path)
             .map_err(|e| format!("open {}: {e}", path.display()))?;
         let meta = f
             .metadata()
@@ -169,9 +178,16 @@ impl TekkenTokenizer {
                 meta.len()
             ));
         }
-        let mut raw = Vec::with_capacity(meta.len() as usize);
-        f.read_to_end(&mut raw)
+        let mut raw = Vec::with_capacity((meta.len().min(MAX_TEKKEN_JSON_BYTES)) as usize);
+        f.take(MAX_TEKKEN_JSON_BYTES.saturating_add(1))
+            .read_to_end(&mut raw)
             .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if (raw.len() as u64) > MAX_TEKKEN_JSON_BYTES {
+            return Err(format!(
+                "{}: file grew past limit {MAX_TEKKEN_JSON_BYTES}",
+                path.display()
+            ));
+        }
         Self::from_json_bytes(&raw)
     }
 
@@ -193,7 +209,7 @@ impl TekkenTokenizer {
         let num_special = obj_get(cfg, "default_num_special_tokens")
             .and_then(json_to_u64)
             .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(1000);
+            .ok_or_else(|| "tekken.json missing config.default_num_special_tokens".to_owned())?;
         let vocab_size = obj_get(cfg, "default_vocab_size")
             .and_then(json_to_u64)
             .and_then(|v| usize::try_from(v).ok())
@@ -206,25 +222,53 @@ impl TekkenTokenizer {
 
         let mut special_strings = vec![String::new(); num_special as usize];
         let mut special_is_control = vec![true; num_special as usize];
-        if let Some(arr) = obj_get(obj, "special_tokens").and_then(as_array) {
-            for item in arr {
-                let Some(sobj) = as_object(item) else {
-                    continue;
-                };
-                let Some(rank) = obj_get(sobj, "rank")
-                    .and_then(json_to_u64)
-                    .and_then(|v| usize::try_from(v).ok())
-                else {
-                    continue;
-                };
-                if rank < special_strings.len() {
-                    if let Some(s) = obj_get(sobj, "token_str").and_then(as_str) {
-                        s.clone_into(&mut special_strings[rank]);
-                    }
-                    if let Some(c) = obj_get(sobj, "is_control").and_then(as_bool) {
-                        special_is_control[rank] = c;
-                    }
+        let special_arr = obj_get(obj, "special_tokens")
+            .and_then(as_array)
+            .ok_or_else(|| "tekken.json missing special_tokens array".to_owned())?;
+        for item in special_arr {
+            let Some(sobj) = as_object(item) else {
+                continue;
+            };
+            let Some(rank) = obj_get(sobj, "rank")
+                .and_then(json_to_u64)
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                continue;
+            };
+            if rank < special_strings.len() {
+                if let Some(s) = obj_get(sobj, "token_str").and_then(as_str) {
+                    s.clone_into(&mut special_strings[rank]);
                 }
+                if let Some(c) = obj_get(sobj, "is_control").and_then(as_bool) {
+                    special_is_control[rank] = c;
+                }
+            }
+        }
+        for &(id, expected) in &[
+            (tok_id::UNK, "<unk>"),
+            (tok_id::BOS, "<s>"),
+            (tok_id::EOS, "</s>"),
+            (tok_id::INST_START, "[INST]"),
+            (tok_id::INST_END, "[/INST]"),
+            (tok_id::TOOLS_START, "[AVAILABLE_TOOLS]"),
+            (tok_id::TOOLS_END, "[/AVAILABLE_TOOLS]"),
+            (tok_id::TOOL_RES_START, "[TOOL_RESULTS]"),
+            (tok_id::TOOL_RES_END, "[/TOOL_RESULTS]"),
+            (tok_id::TOOL_CALLS, "[TOOL_CALLS]"),
+            (tok_id::SYS_START, "[SYSTEM_PROMPT]"),
+            (tok_id::SYS_END, "[/SYSTEM_PROMPT]"),
+            (tok_id::ARGS, "[ARGS]"),
+            (tok_id::CALL_ID, "[CALL_ID]"),
+            (tok_id::THINK_START, "[THINK]"),
+            (tok_id::THINK_END, "[/THINK]"),
+            (tok_id::SETTINGS_START, "[MODEL_SETTINGS]"),
+            (tok_id::SETTINGS_END, "[/MODEL_SETTINGS]"),
+        ] {
+            let actual = special_strings.get(id as usize).map(String::as_str);
+            if actual != Some(expected) {
+                return Err(format!(
+                    "tekken.json special_tokens[{id}] expected {expected:?}, got {actual:?}"
+                ));
             }
         }
 
@@ -280,9 +324,28 @@ impl TekkenTokenizer {
     pub fn encode_text(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::with_capacity(text.len() / 3 + 4);
         for piece in split_tekken_pieces(text) {
-            self.encode_piece(piece.as_bytes(), &mut out);
+            self.encode_piece_bounded(piece, &mut out);
         }
         out
+    }
+
+    fn encode_piece_bounded(&self, piece: &str, out: &mut Vec<u32>) {
+        if piece.len() <= MAX_BPE_PIECE_BYTES {
+            self.encode_piece(piece.as_bytes(), out);
+            return;
+        }
+        let mut start = 0_usize;
+        while start < piece.len() {
+            let mut end = (start + MAX_BPE_PIECE_BYTES).min(piece.len());
+            while end > start && !piece.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == start {
+                end = piece.len();
+            }
+            self.encode_piece(&piece.as_bytes()[start..end], out);
+            start = end;
+        }
     }
 
     fn encode_piece(&self, piece: &[u8], out: &mut Vec<u32>) {
@@ -300,62 +363,60 @@ impl TekkenTokenizer {
             return;
         }
 
-        // Standard Tiktoken / Tekken BPE merge: start at single-byte boundaries
-        // `(start_byte_offset, rank_of_merged_pair_with_next)`.
+        // O(n log n) Tiktoken / Tekken BPE merge using an array doubly-linked list
+        // and a min-heap ordered by `(merged_rank, left_node_index)`.
         let n = piece.len();
-        let mut parts: Vec<(usize, u32)> = Vec::with_capacity(n + 1);
-        for i in 0..n {
-            let pair_rank = if i + 1 < n {
-                self.bytes_to_rank
-                    .get(&piece[i..i + 2])
-                    .copied()
-                    .unwrap_or(u32::MAX)
-            } else {
-                u32::MAX
-            };
-            parts.push((i, pair_rank));
-        }
-        parts.push((n, u32::MAX));
+        let mut start = vec![0_usize; n];
+        let mut end = vec![0_usize; n];
+        let mut prev = vec![usize::MAX; n];
+        let mut next = vec![usize::MAX; n];
+        let mut alive = vec![true; n];
+        let mut heap: BinaryHeap<Reverse<(u32, usize, usize)>> = BinaryHeap::with_capacity(n);
 
-        while parts.len() > 2 {
-            let mut min_rank = u32::MAX;
-            let mut min_idx = usize::MAX;
-            for i in 0..(parts.len() - 2) {
-                if parts[i].1 < min_rank {
-                    min_rank = parts[i].1;
-                    min_idx = i;
+        for i in 0..n {
+            start[i] = i;
+            end[i] = i + 1;
+            if i > 0 {
+                prev[i] = i - 1;
+            }
+            if i + 1 < n {
+                next[i] = i + 1;
+                if let Some(&rank) = self.bytes_to_rank.get(&piece[i..i + 2]) {
+                    heap.push(Reverse((rank, i, i + 1)));
                 }
             }
-            if min_rank == u32::MAX {
-                break;
+        }
+
+        while let Some(Reverse((rank, left, right))) = heap.pop() {
+            if !alive[left] || !alive[right] || next[left] != right {
+                continue;
             }
-            // Merge parts[min_idx] and parts[min_idx + 1] by removing parts[min_idx + 1].
-            parts.remove(min_idx + 1);
-            // Recompute pair rank for parts[min_idx] with new neighbor parts[min_idx + 1].
-            parts[min_idx].1 = if min_idx + 2 < parts.len() {
-                let s = parts[min_idx].0;
-                let e = parts[min_idx + 2].0;
-                self.bytes_to_rank
-                    .get(&piece[s..e])
-                    .copied()
-                    .unwrap_or(u32::MAX)
-            } else {
-                u32::MAX
-            };
-            // Recompute pair rank for predecessor parts[min_idx - 1].
-            if min_idx > 0 {
-                let s = parts[min_idx - 1].0;
-                let e = parts[min_idx + 1].0;
-                parts[min_idx - 1].1 = self
-                    .bytes_to_rank
-                    .get(&piece[s..e])
-                    .copied()
-                    .unwrap_or(u32::MAX);
+            let merged = &piece[start[left]..end[right]];
+            if self.bytes_to_rank.get(merged) != Some(&rank) {
+                continue;
+            }
+            // Merge `right` into `left`.
+            end[left] = end[right];
+            alive[right] = false;
+            let after = next[right];
+            next[left] = after;
+            if after != usize::MAX {
+                prev[after] = left;
+                if let Some(&r) = self.bytes_to_rank.get(&piece[start[left]..end[after]]) {
+                    heap.push(Reverse((r, left, after)));
+                }
+            }
+            let before = prev[left];
+            if before != usize::MAX
+                && let Some(&r) = self.bytes_to_rank.get(&piece[start[before]..end[left]])
+            {
+                heap.push(Reverse((r, before, left)));
             }
         }
 
-        for w in parts.windows(2) {
-            let slice = &piece[w[0].0..w[1].0];
+        let mut cur = 0_usize;
+        while cur != usize::MAX {
+            let slice = &piece[start[cur]..end[cur]];
             if let Some(&rank) = self.bytes_to_rank.get(slice) {
                 out.push(self.num_special + rank);
             } else {
@@ -365,6 +426,7 @@ impl TekkenTokenizer {
                     }
                 }
             }
+            cur = next[cur];
         }
     }
 
@@ -560,11 +622,16 @@ impl TekkenTokenizer {
     }
 }
 
-/// Regex-free Tekken v15 pre-tokenizer approximating `tekken.json`'s `config.pattern`:
-/// - Optional 1 non-letter/non-digit/non-newline prefix + Unicode letters/marks
-/// - Digits grouped by `1..=3` (right-aligned for comma-group parity)
-/// - Optional leading `' '` + non-whitespace/non-letter/non-digit punctuation + trailing `\r\n/`
-/// - Whitespace / newline runs
+/// Exact 8-branch linear-time pre-tokenizer implementing `tekken.json` v15's
+/// `config.pattern` in leftmost-first PCRE alternation order:
+/// 1. `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+`
+/// 2. `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*`
+/// 3. `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`
+/// 4. `\p{N}{1,2}`
+/// 5. ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+/// 6. `\s*[\r\n]+`
+/// 7. `\s+(?!\S)`
+/// 8. `\s+`
 fn split_tekken_pieces(text: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -577,91 +644,142 @@ fn split_tekken_pieces(text: &str) -> Vec<&str> {
         &text[bs..be]
     };
 
+    let is_prefix = |c: char| c != '\r' && c != '\n' && !is_letter(c) && !is_number(c);
+    let is_punct = |c: char| !is_space(c) && !is_letter(c) && !is_number(c);
+
+    // Match greedy `U* D+` starting at `p`.
+    let match_branch1_body = |p: usize| -> Option<usize> {
+        let mut u_end = p;
+        while u_end < n && is_tekken_upper_like(chars[u_end].1) {
+            u_end += 1;
+        }
+        if u_end < n && is_tekken_lower_like(chars[u_end].1) {
+            let mut d_end = u_end + 1;
+            while d_end < n && is_tekken_lower_like(chars[d_end].1) {
+                d_end += 1;
+            }
+            return Some(d_end);
+        }
+        // Backtrack `U*` to the rightmost char that belongs to `D` (e.g. `Lm`/`Lo`/`M`).
+        let mut j = u_end;
+        while j > p {
+            j -= 1;
+            if is_tekken_lower_like(chars[j].1) {
+                return Some(j + 1);
+            }
+        }
+        None
+    };
+
+    // Match greedy `U+ D*` starting at `p`.
+    let match_branch2_body = |p: usize| -> Option<usize> {
+        let mut u_end = p;
+        while u_end < n && is_tekken_upper_like(chars[u_end].1) {
+            u_end += 1;
+        }
+        if u_end == p {
+            return None;
+        }
+        let mut d_end = u_end;
+        while d_end < n && is_tekken_lower_like(chars[d_end].1) {
+            d_end += 1;
+        }
+        Some(d_end)
+    };
+
     while i < n {
         let c = chars[i].1;
-        // 1) Letter word, optionally preceded by 1 non-letter/non-digit/non-newline char
-        if c.is_alphabetic() {
-            let start = i;
-            i += 1;
-            while i < n && chars[i].1.is_alphabetic() {
-                i += 1;
-            }
-            pieces.push(slice(start, i));
-            continue;
-        }
-        if c != '\r' && c != '\n' && !c.is_numeric() && i + 1 < n && chars[i + 1].1.is_alphabetic()
-        {
-            let start = i;
-            i += 2;
-            while i < n && chars[i].1.is_alphabetic() {
-                i += 1;
-            }
-            pieces.push(slice(start, i));
-            continue;
-        }
-        // 2) Digit runs chunked into groups of at most 3
-        if c.is_numeric() {
-            let start = i;
-            let mut end = i + 1;
-            while end < n && chars[end].1.is_numeric() {
-                end += 1;
-            }
-            let total = end - start;
-            let mut pos = start;
-            let rem = total % 3;
-            if rem != 0 {
-                pieces.push(slice(pos, pos + rem));
-                pos += rem;
-            }
-            while pos < end {
-                pieces.push(slice(pos, pos + 3));
-                pos += 3;
-            }
+
+        // Branch 1: [^\r\n\p{L}\p{N}]? U* D+
+        let b1 = if is_prefix(c) {
+            match_branch1_body(i + 1).or_else(|| match_branch1_body(i))
+        } else {
+            match_branch1_body(i)
+        };
+        if let Some(end) = b1 {
+            pieces.push(slice(i, end));
             i = end;
             continue;
         }
-        // 3) Optional single space + punctuation run + trailing \r\n/
-        if (c == ' '
-            && i + 1 < n
-            && !chars[i + 1].1.is_whitespace()
-            && !chars[i + 1].1.is_alphabetic()
-            && !chars[i + 1].1.is_numeric())
-            || (!c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric())
-        {
-            let start = i;
-            if c == ' ' {
-                i += 1;
-            }
-            while i < n
-                && !chars[i].1.is_whitespace()
-                && !chars[i].1.is_alphabetic()
-                && !chars[i].1.is_numeric()
-            {
-                i += 1;
-            }
-            while i < n && matches!(chars[i].1, '\r' | '\n' | '/') {
-                i += 1;
-            }
-            pieces.push(slice(start, i));
+
+        // Branch 2: [^\r\n\p{L}\p{N}]? U+ D*
+        let b2 = if is_prefix(c) {
+            match_branch2_body(i + 1).or_else(|| match_branch2_body(i))
+        } else {
+            match_branch2_body(i)
+        };
+        if let Some(end) = b2 {
+            pieces.push(slice(i, end));
+            i = end;
             continue;
         }
-        // 4) Whitespace / newline runs
-        let start = i;
-        while i < n && chars[i].1.is_whitespace() {
-            let ch = chars[i].1;
-            i += 1;
-            if ch == '\n' || ch == '\r' {
-                while i < n && matches!(chars[i].1, '\r' | '\n') {
-                    i += 1;
-                }
-                break;
+
+        // Branch 3 & 4: right-aligned 1..=3 digit grouping `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`
+        if is_number(c) {
+            let mut end = i + 1;
+            while end < n && is_number(chars[end].1) {
+                end += 1;
             }
-            // Keep trailing single space attached to next non-space token!
-            if i < n && chars[i].1 == ' ' && i + 1 < n && !chars[i + 1].1.is_whitespace() {
-                break;
-            }
+            let total = end - i;
+            let rem = total % 3;
+            let take = if rem == 0 { 3 } else { rem };
+            pieces.push(slice(i, i + take));
+            i += take;
+            continue;
         }
-        pieces.push(slice(start, i));
+
+        // Branch 5: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+        let b5_start = if c == ' ' && i + 1 < n && is_punct(chars[i + 1].1) {
+            Some(i + 1)
+        } else if is_punct(c) {
+            Some(i)
+        } else {
+            None
+        };
+        if let Some(mut end) = b5_start {
+            while end < n && is_punct(chars[end].1) {
+                end += 1;
+            }
+            while end < n && matches!(chars[end].1, '\r' | '\n' | '/') {
+                end += 1;
+            }
+            pieces.push(slice(i, end));
+            i = end;
+            continue;
+        }
+
+        // Branches 6, 7, 8: `\s*[\r\n]+ | \s+(?!\S) | \s+`
+        if is_space(c) {
+            let mut ws_end = i + 1;
+            while ws_end < n && is_space(chars[ws_end].1) {
+                ws_end += 1;
+            }
+            // Branch 6: `\s*[\r\n]+` consumes up to and including the last `\r`/`\n` in the ws run.
+            let mut last_nl: Option<usize> = None;
+            for k in (i..ws_end).rev() {
+                if matches!(chars[k].1, '\r' | '\n') {
+                    last_nl = Some(k);
+                    break;
+                }
+            }
+            if let Some(nl_idx) = last_nl {
+                pieces.push(slice(i, nl_idx + 1));
+                i = nl_idx + 1;
+            } else if ws_end < n && ws_end - i >= 2 {
+                // Branch 7: `\s+(?!\S)` leaves 1 trailing space for the following token.
+                pieces.push(slice(i, ws_end - 1));
+                i = ws_end - 1;
+            } else {
+                // Branch 8: `\s+`
+                pieces.push(slice(i, ws_end));
+                i = ws_end;
+            }
+            continue;
+        }
+
+        // Defensive single-char fallback (unreachable for valid Unicode).
+        pieces.push(slice(i, i + 1));
+        i += 1;
     }
     pieces
 }
@@ -724,6 +842,41 @@ mod tests {
     }
 
     #[test]
+    fn tekken_pretokenizer_matches_v15_pattern_including_multiline_whitespace() {
+        assert_eq!(split_tekken_pieces("\n    \n"), vec!["\n    \n"]);
+        assert_eq!(split_tekken_pieces("\n    \n  "), vec!["\n    \n", "  "]);
+        assert_eq!(split_tekken_pieces("   hello"), vec!["  ", " hello"]);
+        assert_eq!(
+            split_tekken_pieces("a\r\n  \n  b"),
+            vec!["a", "\r\n  \n", " ", " b"]
+        );
+        assert_eq!(split_tekken_pieces("1234567"), vec!["1", "234", "567"]);
+        assert_eq!(split_tekken_pieces("CamelCase"), vec!["Camel", "Case"]);
+        assert_eq!(split_tekken_pieces("HTTPServer"), vec!["HTTPServer"]);
+        assert_eq!(split_tekken_pieces("don't"), vec!["don", "'t"]);
+        assert_eq!(
+            split_tekken_pieces("foo//\nbar"),
+            vec!["foo", "//\n", "bar"]
+        );
+    }
+
+    #[test]
+    fn tekken_bpe_handles_256kib_repeated_word_without_quadratic_stall() {
+        let mut tok = TekkenTokenizer::synthetic_for_test();
+        // Add chain merges `aa`, `aaaa`, `aaaaaaaa` to exercise deep BPE heap merging.
+        for bytes in [b"aa".as_slice(), b"aaaa".as_slice(), b"aaaaaaaa".as_slice()] {
+            let rank = tok.id_to_bytes.len() as u32;
+            tok.id_to_bytes.push(bytes.to_vec());
+            tok.bytes_to_rank.insert(bytes.to_vec(), rank);
+            tok.vocab_size += 1;
+        }
+        let big = "a".repeat(256 * 1024);
+        let ids = tok.encode_text(&big);
+        assert_eq!(ids.len(), (256 * 1024) / 8);
+        assert!(ids.iter().all(|&id| id == tok.num_special + 258));
+    }
+
+    #[test]
     #[ignore = "requires SLIPSTONE_TEST_NEMOCHONK_DIR pointing to NemoChonk-Nano-95B-A7B checkpoint"]
     fn real_tekken_v15_roundtrips_and_isolates_special_tokens() {
         let Some(dir) = std::env::var_os("SLIPSTONE_TEST_NEMOCHONK_DIR") else {
@@ -733,6 +886,7 @@ mod tests {
         let tok = TekkenTokenizer::from_file(&p).unwrap();
         assert_eq!(tok.num_special, 1000);
         assert_eq!(tok.vocab_size, 262_144);
+        assert_eq!(tok.encode_text("\n    \n"), vec![5837]);
         let sample = "fn main() { println!(\"Hello, NemoChonk 95B! 123456\"); }";
         let ids = tok.encode_text(sample);
         assert_ne!(ids, [] as [u32; 0]);

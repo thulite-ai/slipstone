@@ -3,10 +3,11 @@
 //!
 //! Opens `params.json`, `consolidated.safetensors.index.json`, and every
 //! `consolidated-*.safetensors` shard via [`crate::ffi::sys::open_nofollow_readonly`],
-//! validates the `hybrid_layer_pattern` (`72` sublayers -> `37` fused decoder
-//! blocks in Nano), indexes all `~60,861` tensors with checked offsets, and
-//! provides zero-OOM `pread` (`FileExt::read_at`) reads for host-resident
-//! embeddings and on-demand MXFP4 routed experts.
+//! validates the `hybrid_layer_pattern` (`72` sublayers -> `40` fused decoder
+//! blocks in Nano: `32` GDP, `8` Sparse MQA, `28` Shortcut MoE), indexes all
+//! `~60,861` tensors with checked offsets, and provides zero-OOM `pread`
+//! (`FileExt::read_at`) reads for host-resident embeddings and on-demand MXFP4
+//! routed experts.
 #![forbid(unsafe_code)]
 #![allow(
     clippy::arithmetic_side_effects,
@@ -112,7 +113,7 @@ pub enum RouterBiasSpace {
 /// Architectural specification of one fused NemoChonk decoder block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockSpec {
-    /// Fused decoder block index (`0..37` in Nano).
+    /// Fused decoder block index (`0..40` in Nano).
     pub block_idx: usize,
     /// Raw Mistral sublayer index for the mixer (`layers.{mixer_sublayer}.*`).
     pub mixer_sublayer: usize,
@@ -229,13 +230,13 @@ pub struct NemoChonkConfig {
     pub mtp_is_moe: bool,
     /// Whether MTP block uses Shortcut MoE (`true`).
     pub mtp_shortcut_moe: bool,
-    /// Fused decoder block specs (`37` in Nano).
+    /// Fused decoder block specs (`40` in Nano).
     pub blocks: Vec<BlockSpec>,
-    /// Total GDP linear-attention blocks (`29` in Nano).
+    /// Total GDP linear-attention blocks (`32` in Nano).
     pub num_gdp_layers: usize,
     /// Total Sparse MQA attention blocks (`8` in Nano).
     pub num_attn_layers: usize,
-    /// Total Shortcut LatentMoE blocks (`29` in Nano).
+    /// Total Shortcut LatentMoE blocks (`28` in Nano).
     pub num_moe_layers: usize,
 }
 
@@ -251,6 +252,7 @@ impl NemoChonkConfig {
         let text =
             std::str::from_utf8(bytes).map_err(|e| format!("params.json invalid UTF-8: {e}"))?;
         let root = go_json::parse(text).map_err(|e| format!("params.json parse error: {e}"))?;
+        reject_duplicate_keys(&root)?;
         let obj =
             as_object(&root).ok_or_else(|| "params.json root must be a JSON object".to_owned())?;
 
@@ -262,9 +264,9 @@ impl NemoChonkConfig {
         let n_kv_heads = req_usize(obj, "n_kv_heads")?;
         let norm_eps = req_f32(obj, "norm_eps")?;
         let vocab_size = req_usize(obj, "vocab_size")?;
-        let tied_embeddings = opt_bool(obj, "tied_embeddings").unwrap_or(false);
+        let tied_embeddings = opt_bool_strict(obj, "tied_embeddings")?.unwrap_or(false);
         let max_position_embeddings =
-            opt_usize(obj, "max_position_embeddings").unwrap_or(1_048_576);
+            opt_usize_strict(obj, "max_position_embeddings")?.unwrap_or(1_048_576);
 
         let ffn_type = req_str(obj, "ffn_type")?;
         if ffn_type != "squared_relu" {
@@ -272,7 +274,7 @@ impl NemoChonkConfig {
                 "unsupported ffn_type {ffn_type:?} (expected \"squared_relu\")"
             ));
         }
-        let clamp_scale = opt_f32(obj, "squared_relu_tanh_clamp_scale").unwrap_or(16.0);
+        let clamp_scale = opt_f32_strict(obj, "squared_relu_tanh_clamp_scale")?.unwrap_or(16.0);
         if !(clamp_scale.is_finite() && clamp_scale > 0.0) {
             return Err(format!(
                 "invalid squared_relu_tanh_clamp_scale {clamp_scale}"
@@ -324,42 +326,51 @@ impl NemoChonkConfig {
                 "unsupported gdp_num_householder={gdp_num_householder}"
             ));
         }
-        let gdp_decay_lower_bound = obj_get(gdp, "decay")
-            .and_then(as_object)
-            .and_then(|d| opt_f32(d, "lower_bound"));
+        let gdp_decay_lower_bound = match opt_obj_strict(gdp, "decay")? {
+            Some(d) => opt_f32_strict(d, "lower_bound")?,
+            None => None,
+        };
 
         // DSA config
         let dsa = req_obj(obj, "dsa")?;
         let dsa_topk = req_usize(dsa, "topk")?;
         let dsa_n_heads = req_usize(dsa, "n_heads")?;
         let dsa_head_dim = req_usize(dsa, "head_dim")?;
-        let dsa_norm_eps = opt_f32(dsa, "norm_eps").unwrap_or(1e-6);
-        let dsa_fp8_kv_cache = opt_bool(dsa, "fp8_kv_cache").unwrap_or(true);
-        let dsa_sharing: Vec<&str> = opt_str(dsa, "sharing")
-            .map(|s| s.split(',').collect())
-            .unwrap_or_default();
+        let dsa_norm_eps = opt_f32_strict(dsa, "norm_eps")?.unwrap_or(1e-6);
+        let dsa_fp8_kv_cache = opt_bool_strict(dsa, "fp8_kv_cache")?.unwrap_or(true);
+        let dsa_sharing: Vec<&str> = match opt_str_strict(dsa, "sharing")? {
+            Some(s) if !s.is_empty() => s.split(',').collect(),
+            _ => Vec::new(),
+        };
 
         // MoE config
         let moe = req_obj(obj, "moe")?;
         let moe_num_experts = req_usize(moe, "num_experts")?;
         let moe_top_k = req_usize(moe, "num_experts_per_tok")?;
-        let moe_routed_scale = opt_f32(moe, "routed_scale").unwrap_or(1.0);
+        let moe_routed_scale = opt_f32_strict(moe, "routed_scale")?.unwrap_or(1.0);
         let moe_latent_dim = req_usize(moe, "expert_latent_dim")?;
         let moe_expert_hidden_dim = req_usize(moe, "expert_hidden_dim")?;
-        let moe_num_shared_experts = opt_usize(moe, "num_shared_experts").unwrap_or(1);
-        let moe_shortcut_pos1 = opt_bool(moe, "shortcut_moe_pos1").unwrap_or(true);
-        let use_load_balancing_bias = opt_bool(moe, "use_load_balancing_bias").unwrap_or(true);
-        let router_bias_space = match opt_str(moe, "router_bias_space").unwrap_or("score") {
+        let moe_num_shared_experts = opt_usize_strict(moe, "num_shared_experts")?.unwrap_or(1);
+        let moe_shortcut_pos1 = opt_bool_strict(moe, "shortcut_moe_pos1")?.unwrap_or(true);
+        if !moe_shortcut_pos1 {
+            return Err(
+                "unsupported moe.shortcut_moe_pos1=false (NemoChonk requires Shortcut MoE)"
+                    .to_owned(),
+            );
+        }
+        let use_load_balancing_bias =
+            opt_bool_strict(moe, "use_load_balancing_bias")?.unwrap_or(true);
+        let router_bias_space = match opt_str_strict(moe, "router_bias_space")?.unwrap_or("score") {
             "score" => RouterBiasSpace::Score,
             "logit" => RouterBiasSpace::Logit,
             other => {
                 return Err(format!("unsupported router_bias_space {other:?}"));
             }
         };
-        let moe_packed_mxfp4 = obj_get(obj, "converted")
-            .and_then(as_object)
-            .and_then(|c| opt_bool(c, "PackMxfp4RoutedExperts"))
-            .unwrap_or(false);
+        let moe_packed_mxfp4 = match opt_obj_strict(obj, "converted")? {
+            Some(c) => opt_bool_strict(c, "PackMxfp4RoutedExperts")?.unwrap_or(false),
+            None => false,
+        };
 
         if moe_top_k == 0 || moe_top_k > moe_num_experts {
             return Err(format!(
@@ -439,12 +450,12 @@ impl NemoChonkConfig {
 
         // MTP config (optional)
         let (mtp_n_layers, mtp_depth, mtp_is_moe, mtp_shortcut_moe) =
-            match obj_get(obj, "mtp").and_then(as_object) {
+            match opt_obj_strict(obj, "mtp")? {
                 Some(mtp) => (
-                    opt_usize(mtp, "n_layers").unwrap_or(0),
-                    opt_usize(mtp, "depth").unwrap_or(0),
-                    opt_bool(mtp, "is_moe").unwrap_or(false),
-                    opt_bool(mtp, "shortcut_moe").unwrap_or(false),
+                    opt_usize_strict(mtp, "n_layers")?.unwrap_or(0),
+                    opt_usize_strict(mtp, "depth")?.unwrap_or(0),
+                    opt_bool_strict(mtp, "is_moe")?.unwrap_or(false),
+                    opt_bool_strict(mtp, "shortcut_moe")?.unwrap_or(false),
                 ),
                 None => (0, 0, false, false),
             };
@@ -452,6 +463,12 @@ impl NemoChonkConfig {
             return Err(format!(
                 "unsupported MTP geometry: n_layers={mtp_n_layers}, depth={mtp_depth}"
             ));
+        }
+        if mtp_n_layers > 0 && (!mtp_is_moe || !mtp_shortcut_moe) {
+            return Err(
+                "unsupported MTP layout (NemoChonk MTP requires is_moe=true and shortcut_moe=true)"
+                    .to_owned(),
+            );
         }
 
         // Parse hybrid_layer_pattern into fused decoder blocks
@@ -467,6 +484,13 @@ impl NemoChonkConfig {
                 "dsa.sharing length {} != n_layers {n_sublayers}",
                 dsa_sharing.len()
             ));
+        }
+        for (sub_idx, &entry) in dsa_sharing.iter().enumerate() {
+            if !matches!(entry, "full" | "off") {
+                return Err(format!(
+                    "unsupported dsa.sharing[{sub_idx}]={entry:?} (expected \"full\" or \"off\")"
+                ));
+            }
         }
 
         let mut blocks: Vec<BlockSpec> = Vec::new();
@@ -499,7 +523,15 @@ impl NemoChonkConfig {
                     let has_indexer = if dsa_sharing.is_empty() {
                         true
                     } else {
-                        dsa_sharing[sub_idx] == "full"
+                        match dsa_sharing[sub_idx] {
+                            "full" => true,
+                            "off" => false,
+                            other => {
+                                return Err(format!(
+                                    "unsupported dsa.sharing[{sub_idx}]={other:?} (expected \"full\" or \"off\")"
+                                ));
+                            }
+                        }
                     };
                     blocks.push(BlockSpec {
                         block_idx,
@@ -698,6 +730,12 @@ impl NemoChonkArchive {
     pub fn open(dir: &Path) -> Result<Self, String> {
         let params_bytes = read_bounded_nofollow(&dir.join("params.json"), MAX_PARAMS_BYTES)?;
         let cfg = NemoChonkConfig::from_params_json(&params_bytes)?;
+        if cfg.num_moe_layers > 0 && !cfg.moe_packed_mxfp4 {
+            return Err(
+                "unsupported MoE checkpoint (converted.PackMxfp4RoutedExperts must be true)"
+                    .to_owned(),
+            );
+        }
 
         // Determine shard list from index.json or single consolidated.safetensors
         let index_path = dir.join("consolidated.safetensors.index.json");
@@ -1011,6 +1049,374 @@ impl NemoChonkArchive {
             )),
         }
     }
+
+    /// Verify every required text-spine, MXFP4 routed-expert, and optional MTP
+    /// tensor name, dtype, and exact shape against this archive's indexed header
+    /// (shared canonical manifest for both CUDA and Apple Silicon Metal 4).
+    ///
+    /// # Errors
+    ///
+    /// Returns the first missing tensor name, dtype mismatch, or shape mismatch.
+    pub fn validate_checkpoint_tensors(&self, load_mtp: bool) -> Result<usize, String> {
+        let cfg = &self.cfg;
+        let ns = cfg.num_residual_streams;
+        let checked = std::cell::Cell::new(0_usize);
+
+        let req_f = |name: &str, expected: &[usize]| -> Result<(), String> {
+            let loc = self
+                .get(name)
+                .ok_or_else(|| format!("missing tensor {name}"))?;
+            if loc.shape != expected {
+                return Err(format!(
+                    "{name}: expected shape {expected:?}, got {:?}",
+                    loc.shape
+                ));
+            }
+            if !matches!(loc.dtype, TensorDtype::F32 | TensorDtype::Bf16) {
+                return Err(format!("{name}: expected F32/BF16, got {:?}", loc.dtype));
+            }
+            checked.set(checked.get() + 1);
+            Ok(())
+        };
+        let req_lin = |prefix: &str, rows: usize, cols: usize| -> Result<(), String> {
+            let _ = self.require(
+                &format!("{prefix}.weight"),
+                TensorDtype::Bf16,
+                &[rows, cols],
+            )?;
+            checked.set(checked.get() + 1);
+            Ok(())
+        };
+        let req_experts = |prefix: &str| -> Result<(), String> {
+            let h = cfg.moe_expert_hidden_dim;
+            let l = cfg.moe_latent_dim;
+            for e in 0..cfg.moe_num_experts {
+                let _ = self.require(
+                    &format!("{prefix}.experts.{e}.w1.weight"),
+                    TensorDtype::U8,
+                    &[h, l / 2],
+                )?;
+                let _ = self.require(
+                    &format!("{prefix}.experts.{e}.w1.weight_scale"),
+                    TensorDtype::U8,
+                    &[h, l / 32],
+                )?;
+                let _ = self.require(
+                    &format!("{prefix}.experts.{e}.w2.weight"),
+                    TensorDtype::U8,
+                    &[l, h / 2],
+                )?;
+                let _ = self.require(
+                    &format!("{prefix}.experts.{e}.w2.weight_scale"),
+                    TensorDtype::U8,
+                    &[l, h / 32],
+                )?;
+                checked.set(checked.get() + 4);
+            }
+            Ok(())
+        };
+
+        let _ = self.require(
+            "tok_embeddings.weight",
+            TensorDtype::Bf16,
+            &[cfg.vocab_size, cfg.dim],
+        )?;
+        checked.set(checked.get() + 1);
+        req_f("wide_residual_readout.read_logit", &[ns])?;
+        req_f("norm.weight", &[cfg.dim])?;
+        req_lin("output", cfg.vocab_size, cfg.dim)?;
+
+        let sh_h = cfg.moe_expert_hidden_dim * cfg.moe_num_shared_experts;
+        for &spec in &cfg.blocks {
+            let msub = spec.mixer_sublayer;
+            req_f(&format!("layers.{msub}.attention_norm.weight"), &[cfg.dim])?;
+            req_f(
+                &format!("layers.{msub}.attention_connection.reader.read_logit"),
+                &[ns],
+            )?;
+            req_f(
+                &format!("layers.{msub}.attention_connection.writer.write_logit"),
+                &[ns],
+            )?;
+            req_f(
+                &format!("layers.{msub}.attention_connection.writer.discount.retention_logit"),
+                &[ns],
+            )?;
+            match spec.mixer {
+                MixerKind::Gdp => {
+                    req_lin(
+                        &format!("layers.{msub}.attention.wq"),
+                        cfg.gdp_q_dim(),
+                        cfg.dim,
+                    )?;
+                    req_lin(
+                        &format!("layers.{msub}.attention.wk"),
+                        cfg.gdp_k_dim(),
+                        cfg.dim,
+                    )?;
+                    req_lin(
+                        &format!("layers.{msub}.attention.wv"),
+                        cfg.gdp_v_dim(),
+                        cfg.dim,
+                    )?;
+                    req_lin(
+                        &format!("layers.{msub}.attention.wo_gate"),
+                        cfg.gdp_o_dim(),
+                        cfg.dim,
+                    )?;
+                    req_lin(
+                        &format!("layers.{msub}.attention.w_decay"),
+                        cfg.gdp_n_v_heads,
+                        cfg.dim,
+                    )?;
+                    req_lin(
+                        &format!("layers.{msub}.attention.w_beta"),
+                        cfg.gdp_n_v_heads * cfg.gdp_num_householder,
+                        cfg.dim,
+                    )?;
+                    req_lin(
+                        &format!("layers.{msub}.attention.wo"),
+                        cfg.dim,
+                        cfg.gdp_o_dim(),
+                    )?;
+                    req_f(
+                        &format!("layers.{msub}.attention.q_conv1d.weight"),
+                        &[cfg.gdp_q_dim(), cfg.gdp_conv_kernel],
+                    )?;
+                    req_f(
+                        &format!("layers.{msub}.attention.k_conv1d.weight"),
+                        &[cfg.gdp_k_dim(), cfg.gdp_conv_kernel],
+                    )?;
+                    req_f(
+                        &format!("layers.{msub}.attention.v_conv1d.weight"),
+                        &[cfg.gdp_v_dim(), cfg.gdp_conv_kernel],
+                    )?;
+                    req_f(
+                        &format!("layers.{msub}.attention.decay.A_log"),
+                        &[cfg.gdp_n_v_heads],
+                    )?;
+                    req_f(
+                        &format!("layers.{msub}.attention.decay.dt_bias"),
+                        &[cfg.gdp_n_v_heads],
+                    )?;
+                    req_f(
+                        &format!("layers.{msub}.attention.o_norm.weight"),
+                        &[cfg.gdp_o_dim()],
+                    )?;
+                }
+                MixerKind::SparseMqa => {
+                    req_lin(
+                        &format!("layers.{msub}.attention.wq"),
+                        cfg.n_heads * cfg.head_dim,
+                        cfg.dim,
+                    )?;
+                    req_lin(
+                        &format!("layers.{msub}.attention.wk"),
+                        cfg.head_dim,
+                        cfg.dim,
+                    )?;
+                    req_lin(
+                        &format!("layers.{msub}.attention.wv"),
+                        cfg.head_dim,
+                        cfg.dim,
+                    )?;
+                    req_lin(
+                        &format!("layers.{msub}.attention.wo"),
+                        cfg.dim,
+                        cfg.n_heads * cfg.head_dim,
+                    )?;
+                    if spec.has_indexer {
+                        req_f(
+                            &format!("layers.{msub}.attention.indexer.q_input_norm.weight"),
+                            &[cfg.dim],
+                        )?;
+                        req_f(
+                            &format!("layers.{msub}.attention.indexer.q_input_norm.bias"),
+                            &[cfg.dim],
+                        )?;
+                        req_lin(
+                            &format!("layers.{msub}.attention.indexer.wq_b"),
+                            cfg.dsa_n_heads * cfg.dsa_head_dim,
+                            cfg.dim,
+                        )?;
+                        req_lin(
+                            &format!("layers.{msub}.attention.indexer.wk"),
+                            cfg.dsa_head_dim,
+                            cfg.dim,
+                        )?;
+                        req_lin(
+                            &format!("layers.{msub}.attention.indexer.weights_proj"),
+                            cfg.dsa_n_heads,
+                            cfg.dim,
+                        )?;
+                        req_f(
+                            &format!("layers.{msub}.attention.indexer.k_norm.weight"),
+                            &[cfg.dsa_head_dim],
+                        )?;
+                        req_f(
+                            &format!("layers.{msub}.attention.indexer.k_norm.bias"),
+                            &[cfg.dsa_head_dim],
+                        )?;
+                    }
+                }
+            }
+            match spec.ffn {
+                FfnKind::None => {}
+                FfnKind::Dense => {
+                    let fsub = spec
+                        .ffn_tensor_sublayer()
+                        .ok_or_else(|| "missing dense ffn sublayer".to_owned())?;
+                    req_f(&format!("layers.{fsub}.ffn_norm.weight"), &[cfg.dim])?;
+                    req_f(
+                        &format!("layers.{fsub}.ffn_connection.reader.read_logit"),
+                        &[ns],
+                    )?;
+                    req_f(
+                        &format!("layers.{fsub}.ffn_connection.writer.write_logit"),
+                        &[ns],
+                    )?;
+                    req_f(
+                        &format!("layers.{fsub}.ffn_connection.writer.discount.retention_logit"),
+                        &[ns],
+                    )?;
+                    req_lin(
+                        &format!("layers.{fsub}.ffn.ffn.w1"),
+                        cfg.hidden_dim,
+                        cfg.dim,
+                    )?;
+                    req_lin(
+                        &format!("layers.{fsub}.ffn.ffn.w2"),
+                        cfg.dim,
+                        cfg.hidden_dim,
+                    )?;
+                }
+                FfnKind::ShortcutMoE => {
+                    let fsub = spec
+                        .ffn_tensor_sublayer()
+                        .ok_or_else(|| "missing moe ffn sublayer".to_owned())?;
+                    req_f(&format!("layers.{fsub}.ffn_norm.weight"), &[cfg.dim])?;
+                    req_f(
+                        &format!("layers.{fsub}.ffn_connection.reader.read_logit"),
+                        &[ns],
+                    )?;
+                    req_f(
+                        &format!("layers.{fsub}.ffn_connection.writer.write_logit"),
+                        &[ns],
+                    )?;
+                    req_f(
+                        &format!("layers.{fsub}.ffn_connection.writer.discount.retention_logit"),
+                        &[ns],
+                    )?;
+                    req_experts(&format!("layers.{fsub}"))?;
+                    if cfg.use_load_balancing_bias {
+                        req_f(
+                            &format!("layers.{fsub}.router_biases"),
+                            &[cfg.moe_num_experts],
+                        )?;
+                    }
+                    req_f(
+                        &format!("layers.{fsub}.shortcut_moe_reader.read_logit"),
+                        &[ns],
+                    )?;
+                    req_f(
+                        &format!("layers.{fsub}.shortcut_moe_pre_norm.weight"),
+                        &[cfg.dim],
+                    )?;
+                    req_lin(&format!("layers.{fsub}.gate"), cfg.moe_num_experts, cfg.dim)?;
+                    req_lin(
+                        &format!("layers.{fsub}.routed_expert_down_proj"),
+                        cfg.moe_latent_dim,
+                        cfg.dim,
+                    )?;
+                    req_f(
+                        &format!("layers.{fsub}.routed_expert_norm.weight"),
+                        &[cfg.moe_latent_dim],
+                    )?;
+                    req_lin(
+                        &format!("layers.{fsub}.routed_expert_up_proj"),
+                        cfg.dim,
+                        cfg.moe_latent_dim,
+                    )?;
+                    req_lin(&format!("layers.{fsub}.shared_experts.w1"), sh_h, cfg.dim)?;
+                    req_lin(&format!("layers.{fsub}.shared_experts.w2"), cfg.dim, sh_h)?;
+                }
+            }
+        }
+        if load_mtp && cfg.mtp_n_layers > 0 && self.get("mtp_linear.weight").is_some() {
+            req_experts("mtp_layers.0")?;
+            if cfg.use_load_balancing_bias {
+                req_f("mtp_layers.0.router_biases", &[cfg.moe_num_experts])?;
+            }
+            req_f("mtp_norm_e.weight", &[cfg.dim])?;
+            req_f("mtp_norm_h.weight", &[cfg.dim])?;
+            req_lin("mtp_linear", cfg.dim, cfg.dim * 2)?;
+            req_f("mtp_layers.0.attention_norm.weight", &[cfg.dim])?;
+            req_lin(
+                "mtp_layers.0.attention.wq",
+                cfg.n_heads * cfg.head_dim,
+                cfg.dim,
+            )?;
+            req_lin("mtp_layers.0.attention.wk", cfg.head_dim, cfg.dim)?;
+            req_lin("mtp_layers.0.attention.wv", cfg.head_dim, cfg.dim)?;
+            req_lin(
+                "mtp_layers.0.attention.wo",
+                cfg.dim,
+                cfg.n_heads * cfg.head_dim,
+            )?;
+            req_f(
+                "mtp_layers.0.attention.indexer.q_input_norm.weight",
+                &[cfg.dim],
+            )?;
+            req_f(
+                "mtp_layers.0.attention.indexer.q_input_norm.bias",
+                &[cfg.dim],
+            )?;
+            req_lin(
+                "mtp_layers.0.attention.indexer.wq_b",
+                cfg.dsa_n_heads * cfg.dsa_head_dim,
+                cfg.dim,
+            )?;
+            req_lin(
+                "mtp_layers.0.attention.indexer.wk",
+                cfg.dsa_head_dim,
+                cfg.dim,
+            )?;
+            req_lin(
+                "mtp_layers.0.attention.indexer.weights_proj",
+                cfg.dsa_n_heads,
+                cfg.dim,
+            )?;
+            req_f(
+                "mtp_layers.0.attention.indexer.k_norm.weight",
+                &[cfg.dsa_head_dim],
+            )?;
+            req_f(
+                "mtp_layers.0.attention.indexer.k_norm.bias",
+                &[cfg.dsa_head_dim],
+            )?;
+            req_f("mtp_layers.0.ffn_norm.weight", &[cfg.dim])?;
+            req_f("mtp_layers.0.shortcut_moe_pre_norm.weight", &[cfg.dim])?;
+            req_lin("mtp_layers.0.gate", cfg.moe_num_experts, cfg.dim)?;
+            req_lin(
+                "mtp_layers.0.routed_expert_down_proj",
+                cfg.moe_latent_dim,
+                cfg.dim,
+            )?;
+            req_f(
+                "mtp_layers.0.routed_expert_norm.weight",
+                &[cfg.moe_latent_dim],
+            )?;
+            req_lin(
+                "mtp_layers.0.routed_expert_up_proj",
+                cfg.dim,
+                cfg.moe_latent_dim,
+            )?;
+            req_lin("mtp_layers.0.shared_experts.w1", sh_h, cfg.dim)?;
+            req_lin("mtp_layers.0.shared_experts.w2", cfg.dim, sh_h)?;
+            req_f("mtp_norm.weight", &[cfg.dim])?;
+        }
+        Ok(checked.get())
+    }
 }
 
 fn validate_safe_filename(name: &str) -> Result<(), String> {
@@ -1027,7 +1433,7 @@ fn validate_safe_filename(name: &str) -> Result<(), String> {
 }
 
 fn read_bounded_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let mut f =
+    let f =
         sys::open_nofollow_readonly(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let meta = f
         .metadata()
@@ -1042,10 +1448,39 @@ fn read_bounded_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String>
             meta.len()
         ));
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    f.read_to_end(&mut buf)
+    let mut buf = Vec::with_capacity((meta.len().min(max_bytes)) as usize);
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "{}: file grew past cap {max_bytes}",
+            path.display()
+        ));
+    }
     Ok(buf)
+}
+
+fn reject_duplicate_keys(v: &Json) -> Result<(), String> {
+    match v {
+        Json::Object(entries) => {
+            let mut seen = std::collections::HashSet::with_capacity(entries.len());
+            for (k, val) in entries {
+                if !seen.insert(k.as_str()) {
+                    return Err(format!("params.json contains duplicate key {k:?}"));
+                }
+                reject_duplicate_keys(val)?;
+            }
+            Ok(())
+        }
+        Json::Array(items) => {
+            for item in items {
+                reject_duplicate_keys(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn as_object(v: &Json) -> Option<&[(String, Json)]> {
@@ -1092,12 +1527,34 @@ fn req_str<'a>(obj: &'a [(String, Json)], key: &str) -> Result<&'a str, String> 
         .ok_or_else(|| format!("params.json missing string field {key:?}"))
 }
 
-fn opt_str<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a str> {
-    obj_get(obj, key).and_then(as_str)
+fn opt_obj_strict<'a>(
+    obj: &'a [(String, Json)],
+    key: &str,
+) -> Result<Option<&'a [(String, Json)]>, String> {
+    match obj_get(obj, key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => as_object(v)
+            .map(Some)
+            .ok_or_else(|| format!("params.json field {key:?} must be an object")),
+    }
 }
 
-fn opt_bool(obj: &[(String, Json)], key: &str) -> Option<bool> {
-    obj_get(obj, key).and_then(as_bool)
+fn opt_str_strict<'a>(obj: &'a [(String, Json)], key: &str) -> Result<Option<&'a str>, String> {
+    match obj_get(obj, key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => as_str(v)
+            .map(Some)
+            .ok_or_else(|| format!("params.json field {key:?} must be a string")),
+    }
+}
+
+fn opt_bool_strict(obj: &[(String, Json)], key: &str) -> Result<Option<bool>, String> {
+    match obj_get(obj, key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => as_bool(v)
+            .map(Some)
+            .ok_or_else(|| format!("params.json field {key:?} must be a boolean")),
+    }
 }
 
 pub(crate) fn json_to_u64(v: &Json) -> Option<u64> {
@@ -1117,19 +1574,29 @@ fn req_usize(obj: &[(String, Json)], key: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("params.json missing integer field {key:?}"))
 }
 
-fn opt_usize(obj: &[(String, Json)], key: &str) -> Option<usize> {
-    obj_get(obj, key).and_then(json_to_usize)
+fn opt_usize_strict(obj: &[(String, Json)], key: &str) -> Result<Option<usize>, String> {
+    match obj_get(obj, key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => json_to_usize(v)
+            .map(Some)
+            .ok_or_else(|| format!("params.json field {key:?} must be a non-negative integer")),
+    }
 }
 
 fn req_f32(obj: &[(String, Json)], key: &str) -> Result<f32, String> {
-    opt_f32(obj, key).ok_or_else(|| format!("params.json missing numeric field {key:?}"))
+    opt_f32_strict(obj, key)?.ok_or_else(|| format!("params.json missing numeric field {key:?}"))
 }
 
-fn opt_f32(obj: &[(String, Json)], key: &str) -> Option<f32> {
-    obj_get(obj, key).and_then(|v| match v {
-        Json::Number(s) => s.parse::<f64>().ok().map(|f| f as f32),
-        _ => None,
-    })
+fn opt_f32_strict(obj: &[(String, Json)], key: &str) -> Result<Option<f32>, String> {
+    match obj_get(obj, key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Number(s)) => s
+            .parse::<f64>()
+            .ok()
+            .map(|f| Some(f as f32))
+            .ok_or_else(|| format!("params.json field {key:?} is not a valid number")),
+        Some(_) => Err(format!("params.json field {key:?} must be a number")),
+    }
 }
 
 #[cfg(test)]
@@ -1201,6 +1668,16 @@ mod tests {
                 "\"n_layers\": 1, \"depth\": 3",
                 "\"n_layers\": 2, \"depth\": 3",
             ),
+            base.replace("\"routed_scale\": 3.16", "\"routed_scale\": \"3.16\""),
+            base.replace(
+                "\"shortcut_moe_pos1\": true",
+                "\"shortcut_moe_pos1\": false",
+            ),
+            base.replace("\"dim\": 3072,", "\"dim\": 3072, \"dim\": 3072,"),
+            base.replace(
+                "\"fp8_kv_cache\": true",
+                "\"fp8_kv_cache\": true, \"sharing\": \"bad,off\"",
+            ),
         ] {
             assert!(
                 NemoChonkConfig::from_params_json(bad.as_bytes()).is_err(),
@@ -1223,6 +1700,11 @@ mod tests {
         assert_eq!(archive.cfg.num_attn_layers, 8);
         assert_eq!(archive.cfg.num_moe_layers, 28);
         assert_eq!(archive.tensor_count(), 60_861);
+        let validated = archive.validate_checkpoint_tensors(true).unwrap();
+        assert!(
+            validated >= 60_000,
+            "validated too few checkpoint tensors: {validated}"
+        );
         assert!(archive.get("tok_embeddings.weight").is_some());
         assert!(archive.get("layers.12.experts.0.w1.weight").is_some());
     }

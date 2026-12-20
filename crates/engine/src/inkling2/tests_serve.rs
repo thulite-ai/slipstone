@@ -10689,3 +10689,264 @@ fn chat_stream_logprobs_counts_raw_consumed_bytes_across_lossy_utf8() {
     let _ = stop.send(Control::Shutdown);
     h.join().unwrap();
 }
+
+#[test]
+fn mistral_v15_parser_handles_eos_tool_call_truncated_drop_and_no_tools_drop() {
+    use slipstone_text::api::ToolFunction;
+
+    let tool = Tool {
+        type_: "function".to_owned(),
+        function: ToolFunction {
+            name: "get_weather".to_owned(),
+            description: "weather".to_owned(),
+            ..ToolFunction::default()
+        },
+        ..Tool::default()
+    };
+
+    // 1) EOS-terminated single tool call flushes cleanly on `done && ended_eos`.
+    let mut p = MistralV15Parser::new(std::slice::from_ref(&tool));
+    let (c, t, calls) = p.add_token("[TOOL_CALLS]", true, false, false);
+    assert!(c.is_empty() && t.is_empty() && calls.is_empty());
+    let _ = p.add_token("get_weather", false, false, false);
+    let _ = p.add_token("[ARGS]", true, false, false);
+    let _ = p.add_token(r#"{"city":"Ottawa"}"#, false, false, false);
+    let (c, t, calls) = p.add_token("", false, true, true);
+    assert!(c.is_empty() && t.is_empty());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "get_weather");
+    assert!(!p.dropped_tool_frame);
+
+    // 2) Truncated tool call (`ended_eos = false`) is dropped even if JSON happens to parse.
+    let mut p2 = MistralV15Parser::new(std::slice::from_ref(&tool));
+    let _ = p2.add_token("[TOOL_CALLS]", true, false, false);
+    let _ = p2.add_token("get_weather", false, false, false);
+    let _ = p2.add_token("[ARGS]", true, false, false);
+    let _ = p2.add_token(r#"{"city":"Ottawa"}"#, false, false, false);
+    let (_, _, calls2) = p2.add_token("", false, true, false);
+    assert!(calls2.is_empty());
+    assert!(p2.dropped_tool_frame);
+
+    // 3) `[TOOL_CALLS]` with no declared tools drops tool name/args instead of leaking into content.
+    let mut p3 = MistralV15Parser::new(&[]);
+    let (c1, _, _) = p3.add_token("[TOOL_CALLS]", true, false, false);
+    let (c2, _, _) = p3.add_token("rm_rf", false, false, false);
+    let (c3, _, _) = p3.add_token("[ARGS]", true, false, false);
+    let (c4, _, _) = p3.add_token(r#"{"x":1}"#, false, false, false);
+    let (c5, _, calls3) = p3.add_token("", false, true, true);
+    assert!(c1.is_empty() && c2.is_empty() && c3.is_empty() && c4.is_empty() && c5.is_empty());
+    assert!(calls3.is_empty());
+    assert!(p3.dropped_tool_frame);
+}
+
+#[test]
+fn mistral_v15_responses_stores_and_resumes_single_tool_call_session() {
+    struct MistralSessionMock {
+        turn_idx: usize,
+        last_gen: Vec<u32>,
+    }
+
+    impl Model for MistralSessionMock {
+        fn dialect(&self) -> PromptDialect {
+            PromptDialect::MistralV15
+        }
+        fn render_turn(&self, _turn: &Turn) -> Result<String, HttpError> {
+            Ok("<s>[INST]hi[/INST]".to_owned())
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok((0..text.len().max(1)).map(|i| (i as u32) + 100).collect())
+        }
+        fn supports_token_sessions(&self) -> bool {
+            true
+        }
+        fn last_generated_tokens(&self) -> Option<&[u32]> {
+            Some(&self.last_gen)
+        }
+        fn tokenize_delta_for_session(
+            &self,
+            _need_end_sampling: bool,
+            _after_system_only: bool,
+            _turn: &Turn,
+        ) -> Result<(String, Vec<u32>, Option<usize>), HttpError> {
+            Ok((
+                "</s>[TOOL_RESULTS]ok[/TOOL_RESULTS]".to_owned(),
+                vec![2, 10, 11],
+                Some(1),
+            ))
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!()
+        }
+        fn generate_with_tokens(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
+        ) -> Result<Generated, String> {
+            self.turn_idx += 1;
+            self.last_gen.clear();
+            match self.turn_idx {
+                1 => {
+                    // Clean EOS-terminated single tool call
+                    let toks: &[(&[u8], bool, u32)] = &[
+                        (b"[TOOL_CALLS]", true, 9),
+                        (b"lookup", false, 1001),
+                        (b"[ARGS]", true, 10),
+                        (br#"{"q":"rust"}"#, false, 1002),
+                    ];
+                    for &(b, sp, id) in toks {
+                        self.last_gen.push(id);
+                        assert!(emit(b, Some(sp)));
+                    }
+                    Ok(Generated {
+                        cached_tokens: 0,
+                        first_token_ms: 1.0,
+                        tokens: toks.len(),
+                        decode_ms: 1.0,
+                        ended: true,
+                    })
+                }
+                2 => {
+                    // Resumed turn final answer
+                    self.last_gen.push(1003);
+                    assert!(emit(b"Done!", Some(false)));
+                    Ok(Generated {
+                        cached_tokens: 0,
+                        first_token_ms: 1.0,
+                        tokens: 1,
+                        decode_ms: 1.0,
+                        ended: true,
+                    })
+                }
+                _ => {
+                    // Truncated tool call (ended: false) must NOT be stored!
+                    let toks: &[(&[u8], bool, u32)] = &[
+                        (b"[TOOL_CALLS]", true, 9),
+                        (b"lookup", false, 1001),
+                        (b"[ARGS]", true, 10),
+                        (br#"{"q":"rust"}"#, false, 1002),
+                    ];
+                    for &(b, sp, id) in toks {
+                        self.last_gen.push(id);
+                        assert!(emit(b, Some(sp)));
+                    }
+                    Ok(Generated {
+                        cached_tokens: 0,
+                        first_token_ms: 1.0,
+                        tokens: toks.len(),
+                        decode_ms: 1.0,
+                        ended: false,
+                    })
+                }
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let mut cfg = config();
+    cfg.max_sessions = 4;
+    let h = thread::spawn(move || {
+        let mut m = MistralSessionMock {
+            turn_idx: 0,
+            last_gen: Vec::new(),
+        };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    // Turn 1: single EOS-terminated tool call with store: true
+    let req1 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":64,"input":[{{"role":"user","content":[{{"type":"input_text","text":"find rust"}}]}}],"tools":[{{"type":"function","name":"lookup","description":"search","parameters":{{"type":"object","properties":{{"q":{{"type":"string"}}}},"required":["q"]}},"strict":false}}],"tool_choice":"auto","parallel_tool_calls":false}}"#
+    );
+    let r1 = fetch(addr, "POST", "/v1/responses", Some(&req1)).unwrap();
+    assert_eq!(
+        r1.status,
+        200,
+        "turn 1 failed: {}",
+        String::from_utf8_lossy(&r1.body)
+    );
+    let s1 = String::from_utf8(r1.body).unwrap();
+    assert!(
+        s1.contains("event: response.function_call_arguments.done"),
+        "expected function call event in turn 1 SSE: {s1}"
+    );
+    // Extract response id and call_id from response.completed event
+    let mut resp_id = String::new();
+    let mut call_id = String::new();
+    for line in s1.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if let Ok(doc) = go_json::parse(data) {
+            if let Some(id) = at_str(&doc, &["response", "id"]) {
+                resp_id = id.to_owned();
+            }
+            if let Some(cid) = at_str(&doc, &["item", "call_id"]) {
+                call_id = cid.to_owned();
+            }
+        }
+    }
+    assert!(!resp_id.is_empty(), "missing response id in SSE: {s1}");
+    assert!(!call_id.is_empty(), "missing call_id in SSE: {s1}");
+
+    // Turn 2: resume stored session with function_call_output -> must succeed 200 OK!
+    let req2 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":64,"previous_response_id":"{resp_id}","input":[{{"type":"function_call_output","call_id":"{call_id}","output":"ok"}}]}}"#
+    );
+    let r2 = fetch(addr, "POST", "/v1/responses", Some(&req2)).unwrap();
+    assert_eq!(
+        r2.status,
+        200,
+        "resuming stored MistralV15 tool-call session must succeed: {}",
+        String::from_utf8_lossy(&r2.body)
+    );
+    let s2 = String::from_utf8(r2.body).unwrap();
+    assert!(s2.contains("Done!"), "expected resumed output in SSE: {s2}");
+
+    // Turn 3: truncated tool call (ended: false) must NOT emit call and must NOT store session!
+    let r3 = fetch(addr, "POST", "/v1/responses", Some(&req1)).unwrap();
+    assert_eq!(r3.status, 200);
+    let s3 = String::from_utf8(r3.body).unwrap();
+    assert!(
+        !s3.contains("event: response.function_call_arguments.done"),
+        "truncated MistralV15 tool call must be dropped: {s3}"
+    );
+    let mut trunc_id = String::new();
+    for line in s3.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if let Ok(doc) = go_json::parse(data)
+            && let Some(id) = at_str(&doc, &["response", "id"])
+        {
+            trunc_id = id.to_owned();
+        }
+    }
+    assert_ne!(trunc_id, "");
+    let req4 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":false,"max_output_tokens":64,"previous_response_id":"{trunc_id}","input":[{{"role":"user","content":[{{"type":"input_text","text":"follow up"}}]}}]}}"#
+    );
+    let r4 = fetch(addr, "POST", "/v1/responses", Some(&req4)).unwrap();
+    let s4 = String::from_utf8_lossy(&r4.body);
+    assert_eq!(
+        r4.status, 404,
+        "truncated MistralV15 turn must not be stored in session table: {s4}"
+    );
+    assert!(
+        s4.contains("previous_response_id_not_found"),
+        "expected missing session refusal body, got: {s4}"
+    );
+
+    let _ = stop.send(Control::Shutdown);
+    h.join().unwrap();
+}

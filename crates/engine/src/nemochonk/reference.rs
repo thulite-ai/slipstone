@@ -821,6 +821,296 @@ fn eval_shortcut_moe(
 }
 
 impl RefModel {
+    /// Strictly validate every weight vector length and matrix dimension in this
+    /// [`RefModel`] against `self.cfg` before uploading to GPU memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error if any weight shape, backing slice length, or
+    /// block layout disagrees with `self.cfg`.
+    pub fn validate(&self) -> Result<(), String> {
+        let cfg = &self.cfg;
+        let check_vec = |name: &str, len: usize, want: usize| -> Result<(), String> {
+            if len != want {
+                return Err(format!("{name}: len {len} != expected {want}"));
+            }
+            Ok(())
+        };
+        let check_lin = |name: &str,
+                         lin: &RefLinear,
+                         want_r: usize,
+                         want_c: usize|
+         -> Result<(), String> {
+            match lin {
+                RefLinear::F32 { rows, cols, data } => {
+                    if *rows != want_r || *cols != want_c {
+                        return Err(format!(
+                            "{name}: shape [{rows}, {cols}] != expected [{want_r}, {want_c}]"
+                        ));
+                    }
+                    let want = want_r
+                        .checked_mul(want_c)
+                        .ok_or_else(|| format!("{name}: size overflow"))?;
+                    check_vec(name, data.len(), want)
+                }
+                RefLinear::MxFp4 {
+                    rows,
+                    cols,
+                    weight,
+                    scale,
+                } => {
+                    if *rows != want_r || *cols != want_c || !want_c.is_multiple_of(32) {
+                        return Err(format!(
+                            "{name}: MXFP4 shape [{rows}, {cols}] != expected [{want_r}, {want_c}]"
+                        ));
+                    }
+                    check_vec(name, weight.len(), want_r * (want_c / 2))?;
+                    check_vec(name, scale.len(), want_r * (want_c / 32))
+                }
+            }
+        };
+        let check_conn = |name: &str, c: &RefWideConn| -> Result<(), String> {
+            let ns = cfg.num_residual_streams;
+            check_vec(name, c.read_logit.len(), ns)?;
+            check_vec(name, c.write_logit.len(), ns)?;
+            check_vec(name, c.retention_logit.len(), ns)
+        };
+        let check_mqa =
+            |name: &str, m: &RefSparseMqaWeights, has_idx: bool| -> Result<(), String> {
+                check_lin(
+                    &format!("{name}.wq"),
+                    &m.wq,
+                    cfg.n_heads * cfg.head_dim,
+                    cfg.dim,
+                )?;
+                check_lin(&format!("{name}.wk"), &m.wk, cfg.head_dim, cfg.dim)?;
+                check_lin(&format!("{name}.wv"), &m.wv, cfg.head_dim, cfg.dim)?;
+                check_lin(
+                    &format!("{name}.wo"),
+                    &m.wo,
+                    cfg.dim,
+                    cfg.n_heads * cfg.head_dim,
+                )?;
+                if m.indexer.is_some() != has_idx {
+                    return Err(format!("{name}: indexer presence mismatch"));
+                }
+                if let Some(ix) = &m.indexer {
+                    check_vec(&format!("{name}.q_in_w"), ix.q_input_norm_w.len(), cfg.dim)?;
+                    check_vec(&format!("{name}.q_in_b"), ix.q_input_norm_b.len(), cfg.dim)?;
+                    check_lin(
+                        &format!("{name}.wq_b"),
+                        &ix.wq_b,
+                        cfg.dsa_n_heads * cfg.dsa_head_dim,
+                        cfg.dim,
+                    )?;
+                    check_lin(&format!("{name}.idx_wk"), &ix.wk, cfg.dsa_head_dim, cfg.dim)?;
+                    check_lin(
+                        &format!("{name}.weights_proj"),
+                        &ix.weights_proj,
+                        cfg.dsa_n_heads,
+                        cfg.dim,
+                    )?;
+                    check_vec(
+                        &format!("{name}.k_norm_w"),
+                        ix.k_norm_w.len(),
+                        cfg.dsa_head_dim,
+                    )?;
+                    check_vec(
+                        &format!("{name}.k_norm_b"),
+                        ix.k_norm_b.len(),
+                        cfg.dsa_head_dim,
+                    )?;
+                }
+                Ok(())
+            };
+        let check_moe = |name: &str, m: &RefShortcutMoe, want_srl: bool| -> Result<(), String> {
+            if m.shortcut_read_logit.is_some() != want_srl {
+                return Err(format!("{name}: shortcut_read_logit presence mismatch"));
+            }
+            if let Some(srl) = &m.shortcut_read_logit {
+                check_vec(&format!("{name}.srl"), srl.len(), cfg.num_residual_streams)?;
+            }
+            check_vec(
+                &format!("{name}.shortcut_norm"),
+                m.shortcut_norm.len(),
+                cfg.dim,
+            )?;
+            check_lin(
+                &format!("{name}.gate"),
+                &m.gate,
+                cfg.moe_num_experts,
+                cfg.dim,
+            )?;
+            if let Some(b) = &m.router_biases {
+                check_vec(
+                    &format!("{name}.router_biases"),
+                    b.len(),
+                    cfg.moe_num_experts,
+                )?;
+            }
+            check_lin(
+                &format!("{name}.down"),
+                &m.down_proj,
+                cfg.moe_latent_dim,
+                cfg.dim,
+            )?;
+            check_vec(
+                &format!("{name}.latent_norm"),
+                m.latent_norm.len(),
+                cfg.moe_latent_dim,
+            )?;
+            check_lin(
+                &format!("{name}.up"),
+                &m.up_proj,
+                cfg.dim,
+                cfg.moe_latent_dim,
+            )?;
+            if m.experts.len() != cfg.moe_num_experts {
+                return Err(format!(
+                    "{name}: experts len {} != {}",
+                    m.experts.len(),
+                    cfg.moe_num_experts
+                ));
+            }
+            for (ei, e) in m.experts.iter().enumerate() {
+                check_lin(
+                    &format!("{name}.e{ei}.w1"),
+                    &e.w1,
+                    cfg.moe_expert_hidden_dim,
+                    cfg.moe_latent_dim,
+                )?;
+                check_lin(
+                    &format!("{name}.e{ei}.w2"),
+                    &e.w2,
+                    cfg.moe_latent_dim,
+                    cfg.moe_expert_hidden_dim,
+                )?;
+            }
+            let sh_h = cfg.moe_expert_hidden_dim * cfg.moe_num_shared_experts;
+            check_lin(&format!("{name}.sh_w1"), &m.shared.w1, sh_h, cfg.dim)?;
+            check_lin(&format!("{name}.sh_w2"), &m.shared.w2, cfg.dim, sh_h)
+        };
+
+        check_vec(
+            "tok_embeddings",
+            self.tok_embeddings.len(),
+            cfg.vocab_size
+                .checked_mul(cfg.dim)
+                .ok_or_else(|| "tok_embeddings overflow".to_owned())?,
+        )?;
+        check_vec(
+            "readout_logit",
+            self.readout_logit.len(),
+            cfg.num_residual_streams,
+        )?;
+        check_vec("final_norm", self.final_norm.len(), cfg.dim)?;
+        check_lin("lm_head", &self.lm_head, cfg.vocab_size, cfg.dim)?;
+        if self.blocks.len() != cfg.blocks.len() {
+            return Err(format!(
+                "blocks len {} != cfg.blocks len {}",
+                self.blocks.len(),
+                cfg.blocks.len()
+            ));
+        }
+        for (i, blk) in self.blocks.iter().enumerate() {
+            if blk.spec != cfg.blocks[i] {
+                return Err(format!("block[{i}] spec mismatch"));
+            }
+            check_vec(&format!("b{i}.attn_norm"), blk.attn_norm.len(), cfg.dim)?;
+            check_conn(&format!("b{i}.attn_conn"), &blk.attn_conn)?;
+            match (&blk.mixer, blk.spec.mixer) {
+                (RefMixer::Gdp(g), MixerKind::Gdp) => {
+                    check_lin(&format!("b{i}.wq"), &g.wq, cfg.gdp_q_dim(), cfg.dim)?;
+                    check_lin(&format!("b{i}.wk"), &g.wk, cfg.gdp_k_dim(), cfg.dim)?;
+                    check_lin(&format!("b{i}.wv"), &g.wv, cfg.gdp_v_dim(), cfg.dim)?;
+                    check_lin(
+                        &format!("b{i}.wo_gate"),
+                        &g.wo_gate,
+                        cfg.gdp_o_dim(),
+                        cfg.dim,
+                    )?;
+                    check_lin(
+                        &format!("b{i}.w_decay"),
+                        &g.w_decay,
+                        cfg.gdp_n_v_heads,
+                        cfg.dim,
+                    )?;
+                    check_lin(
+                        &format!("b{i}.w_beta"),
+                        &g.w_beta,
+                        cfg.gdp_n_v_heads * cfg.gdp_num_householder,
+                        cfg.dim,
+                    )?;
+                    check_lin(&format!("b{i}.wo"), &g.wo, cfg.dim, cfg.gdp_o_dim())?;
+                    check_vec(
+                        &format!("b{i}.q_conv1d"),
+                        g.q_conv1d.len(),
+                        cfg.gdp_q_dim() * cfg.gdp_conv_kernel,
+                    )?;
+                    check_vec(
+                        &format!("b{i}.k_conv1d"),
+                        g.k_conv1d.len(),
+                        cfg.gdp_k_dim() * cfg.gdp_conv_kernel,
+                    )?;
+                    check_vec(
+                        &format!("b{i}.v_conv1d"),
+                        g.v_conv1d.len(),
+                        cfg.gdp_v_dim() * cfg.gdp_conv_kernel,
+                    )?;
+                    check_vec(&format!("b{i}.a_log"), g.a_log.len(), cfg.gdp_n_v_heads)?;
+                    check_vec(&format!("b{i}.dt_bias"), g.dt_bias.len(), cfg.gdp_n_v_heads)?;
+                    check_vec(&format!("b{i}.o_norm"), g.o_norm.len(), cfg.gdp_o_dim())?;
+                }
+                (RefMixer::SparseMqa(m), MixerKind::SparseMqa) => {
+                    check_mqa(&format!("b{i}.mqa"), m, blk.spec.has_indexer)?;
+                }
+                _ => return Err(format!("block[{i}] mixer variant mismatch")),
+            }
+            match (&blk.ffn, blk.spec.ffn) {
+                (RefFfn::None, FfnKind::None) => {}
+                (RefFfn::Dense(d), FfnKind::Dense) => {
+                    let fn_ = blk
+                        .ffn_norm
+                        .as_ref()
+                        .ok_or_else(|| format!("b{i}: missing ffn_norm"))?;
+                    let fc = blk
+                        .ffn_conn
+                        .as_ref()
+                        .ok_or_else(|| format!("b{i}: missing ffn_conn"))?;
+                    check_vec(&format!("b{i}.ffn_norm"), fn_.len(), cfg.dim)?;
+                    check_conn(&format!("b{i}.ffn_conn"), fc)?;
+                    check_lin(&format!("b{i}.w1"), &d.w1, cfg.hidden_dim, cfg.dim)?;
+                    check_lin(&format!("b{i}.w2"), &d.w2, cfg.dim, cfg.hidden_dim)?;
+                }
+                (RefFfn::ShortcutMoE(m), FfnKind::ShortcutMoE) => {
+                    let fn_ = blk
+                        .ffn_norm
+                        .as_ref()
+                        .ok_or_else(|| format!("b{i}: missing ffn_norm"))?;
+                    let fc = blk
+                        .ffn_conn
+                        .as_ref()
+                        .ok_or_else(|| format!("b{i}: missing ffn_conn"))?;
+                    check_vec(&format!("b{i}.ffn_norm"), fn_.len(), cfg.dim)?;
+                    check_conn(&format!("b{i}.ffn_conn"), fc)?;
+                    check_moe(&format!("b{i}.moe"), m, true)?;
+                }
+                _ => return Err(format!("block[{i}] ffn variant mismatch")),
+            }
+        }
+        if let Some(mtp) = &self.mtp {
+            check_vec("mtp.norm_e", mtp.norm_e.len(), cfg.dim)?;
+            check_vec("mtp.norm_h", mtp.norm_h.len(), cfg.dim)?;
+            check_lin("mtp.eh_proj", &mtp.eh_proj, cfg.dim, cfg.dim * 2)?;
+            check_vec("mtp.attn_norm", mtp.attn_norm.len(), cfg.dim)?;
+            check_mqa("mtp.attn", &mtp.attn, true)?;
+            check_vec("mtp.ffn_norm", mtp.ffn_norm.len(), cfg.dim)?;
+            check_moe("mtp.moe", &mtp.moe, false)?;
+            check_vec("mtp.final_norm", mtp.final_norm.len(), cfg.dim)?;
+        }
+        Ok(())
+    }
+
     /// Run one autoregressive trunk step for `tok_id`, advancing `state` and
     /// returning FP32 logits `[vocab_size]`.
     ///

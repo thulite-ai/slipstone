@@ -24,7 +24,7 @@
 pub mod config;
 #[cfg(target_os = "linux")]
 pub mod cuda;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod metal;
 pub mod msl;
 pub mod ptx;
@@ -75,13 +75,15 @@ pub struct NemoChonkStateSnapshot {
     pub mtp_idx_k: Option<Vec<f32>>,
     /// Latest post-norm trunk hidden state `[dim]` (feeds MTP step 0).
     pub last_hidden: Vec<f32>,
+    /// Latest post-norm MTP hidden state `[dim]` (feeds chained MTP steps >= 1).
+    pub mtp_hidden: Vec<f32>,
 }
 
 impl NemoChonkStateSnapshot {
     /// Approximate heap footprint in bytes (used for bounded RAM prefix caches).
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
-        let mut floats = self.last_hidden.len();
+        let mut floats = self.last_hidden.len().saturating_add(self.mtp_hidden.len());
         for v in &self.gdp_conv {
             floats = floats.saturating_add(v.len());
         }
@@ -124,4 +126,6 @@ pub struct NemoChonkSpecSnapshot {
     pub gdp_ssm: Vec<Vec<f32>>,
     /// Latest post-norm trunk hidden state `[dim]`.
     pub last_hidden: Vec<f32>,
+    /// Latest post-norm MTP hidden state `[dim]`.
+    pub mtp_hidden: Vec<f32>,
 }

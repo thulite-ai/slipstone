@@ -7684,6 +7684,7 @@ enum MistralV15Mode {
     Think,
     ToolName,
     ToolArgs,
+    DropTool,
 }
 
 /// Streaming parser for Mistral v15 / `NemoChonk` output:
@@ -7751,13 +7752,14 @@ impl MistralV15Parser {
         piece: &str,
         is_special: bool,
         done: bool,
+        ended_eos: bool,
     ) -> (String, String, Vec<ToolCall>) {
         let mut content = String::new();
         let mut thinking = String::new();
         let mut calls = Vec::new();
         let in_tool = matches!(
             self.mode,
-            MistralV15Mode::ToolName | MistralV15Mode::ToolArgs
+            MistralV15Mode::ToolName | MistralV15Mode::ToolArgs | MistralV15Mode::DropTool
         );
 
         if is_special {
@@ -7768,11 +7770,20 @@ impl MistralV15Parser {
                 "[/THINK]" if self.mode == MistralV15Mode::Think => {
                     self.mode = MistralV15Mode::Content;
                 }
-                "[TOOL_CALLS]" if !self.declared_tools.is_empty() => {
-                    if in_tool && let Some(tc) = self.finish_tool() {
-                        calls.push(tc);
+                "[TOOL_CALLS]" => {
+                    if self.declared_tools.is_empty() {
+                        self.dropped_tool_frame = true;
+                        self.mode = MistralV15Mode::DropTool;
+                    } else {
+                        if matches!(
+                            self.mode,
+                            MistralV15Mode::ToolName | MistralV15Mode::ToolArgs
+                        ) && let Some(tc) = self.finish_tool()
+                        {
+                            calls.push(tc);
+                        }
+                        self.mode = MistralV15Mode::ToolName;
                     }
-                    self.mode = MistralV15Mode::ToolName;
                 }
                 "[ARGS]" if self.mode == MistralV15Mode::ToolName => {
                     self.mode = MistralV15Mode::ToolArgs;
@@ -7784,19 +7795,32 @@ impl MistralV15Parser {
             match self.mode {
                 MistralV15Mode::ToolName => self.tool_name.push_str(piece),
                 MistralV15Mode::ToolArgs => self.tool_args.push_str(piece),
+                MistralV15Mode::DropTool => {}
                 MistralV15Mode::Think => thinking.push_str(piece),
                 MistralV15Mode::Content => content.push_str(piece),
             }
         }
 
-        if done
-            && matches!(
-                self.mode,
-                MistralV15Mode::ToolName | MistralV15Mode::ToolArgs
-            )
-            && let Some(tc) = self.finish_tool()
-        {
-            calls.push(tc);
+        if done {
+            match self.mode {
+                MistralV15Mode::ToolName | MistralV15Mode::ToolArgs => {
+                    if ended_eos {
+                        if let Some(tc) = self.finish_tool() {
+                            calls.push(tc);
+                        }
+                    } else {
+                        // Truncated before `</s>`: drop unclosed Mistral v15 tool frame.
+                        self.tool_name.clear();
+                        self.tool_args.clear();
+                        self.mode = MistralV15Mode::Content;
+                        self.dropped_tool_frame = true;
+                    }
+                }
+                MistralV15Mode::DropTool => {
+                    self.mode = MistralV15Mode::Content;
+                }
+                MistralV15Mode::Content | MistralV15Mode::Think => {}
+            }
         }
 
         (content, thinking, calls)
@@ -8120,6 +8144,7 @@ impl Answer<'_> {
         is_special: Option<bool>,
         logprobs: Vec<TokenLogprob>,
         done: bool,
+        ended_eos: bool,
     ) -> bool {
         if self.stopped {
             return false;
@@ -8142,7 +8167,9 @@ impl Answer<'_> {
                 Some(flag) => p.add_token(chunk, flag, done),
                 None => p.add(chunk, done),
             },
-            StreamParser::MistralV15(p) => p.add_token(chunk, is_special.unwrap_or(false), done),
+            StreamParser::MistralV15(p) => {
+                p.add_token(chunk, is_special.unwrap_or(false), done, ended_eos)
+            }
         };
         self.rs.thinking(&thinking, self.ids, &mut self.out);
         // The text is all from before any call: the Qwen 3.5 parser stops at
@@ -8380,7 +8407,7 @@ fn stream_generation<M: Model>(
                     a.bytes.clear();
                     let dangling_lps: Vec<TokenLogprob> =
                         a.pending_utf8_lps.drain(..).map(|(_, lp)| lp).collect();
-                    cont = a.add_with_logprobs(&dangling, Some(false), dangling_lps, false);
+                    cont = a.add_with_logprobs(&dangling, Some(false), dangling_lps, false, false);
                     if !a.out.is_empty() {
                         alive = alive && sse.send(&a.out).is_ok();
                         a.out.clear();
@@ -8389,7 +8416,7 @@ fn stream_generation<M: Model>(
                 if cont && alive && !a.stopped {
                     let special = String::from_utf8_lossy(piece);
                     let sp_lps = logprob.into_iter().collect();
-                    cont = a.add_with_logprobs(&special, Some(true), sp_lps, false);
+                    cont = a.add_with_logprobs(&special, Some(true), sp_lps, false, false);
                 }
                 cont
             } else {
@@ -8425,7 +8452,7 @@ fn stream_generation<M: Model>(
                             }
                         }
                     }
-                    a.add_with_logprobs(&chunk, is_special, ready_lps, false)
+                    a.add_with_logprobs(&chunk, is_special, ready_lps, false, false)
                 }
             };
             if !a.out.is_empty() {
@@ -8465,6 +8492,7 @@ fn stream_generation<M: Model>(
     drop(lease);
     let mut completed_session: Option<CompletedSession> = None;
     if alive {
+        let ended_eos = result.as_ref().is_ok_and(|g| g.ended);
         let called_in_stream = a.rs.called();
         if !a.rs.called() && a.failed.is_none() && !a.stopped {
             let mut tail = slipstone_text::tokenizer::flush_valid_utf8_prefix(&mut a.bytes);
@@ -8474,7 +8502,13 @@ fn stream_generation<M: Model>(
             }
             let tail_lps: Vec<TokenLogprob> =
                 a.pending_utf8_lps.drain(..).map(|(_, lp)| lp).collect();
-            a.add_with_logprobs(&tail, saw_token_flags.then_some(false), tail_lps, true);
+            a.add_with_logprobs(
+                &tail,
+                saw_token_flags.then_some(false),
+                tail_lps,
+                true,
+                ended_eos,
+            );
         }
         a.usage.output_tokens = emitted;
         match (&result, &a.failed) {
@@ -8501,12 +8535,20 @@ fn stream_generation<M: Model>(
                     Finish::Completed
                 };
                 a.rs.finish(how, a.usage, &mut a.out);
-                // Store only turns that ended at a clean Inkling 2 frame
-                // boundary: either a tool call closed by its own `<|end_message|>`
-                // during the stream (never via a done-flush after truncation or
-                // missing `<|end_message|>`), or an EOS-terminated non-call reply.
-                let clean_boundary = !a.parser.had_dropped_tool_frame()
-                    && (called_in_stream || (g.ended && !a.rs.called()));
+                // Store only turns that ended at a clean dialect frame boundary:
+                // - Mistral v15 tool calls close on `</s>` (flushed at `done` when
+                //   `g.ended`), so both plain and single-call turns are clean iff
+                //   `g.ended && !had_dropped_tool_frame()` (rejecting truncated
+                //   calls and mid-second-call early stops).
+                // - Inkling 2 / Qwen 3.5 tool calls close on their own end marker
+                //   during the stream (`called_in_stream`), or non-call turns end
+                //   on EOS (`g.ended && !a.rs.called()`).
+                let clean_boundary = if matches!(a.parser, StreamParser::MistralV15(_)) {
+                    !a.parser.had_dropped_tool_frame() && g.ended
+                } else {
+                    !a.parser.had_dropped_tool_frame()
+                        && (called_in_stream || (g.ended && !a.rs.called()))
+                };
                 if turn.store
                     && cfg.max_sessions > 0
                     && matches!(how, Finish::Completed)

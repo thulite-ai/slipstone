@@ -374,8 +374,34 @@ fn run_cmd(args: &[String]) -> ExitCode {
     let t_gen = Instant::now();
     let stdout = io::stdout();
     let mut out_lock = stdout.lock();
+    let stderr = io::stderr();
+    let mut err_lock = stderr.lock();
+    let mut in_think = false;
     let mut next_greedy = argmax_f32(&last_logits);
     let mut step = 0_usize;
+
+    let mut write_tok = |id: u32, tok: &TekkenTokenizer, in_think: &mut bool| {
+        if id == tok_id::THINK_START {
+            *in_think = true;
+            return;
+        }
+        if id == tok_id::THINK_END {
+            if *in_think {
+                let _ = err_lock.write_all(b"\n");
+                let _ = err_lock.flush();
+            }
+            *in_think = false;
+            return;
+        }
+        let piece = tok.decode_bytes(&[id], true);
+        if *in_think {
+            let _ = err_lock.write_all(&piece);
+            let _ = err_lock.flush();
+        } else {
+            let _ = out_lock.write_all(&piece);
+            let _ = out_lock.flush();
+        }
+    };
 
     while gen_count < max_tokens && backend.pos() < ctx_size {
         if eff_draft_len > 0 {
@@ -402,9 +428,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     stopped = true;
                     break;
                 }
-                let piece = backend.tokenizer().decode_bytes(&[id], true);
-                let _ = out_lock.write_all(&piece);
-                let _ = out_lock.flush();
+                write_tok(id, backend.tokenizer(), &mut in_think);
                 history.push(id);
                 gen_count += 1;
                 if gen_count >= max_tokens {
@@ -428,9 +452,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         if chosen == tok_id::EOS {
             break;
         }
-        let piece = backend.tokenizer().decode_bytes(&[chosen], true);
-        let _ = out_lock.write_all(&piece);
-        let _ = out_lock.flush();
+        write_tok(chosen, backend.tokenizer(), &mut in_think);
         history.push(chosen);
         gen_count += 1;
         if gen_count >= max_tokens || backend.pos() >= ctx_size {
@@ -449,6 +471,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
     let gen_s = t_gen.elapsed().as_secs_f64();
     let _ = out_lock.write_all(b"\n");
     let _ = out_lock.flush();
+    drop(err_lock);
     let st = backend.expert_cache_stats();
     let hit_pct = 100.0 * (st.hits as f64) / ((st.hits + st.misses).max(1) as f64);
     eprintln!(
@@ -493,8 +516,8 @@ fn serve_cmd(args: &[String]) -> ExitCode {
     let mut use_sample = false;
     let mut presence_penalty: f32 = 0.0;
     let mut seed: Option<u64> = None;
-    let mut max_queue: usize = 16;
-    let mut queue_timeout = Duration::from_secs(300);
+    let mut max_queue: usize = 8;
+    let mut queue_timeout = Duration::from_secs(60);
     let mut max_sessions: usize = 0;
     let mut stdin_shutdown = false;
     let mut embed_builder = EmbedCoHostBuilder::default();
@@ -932,7 +955,12 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
         "Write a concise Rust function implementing a lock-free ring buffer index helper with wrap-around masking.",
         ReasoningEffort::None,
     );
-    if prompt_ids.len() + gen_tokens + 4 >= ctx_size {
+    if prompt_ids
+        .len()
+        .checked_add(gen_tokens)
+        .and_then(|n| n.checked_add(4))
+        .is_none_or(|n| n >= ctx_size)
+    {
         eprintln!("slipstone bench: prompt + gen_tokens exceeds ctx_size");
         return ExitCode::from(2);
     }
@@ -963,13 +991,16 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
     };
     let pre_s = t_pre.elapsed().as_secs_f64();
 
-    // Measure exact `gen_tokens` forward decode steps (consistent 1:1 token-to-step accounting).
+    // Measure decode steps with consistent EOS handling and 1:1 token-to-step accounting.
     let t_dec = Instant::now();
     let mut next_tok = argmax_f32(&first_logits);
     let mut generated = Vec::with_capacity(gen_tokens);
     let mut spec_drafted = 0_usize;
     let mut spec_accepted = 0_usize;
     while generated.len() < gen_tokens && backend.pos() < ctx_size {
+        if next_tok == tok_id::EOS {
+            break;
+        }
         if eff_draft_len > 0 {
             let room = gen_tokens
                 .saturating_sub(generated.len())
@@ -985,11 +1016,19 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
                 };
             spec_drafted += proposed;
             spec_accepted += accepted;
+            let mut stopped = false;
             for &id in &emitted {
+                if id == tok_id::EOS {
+                    stopped = true;
+                    break;
+                }
                 generated.push(id);
                 if generated.len() >= gen_tokens {
                     break;
                 }
+            }
+            if stopped {
+                break;
             }
             next_tok = nxt;
         } else {
@@ -1009,20 +1048,24 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
     let decode_tps = (generated.len() as f64) / dec_s.max(1e-6);
     let st = backend.expert_cache_stats();
     let hit_rate = (st.hits as f64) / ((st.hits + st.misses).max(1) as f64);
+    let text = backend.tokenizer().decode_lossy(&generated, true);
+    let check_ok = !generated.is_empty() && !text.trim().is_empty();
 
-    println!("NemoChonk-Nano-95B-A7B benchmark ({label})");
-    println!("  model:         {}", dir.display());
-    println!("  load_s:        {load_s:.2}");
+    println!("| Metric | Value |");
+    println!("|---|---|");
+    println!("| Backend | {label} |");
+    println!("| Model | {} |", dir.display());
+    println!("| Load | {load_s:.2} s |");
     println!(
-        "  prefill:       {} toks in {pre_s:.2}s ({prefill_tps:.2} tok/s)",
+        "| Prefill | {} tok in {pre_s:.2} s ({prefill_tps:.2} tok/s) |",
         prompt_ids.len()
     );
     println!(
-        "  decode:        {} toks in {dec_s:.2}s ({decode_tps:.2} tok/s)",
+        "| Decode | {} tok in {dec_s:.2} s ({decode_tps:.2} tok/s) |",
         generated.len()
     );
     println!(
-        "  expert_lru:    {}/{} slots, {:.1}% hits ({}/{}), {:.2} GiB I/O",
+        "| Expert LRU | {}/{} slots, {:.1}% hits ({}/{}), {:.2} GiB I/O |",
         st.resident_slots,
         st.capacity_slots,
         hit_rate * 100.0,
@@ -1032,14 +1075,18 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
     );
     if spec_drafted > 0 {
         println!(
-            "  mtp_depth3:    {spec_accepted}/{spec_drafted} accepted ({:.1}%)",
+            "| MTP Depth-3 | {spec_accepted}/{spec_drafted} accepted ({:.1}%) |",
             100.0 * (spec_accepted as f64) / (spec_drafted as f64)
         );
     }
+    println!(
+        "| Check (non-empty output) | {} |",
+        if check_ok { "PASS" } else { "FAIL" }
+    );
 
     if let Some(out_path) = out_json {
         let json = format!(
-            "{{\n  \"architecture\": \"mistral_large5\",\n  \"backend\": \"{}\",\n  \"model\": \"{}\",\n  \"load_s\": {load_s:.4},\n  \"prompt_tokens\": {},\n  \"prefill_tok_s\": {prefill_tps:.4},\n  \"decode_tokens\": {},\n  \"decode_tok_s\": {decode_tps:.4},\n  \"expert_lru_capacity\": {},\n  \"expert_lru_resident\": {},\n  \"expert_lru_hit_rate\": {hit_rate:.6},\n  \"expert_io_bytes\": {},\n  \"mtp_drafted\": {spec_drafted},\n  \"mtp_accepted\": {spec_accepted}\n}}\n",
+            "{{\n  \"architecture\": \"mistral_large5\",\n  \"backend\": \"{}\",\n  \"model\": \"{}\",\n  \"load_s\": {load_s:.4},\n  \"prompt_tokens\": {},\n  \"prefill_tok_s\": {prefill_tps:.4},\n  \"decode_tokens\": {},\n  \"decode_tok_s\": {decode_tps:.4},\n  \"expert_lru_capacity\": {},\n  \"expert_lru_resident\": {},\n  \"expert_lru_hit_rate\": {hit_rate:.6},\n  \"expert_io_bytes\": {},\n  \"mtp_drafted\": {spec_drafted},\n  \"mtp_accepted\": {spec_accepted},\n  \"passed\": {check_ok}\n}}\n",
             escape_json_str(&label),
             escape_json_str(&dir.display().to_string()),
             prompt_ids.len(),
@@ -1053,5 +1100,9 @@ fn bench_cmd(args: &[String], out_json: Option<&str>) -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    ExitCode::SUCCESS
+    if check_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }

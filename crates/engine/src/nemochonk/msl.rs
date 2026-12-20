@@ -61,8 +61,9 @@ static inline float nc_round_bf16_rne(float x) {
 }
 
 static inline float nc_ue8m0_to_f32(uchar e) {
-    uint bits = (e == 0u) ? 0x00400000u : (uint(e) << 23u);
-    return as_type<float>(bits);
+    if (e == 0u) return as_type<float>(0x00400000u);
+    if (e == 255u) return NAN;
+    return as_type<float>(uint(e) << 23u);
 }
 
 static inline float nc_fp4_e2m1_to_f32(uint nib) {
@@ -541,7 +542,15 @@ kernel void nc_gdp_recur_h3_f32(
 
     // 1) Decay factor g_factor = exp(g)
     float x_sp = decay[h] + dt_b[h];
-    float sp = (x_sp > 20.0f) ? x_sp : log(1.0f + exp(x_sp));
+    float sp;
+    if (x_sp > 20.0f) {
+        sp = x_sp;
+    } else if (x_sp < -10.0f) {
+        float e = exp(x_sp);
+        sp = fma(-0.5f * e, e, e);
+    } else {
+        sp = log(1.0f + exp(x_sp));
+    }
     float g = -exp(a_log[h]) * sp;
     if (p.has_lb != 0u && g < p.lb) {
         g = p.lb;

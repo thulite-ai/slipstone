@@ -116,10 +116,12 @@ bounded FIFO for waiting requests:
   --api-key <key>       require `Authorization: Bearer <key>` (16 to 512 bytes
                         of printable ASCII, no spaces); SLIPSTONE_API_KEY sets
                         it without putting it on the command line
-  --alias <name>        model name clients send (default bonsai-2.5-27b or
-                        inkling-2-mini; requests with another name get 404)
+  --alias <name>        model name clients send (default bonsai-2.5-27b,
+                        inkling-2-mini, nanbeige4.3-3b, qwen4-35b-a3b, or
+                        nemochonk-nano-95b; requests with another name get 404)
   --ctx-size N          context window (default 262144 CUDA / Inkling Metal,
-                        65536 Bonsai Metal, 32768 Nanbeige; use 196608 for Inkling on 16 GB CUDA)
+                        65536 Bonsai Metal, 32768 Nanbeige, 16384 Qwen4/NemoChonk;
+                        use 196608 for Inkling on 16 GB CUDA)
   --kv-quant MODE       Nanbeige: KV cache precision (`f16` default or `q8_0` ~47% smaller)
   --max-output-tokens N longest reply
   --draft-gguf <gguf>   Nanbeige: official DFlash2 drafter GGUF; Inkling: dspark drafter GGUF
@@ -129,7 +131,8 @@ bounded FIFO for waiting requests:
   --max-rows N          Inkling (Metal): prefill chunk rows (default 128)
   --mmproj <gguf>       Inkling: the vision tower GGUF, for image inputs
   --draft-len N         speculative draft length (Bonsai 0..=7 default 7;
-                        Qwen4 0..=4 default 1 with --mtp; Inkling 1..=7 or `auto` on Metal)
+                        Qwen4 0..=4 default 1 with --mtp; NemoChonk 0..=3 default 3
+                        with --mtp; Inkling 1..=7 or `auto` on Metal)
   --draft-adapt         Bonsai: adapt MTP draft length (on by default;
                         --no-draft-adapt keeps a fixed draft length)
   --no-mtp              Bonsai (Metal): skip loading blk.64 MTP weights and KV

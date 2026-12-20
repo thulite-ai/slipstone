@@ -205,8 +205,8 @@ NC_F32G_EXIT:
 	.param .u32 p_cols
 )
 {
-	.reg .pred 	%p<5>;
-	.reg .b32 	%r<24>;
+	.reg .pred 	%p<7>;
+	.reg .b32 	%r<26>;
 	.reg .f32 	%f<10>;
 	.reg .b64 	%rd<14>;
 
@@ -238,13 +238,15 @@ NC_MX8_LOOP:
 	setp.ge.u32 	%p2, %r6, %r5;
 	@%p2 bra 	NC_MX8_RED;
 
-	// UE8M0 scale: e==0 -> 0x00400000, else e << 23
+	// UE8M0 scale: e==0 -> 0x00400000, e==0xff -> 0x7fc00000 (NaN), else e << 23
 	cvt.u64.u32 	%rd9, %r6;
 	add.s64 	%rd9, %rd8, %rd9;
 	ld.global.u8 	%r7, [%rd9];
 	setp.eq.u32 	%p3, %r7, 0;
+	setp.eq.u32 	%p5, %r7, 255;
 	shl.b32 	%r8, %r7, 23;
 	selp.b32 	%r9, 0x00400000, %r8, %p3;
+	selp.b32 	%r9, 0x7fc00000, %r9, %p5;
 	mov.b32 	%f2, %r9; // scale
 
 	// Load E4M3FN byte for col = b*32 + tid
@@ -256,6 +258,9 @@ NC_MX8_LOOP:
 
 	// Decode E4M3FN -> f32 in registers:
 	// sign = (u & 0x80) << 24; exp = (u >> 3) & 0xF; mant = u & 0x7
+	// (u & 0x7f) == 0x7f -> qNaN (0x7fc00000)
+	and.b32 	%r19, %r11, 0x7f;
+	setp.eq.u32 	%p6, %r19, 0x7f;
 	and.b32 	%r12, %r11, 0x80;
 	shl.b32 	%r12, %r12, 24;
 	shr.u32 	%r13, %r11, 3;
@@ -274,6 +279,7 @@ NC_MX8_LOOP:
 	selp.f32 	%f5, %f4, %f3, %p4;
 	mov.b32 	%r18, %f5;
 	or.b32 	%r18, %r18, %r12;
+	selp.b32 	%r18, 0x7fc00000, %r18, %p6;
 	mov.b32 	%f5, %r18;
 
 	// x[col] * (w_val * scale)
@@ -321,7 +327,7 @@ NC_MX8_EXIT:
 	.param .f32 p_clamp
 )
 {
-	.reg .pred 	%p<7>;
+	.reg .pred 	%p<8>;
 	.reg .b32 	%r<26>;
 	.reg .f32 	%f<16>;
 	.reg .b64 	%rd<14>;
@@ -360,13 +366,15 @@ NC_MX4_LOOP:
 	setp.ge.u32 	%p2, %r6, %r5;
 	@%p2 bra 	NC_MX4_RED;
 
-	// UE8M0 scale
+	// UE8M0 scale: e==0 -> 0x00400000, e==0xff -> 0x7fc00000 (NaN), else e << 23
 	cvt.u64.u32 	%rd9, %r6;
 	add.s64 	%rd9, %rd8, %rd9;
 	ld.global.u8 	%r7, [%rd9];
 	setp.eq.u32 	%p3, %r7, 0;
+	setp.eq.u32 	%p7, %r7, 255;
 	shl.b32 	%r8, %r7, 23;
 	selp.b32 	%r9, 0x00400000, %r8, %p3;
+	selp.b32 	%r9, 0x7fc00000, %r9, %p7;
 	mov.b32 	%f2, %r9;
 
 	// Load packed E2M1 byte at b*16 + (tid >> 1)
@@ -471,7 +479,7 @@ NC_MX4_EXIT:
 	.param .u32 p_zero_init
 )
 {
-	.reg .pred 	%p<7>;
+	.reg .pred 	%p<8>;
 	.reg .b32 	%r<25>;
 	.reg .f32 	%f<12>;
 	.reg .b64 	%rd<14>;
@@ -515,8 +523,10 @@ NC_W2A_LOOP:
 	add.s64 	%rd9, %rd8, %rd9;
 	ld.global.u8 	%r7, [%rd9];
 	setp.eq.u32 	%p3, %r7, 0;
+	setp.eq.u32 	%p7, %r7, 255;
 	shl.b32 	%r8, %r7, 23;
 	selp.b32 	%r9, 0x00400000, %r8, %p3;
+	selp.b32 	%r9, 0x7fc00000, %r9, %p7;
 	mov.b32 	%f2, %r9;
 
 	shl.b32 	%r10, %r6, 4;
@@ -807,8 +817,8 @@ NC_WW_EXIT:
 )
 {
 	.shared .f32 s_red[8];
-	.reg .pred 	%p<4>;
-	.reg .b32 	%r<14>;
+	.reg .pred 	%p<5>;
+	.reg .b32 	%r<16>;
 	.reg .f32 	%f<9>;
 	.reg .b64 	%rd<10>;
 
@@ -836,11 +846,16 @@ NC_RN_P1:
 	ld.global.f32 	%f2, [%rd5];
 	@!%p3 bra 	NC_RN_NR1;
 	mov.b32 	%r10, %f2;
+	and.b32 	%r14, %r10, 0x7fffffff;
+	setp.gt.u32 	%p4, %r14, 0x7f800000;
+	or.b32 	%r15, %r10, 0x00400000;
+	and.b32 	%r15, %r15, 0xffff0000;
 	shr.u32 	%r11, %r10, 16;
 	and.b32 	%r11, %r11, 1;
 	add.u32 	%r11, %r11, 0x7fff;
 	add.u32 	%r10, %r10, %r11;
 	and.b32 	%r10, %r10, 0xffff0000;
+	selp.b32 	%r10, %r15, %r10, %p4;
 	mov.b32 	%f2, %r10;
 NC_RN_NR1:
 	fma.rn.f32 	%f1, %f2, %f2, %f1;
@@ -897,11 +912,16 @@ NC_RN_P2:
 	ld.global.f32 	%f2, [%rd5];
 	@!%p3 bra 	NC_RN_NR2;
 	mov.b32 	%r10, %f2;
+	and.b32 	%r14, %r10, 0x7fffffff;
+	setp.gt.u32 	%p4, %r14, 0x7f800000;
+	or.b32 	%r15, %r10, 0x00400000;
+	and.b32 	%r15, %r15, 0xffff0000;
 	shr.u32 	%r11, %r10, 16;
 	and.b32 	%r11, %r11, 1;
 	add.u32 	%r11, %r11, 0x7fff;
 	add.u32 	%r10, %r10, %r11;
 	and.b32 	%r10, %r10, 0xffff0000;
+	selp.b32 	%r10, %r15, %r10, %p4;
 	mov.b32 	%f2, %r10;
 NC_RN_NR2:
 	add.s64 	%rd6, %rd2, %rd4;
@@ -1295,9 +1315,9 @@ NC_CV_EXIT:
 	.param .f32 p_lb
 )
 {
-	.reg .pred 	%p<6>;
+	.reg .pred 	%p<7>;
 	.reg .b32 	%r<16>;
-	.reg .f32 	%f<20>;
+	.reg .f32 	%f<23>;
 	.reg .b64 	%rd<18>;
 
 	ld.param.u64 	%rd1, [p_q];
@@ -1341,11 +1361,17 @@ NC_CV_EXIT:
 	ld.global.f32 	%f2, [%rd11];
 	add.f32 	%f1, %f1, %f2; // x = dec + dt_bias
 	setp.gt.f32 	%p3, %f1, 0f41a00000; // x > 20.0
-	mul.f32 	%f3, %f1, 0f3fb8aa3b;
-	ex2.approx.f32 	%f3, %f3;
-	add.f32 	%f3, %f3, 0f3f800000;
+	setp.lt.f32 	%p6, %f1, 0fc1200000; // x < -10.0
+	mul.f32 	%f20, %f1, 0f3fb8aa3b;
+	ex2.approx.f32 	%f20, %f20; // e = exp(x)
+	// Small-x branch (x < -10.0): ln(1 + e) = e - 0.5 * e^2 (no FP32 cancellation!)
+	mul.f32 	%f21, %f20, 0fbf000000; // -0.5 * e
+	fma.rn.f32 	%f22, %f21, %f20, %f20;
+	// Mid-x branch (-10.0 <= x <= 20.0): ln(1 + e)
+	add.f32 	%f3, %f20, 0f3f800000;
 	lg2.approx.f32 	%f3, %f3;
 	mul.f32 	%f3, %f3, 0f3f317218; // ln(1 + exp(x))
+	selp.f32 	%f3, %f22, %f3, %p6;
 	selp.f32 	%f4, %f1, %f3, %p3; // softplus
 	add.s64 	%rd11, %rd6, %rd10;
 	ld.global.f32 	%f5, [%rd11]; // a_log

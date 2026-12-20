@@ -66,18 +66,44 @@ pub(crate) fn category_of(c: char) -> &'static str {
 
 /// `unicode.IsLetter` (graphic.go:90; Latin-1 reads `properties`, which the generator checked
 /// agrees with `L`).
+#[must_use]
 pub(crate) fn is_letter(c: char) -> bool {
     in_table(t::CAT_L, c as u32)
 }
 
 /// `unicode.IsMark` (graphic.go:98).
+#[must_use]
 pub(crate) fn is_mark(c: char) -> bool {
     in_table(t::CAT_M, c as u32)
 }
 
 /// `unicode.IsNumber` (graphic.go:104; Latin-1 as for `is_letter`).
+#[must_use]
 pub(crate) fn is_number(c: char) -> bool {
     in_table(t::CAT_N, c as u32)
+}
+
+/// Whether `c` is in Tekken v15's uppercase/title/modifier/other-letter or mark class
+/// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`.
+#[must_use]
+pub(crate) fn is_tekken_upper_like(c: char) -> bool {
+    let cp = c as u32;
+    in_table(t::CAT_LU, cp)
+        || in_table(t::CAT_LT, cp)
+        || in_table(t::CAT_LM, cp)
+        || in_table(t::CAT_LO, cp)
+        || in_table(t::CAT_M, cp)
+}
+
+/// Whether `c` is in Tekken v15's lowercase/modifier/other-letter or mark class
+/// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`.
+#[must_use]
+pub(crate) fn is_tekken_lower_like(c: char) -> bool {
+    let cp = c as u32;
+    in_table(t::CAT_LL, cp)
+        || in_table(t::CAT_LM, cp)
+        || in_table(t::CAT_LO, cp)
+        || in_table(t::CAT_M, cp)
 }
 
 /// `unicode.Is(unicode.Pc, c)`.
@@ -105,6 +131,7 @@ pub fn is_go_print(c: char) -> bool {
 }
 
 /// `unicode.IsSpace` (graphic.go:128-137).
+#[must_use]
 pub(crate) fn is_space(c: char) -> bool {
     if u32::from(c) <= 0xff {
         return matches!(

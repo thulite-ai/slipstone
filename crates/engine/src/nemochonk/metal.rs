@@ -434,21 +434,30 @@ impl MetalExpertLruCache {
         moe_table_id: usize,
         topk_ids: &[usize],
     ) -> Result<Vec<usize>, Refusal> {
-        self.tick = self.tick.wrapping_add(1);
-        let cur_tick = self.tick;
+        let next_tick = self.tick.wrapping_add(1);
+
+        // Phase 1: Identify hits and misses without mutating any slot metadata
+        // or LRU map yet.
+        let mut reserved = vec![false; self.slots.len()];
         let mut slot_ids = vec![usize::MAX; topk_ids.len()];
-        let mut miss_positions = Vec::new();
+        let mut hit_slots: Vec<usize> = Vec::with_capacity(topk_ids.len());
+        let mut miss_positions: Vec<(usize, usize)> = Vec::new();
         for (k_pos, &eid) in topk_ids.iter().enumerate() {
             let key = (moe_table_id, eid);
             if let Some(&slot_idx) = self.key_to_slot.get(&key) {
-                self.slots[slot_idx].last_used = cur_tick;
-                self.stats.hits += 1;
+                reserved[slot_idx] = true;
+                hit_slots.push(slot_idx);
                 slot_ids[k_pos] = slot_idx;
             } else {
                 miss_positions.push((k_pos, eid));
             }
         }
         if miss_positions.is_empty() {
+            self.tick = next_tick;
+            for &slot_idx in &hit_slots {
+                self.slots[slot_idx].last_used = next_tick;
+            }
+            self.stats.hits += hit_slots.len() as u64;
             return Ok(slot_ids);
         }
 
@@ -458,36 +467,48 @@ impl MetalExpertLruCache {
         let o3 = o2 + self.w1_s_bytes;
         let o4 = o3 + self.w2_bytes;
 
-        let mut assigned_slots = Vec::with_capacity(miss_positions.len());
+        // Phase 2: Choose victim/free slots deterministically without mutating
+        // `slots` or `key_to_slot` yet. Deduplicate identical miss IDs if any.
+        let mut assigned_slots: Vec<(usize, usize)> = Vec::with_capacity(miss_positions.len());
         for &(k_pos, eid) in &miss_positions {
-            let slot_idx = if let Some(free_idx) = self.slots.iter().position(|s| s.key.is_none()) {
-                self.stats.resident_slots += 1;
+            if let Some(&(existing_slot, _)) = assigned_slots.iter().find(|&&(_, e)| e == eid) {
+                slot_ids[k_pos] = existing_slot;
+                continue;
+            }
+            let slot_idx = if let Some(free_idx) = self
+                .slots
+                .iter()
+                .enumerate()
+                .position(|(i, s)| !reserved[i] && s.key.is_none())
+            {
                 free_idx
             } else {
                 let (victim_idx, _) = self
                     .slots
                     .iter()
                     .enumerate()
-                    .filter(|(_, s)| s.last_used < cur_tick)
+                    .filter(|&(i, _)| !reserved[i])
                     .min_by_key(|(_, s)| s.last_used)
                     .ok_or_else(|| shape("expert-lru", "no evictable Metal expert slot"))?;
-                if let Some(old_key) = self.slots[victim_idx].key.take() {
-                    self.key_to_slot.remove(&old_key);
-                }
                 victim_idx
             };
-            self.slots[slot_idx].key = Some((moe_table_id, eid));
-            self.slots[slot_idx].last_used = cur_tick;
-            self.key_to_slot.insert((moe_table_id, eid), slot_idx);
+            reserved[slot_idx] = true;
             slot_ids[k_pos] = slot_idx;
             assigned_slots.push((slot_idx, eid));
         }
 
+        // Phase 3: Load all missed experts into disjoint host scratches before
+        // touching any GPU buffer or cache mapping.
         let n_miss = assigned_slots.len();
-        let table = &expert_sources[moe_table_id];
+        let table = expert_sources
+            .get(moe_table_id)
+            .ok_or_else(|| shape("expert-lru", "moe_table_id out of range"))?;
         let scratches = &mut self.host_scratches[..n_miss];
         let read_one = |dst: &mut [u8], eid: usize| -> Result<(), Refusal> {
-            match &table[eid] {
+            let src = table
+                .get(eid)
+                .ok_or_else(|| shape("expert-lru", "expert_id out of range"))?;
+            match src {
                 MetalExpertSource::Archive { w1, w1_s, w2, w2_s } => {
                     let arch = archive
                         .ok_or_else(|| shape("expert-lru", "missing archive for disk expert"))?;
@@ -536,13 +557,48 @@ impl MetalExpertLruCache {
             }
         }
 
-        for (stage_idx, &(slot_idx, _eid)) in assigned_slots.iter().enumerate() {
-            let buf = &self.host_scratches[stage_idx];
-            let slot = &self.slots[slot_idx];
-            slot.w1.upload(&buf[o1..o2])?;
-            slot.w1_s.upload(&buf[o2..o3])?;
-            slot.w2.upload(&buf[o3..o4])?;
-            slot.w2_s.upload(&buf[o4..packed_bytes])?;
+        // Phase 4: Upload buffers; invalidate any touched victim slots if an upload fails.
+        let mut touched_slots: Vec<usize> = Vec::with_capacity(n_miss);
+        let upload_res: Result<(), Refusal> = (|| {
+            for (stage_idx, &(slot_idx, _eid)) in assigned_slots.iter().enumerate() {
+                let buf = &self.host_scratches[stage_idx];
+                touched_slots.push(slot_idx);
+                let slot = &self.slots[slot_idx];
+                slot.w1.upload(&buf[o1..o2])?;
+                slot.w1_s.upload(&buf[o2..o3])?;
+                slot.w2.upload(&buf[o3..o4])?;
+                slot.w2_s.upload(&buf[o4..packed_bytes])?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = upload_res {
+            for slot_idx in touched_slots {
+                if let Some(old_key) = self.slots[slot_idx].key.take() {
+                    self.key_to_slot.remove(&old_key);
+                    self.stats.resident_slots = self.stats.resident_slots.saturating_sub(1);
+                }
+                self.slots[slot_idx].last_used = 0;
+            }
+            return Err(err);
+        }
+
+        // Phase 5: Commit metadata ONLY after all reads and uploads succeeded.
+        self.tick = next_tick;
+        for &slot_idx in &hit_slots {
+            self.slots[slot_idx].last_used = next_tick;
+        }
+        self.stats.hits += hit_slots.len() as u64;
+        for &(slot_idx, eid) in &assigned_slots {
+            if let Some(old_key) = self.slots[slot_idx].key.take() {
+                self.key_to_slot.remove(&old_key);
+            } else {
+                self.stats.resident_slots += 1;
+            }
+            let new_key = (moe_table_id, eid);
+            self.slots[slot_idx].key = Some(new_key);
+            self.slots[slot_idx].last_used = next_tick;
+            self.key_to_slot.insert(new_key, slot_idx);
             self.stats.misses += 1;
             self.stats.bytes_transferred += packed_bytes as u64;
         }
@@ -563,10 +619,8 @@ struct MetalMqaCache {
 
 /// Complete live Apple Silicon Metal 4 runtime for **`NemoChonk-Nano-95B-A7B`**.
 pub struct NemoChonkMetalEngine {
-    /// Validated model hyperparameters.
-    pub cfg: NemoChonkConfig,
-    /// Allocated maximum context capacity.
-    pub max_ctx: usize,
+    cfg: NemoChonkConfig,
+    max_ctx: usize,
     dev: Device,
     used_bytes: u64,
     pipes: Vec<Pipeline>,
@@ -582,6 +636,7 @@ pub struct NemoChonkMetalEngine {
 
     pos: usize,
     mtp_pos: usize,
+    mtp_valid_len: usize,
     gdp_states: Vec<MetalGdpState>,
     mqa_caches: Vec<MetalMqaCache>,
     mtp_mqa_cache: Option<MetalMqaCache>,
@@ -662,10 +717,28 @@ fn compile_pipes(dev: &Device) -> Result<Vec<Pipeline>, Refusal> {
 }
 
 impl NemoChonkMetalEngine {
+    /// Validated model hyperparameters.
+    #[must_use]
+    pub const fn cfg(&self) -> &NemoChonkConfig {
+        &self.cfg
+    }
+
+    /// Allocated maximum context capacity.
+    #[must_use]
+    pub const fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+
     /// Current token position in the KV / GDP recurrent state.
     #[must_use]
     pub const fn pos(&self) -> usize {
         self.pos
+    }
+
+    /// Current valid MTP KV position.
+    #[must_use]
+    pub const fn mtp_pos(&self) -> usize {
+        self.mtp_pos
     }
 
     /// Snapshot of the bounded unified-memory Expert LRU cache telemetry.
@@ -689,6 +762,16 @@ impl NemoChonkMetalEngine {
     /// Build a live Metal engine directly from an in-memory [`RefModel`] for
     /// exact CPU-vs-Metal numerical parity verification across all 20 kernels.
     pub fn from_ref_model(dev: Device, model: &RefModel, max_ctx: usize) -> Result<Self, Refusal> {
+        if max_ctx == 0 || max_ctx > model.cfg.max_position_embeddings {
+            return Err(shape(
+                "nemochonk-ctx",
+                format!(
+                    "max_ctx {max_ctx} out of range 1..={}",
+                    model.cfg.max_position_embeddings
+                ),
+            ));
+        }
+        model.validate().map_err(|e| shape("nemochonk-ref", e))?;
         let cfg = model.cfg.clone();
         let pipes = compile_pipes(&dev)?;
         let mut total = 0_u64;
@@ -879,6 +962,9 @@ impl NemoChonkMetalEngine {
                 ),
             ));
         }
+        archive
+            .validate_checkpoint_tensors(opts.load_mtp)
+            .map_err(|e| shape("nemochonk-load", e))?;
         let pipes = compile_pipes(&dev)?;
         let mut total = 0_u64;
 
@@ -941,12 +1027,12 @@ impl NemoChonkMetalEngine {
             };
 
         let readout_logit = read_f32(
-            "wide_residual_readout_logit",
+            "wide_residual_readout.read_logit",
             &[cfg.num_residual_streams],
             &mut total,
         )?;
         let final_norm = read_f32("norm.weight", &[cfg.dim], &mut total)?;
-        let lm_head_idx = queue_lin("output", cfg.vocab_size, cfg.dim, true)?;
+        let lm_head_idx = queue_lin("output", cfg.vocab_size, cfg.dim, false)?;
 
         let collect_experts = |prefix: &str| -> Result<Vec<MetalExpertSource>, Refusal> {
             let w1_s = [cfg.moe_expert_hidden_dim, cfg.moe_latent_dim / 2];
@@ -965,7 +1051,7 @@ impl NemoChonkMetalEngine {
                     .clone();
                 let w1s = archive
                     .require(
-                        &format!("{prefix}.experts.{e}.w1.qscale_weight"),
+                        &format!("{prefix}.experts.{e}.w1.weight_scale"),
                         TensorDtype::U8,
                         &w1_ss,
                     )
@@ -981,7 +1067,7 @@ impl NemoChonkMetalEngine {
                     .clone();
                 let w2s = archive
                     .require(
-                        &format!("{prefix}.experts.{e}.w2.qscale_weight"),
+                        &format!("{prefix}.experts.{e}.w2.weight_scale"),
                         TensorDtype::U8,
                         &w2_ss,
                     )
@@ -1072,17 +1158,17 @@ impl NemoChonkMetalEngine {
             )?;
             let attn_conn = MetalWideConn {
                 read_logit: read_f32(
-                    &format!("layers.{msub}.attention_read_logit"),
+                    &format!("layers.{msub}.attention_connection.reader.read_logit"),
                     &[ns],
                     &mut total,
                 )?,
                 write_logit: read_f32(
-                    &format!("layers.{msub}.attention_write_logit"),
+                    &format!("layers.{msub}.attention_connection.writer.write_logit"),
                     &[ns],
                     &mut total,
                 )?,
                 retention_logit: read_f32(
-                    &format!("layers.{msub}.attention_retention_logit"),
+                    &format!("layers.{msub}.attention_connection.writer.discount.retention_logit"),
                     &[ns],
                     &mut total,
                 )?,
@@ -1133,32 +1219,32 @@ impl NemoChonkMetalEngine {
                     )?,
                     q_conv1d: read_f32(
                         &format!("layers.{msub}.attention.q_conv1d.weight"),
-                        &[cfg.gdp_q_dim(), 1, cfg.gdp_conv_kernel],
+                        &[cfg.gdp_q_dim(), cfg.gdp_conv_kernel],
                         &mut total,
                     )?,
                     k_conv1d: read_f32(
                         &format!("layers.{msub}.attention.k_conv1d.weight"),
-                        &[cfg.gdp_k_dim(), 1, cfg.gdp_conv_kernel],
+                        &[cfg.gdp_k_dim(), cfg.gdp_conv_kernel],
                         &mut total,
                     )?,
                     v_conv1d: read_f32(
                         &format!("layers.{msub}.attention.v_conv1d.weight"),
-                        &[cfg.gdp_v_dim(), 1, cfg.gdp_conv_kernel],
+                        &[cfg.gdp_v_dim(), cfg.gdp_conv_kernel],
                         &mut total,
                     )?,
                     a_log: read_f32(
-                        &format!("layers.{msub}.attention.A_log"),
+                        &format!("layers.{msub}.attention.decay.A_log"),
                         &[cfg.gdp_n_v_heads],
                         &mut total,
                     )?,
                     dt_bias: read_f32(
-                        &format!("layers.{msub}.attention.dt_bias"),
+                        &format!("layers.{msub}.attention.decay.dt_bias"),
                         &[cfg.gdp_n_v_heads],
                         &mut total,
                     )?,
                     o_norm: read_f32(
                         &format!("layers.{msub}.attention.o_norm.weight"),
-                        &[cfg.gdp_v_head_dim],
+                        &[cfg.gdp_o_dim()],
                         &mut total,
                     )?,
                 }),
@@ -1250,29 +1336,31 @@ impl NemoChonkMetalEngine {
                     )?;
                     let fc = MetalWideConn {
                         read_logit: read_f32(
-                            &format!("layers.{fsub}.ffn_read_logit"),
+                            &format!("layers.{fsub}.ffn_connection.reader.read_logit"),
                             &[ns],
                             &mut total,
                         )?,
                         write_logit: read_f32(
-                            &format!("layers.{fsub}.ffn_write_logit"),
+                            &format!("layers.{fsub}.ffn_connection.writer.write_logit"),
                             &[ns],
                             &mut total,
                         )?,
                         retention_logit: read_f32(
-                            &format!("layers.{fsub}.ffn_retention_logit"),
+                            &format!(
+                                "layers.{fsub}.ffn_connection.writer.discount.retention_logit"
+                            ),
                             &[ns],
                             &mut total,
                         )?,
                     };
                     let w1 = queue_lin(
-                        &format!("layers.{fsub}.feed_forward.w1"),
+                        &format!("layers.{fsub}.ffn.ffn.w1"),
                         cfg.hidden_dim,
                         cfg.dim,
                         true,
                     )?;
                     let w2 = queue_lin(
-                        &format!("layers.{fsub}.feed_forward.w2"),
+                        &format!("layers.{fsub}.ffn.ffn.w2"),
                         cfg.dim,
                         cfg.hidden_dim,
                         true,
@@ -1290,17 +1378,19 @@ impl NemoChonkMetalEngine {
                     )?;
                     let fc = MetalWideConn {
                         read_logit: read_f32(
-                            &format!("layers.{fsub}.ffn_read_logit"),
+                            &format!("layers.{fsub}.ffn_connection.reader.read_logit"),
                             &[ns],
                             &mut total,
                         )?,
                         write_logit: read_f32(
-                            &format!("layers.{fsub}.ffn_write_logit"),
+                            &format!("layers.{fsub}.ffn_connection.writer.write_logit"),
                             &[ns],
                             &mut total,
                         )?,
                         retention_logit: read_f32(
-                            &format!("layers.{fsub}.ffn_retention_logit"),
+                            &format!(
+                                "layers.{fsub}.ffn_connection.writer.discount.retention_logit"
+                            ),
                             &[ns],
                             &mut total,
                         )?,
@@ -1323,7 +1413,7 @@ impl NemoChonkMetalEngine {
                     let pmoe = PMoe {
                         moe_table_id: tid,
                         s_rl: Some(read_f32(
-                            &format!("layers.{fsub}.shortcut_moe_read_logit"),
+                            &format!("layers.{fsub}.shortcut_moe_reader.read_logit"),
                             &[ns],
                             &mut total,
                         )?),
@@ -1688,13 +1778,30 @@ impl NemoChonkMetalEngine {
 
         let expert_bytes = cfg.bytes_per_mxfp4_expert().max(1);
         let conv_dim = cfg.gdp_q_dim() + cfg.gdp_k_dim() + cfg.gdp_v_dim();
-        let gdp_state_bytes = cfg.num_gdp_layers
-            * (((cfg.gdp_conv_kernel - 1) * conv_dim)
-                + cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim)
-            * 4;
+        let gdp_per_layer_elems = (cfg.gdp_conv_kernel - 1)
+            .checked_mul(conv_dim)
+            .and_then(|c| {
+                cfg.gdp_n_v_heads
+                    .checked_mul(cfg.gdp_v_head_dim)
+                    .and_then(|v| v.checked_mul(cfg.gdp_qk_head_dim))
+                    .and_then(|s| c.checked_add(s))
+            })
+            .ok_or(Refusal::Size)?;
+        let gdp_state_bytes = cfg
+            .num_gdp_layers
+            .checked_mul(gdp_per_layer_elems)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(Refusal::Size)?;
         let mqa_layers = cfg.num_attn_layers + usize::from(mtp.is_some());
-        let mqa_cache_bytes = mqa_layers * opts.max_ctx * (cfg.head_dim * 2 + cfg.dsa_head_dim) * 4;
-        let state_reserve = (gdp_state_bytes + mqa_cache_bytes + 64 * 1024 * 1024) as u64;
+        let mqa_cache_bytes = mqa_layers
+            .checked_mul(opts.max_ctx)
+            .and_then(|n| n.checked_mul(cfg.head_dim * 2 + cfg.dsa_head_dim))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(Refusal::Size)?;
+        let state_reserve = (gdp_state_bytes
+            .checked_add(mqa_cache_bytes)
+            .and_then(|n| n.checked_add(64 * 1024 * 1024))
+            .ok_or(Refusal::Size)?) as u64;
         let target_bytes = if opts.expert_vram_mib > 0 {
             opts.expert_vram_mib.saturating_mul(1024 * 1024)
         } else {
@@ -1754,20 +1861,41 @@ impl NemoChonkMetalEngine {
         let conv_len = cfg.gdp_conv_kernel - 1;
         let ssm_len = cfg.gdp_n_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim;
 
+        let kv_buf_bytes = max_ctx
+            .checked_mul(cfg.head_dim)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(Refusal::Size)?;
+        let idx_buf_bytes = max_ctx
+            .checked_mul(cfg.dsa_head_dim)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(Refusal::Size)?;
+        let idx_scores_bytes = max_ctx.checked_mul(4).ok_or(Refusal::Size)?;
+
         let mut gdp_states = Vec::with_capacity(cfg.num_gdp_layers);
         for _ in 0..cfg.num_gdp_layers {
             gdp_states.push(MetalGdpState {
-                conv_buf: alloc_buf(&dev, conv_len * conv_dim * 4, &mut total)?,
-                ssm: alloc_buf(&dev, ssm_len * 4, &mut total)?,
+                conv_buf: alloc_buf(
+                    &dev,
+                    conv_len
+                        .checked_mul(conv_dim)
+                        .and_then(|n| n.checked_mul(4))
+                        .ok_or(Refusal::Size)?,
+                    &mut total,
+                )?,
+                ssm: alloc_buf(
+                    &dev,
+                    ssm_len.checked_mul(4).ok_or(Refusal::Size)?,
+                    &mut total,
+                )?,
             });
         }
         let mut mqa_caches = Vec::with_capacity(cfg.num_attn_layers);
         for blk in &blocks {
             if blk.spec.mixer == MixerKind::SparseMqa {
-                let k = alloc_buf(&dev, max_ctx * cfg.head_dim * 4, &mut total)?;
-                let v = alloc_buf(&dev, max_ctx * cfg.head_dim * 4, &mut total)?;
+                let k = alloc_buf(&dev, kv_buf_bytes, &mut total)?;
+                let v = alloc_buf(&dev, kv_buf_bytes, &mut total)?;
                 let idx_k = if blk.spec.has_indexer {
-                    Some(alloc_buf(&dev, max_ctx * cfg.dsa_head_dim * 4, &mut total)?)
+                    Some(alloc_buf(&dev, idx_buf_bytes, &mut total)?)
                 } else {
                     None
                 };
@@ -1776,9 +1904,9 @@ impl NemoChonkMetalEngine {
         }
         let mtp_mqa_cache = if mtp.is_some() {
             Some(MetalMqaCache {
-                k: alloc_buf(&dev, max_ctx * cfg.head_dim * 4, &mut total)?,
-                v: alloc_buf(&dev, max_ctx * cfg.head_dim * 4, &mut total)?,
-                idx_k: Some(alloc_buf(&dev, max_ctx * cfg.dsa_head_dim * 4, &mut total)?),
+                k: alloc_buf(&dev, kv_buf_bytes, &mut total)?,
+                v: alloc_buf(&dev, kv_buf_bytes, &mut total)?,
+                idx_k: Some(alloc_buf(&dev, idx_buf_bytes, &mut total)?),
             })
         } else {
             None
@@ -1822,7 +1950,7 @@ impl NemoChonkMetalEngine {
         let idx_k_raw = alloc_buf(&dev, cfg.dsa_head_dim * 4, &mut total)?;
         let idx_k = alloc_buf(&dev, cfg.dsa_head_dim * 4, &mut total)?;
         let idx_w = alloc_buf(&dev, cfg.dsa_n_heads * 4, &mut total)?;
-        let idx_scores = alloc_buf(&dev, max_ctx * 4, &mut total)?;
+        let idx_scores = alloc_buf(&dev, idx_scores_bytes, &mut total)?;
         let idx_topk_ids = alloc_buf(&dev, cfg.dsa_topk.max(1) * 4, &mut total)?;
         let mlp_h = alloc_buf(&dev, max_mlp_h * 4, &mut total)?;
         let router_logits = alloc_buf(&dev, cfg.moe_num_experts * 4, &mut total)?;
@@ -1853,6 +1981,7 @@ impl NemoChonkMetalEngine {
             expert_cache,
             pos: 0,
             mtp_pos: 0,
+            mtp_valid_len: 0,
             gdp_states,
             mqa_caches,
             mtp_mqa_cache,
@@ -1909,14 +2038,33 @@ impl NemoChonkMetalEngine {
         Ok(eng)
     }
 
-    /// Zero all GDP recurrent + conv1d states and reset sequence position to `0`.
+    /// Zero all GDP recurrent + conv1d states, all Sparse MQA KV and DSA
+    /// indexer caches, MTP KV cache, and trunk/MTP hidden buffers, and reset
+    /// sequence positions to `0`.
     pub fn reset(&mut self) -> Result<(), Refusal> {
         for gs in &self.gdp_states {
             gs.conv_buf.zero()?;
             gs.ssm.zero()?;
         }
+        for mc in &self.mqa_caches {
+            mc.k.zero()?;
+            mc.v.zero()?;
+            if let Some(ik) = &mc.idx_k {
+                ik.zero()?;
+            }
+        }
+        if let Some(mc) = &self.mtp_mqa_cache {
+            mc.k.zero()?;
+            mc.v.zero()?;
+            if let Some(ik) = &mc.idx_k {
+                ik.zero()?;
+            }
+        }
+        self.hidden_out.zero()?;
+        self.mtp_hidden.zero()?;
         self.pos = 0;
         self.mtp_pos = 0;
+        self.mtp_valid_len = 0;
         Ok(())
     }
 
@@ -2618,8 +2766,9 @@ impl NemoChonkMetalEngine {
             }
         }
 
-        // 3) Final readout + optional LM head logits
-        if compute_logits {
+        // 3) Final readout -> hidden_out (always kept up to date so `prefill_token`
+        //    followed by `snapshot` or `mtp_step` matches `step`), then optional LM head.
+        {
             let mut batch = self.dev.batch()?;
             self.encode_wide_read_rmsnorm(
                 &mut batch,
@@ -2627,13 +2776,17 @@ impl NemoChonkMetalEngine {
                 &self.final_norm,
                 &self.hidden_out,
             )?;
-            self.lm_head.encode_gemv(
-                &mut batch,
-                &self.pipes,
-                &self.hidden_out,
-                &self.logits_out,
-            )?;
+            if compute_logits {
+                self.lm_head.encode_gemv(
+                    &mut batch,
+                    &self.pipes,
+                    &self.hidden_out,
+                    &self.logits_out,
+                )?;
+            }
             let _ = batch.finish()?;
+        }
+        if compute_logits {
             let logits = download_f32s(&self.logits_out, self.cfg.vocab_size)?;
             self.pos += 1;
             Ok(Some(logits))
@@ -2863,12 +3016,15 @@ impl NemoChonkMetalEngine {
 
         let logits = download_f32s(&self.logits_out, self.cfg.vocab_size)?;
         self.mtp_pos += 1;
+        self.mtp_valid_len = self.mtp_pos;
         Ok(logits)
     }
 
-    /// Rewind the MTP KV position.
+    /// Rewind the MTP KV position (clamped to `mtp_valid_len` so callers can
+    /// never jump forward over unwritten MTP KV rows).
     pub fn set_mtp_pos(&mut self, pos: usize) {
-        self.mtp_pos = pos.min(self.max_ctx);
+        self.mtp_pos = pos.min(self.mtp_valid_len);
+        self.mtp_valid_len = self.mtp_pos;
     }
 
     /// Capture a portable RAM snapshot of the trunk + MTP state.
@@ -2912,6 +3068,7 @@ impl NemoChonkMetalEngine {
             None => (None, None, None),
         };
         let last_hidden = download_f32s(&self.hidden_out, self.cfg.dim)?;
+        let mtp_hidden = download_f32s(&self.mtp_hidden, self.cfg.dim)?;
 
         Ok(NemoChonkStateSnapshot {
             pos: self.pos,
@@ -2925,10 +3082,12 @@ impl NemoChonkMetalEngine {
             mtp_v,
             mtp_idx_k,
             last_hidden,
+            mtp_hidden,
         })
     }
 
-    /// Restore a previously captured [`NemoChonkStateSnapshot`] bit-for-bit.
+    /// Restore a previously captured [`NemoChonkStateSnapshot`] bit-for-bit,
+    /// validating every shape and optional cache presence BEFORE mutating any buffer.
     pub fn rewind(&mut self, snap: &NemoChonkStateSnapshot) -> Result<(), Refusal> {
         if snap.pos > self.max_ctx || snap.mtp_pos > self.max_ctx {
             return Err(shape(
@@ -2942,9 +3101,82 @@ impl NemoChonkMetalEngine {
             || snap.mqa_v.len() != self.mqa_caches.len()
             || snap.mqa_idx_k.len() != self.mqa_caches.len()
             || snap.last_hidden.len() != self.cfg.dim
+            || snap.mtp_hidden.len() != self.cfg.dim
         {
             return Err(shape("nemochonk-rewind", "snapshot layer count mismatch"));
         }
+        let conv_len = (self.cfg.gdp_conv_kernel - 1)
+            * (self.cfg.gdp_q_dim() + self.cfg.gdp_k_dim() + self.cfg.gdp_v_dim());
+        let ssm_len = self.cfg.gdp_n_v_heads * self.cfg.gdp_v_head_dim * self.cfg.gdp_qk_head_dim;
+        for i in 0..self.gdp_states.len() {
+            if snap.gdp_conv[i].len() != conv_len || snap.gdp_ssm[i].len() != ssm_len {
+                return Err(shape(
+                    "nemochonk-rewind",
+                    "snapshot GDP state length mismatch",
+                ));
+            }
+        }
+        let kv_words = snap
+            .pos
+            .checked_mul(self.cfg.head_dim)
+            .ok_or(Refusal::Size)?;
+        let idx_words = snap
+            .pos
+            .checked_mul(self.cfg.dsa_head_dim)
+            .ok_or(Refusal::Size)?;
+        for (i, mc) in self.mqa_caches.iter().enumerate() {
+            if snap.mqa_k[i].len() != kv_words || snap.mqa_v[i].len() != kv_words {
+                return Err(shape("nemochonk-rewind", "snapshot MQA KV length mismatch"));
+            }
+            match (&mc.idx_k, &snap.mqa_idx_k[i]) {
+                (Some(_), Some(ik)) if ik.len() == idx_words => {}
+                (None, None) => {}
+                _ => {
+                    return Err(shape(
+                        "nemochonk-rewind",
+                        "snapshot MQA indexer cache mismatch",
+                    ));
+                }
+            }
+        }
+        let mtp_kv_words = snap
+            .mtp_pos
+            .checked_mul(self.cfg.head_dim)
+            .ok_or(Refusal::Size)?;
+        let mtp_idx_words = snap
+            .mtp_pos
+            .checked_mul(self.cfg.dsa_head_dim)
+            .ok_or(Refusal::Size)?;
+        match (
+            &self.mtp_mqa_cache,
+            &snap.mtp_k,
+            &snap.mtp_v,
+            &snap.mtp_idx_k,
+        ) {
+            (Some(mc), Some(k), Some(v), ik_opt) => {
+                if k.len() != mtp_kv_words || v.len() != mtp_kv_words {
+                    return Err(shape("nemochonk-rewind", "snapshot MTP KV length mismatch"));
+                }
+                match (&mc.idx_k, ik_opt) {
+                    (Some(_), Some(ik)) if ik.len() == mtp_idx_words => {}
+                    (None, None) => {}
+                    _ => {
+                        return Err(shape(
+                            "nemochonk-rewind",
+                            "snapshot MTP indexer cache mismatch",
+                        ));
+                    }
+                }
+            }
+            (None, None, None, None) if snap.mtp_pos == 0 => {}
+            _ => {
+                return Err(shape(
+                    "nemochonk-rewind",
+                    "snapshot MTP cache presence mismatch",
+                ));
+            }
+        }
+
         for (i, gs) in self.gdp_states.iter().enumerate() {
             upload_f32s_into(&gs.conv_buf, &snap.gdp_conv[i])?;
             upload_f32s_into(&gs.ssm, &snap.gdp_ssm[i])?;
@@ -2966,12 +3198,14 @@ impl NemoChonkMetalEngine {
             }
         }
         upload_f32s_into(&self.hidden_out, &snap.last_hidden)?;
+        upload_f32s_into(&self.mtp_hidden, &snap.mtp_hidden)?;
         self.pos = snap.pos;
         self.mtp_pos = snap.mtp_pos;
+        self.mtp_valid_len = snap.mtp_pos;
         Ok(())
     }
 
-    /// Capture lightweight speculative rollback snapshot (GDP states + positions).
+    /// Capture lightweight speculative rollback snapshot (GDP states + positions + hidden).
     pub fn snapshot_speculative(&mut self) -> Result<NemoChonkSpecSnapshot, Refusal> {
         let conv_len = (self.cfg.gdp_conv_kernel - 1)
             * (self.cfg.gdp_q_dim() + self.cfg.gdp_k_dim() + self.cfg.gdp_v_dim());
@@ -2983,17 +3217,26 @@ impl NemoChonkMetalEngine {
             gdp_ssm.push(download_f32s(&gs.ssm, ssm_len)?);
         }
         let last_hidden = download_f32s(&self.hidden_out, self.cfg.dim)?;
+        let mtp_hidden = download_f32s(&self.mtp_hidden, self.cfg.dim)?;
         Ok(NemoChonkSpecSnapshot {
             pos: self.pos,
             mtp_pos: self.mtp_pos,
             gdp_conv,
             gdp_ssm,
             last_hidden,
+            mtp_hidden,
         })
     }
 
-    /// Restore a lightweight speculative rollback snapshot.
+    /// Restore a lightweight speculative rollback snapshot, refusing forward jumps
+    /// beyond already-written KV rows.
     pub fn rewind_speculative(&mut self, snap: &NemoChonkSpecSnapshot) -> Result<(), Refusal> {
+        if snap.pos > self.pos || snap.mtp_pos > self.mtp_valid_len {
+            return Err(shape(
+                "nemochonk-spec-rewind",
+                "speculative snapshot cannot jump forward past valid KV rows",
+            ));
+        }
         if snap.pos > self.max_ctx || snap.mtp_pos > self.max_ctx {
             return Err(shape(
                 "nemochonk-spec-rewind",
@@ -3003,19 +3246,33 @@ impl NemoChonkMetalEngine {
         if snap.gdp_conv.len() != self.gdp_states.len()
             || snap.gdp_ssm.len() != self.gdp_states.len()
             || snap.last_hidden.len() != self.cfg.dim
+            || snap.mtp_hidden.len() != self.cfg.dim
         {
             return Err(shape(
                 "nemochonk-spec-rewind",
                 "snapshot layer count mismatch",
             ));
         }
+        let conv_len = (self.cfg.gdp_conv_kernel - 1)
+            * (self.cfg.gdp_q_dim() + self.cfg.gdp_k_dim() + self.cfg.gdp_v_dim());
+        let ssm_len = self.cfg.gdp_n_v_heads * self.cfg.gdp_v_head_dim * self.cfg.gdp_qk_head_dim;
+        for i in 0..self.gdp_states.len() {
+            if snap.gdp_conv[i].len() != conv_len || snap.gdp_ssm[i].len() != ssm_len {
+                return Err(shape(
+                    "nemochonk-spec-rewind",
+                    "snapshot GDP state length mismatch",
+                ));
+            }
+        }
         for (i, gs) in self.gdp_states.iter().enumerate() {
             upload_f32s_into(&gs.conv_buf, &snap.gdp_conv[i])?;
             upload_f32s_into(&gs.ssm, &snap.gdp_ssm[i])?;
         }
         upload_f32s_into(&self.hidden_out, &snap.last_hidden)?;
+        upload_f32s_into(&self.mtp_hidden, &snap.mtp_hidden)?;
         self.pos = snap.pos;
         self.mtp_pos = snap.mtp_pos;
+        self.mtp_valid_len = snap.mtp_pos;
         Ok(())
     }
 }
@@ -3088,6 +3345,186 @@ mod tests {
         gpu.rewind(&snap).unwrap();
         let after_b = gpu.step(11).unwrap();
         assert_eq!(after_a, after_b, "Metal snapshot/rewind must be bit-exact!");
+
+        // Chained MTP snapshot/rewind must preserve `mtp_hidden` bit-for-bit!
+        let mtp_snap = gpu.snapshot().unwrap();
+        let m1 = gpu.mtp_step(9, false).unwrap();
+        gpu.rewind(&mtp_snap).unwrap();
+        let m2 = gpu.mtp_step(9, false).unwrap();
+        assert_eq!(
+            m1, m2,
+            "Metal chained MTP snapshot/rewind must be bit-exact!"
+        );
+
+        // Fail-closed validation: truncated inner slice & forward speculative jump.
+        let mut bad_snap = mtp_snap.clone();
+        bad_snap.mqa_k[0].pop();
+        assert!(gpu.rewind(&bad_snap).is_err());
+
+        let cur_pos = gpu.pos();
+        let mut fwd_spec = gpu.snapshot_speculative().unwrap();
+        fwd_spec.pos = cur_pos + 1;
+        assert!(gpu.rewind_speculative(&fwd_spec).is_err());
+
+        // `set_mtp_pos` clamps to valid length (never jumps forward over unwritten rows).
+        let before_mtp = gpu.mtp_pos();
+        gpu.set_mtp_pos(999);
+        assert_eq!(gpu.mtp_pos(), before_mtp);
+    }
+
+    #[test]
+    fn metal_prefill_token_matches_step_and_lru_failure_is_transactional() {
+        let Ok(dev) = Device::open() else {
+            return;
+        };
+        let model = build_tiny_synthetic_model();
+        let mut eng_step = NemoChonkMetalEngine::from_ref_model(dev, &model, 32).unwrap();
+        let dev2 = Device::open().unwrap();
+        let mut eng_pre = NemoChonkMetalEngine::from_ref_model(dev2, &model, 32).unwrap();
+
+        let prompt = [1_u32, 7, 13, 21, 5];
+        for &tok in &prompt {
+            let _ = eng_step.step(tok).unwrap();
+            eng_pre.prefill_token(tok).unwrap();
+        }
+        let d_step = eng_step.mtp_step(4, true).unwrap();
+        let d_pre = eng_pre.mtp_step(4, true).unwrap();
+        assert_eq!(
+            d_step, d_pre,
+            "Metal prefill_token must leave identical hidden_out to step"
+        );
+
+        // Failed LRU resolve (out-of-range expert ID) must NOT poison existing mappings.
+        let before_map = eng_step.expert_cache.key_to_slot.clone();
+        let before_res = eng_step.expert_cache.stats.resident_slots;
+        let bad = eng_step
+            .expert_cache
+            .resolve_experts(None, &eng_step.expert_sources, 0, &[9999]);
+        assert!(bad.is_err());
+        assert_eq!(eng_step.expert_cache.key_to_slot, before_map);
+        assert_eq!(eng_step.expert_cache.stats.resident_slots, before_res);
+    }
+
+    #[test]
+    fn metal_exceptional_ue8m0_e4m3fn_nan_and_gdp_softplus_underflow_match_cpu() {
+        let Ok(dev) = Device::open() else {
+            return;
+        };
+        let pipes = compile_pipes(&dev).unwrap();
+        let mut total = 0_u64;
+
+        // 1) MXFP8 GEMV: UE8M0 = 0xff -> NaN, E4M3FN = 0x7f -> NaN.
+        let qw = vec![0x38_u8; 32]; // 1.0 in E4M3FN
+        let qs_nan = vec![0xff_u8; 1]; // UE8M0 NaN
+        let x = vec![1.0_f32; 32];
+        let d_qw = upload_bytes(&dev, &qw, &mut total).unwrap();
+        let d_qs = upload_bytes(&dev, &qs_nan, &mut total).unwrap();
+        let d_x = upload_f32s(&dev, &x, &mut total).unwrap();
+        let d_y = alloc_buf(&dev, 4, &mut total).unwrap();
+        let p = pack_u32s(&[1, 32]);
+        let mut batch = dev.batch().unwrap();
+        batch
+            .dispatch(&RawDispatch {
+                pipeline: &pipes[P_MXFP8_GEMV],
+                grid: [1, 1, 1],
+                block: [32, 1, 1],
+                args: &[
+                    Arg::Buffer(&d_qw),
+                    Arg::Buffer(&d_qs),
+                    Arg::Buffer(&d_x),
+                    Arg::Buffer(&d_y),
+                    Arg::Bytes(&p),
+                ],
+                threadgroup_mem: &[],
+            })
+            .unwrap();
+        let _ = batch.finish().unwrap();
+        let y_ue8_nan = download_f32s(&d_y, 1).unwrap()[0];
+        assert!(
+            y_ue8_nan.is_nan(),
+            "UE8M0=0xff must produce NaN, got {y_ue8_nan}"
+        );
+
+        let mut qw_nan = vec![0x00_u8; 32];
+        qw_nan[0] = 0x7f; // E4M3FN NaN
+        let qs_one = vec![127_u8; 1];
+        let d_qw2 = upload_bytes(&dev, &qw_nan, &mut total).unwrap();
+        let d_qs2 = upload_bytes(&dev, &qs_one, &mut total).unwrap();
+        let mut batch = dev.batch().unwrap();
+        batch
+            .dispatch(&RawDispatch {
+                pipeline: &pipes[P_MXFP8_GEMV],
+                grid: [1, 1, 1],
+                block: [32, 1, 1],
+                args: &[
+                    Arg::Buffer(&d_qw2),
+                    Arg::Buffer(&d_qs2),
+                    Arg::Buffer(&d_x),
+                    Arg::Buffer(&d_y),
+                    Arg::Bytes(&p),
+                ],
+                threadgroup_mem: &[],
+            })
+            .unwrap();
+        let _ = batch.finish().unwrap();
+        let y_fp8_nan = download_f32s(&d_y, 1).unwrap()[0];
+        assert!(
+            y_fp8_nan.is_nan(),
+            "E4M3FN=0x7f must produce NaN, got {y_fp8_nan}"
+        );
+
+        // 2) GDP softplus underflow: x_sp = -17.0, A_log = 15.0 => -exp(15)*softplus(-17) ≈ -0.1353
+        //    (naive log(1 + exp(-17)) in FP32 rounds to 0.0 -> g = 1.0 instead of ~0.8734!).
+        let qk_d = 4_usize;
+        let v_d = 1_usize;
+        let q = vec![1.0_f32, 0.0, 0.0, 0.0];
+        let k = vec![0.0_f32; 4 * 3];
+        let v = vec![0.0_f32; 3];
+        let decay = vec![-17.0_f32];
+        let beta = vec![0.0_f32; 3];
+        let a_log = vec![15.0_f32];
+        let dt_bias = vec![0.0_f32];
+        let ssm_init = vec![1.0_f32, 0.0, 0.0, 0.0];
+
+        let d_q = upload_f32s(&dev, &q, &mut total).unwrap();
+        let d_k = upload_f32s(&dev, &k, &mut total).unwrap();
+        let d_v = upload_f32s(&dev, &v, &mut total).unwrap();
+        let d_dec = upload_f32s(&dev, &decay, &mut total).unwrap();
+        let d_bet = upload_f32s(&dev, &beta, &mut total).unwrap();
+        let d_al = upload_f32s(&dev, &a_log, &mut total).unwrap();
+        let d_db = upload_f32s(&dev, &dt_bias, &mut total).unwrap();
+        let d_ssm = upload_f32s(&dev, &ssm_init, &mut total).unwrap();
+        let d_out = alloc_buf(&dev, 4, &mut total).unwrap();
+        let rec_p = pack_u32s(&[1, qk_d as u32, v_d as u32, 3, 0, 0]);
+        let mut batch = dev.batch().unwrap();
+        batch
+            .dispatch(&RawDispatch {
+                pipeline: &pipes[P_GDP_RECUR_H3],
+                grid: [1, 1, 1],
+                block: [32, 1, 1],
+                args: &[
+                    Arg::Buffer(&d_q),
+                    Arg::Buffer(&d_k),
+                    Arg::Buffer(&d_v),
+                    Arg::Buffer(&d_dec),
+                    Arg::Buffer(&d_bet),
+                    Arg::Buffer(&d_al),
+                    Arg::Buffer(&d_db),
+                    Arg::Buffer(&d_ssm),
+                    Arg::Buffer(&d_out),
+                    Arg::Bytes(&rec_p),
+                ],
+                threadgroup_mem: &[],
+            })
+            .unwrap();
+        let _ = batch.finish().unwrap();
+        let got = download_f32s(&d_out, 1).unwrap()[0];
+        let expected =
+            ((qk_d as f64).powf(-0.5) * (-15.0_f64.exp() * (-17.0_f64).exp().ln_1p()).exp()) as f32;
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "GDP softplus extreme-negative mismatch: got {got}, expected {expected}"
+        );
     }
 
     #[test]

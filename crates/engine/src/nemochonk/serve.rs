@@ -391,6 +391,8 @@ pub trait NemoChonkBackend {
     fn ctx_cap(&self) -> usize;
     /// Current trunk sequence position.
     fn pos(&self) -> usize;
+    /// Current valid MTP KV position.
+    fn mtp_pos(&self) -> usize;
     /// GPU VRAM / unified memory bytes used.
     fn used_gpu_bytes(&self) -> u64;
     /// Bounded GPU Expert LRU cache telemetry.
@@ -419,9 +421,12 @@ pub trait NemoChonkBackend {
 
 /// Lossless Depth-3 MTP greedy speculative round shared across CUDA and Metal 4:
 /// given `anchor_tok` (already predicted by trunk after `pos`, whose trunk hidden
-/// state sits in `hidden_out`), proposes `d` drafts via `mtp_step` and verifies
-/// each draft sequentially against the trunk, rewinding via `rewind_speculative`
-/// on the first rejection so every emitted token is bit-identical to trunk greedy!
+/// state sits in `hidden_out`), proposes `d` drafts via `mtp_step` starting at the
+/// current valid `backend.mtp_pos()`, verifies each draft sequentially against
+/// the trunk BEFORE advancing the trunk on that draft (so rejected drafts never
+/// mutate trunk state), and rewinds MTP KV cleanly to `mtp_start_pos + (1 + accepted).min(proposed)`
+/// so every emitted token is bit-identical to trunk greedy and MTP never skips
+/// unwritten KV rows!
 pub fn step_speculative_greedy_lossless<B: NemoChonkBackend + ?Sized>(
     backend: &mut B,
     anchor_tok: u32,
@@ -432,19 +437,20 @@ pub fn step_speculative_greedy_lossless<B: NemoChonkBackend + ?Sized>(
         return Ok((vec![stop_tok], stop_tok, 0, 0));
     }
     let d = draft_len.min(MAX_NEMOCHONK_DRAFT_LEN);
+    let mtp_start_pos = backend.mtp_pos();
     if d == 0
         || !backend.has_mtp()
         || anchor_tok == tok_id::THINK_START
         || backend.pos() + d + 2 >= backend.ctx_cap()
+        || mtp_start_pos + d + 1 >= backend.ctx_cap()
     {
         let logits = backend.step(anchor_tok)?;
         let next = argmax_f32(&logits);
         return Ok((vec![anchor_tok], next, 0, 0));
     }
 
-    // 1) Propose up to `d` draft tokens from Depth-3 MTP head.
-    let mtp_start_pos = backend.pos().saturating_sub(1);
-    backend.set_mtp_pos(mtp_start_pos);
+    // 1) Propose up to `d` draft tokens from Depth-3 MTP head starting at
+    //    `mtp_start_pos` (guaranteed <= valid written MTP KV rows).
     let mut drafts = Vec::with_capacity(d);
     let mut cur_tok = anchor_tok;
     for step_i in 0..d {
@@ -457,8 +463,8 @@ pub fn step_speculative_greedy_lossless<B: NemoChonkBackend + ?Sized>(
         cur_tok = pred;
     }
 
-    // 2) Verify anchor + drafts sequentially against trunk, saving a lightweight
-    //    GDP rollback snapshot right before each speculative draft step.
+    // 2) Verify anchor + drafts sequentially against trunk; we check `target_next == draft_tok`
+    //    BEFORE calling `backend.step(draft_tok)`, so rejected drafts never mutate trunk state.
     let mut emitted = vec![anchor_tok];
     let mut accepted = 0_usize;
     let proposed = drafts.len();
@@ -468,31 +474,20 @@ pub fn step_speculative_greedy_lossless<B: NemoChonkBackend + ?Sized>(
 
     for &draft_tok in &drafts {
         if target_next != draft_tok {
-            // Rejected at this position: `target_next` is already the exact trunk
-            // prediction for the next token, and trunk state is at the exact last
-            // accepted token!
-            backend.set_mtp_pos(backend.pos().saturating_sub(1));
+            backend.set_mtp_pos(mtp_start_pos + (1 + accepted).min(proposed));
             return Ok((emitted, target_next, proposed, accepted));
         }
         accepted += 1;
         emitted.push(draft_tok);
         if draft_tok == stop_tok {
-            backend.set_mtp_pos(backend.pos().saturating_sub(1));
+            backend.set_mtp_pos(mtp_start_pos + (1 + accepted).min(proposed));
             return Ok((emitted, stop_tok, proposed, accepted));
         }
-        let snap = backend.snapshot_speculative()?;
-        match backend.step(draft_tok) {
-            Ok(lg) => {
-                target_next = argmax_f32(&lg);
-            }
-            Err(e) => {
-                let _ = backend.rewind_speculative(&snap);
-                return Err(e);
-            }
-        }
+        let lg = backend.step(draft_tok)?;
+        target_next = argmax_f32(&lg);
     }
 
-    backend.set_mtp_pos(backend.pos().saturating_sub(1));
+    backend.set_mtp_pos(mtp_start_pos + proposed);
     Ok((emitted, target_next, proposed, accepted))
 }
 
@@ -519,16 +514,19 @@ impl std::fmt::Debug for NemoChonkCudaBackend {
 #[cfg(target_os = "linux")]
 impl NemoChonkBackend for NemoChonkCudaBackend {
     fn config(&self) -> &NemoChonkConfig {
-        &self.engine.cfg
+        self.engine.cfg()
     }
     fn tokenizer(&self) -> &TekkenTokenizer {
         &self.tokenizer
     }
     fn ctx_cap(&self) -> usize {
-        self.engine.max_ctx
+        self.engine.max_ctx()
     }
     fn pos(&self) -> usize {
         self.engine.pos()
+    }
+    fn mtp_pos(&self) -> usize {
+        self.engine.mtp_pos()
     }
     fn used_gpu_bytes(&self) -> u64 {
         self.used_bytes
@@ -589,16 +587,19 @@ impl std::fmt::Debug for NemoChonkMetalBackend {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl NemoChonkBackend for NemoChonkMetalBackend {
     fn config(&self) -> &NemoChonkConfig {
-        &self.engine.cfg
+        self.engine.cfg()
     }
     fn tokenizer(&self) -> &TekkenTokenizer {
         &self.tokenizer
     }
     fn ctx_cap(&self) -> usize {
-        self.engine.max_ctx
+        self.engine.max_ctx()
     }
     fn pos(&self) -> usize {
         self.engine.pos()
+    }
+    fn mtp_pos(&self) -> usize {
+        self.engine.mtp_pos()
     }
     fn used_gpu_bytes(&self) -> u64 {
         self.engine.used_vram_bytes()
@@ -1190,10 +1191,15 @@ impl<B: NemoChonkBackend> Model for NemoChonkServeModel<B> {
             _ => self.opts.thinking_cap,
         };
 
-        let mut in_think = prompt
+        let assistant_start = prompt
+            .iter()
+            .rposition(|&t| t == tok_id::INST_END || t == tok_id::TOOL_RES_END)
+            .map_or(0, |idx| idx + 1);
+        let active_prompt_tail = &prompt[assistant_start..];
+        let mut in_think = active_prompt_tail
             .iter()
             .rposition(|&t| t == tok_id::THINK_START || t == tok_id::THINK_END)
-            .is_some_and(|idx| prompt[idx] == tok_id::THINK_START);
+            .is_some_and(|idx| active_prompt_tail[idx] == tok_id::THINK_START);
         let mut think_tokens = 0_usize;
         let mut step = 0_usize;
         let mut pending_greedy = argmax_f32(&last_logits);
@@ -1371,6 +1377,7 @@ mod tests {
     struct MockRefBackend {
         model: RefModel,
         state: RefState,
+        mtp_hidden: Vec<f32>,
         tok: TekkenTokenizer,
         max_ctx: usize,
     }
@@ -1378,11 +1385,13 @@ mod tests {
     impl MockRefBackend {
         fn new() -> Self {
             let model = build_tiny_synthetic_model();
+            let dim = model.cfg.dim;
             let state = RefState::new(&model.cfg);
             let tok = TekkenTokenizer::synthetic_for_test();
             Self {
                 model,
                 state,
+                mtp_hidden: vec![0.0_f32; dim],
                 tok,
                 max_ctx: 128,
             }
@@ -1402,6 +1411,9 @@ mod tests {
         fn pos(&self) -> usize {
             self.state.pos
         }
+        fn mtp_pos(&self) -> usize {
+            self.state.mtp_mqa.as_ref().map_or(0, |c| c.k.len())
+        }
         fn used_gpu_bytes(&self) -> u64 {
             1024
         }
@@ -1413,6 +1425,7 @@ mod tests {
         }
         fn reset(&mut self) -> Result<(), Refusal> {
             self.state = RefState::new(&self.model.cfg);
+            self.mtp_hidden.fill(0.0);
             Ok(())
         }
         fn prefill_token(&mut self, tok_id: u32) -> Result<(), Refusal> {
@@ -1426,14 +1439,18 @@ mod tests {
                 .step(tid, &mut self.state)
                 .map_err(|e| crate::inkling2::shape("mock-step", e))
         }
-        fn mtp_step(&mut self, tok_id: u32, _use_trunk_hidden: bool) -> Result<Vec<f32>, Refusal> {
+        fn mtp_step(&mut self, tok_id: u32, use_trunk_hidden: bool) -> Result<Vec<f32>, Refusal> {
             let tid = tok_id % (self.model.cfg.vocab_size as u32);
-            let prev = self.state.last_hidden.clone();
+            let prev = if use_trunk_hidden {
+                self.state.last_hidden.clone()
+            } else {
+                self.mtp_hidden.clone()
+            };
             let (lg, nh) = self
                 .model
                 .mtp_step(tid, &prev, &mut self.state)
                 .map_err(|e| crate::inkling2::shape("mock-mtp", e))?;
-            self.state.last_hidden = nh;
+            self.mtp_hidden = nh;
             Ok(lg)
         }
         fn set_mtp_pos(&mut self, pos: usize) {
@@ -1465,6 +1482,7 @@ mod tests {
                 mtp_v: self.state.mtp_mqa.as_ref().map(|c| flatten(&c.v)),
                 mtp_idx_k: self.state.mtp_mqa.as_ref().map(|c| flatten(&c.idx_k)),
                 last_hidden: self.state.last_hidden.clone(),
+                mtp_hidden: self.mtp_hidden.clone(),
             })
         }
         fn rewind(&mut self, snap: &NemoChonkStateSnapshot) -> Result<(), Refusal> {
@@ -1502,6 +1520,7 @@ mod tests {
                 }
             }
             self.state.last_hidden = snap.last_hidden.clone();
+            self.mtp_hidden = snap.mtp_hidden.clone();
             Ok(())
         }
         fn snapshot_speculative(&mut self) -> Result<NemoChonkSpecSnapshot, Refusal> {
@@ -1512,6 +1531,7 @@ mod tests {
                 gdp_conv: self.state.gdp.iter().map(|g| g.conv_buf.clone()).collect(),
                 gdp_ssm: self.state.gdp.iter().map(|g| g.ssm.clone()).collect(),
                 last_hidden: self.state.last_hidden.clone(),
+                mtp_hidden: self.mtp_hidden.clone(),
             })
         }
         fn rewind_speculative(&mut self, snap: &NemoChonkSpecSnapshot) -> Result<(), Refusal> {
@@ -1527,6 +1547,7 @@ mod tests {
                 gs.ssm = snap.gdp_ssm[i].clone();
             }
             self.state.last_hidden = snap.last_hidden.clone();
+            self.mtp_hidden = snap.mtp_hidden.clone();
             Ok(())
         }
     }

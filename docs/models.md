@@ -58,10 +58,11 @@ slipstone serve \
 
 Optional NemoChonk flags (`run`, `serve`, `bench` across CUDA and Metal 4):
 - `--expert-vram-mib <N>` (default `0` = auto-size from free VRAM / `recommendedMaxWorkingSetSize`): explicit MiB budget for the bounded GPU MXFP4 Expert LRU cache.
-- `--no-mxfp8`: keeps non-routed spine projections in BF16 instead of MXFP8 (`~9.6 GiB` spine; useful on >=24 GB GPUs).
+- `--no-mxfp8`: keeps non-routed spine projections in BF16 instead of MXFP8 (`~9.61 GiB` spine; useful on >=24 GB GPUs).
 - `--mtp` and `--draft-len <0..=3>` (default off; `3` when `--mtp` is set): enables opt-in lossless Depth-3 MoE+SDSA MTP greedy verification (`mtp_layers.0`). Currently verifies drafts sequentially via `B = 1` trunk passes for 100% bit-exact greedy parity — single-token decode speedup awaits batched `B = K+1` verification in a future release, so leave `--mtp` off for maximum speed today.
 - `--prefix-slots <N>` (default `4`), `--prefix-ram-mib <N>` (default `1024`), and `--public-system-cache` (`serve` only): scope-isolated RAM prefix snapshot cache (`X-Slipstone-Scope`, `X-Slipstone-Cache-Policy`).
-- `--deterministic`: forces greedy single-token `SamePath` execution (`X-Slipstone-Deterministic: tier=family`).
+- `--deterministic`: enables single-token `SamePath` deterministic execution (disables speculation, fixes default `seed = 0` when unspecified, emits `X-Slipstone-Deterministic: tier=family`).
+- `--thinking-cap <N>` (`serve`, default `14336`, `0` = unlimited) and `--max-output-tokens <N>` (`serve`, default `4096`): requests that omit `reasoning_effort` default to `"high"` thinking in Mistral v15; pass `"reasoning_effort": "none"` (or raise `--max-output-tokens` / lower `--thinking-cap`) for short direct answers.
 - `--scan-policy <off|warn|strict>`: runs `slipstone scan` on `params.json` before loading weights.
 
 ---
@@ -87,7 +88,7 @@ Optional Qwen4 flags (`run`, `serve`, `bench` across CUDA and Metal 4):
 - `--prefix-slots <N>` (default `4`), `--prefix-ram-mib <N>` (default `1024`), and `--public-system-cache` (`serve` only): scope-isolated in-RAM prefix snapshot cache (`X-Slipstone-Scope`, `X-Slipstone-Cache-Policy`, adapter-digest and `--deterministic` scope folding, post-generation full-turn snapshot upgrades).
 - `--engram-overlay <file.slipengr>`: optional owner-only (`0700`/`0600`) `SLIPENGR` Sovereign Engram Overlay applying sparse additive row deltas to `blk.1` PLE embeddings (`<= 256 MiB`, fail-closed single-fd read).
 - `--adapter-dir <dir>` and `--max-adapters <1..=64>` (`serve` only): per-request hot-swap QSA LoRA (`X-Slipstone-Adapter`, owner-only `0700` PEFT safetensors or GGUF LoRA, rank `1..=64`, physically zeroized on clear/drop).
-- `--deterministic`: forces greedy single-token `SamePath` execution (`X-Slipstone-Deterministic: tier=family`).
+- `--deterministic`: enables single-token `SamePath` deterministic execution (disables speculation, fixes default `seed = 0` when unspecified, emits `X-Slipstone-Deterministic: tier=family`).
 - `--scan-policy <off|warn|strict>`: runs `slipstone scan` pre-flight metadata auditing before opening weights.
 
 ---
