@@ -467,6 +467,34 @@ const FORBIDDING: &[(&str, &str)] = &[
         "cli/nanbeige_cli.rs",
         include_str!("../../cli/src/nanbeige_cli.rs"),
     ),
+    ("qwen4/mod.rs", include_str!("../src/qwen4/mod.rs")),
+    ("qwen4/config.rs", include_str!("../src/qwen4/config.rs")),
+    (
+        "qwen4/iq_tables.rs",
+        include_str!("../src/qwen4/iq_tables.rs"),
+    ),
+    ("qwen4/quant.rs", include_str!("../src/qwen4/quant.rs")),
+    ("qwen4/split.rs", include_str!("../src/qwen4/split.rs")),
+    (
+        "qwen4/reference.rs",
+        include_str!("../src/qwen4/reference.rs"),
+    ),
+    (
+        "qwen4/ptx_ops.rs",
+        include_str!("../src/qwen4/ptx_ops.rs"),
+    ),
+    (
+        "qwen4/ptx_moe.rs",
+        include_str!("../src/qwen4/ptx_moe.rs"),
+    ),
+    ("qwen4/cuda.rs", include_str!("../src/qwen4/cuda.rs")),
+    ("qwen4/msl.rs", include_str!("../src/qwen4/msl.rs")),
+    ("qwen4/metal.rs", include_str!("../src/qwen4/metal.rs")),
+    ("qwen4/serve.rs", include_str!("../src/qwen4/serve.rs")),
+    (
+        "cli/qwen4_cli.rs",
+        include_str!("../../cli/src/qwen4_cli.rs"),
+    ),
 ];
 
 /// Every CUDA handle's release status reaches the fault latch, as

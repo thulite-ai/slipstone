@@ -22,6 +22,7 @@ mod embed_cli;
 #[path = "metal/run.rs"]
 mod metal;
 mod nanbeige_cli;
+mod qwen4_cli;
 mod repack;
 #[cfg_attr(
     not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))),
@@ -32,8 +33,9 @@ mod scan_cli;
 mod trace_cli;
 
 const HELP: &str = "\
-slipstone runs Nanbeige4.3-3B (looped + DFlash2), Loyal 6GB, Ternary-Bonsai-2.5-27B,
-Inkling 2 Mini, and EmbeddingGemma-2 on NVIDIA CUDA, Apple Silicon Metal 4, and CPU SIMD.
+slipstone runs Qwen4-35B-A3B / Thulite 35B-A3B (MoE + Engram), Nanbeige4.3-3B (looped + DFlash2),
+Loyal 6GB, Ternary-Bonsai-2.5-27B, Inkling 2 Mini, and EmbeddingGemma-2 on NVIDIA CUDA,
+Apple Silicon Metal 4, and CPU SIMD.
 
 usage:
   slipstone run    --model <path> --prompt \"...\"
@@ -58,8 +60,10 @@ slipstone run --model <path> --prompt \"...\" [--max-tokens N] [--think LEVEL]
 Answers one prompt. The answer goes to stdout; thinking and timings go to
 stderr.
 
-  --model <path>    Nanbeige/Bonsai/Loyal .gguf (CUDA or Metal) or Inkling checkpoint directory
+  --model <path>    Qwen4/Nanbeige/Bonsai/Loyal .gguf (CUDA or Metal) or Inkling checkpoint directory
   --draft-gguf <p>  Nanbeige: optional official DFlash2 block-diffusion drafter GGUF
+  --engram-overlay <p>  Qwen4: optional 0700 SLIPENGR Sovereign Engram Overlay file
+  --mtp             Qwen4: load embedded blk.40 native MTP speculative weights
   --prompt \"...\"    the user message
   --max-tokens N    longest answer, in tokens
   --think LEVEL     none, low, medium, high or xhigh (Metal Bonsai `run`
@@ -92,7 +96,9 @@ bounded FIFO for waiting requests:
   POST /v1/chat/completions    streaming SSE or one JSON reply
   POST /v1/embeddings          OpenAI-compatible text embeddings (when --embed-model is set)
 
-  --model <path>        Nanbeige/Bonsai/Loyal .gguf (CUDA or Metal) or Inkling checkpoint directory
+  --model <path>        Qwen4/Nanbeige/Bonsai/Loyal .gguf (CUDA or Metal) or Inkling checkpoint directory
+  --engram-overlay <p>  Qwen4: optional 0700 SLIPENGR Sovereign Engram Overlay file
+  --mtp                 Qwen4: load embedded blk.40 native MTP speculative weights
   --embed-model <dir>   EmbeddingGemma-2 Hugging Face directory (standalone or co-hosted)
   --embed-alias <name>  public alias for /v1/embeddings (default directory name)
   --embed-device MODE   embedding device (`auto`, `cpu`, `cuda`, `metal`; default `auto`)
@@ -284,6 +290,8 @@ enum Model {
     Bonsai,
     /// A Nanbeige4.3-3B / Thulite 3B (`nanbeige` looped Transformer) `.gguf` file.
     Nanbeige,
+    /// A Qwen4-35B-A3B / Thulite 35B-A3B (`qwen4exp` Sparse MoE + PLE Engram) split `.gguf`.
+    Qwen4,
     /// An Inkling 2 Mini checkpoint directory from `slipstone repack`.
     Inkling,
 }
@@ -293,6 +301,7 @@ impl Model {
         match self {
             Model::Bonsai => "bonsai-2.5-27b",
             Model::Nanbeige => "nanbeige4.3-3b",
+            Model::Qwen4 => "qwen4-35b-a3b",
             Model::Inkling => "inkling-2-mini",
         }
     }
@@ -304,10 +313,12 @@ fn model_kind(path: &Path) -> Result<Model, String> {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
         {
-            if let Ok(gguf) = slipstone_engine::inkling2::weights::GgufFile::open(path)
-                && gguf.meta_str("general.architecture") == Some("nanbeige")
-            {
-                return Ok(Model::Nanbeige);
+            if let Ok(gguf) = slipstone_engine::inkling2::weights::GgufFile::open(path) {
+                match gguf.meta_str("general.architecture") {
+                    Some("nanbeige") => return Ok(Model::Nanbeige),
+                    Some("qwen4exp") => return Ok(Model::Qwen4),
+                    _ => {}
+                }
             }
             Ok(Model::Bonsai)
         } else {
@@ -403,7 +414,7 @@ fn rewrite(command: &str, args: &[String]) -> Result<Line, String> {
         };
     };
     let flag = match kind {
-        Model::Bonsai | Model::Nanbeige => "--gguf",
+        Model::Bonsai | Model::Nanbeige | Model::Qwen4 => "--gguf",
         Model::Inkling => "--checkpoint",
     };
     let orig_path = path.clone();
@@ -412,7 +423,7 @@ fn rewrite(command: &str, args: &[String]) -> Result<Line, String> {
         out.extend(["--alias".to_owned(), kind.alias().to_owned()]);
     }
     let mut dispatcher_out = None;
-    if matches!(kind, Model::Bonsai | Model::Nanbeige)
+    if matches!(kind, Model::Bonsai | Model::Nanbeige | Model::Qwen4)
         && command == "bench"
         && let Some(i) = out.iter().position(|a| a == "--out")
     {
@@ -586,6 +597,14 @@ fn main() -> ExitCode {
                             line.scan_policy,
                         );
                     }
+                    if line.model == Some(Model::Qwen4) {
+                        return qwen4_cli::dispatch(
+                            c,
+                            &line.args,
+                            line.out.as_deref(),
+                            line.scan_policy,
+                        );
+                    }
                     backend(c, line)
                 }
                 Err(e) => {
@@ -738,6 +757,34 @@ mod tests {
         assert_eq!(
             l.args,
             strings(&["--gguf", nb.to_str().unwrap(), "--alias", "nanbeige4.3-3b"])
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn qwen4_gguf_auto_detects_architecture() {
+        let root = std::env::temp_dir().join(format!("slipstone-cli-q4-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let q4 = root.join("qwen4.gguf");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3_u32.to_le_bytes());
+        buf.extend_from_slice(&0_u64.to_le_bytes());
+        buf.extend_from_slice(&1_u64.to_le_bytes());
+        let key = b"general.architecture";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&8_u32.to_le_bytes());
+        let val = b"qwen4exp";
+        buf.extend_from_slice(&(val.len() as u64).to_le_bytes());
+        buf.extend_from_slice(val);
+        std::fs::write(&q4, &buf).unwrap();
+
+        let l = rewrite("serve", &strings(&["--model", q4.to_str().unwrap()])).unwrap();
+        assert_eq!(l.model, Some(Model::Qwen4));
+        assert_eq!(
+            l.args,
+            strings(&["--gguf", q4.to_str().unwrap(), "--alias", "qwen4-35b-a3b"])
         );
         std::fs::remove_dir_all(root).unwrap();
     }

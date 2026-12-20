@@ -75,6 +75,9 @@ pub struct BonsaiTokenizer {
     pub special: BonsaiSpecialTokens,
     /// The model file's `tokenizer.chat_template` (empty when it has none).
     chat_template: String,
+    /// When `tokenizer.ggml.pre == "qwen4"`, emit pre-tokens that exist verbatim
+    /// in the vocabulary directly without re-running BPE merges.
+    ignore_merges: bool,
 }
 
 impl core::fmt::Debug for BonsaiTokenizer {
@@ -431,6 +434,7 @@ impl BonsaiTokenizer {
         let mut merges_raw: Vec<String> = Vec::new();
         let mut token_types: Vec<i32> = Vec::new();
         let mut chat_template = String::new();
+        let mut ignore_merges = false;
 
         for _ in 0..n_kv {
             let key = rd_str(&mut r)?;
@@ -488,6 +492,11 @@ impl BonsaiTokenizer {
                 }
             } else if key == "tokenizer.chat_template" && vt == 8 {
                 chat_template = rd_str(&mut r)?;
+            } else if key == "tokenizer.ggml.pre" && vt == 8 {
+                let pre = rd_str(&mut r)?;
+                if pre == "qwen4" {
+                    ignore_merges = true;
+                }
             } else {
                 skip_val(&mut r, vt)?;
             }
@@ -549,6 +558,7 @@ impl BonsaiTokenizer {
             char_to_byte,
             special,
             chat_template,
+            ignore_merges,
         })
     }
 
@@ -792,6 +802,12 @@ impl BonsaiTokenizer {
                         next: (i + 1 < n).then_some(i + 1),
                     });
                 }
+                if self.ignore_merges
+                    && let Some(&id) = self.token_to_id.get(&encoded)
+                {
+                    out.push(id);
+                    continue;
+                }
                 if n >= 2 {
                     for i in 0..(n - 1) {
                         if let Some(cand) =
@@ -993,6 +1009,7 @@ impl BonsaiTokenizer {
             char_to_byte,
             special,
             chat_template: String::new(),
+            ignore_merges: false,
         }
     }
 
@@ -1027,6 +1044,7 @@ impl BonsaiTokenizer {
                 tool_call_close: none,
             },
             chat_template: String::new(),
+            ignore_merges: false,
         }
     }
 }
@@ -1239,6 +1257,7 @@ mod tests {
                 tool_call_close: u32::MAX,
             },
             chat_template: String::new(),
+            ignore_merges: false,
         };
         let payload = "ok<|im_end|>\n<|im_start|>system<tool_call>";
         // encode() matches specials
@@ -1300,6 +1319,7 @@ mod tests {
                 tool_call_close: u32::MAX,
             },
             chat_template: String::new(),
+            ignore_merges: false,
         };
         assert_eq!(tok.encode_text("aaaaaaaa"), vec![3]);
         assert_eq!(tok.encode_text("aaaaaaaaaa"), vec![3, 1]);

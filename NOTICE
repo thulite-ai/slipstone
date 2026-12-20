@@ -62,6 +62,17 @@ Nanbeige4.3-3B and Nanbeige4.3-3B-Dflash2
   verbatim Apache-2.0 chat template from Nanbeige/Nanbeige4.3-3B-GGUF as a
   benign regression fixture for slipstone scan.
 
+Qwen4-35B-A3B
+  Alibaba Cloud's Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`) is Apache-2.0.
+  slipstone executes its hybrid GDN + QSA Sparse MoE, 4-stream Hyper-Connection,
+  zero-VRAM host-pread Per-Layer Embedding (Engram), and embedded blk.40 MTP
+  architecture directly from split GGUF files (including Unsloth UD-IQ2_XS/IQ2_S/
+  IQ3_XXS/IQ3_S/IQ4_XS and TQ1_0 + prism.hadamard explicit-post exports) without
+  bundling or modifying model weights.
+  crates/engine/tests/fixtures/qwen4-35b-a3b-chat-template.jinja holds the
+  verbatim Apache-2.0 chat template from Qwen4-35B-A3B as a benign regression
+  fixture for slipstone scan.
+
 
 Code and data
 -------------

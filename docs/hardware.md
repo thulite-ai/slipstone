@@ -22,6 +22,7 @@ Always size `--ctx-size` to your available memory. CUDA `serve` and Inkling Meta
 
 | Model | Backend | `--ctx-size` | Extras | Observed memory | Tested hardware |
 |---|---|---:|---|---:|---|
+| **Qwen4-35B-A3B** (`UD-IQ2_XS` split GGUF, `qwen4exp`) | CUDA (`f16` QSA KV + `0`-VRAM `pread` PLE) | `2,048` | Arena-packed Sparse MoE trunk; optional `--mtp` (`blk.40` `+464 MiB`) | **`11.60 GiB`** trunk (`11,879 MiB`) / **`12.05 GiB`** with `--mtp` | RTX 5070 Ti 16 GB |
 | **Ternary-Bonsai-2.5-27B** | CUDA (`q4_0` KV) | `262,144` | MTP `d=7`, `--prefix-slots 4` | **`13.46 GiB`** peak VRAM (`13,783 MiB`) | RTX 5070 Ti 16 GB, driver `620.85.02` |
 | **Ternary-Bonsai-2.5-27B** | CUDA (`q4_0` KV) | `262,144` | Plain (`--draft-len 0`), `--prefix-slots 4` | **`13.53 GiB`** peak VRAM (`13,855 MiB`) | RTX 5070 Ti 16 GB |
 | **Ternary-Bonsai-2.5-27B** | Metal 4 (`q4_0` KV) | `65,536` | Native `PTQ1_0` + Metal 4 MPP + `blk.64` MTP (`d=7`), `--prefix-ram-mib 512` | **`7.36 GiB`** GPU buffers (`7.82–7.96 GiB` `phys_footprint`; `19,584 B/tok` KV) | Apple M6 Mac mini 32 GiB (pre-M5 `Apple 7–9` Macs fall back to MSL 3.2 `simdgroup_half8x8`, unbenchmarked) |

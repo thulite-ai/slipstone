@@ -15,6 +15,7 @@ use slipstone_engine::inkling2;
 use slipstone_engine::inkling2::metal::{msl as ink_msl, msl_dflash2, msl_dspark, msl_vision};
 use slipstone_engine::kernel_audit::{audit_msl_source, audit_ptx_source};
 use slipstone_engine::nanbeige;
+use slipstone_engine::qwen4;
 use slipstone_engine::recurloop;
 
 fn entry_names(specs: &[inkling2::EntrySpec]) -> Vec<&'static str> {
@@ -77,6 +78,7 @@ fn all_msl_modules_pass_static_invariants_and_entry_parity() {
             nanbeige::msl::SOURCE,
             nanbeige::msl::ENTRIES,
         ),
+        ("qwen4::msl::SOURCE", qwen4::msl::SOURCE, qwen4::msl::ENTRIES),
     ];
 
     let mut total_kernels = 0_usize;
@@ -140,6 +142,16 @@ fn all_ptx_modules_pass_static_invariants_and_entry_parity() {
             "nanbeige::ptx_ops::TEXT",
             nanbeige::ptx_ops::TEXT.to_str().unwrap(),
             nanbeige::ptx_ops::ENTRIES,
+        ),
+        (
+            "qwen4::ptx_ops::TEXT",
+            qwen4::ptx_ops::TEXT.to_str().unwrap(),
+            qwen4::ptx_ops::ENTRIES,
+        ),
+        (
+            "qwen4::ptx_moe::TEXT",
+            qwen4::ptx_moe::TEXT.to_str().unwrap(),
+            qwen4::ptx_moe::ENTRIES,
         ),
     ];
     let mut total_kernels = 0_usize;
@@ -257,6 +269,9 @@ fn kernel_manifest_covers_every_msl_and_ptx_file_in_engine() {
         "src/nanbeige/msl.rs",
         "src/nanbeige/ptx_ops.rs",
         "src/nanbeige/ptx_quant.rs",
+        "src/qwen4/msl.rs",
+        "src/qwen4/ptx_moe.rs",
+        "src/qwen4/ptx_ops.rs",
         "src/recurloop/msl.rs",
         "src/recurloop/ptx.rs",
     ]

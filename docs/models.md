@@ -25,6 +25,7 @@ curl -fL --retry 3 -o models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
 
 | Artifact | Upstream repo | Filename / folder | Download | Disk after repack | Required? |
 |---|---|---|---:|---:|---|
+| **Qwen4-35B-A3B** (split GGUF, `qwen4exp`) | `unsloth/Qwen4-35B-A3B-GGUF` | `UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf` (+ shard 2) | `22.7 GiB` | `22.7 GiB` (direct; PLE streamed via `pread`) | CUDA / Metal 4 Qwen4 |
 | **Ternary-Bonsai-2.5-27B** (MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` | `5.8 GiB` | `5.8 GiB` (direct) | CUDA / Metal 4 Bonsai |
 | **Ternary-Bonsai-2.5-27B** (no MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` | `5.6 GiB` | `5.6 GiB` (direct) | Optional (CUDA / Metal 4 non-MTP) |
 | **Loyal 6GB** (`TQ1_0` + `explicit-post`) | `LoyalAI/loyal-6gb` | `loyal-6gb.gguf` | `5.74 GiB` (`6.16 GB`) | `5.74 GiB` (direct) | CUDA / Metal 4 Loyal 6GB |

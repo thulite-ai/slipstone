@@ -666,6 +666,27 @@ impl<T: Element> DeviceSlice<T> {
         &self.buffer
     }
 
+    /// Borrow a checked sub-range of `len` elements starting at element `offset`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::Shape`] if `len == 0` or `offset + len > self.len`.
+    pub fn subslice(&self, offset: usize, len: usize) -> Result<DeviceSlice<T>, Refusal> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| shape("device slice", "subslice overflow"))?;
+        if len == 0 || end > self.len {
+            return Err(shape("device slice", "subslice out of bounds"));
+        }
+        let byte_off = offset.checked_mul(T::BYTES).ok_or(Refusal::Size)?;
+        let byte_len = len.checked_mul(T::BYTES).ok_or(Refusal::Size)?;
+        Ok(DeviceSlice {
+            buffer: self.buffer.subslice(byte_off, byte_len)?,
+            len,
+            _elem: PhantomData,
+        })
+    }
+
     pub(crate) fn arg(&self) -> Arg<'_> {
         Arg::Buffer(&self.buffer)
     }

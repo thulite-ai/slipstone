@@ -50,6 +50,7 @@ pub mod loader;
 pub mod lora;
 pub mod nanbeige;
 pub mod param;
+pub mod qwen4;
 pub mod recurloop;
 pub mod sampling;
 pub mod scan;
