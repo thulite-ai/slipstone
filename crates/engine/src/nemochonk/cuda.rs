@@ -2732,9 +2732,19 @@ impl NemoChonkCudaEngine {
             None
         };
 
-        let max_mlp_h = cfg
-            .hidden_dim
-            .max(cfg.moe_expert_hidden_dim * cfg.moe_num_shared_experts);
+        let idx_topk_bytes = cfg.dsa_topk.max(1).checked_mul(4).ok_or(Refusal::Size)?;
+        let max_mlp_h = cfg.hidden_dim.max(
+            cfg.moe_expert_hidden_dim
+                .checked_mul(cfg.moe_num_shared_experts)
+                .ok_or(Refusal::Size)?,
+        );
+        let max_mlp_bytes = max_mlp_h.checked_mul(4).ok_or(Refusal::Size)?;
+        let router_bytes = cfg.moe_num_experts.checked_mul(4).ok_or(Refusal::Size)?;
+        let latent_bytes = cfg.moe_latent_dim.checked_mul(4).ok_or(Refusal::Size)?;
+        let exp_h_bytes = cfg
+            .moe_expert_hidden_dim
+            .checked_mul(4)
+            .ok_or(Refusal::Size)?;
 
         let mut eng = Self {
             cfg: cfg.clone(),
@@ -2770,13 +2780,13 @@ impl NemoChonkCudaEngine {
             idx_k: ctx.alloc(cfg.dsa_head_dim * 4)?,
             idx_w: ctx.alloc(cfg.dsa_n_heads * 4)?,
             idx_scores: ctx.alloc(idx_scores_bytes)?,
-            idx_topk_ids: ctx.alloc(cfg.dsa_topk.max(1) * 4)?,
-            mlp_h: ctx.alloc(max_mlp_h * 4)?,
-            router_logits: ctx.alloc(cfg.moe_num_experts * 4)?,
-            latent_in: ctx.alloc(cfg.moe_latent_dim * 4)?,
-            latent_acc: ctx.alloc(cfg.moe_latent_dim * 4)?,
-            latent_normed: ctx.alloc(cfg.moe_latent_dim * 4)?,
-            exp_h: ctx.alloc(cfg.moe_expert_hidden_dim * 4)?,
+            idx_topk_ids: ctx.alloc(idx_topk_bytes)?,
+            mlp_h: ctx.alloc(max_mlp_bytes)?,
+            router_logits: ctx.alloc(router_bytes)?,
+            latent_in: ctx.alloc(latent_bytes)?,
+            latent_acc: ctx.alloc(latent_bytes)?,
+            latent_normed: ctx.alloc(latent_bytes)?,
+            exp_h: ctx.alloc(exp_h_bytes)?,
             mtp_ne: ctx.alloc(dim * 4)?,
             mtp_nh: ctx.alloc(dim * 4)?,
             mtp_eh: ctx.alloc(dim * 2 * 4)?,
@@ -3752,6 +3762,7 @@ impl NemoChonkCudaEngine {
                 &self.latent_in,
             )?;
             self.compute_stream.synchronize()?;
+            self.expert_cache.commit_pending();
             self.router_logits
                 .download_words(0, &mut self.host_router_logits)?;
             let (topk_ids, topk_weights) = route_sigmoid_bias_topk(
@@ -4357,6 +4368,23 @@ mod tests {
 
         gpu.set_mtp_pos(999);
         assert_eq!(gpu.mtp_pos(), mtp_snap.mtp_pos + 1);
+
+        // Verify failed LRU fill and pending-commit abort leave cache metadata clean.
+        let before_map = gpu.expert_cache.key_to_slot.clone();
+        let before_res = gpu.expert_cache.stats.resident_slots;
+        let bad = gpu.expert_cache.prepare_and_prefetch(
+            None,
+            &gpu.expert_sources,
+            0,
+            &[9999],
+            &gpu.copy_stream,
+            &gpu.copy_done,
+        );
+        assert!(bad.is_err());
+        assert_eq!(gpu.expert_cache.key_to_slot, before_map);
+        assert_eq!(gpu.expert_cache.stats.resident_slots, before_res);
+        gpu.expert_cache.abort_pending(&gpu.copy_stream);
+        assert!(gpu.expert_cache.pending_commit.is_none());
 
         // Verify `prefill_token` updates `hidden_out` identically to `step`.
         let mut gpu_pre = NemoChonkCudaEngine::from_ref_model(

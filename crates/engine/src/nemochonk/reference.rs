@@ -1623,6 +1623,23 @@ mod tests {
         bad_ord.cfg.num_gdp_layers += 1;
         assert!(bad_ord.validate().is_err());
 
+        // Overflowing DSA topk and oversized projection / expert counts.
+        let mut bad_topk = valid.clone();
+        bad_topk.cfg.dsa_topk = 1_usize << 62;
+        assert!(bad_topk.validate().is_err());
+
+        let mut bad_hidden = valid.clone();
+        bad_hidden.cfg.hidden_dim = 1_usize << 62;
+        assert!(bad_hidden.validate().is_err());
+
+        let mut bad_latent = valid.clone();
+        bad_latent.cfg.moe_latent_dim = 1_usize << 62;
+        assert!(bad_latent.validate().is_err());
+
+        let mut bad_experts = valid.clone();
+        bad_experts.cfg.moe_num_experts = 1_usize << 62;
+        assert!(bad_experts.validate().is_err());
+
         let mut bad_blk_ord = valid;
         bad_blk_ord.cfg.blocks[0].gdp_idx = Some(5);
         bad_blk_ord.blocks[0].spec.gdp_idx = Some(5);

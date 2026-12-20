@@ -1912,9 +1912,19 @@ impl NemoChonkMetalEngine {
             None
         };
 
-        let max_mlp_h = cfg
-            .hidden_dim
-            .max(cfg.moe_expert_hidden_dim * cfg.moe_num_shared_experts);
+        let idx_topk_bytes = cfg.dsa_topk.max(1).checked_mul(4).ok_or(Refusal::Size)?;
+        let max_mlp_h = cfg.hidden_dim.max(
+            cfg.moe_expert_hidden_dim
+                .checked_mul(cfg.moe_num_shared_experts)
+                .ok_or(Refusal::Size)?,
+        );
+        let max_mlp_bytes = max_mlp_h.checked_mul(4).ok_or(Refusal::Size)?;
+        let router_bytes = cfg.moe_num_experts.checked_mul(4).ok_or(Refusal::Size)?;
+        let latent_bytes = cfg.moe_latent_dim.checked_mul(4).ok_or(Refusal::Size)?;
+        let exp_h_bytes = cfg
+            .moe_expert_hidden_dim
+            .checked_mul(4)
+            .ok_or(Refusal::Size)?;
 
         let emb_buf = alloc_buf(&dev, dim * 4, &mut total)?;
         let streams_buf = alloc_buf(&dev, cfg.num_residual_streams * dim * 4, &mut total)?;
@@ -1951,13 +1961,13 @@ impl NemoChonkMetalEngine {
         let idx_k = alloc_buf(&dev, cfg.dsa_head_dim * 4, &mut total)?;
         let idx_w = alloc_buf(&dev, cfg.dsa_n_heads * 4, &mut total)?;
         let idx_scores = alloc_buf(&dev, idx_scores_bytes, &mut total)?;
-        let idx_topk_ids = alloc_buf(&dev, cfg.dsa_topk.max(1) * 4, &mut total)?;
-        let mlp_h = alloc_buf(&dev, max_mlp_h * 4, &mut total)?;
-        let router_logits = alloc_buf(&dev, cfg.moe_num_experts * 4, &mut total)?;
-        let latent_in = alloc_buf(&dev, cfg.moe_latent_dim * 4, &mut total)?;
-        let latent_acc = alloc_buf(&dev, cfg.moe_latent_dim * 4, &mut total)?;
-        let latent_normed = alloc_buf(&dev, cfg.moe_latent_dim * 4, &mut total)?;
-        let exp_h = alloc_buf(&dev, cfg.moe_expert_hidden_dim * 4, &mut total)?;
+        let idx_topk_ids = alloc_buf(&dev, idx_topk_bytes, &mut total)?;
+        let mlp_h = alloc_buf(&dev, max_mlp_bytes, &mut total)?;
+        let router_logits = alloc_buf(&dev, router_bytes, &mut total)?;
+        let latent_in = alloc_buf(&dev, latent_bytes, &mut total)?;
+        let latent_acc = alloc_buf(&dev, latent_bytes, &mut total)?;
+        let latent_normed = alloc_buf(&dev, latent_bytes, &mut total)?;
+        let exp_h = alloc_buf(&dev, exp_h_bytes, &mut total)?;
         let mtp_ne = alloc_buf(&dev, dim * 4, &mut total)?;
         let mtp_nh = alloc_buf(&dev, dim * 4, &mut total)?;
         let mtp_eh = alloc_buf(&dev, dim * 2 * 4, &mut total)?;

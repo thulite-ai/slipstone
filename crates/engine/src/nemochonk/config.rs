@@ -780,13 +780,32 @@ impl NemoChonkConfig {
             .and_then(|a| exp_w1s.and_then(|b| a.checked_add(b)))
             .and_then(|ab| exp_w2.and_then(|c| ab.checked_add(c)))
             .and_then(|abc| exp_w2s.and_then(|d| abc.checked_add(d)));
+        if self.dsa_topk > self.max_position_embeddings || self.dsa_topk > 65_536 {
+            return Err(format!(
+                "unsupported dsa.topk={} (must be <= max_position_embeddings {} and <= 65536)",
+                self.dsa_topk, self.max_position_embeddings
+            ));
+        }
+        if self.moe_num_experts > 65_536 {
+            return Err(format!(
+                "unsupported moe.num_experts={} (max 65536)",
+                self.moe_num_experts
+            ));
+        }
         let checked_u32_dims = [
+            Some(self.dim),
+            Some(self.hidden_dim),
+            Some(self.moe_latent_dim),
+            Some(self.moe_expert_hidden_dim),
+            Some(self.moe_num_experts),
+            Some(self.dsa_topk),
             self.n_heads.checked_mul(self.head_dim),
             gdp_q,
             gdp_k,
             gdp_o,
             gdp_v,
             conv_dim,
+            self.gdp_n_v_heads.checked_mul(self.gdp_num_householder),
             self.dsa_n_heads.checked_mul(self.dsa_head_dim),
             self.moe_expert_hidden_dim
                 .checked_mul(self.moe_num_shared_experts),
@@ -795,11 +814,17 @@ impl NemoChonkConfig {
         ];
         if checked_u32_dims
             .iter()
-            .any(|v| v.is_none_or(|n| u32::try_from(n).is_err()))
+            .any(|v| v.is_none_or(|n| u32::try_from(n).is_err() || n.checked_mul(4).is_none()))
             || u32::try_from(self.vocab_size).is_err()
+            || self.vocab_size.checked_mul(4).is_none()
             || u32::try_from(self.max_position_embeddings).is_err()
             || self
                 .vocab_size
+                .checked_mul(self.dim)
+                .and_then(|n| n.checked_mul(4))
+                .is_none()
+            || self
+                .hidden_dim
                 .checked_mul(self.dim)
                 .and_then(|n| n.checked_mul(4))
                 .is_none()
@@ -1933,6 +1958,19 @@ mod tests {
             base.replace(
                 "\"fp8_kv_cache\": true",
                 "\"fp8_kv_cache\": true, \"sharing\": \"bad,off\"",
+            ),
+            base.replace("\"topk\": 2048", "\"topk\": 4611686018427387904"),
+            base.replace(
+                "\"hidden_dim\": 12288",
+                "\"hidden_dim\": 4611686018427387904",
+            ),
+            base.replace(
+                "\"expert_latent_dim\": 768",
+                "\"expert_latent_dim\": 4611686018427387904",
+            ),
+            base.replace(
+                "\"num_experts\": 512",
+                "\"num_experts\": 4611686018427387904",
             ),
         ] {
             assert!(
