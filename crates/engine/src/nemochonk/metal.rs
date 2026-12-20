@@ -3283,9 +3283,17 @@ mod tests {
     use super::*;
     use crate::nemochonk::reference::{RefState, build_tiny_synthetic_model};
 
+    fn open_metal_for_test() -> Option<Device> {
+        if std::env::var_os("SLIPSTONE_REQUIRE_METAL").is_some() {
+            Some(Device::open().unwrap())
+        } else {
+            Device::open().ok()
+        }
+    }
+
     #[test]
     fn metal_matches_cpu_reference_across_gdp_sdsa_shortcut_mxfp4_moe_and_mtp() {
-        let Ok(dev) = Device::open() else {
+        let Some(dev) = open_metal_for_test() else {
             return;
         };
         let model = build_tiny_synthetic_model();
@@ -3374,7 +3382,7 @@ mod tests {
 
     #[test]
     fn metal_prefill_token_matches_step_and_lru_failure_is_transactional() {
-        let Ok(dev) = Device::open() else {
+        let Some(dev) = open_metal_for_test() else {
             return;
         };
         let model = build_tiny_synthetic_model();
@@ -3407,7 +3415,7 @@ mod tests {
 
     #[test]
     fn metal_exceptional_ue8m0_e4m3fn_nan_and_gdp_softplus_underflow_match_cpu() {
-        let Ok(dev) = Device::open() else {
+        let Some(dev) = open_metal_for_test() else {
             return;
         };
         let pipes = compile_pipes(&dev).unwrap();
@@ -3533,7 +3541,7 @@ mod tests {
             dot_bf16_row_f32, dot_mxfp8_row_f32, f32_to_bf16, fp8_e4m3_lut,
             quantize_bf16_to_mxfp8_with_qscale,
         };
-        let Ok(dev) = Device::open() else {
+        let Some(dev) = open_metal_for_test() else {
             return;
         };
         let pipes = compile_pipes(&dev).unwrap();

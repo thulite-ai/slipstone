@@ -10950,3 +10950,127 @@ fn mistral_v15_responses_stores_and_resumes_single_tool_call_session() {
     let _ = stop.send(Control::Shutdown);
     h.join().unwrap();
 }
+
+#[test]
+fn mistral_v15_parallel_tool_calls_emit_first_and_do_not_store_session() {
+    struct MistralParallelMock {
+        last_gen: Vec<u32>,
+    }
+
+    impl Model for MistralParallelMock {
+        fn dialect(&self) -> PromptDialect {
+            PromptDialect::MistralV15
+        }
+        fn render_turn(&self, _turn: &Turn) -> Result<String, HttpError> {
+            Ok("<s>[INST]two[/INST]".to_owned())
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<u32>, String> {
+            Ok((0..text.len().max(1)).map(|i| (i as u32) + 100).collect())
+        }
+        fn supports_token_sessions(&self) -> bool {
+            true
+        }
+        fn last_generated_tokens(&self) -> Option<&[u32]> {
+            Some(&self.last_gen)
+        }
+        fn generate(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _emit: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<Generated, String> {
+            unreachable!()
+        }
+        fn generate_with_tokens(
+            &mut self,
+            _prompt: &[u32],
+            _max: usize,
+            _guide: Option<&mut AnswerGuide>,
+            _think: Option<(&ThinkBudgetFrame, ThinkBudgetConfig)>,
+            emit: &mut dyn FnMut(&[u8], Option<bool>) -> bool,
+        ) -> Result<Generated, String> {
+            self.last_gen.clear();
+            let toks: &[(&[u8], bool, u32)] = &[
+                (b"[TOOL_CALLS]", true, 9),
+                (b"lookup", false, 1001),
+                (b"[ARGS]", true, 10),
+                (br#"{"q":"a"}"#, false, 1002),
+                (b"[TOOL_CALLS]", true, 9),
+                (b"lookup", false, 1001),
+            ];
+            let mut count = 0;
+            for &(b, sp, id) in toks {
+                self.last_gen.push(id);
+                count += 1;
+                if !emit(b, Some(sp)) {
+                    return Ok(Generated {
+                        cached_tokens: 0,
+                        first_token_ms: 1.0,
+                        tokens: count,
+                        decode_ms: 1.0,
+                        ended: false,
+                    });
+                }
+            }
+            Ok(Generated {
+                cached_tokens: 0,
+                first_token_ms: 1.0,
+                tokens: count,
+                decode_ms: 1.0,
+                ended: true,
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stop = tx.clone();
+    let mut cfg = config();
+    cfg.max_sessions = 4;
+    let h = thread::spawn(move || {
+        let mut m = MistralParallelMock {
+            last_gen: Vec::new(),
+        };
+        serve(listener, &cfg, &mut m, (tx, rx)).unwrap();
+    });
+
+    let req1 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":true,"max_output_tokens":64,"input":[{{"role":"user","content":[{{"type":"input_text","text":"two"}}]}}],"tools":[{{"type":"function","name":"lookup","description":"search","parameters":{{"type":"object","properties":{{"q":{{"type":"string"}}}},"required":["q"]}},"strict":false}}],"tool_choice":"auto","parallel_tool_calls":false}}"#
+    );
+    let r1 = fetch(addr, "POST", "/v1/responses", Some(&req1)).unwrap();
+    assert_eq!(r1.status, 200);
+    let s1 = String::from_utf8(r1.body).unwrap();
+    assert!(
+        s1.contains("event: response.function_call_arguments.done"),
+        "expected first tool call in SSE: {s1}"
+    );
+    assert!(
+        s1.contains(r#"\"q\":\"a\""#),
+        "expected first tool call args in SSE: {s1}"
+    );
+    let mut resp_id = String::new();
+    for line in s1.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if let Ok(doc) = go_json::parse(data)
+            && let Some(id) = at_str(&doc, &["response", "id"])
+        {
+            resp_id = id.to_owned();
+        }
+    }
+    assert_ne!(resp_id, "");
+
+    // Early stop on second `[TOOL_CALLS]` (`ended: false`) must NOT store a dangling session.
+    let req2 = format!(
+        r#"{{"model":"{ALIAS}","stream":true,"store":false,"max_output_tokens":64,"previous_response_id":"{resp_id}","input":[{{"role":"user","content":[{{"type":"input_text","text":"next"}}]}}]}}"#
+    );
+    let r2 = fetch(addr, "POST", "/v1/responses", Some(&req2)).unwrap();
+    assert_eq!(r2.status, 404);
+    assert!(String::from_utf8_lossy(&r2.body).contains("previous_response_id_not_found"));
+
+    let _ = stop.send(Control::Shutdown);
+    h.join().unwrap();
+}

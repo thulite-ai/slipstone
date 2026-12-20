@@ -830,6 +830,7 @@ impl RefModel {
     /// block layout disagrees with `self.cfg`.
     pub fn validate(&self) -> Result<(), String> {
         let cfg = &self.cfg;
+        cfg.validate()?;
         let check_vec = |name: &str, len: usize, want: usize| -> Result<(), String> {
             if len != want {
                 return Err(format!("{name}: len {len} != expected {want}"));
@@ -1595,5 +1596,36 @@ mod tests {
                 .map_or(0, |(i, _)| i as u32);
             h = nh;
         }
+    }
+
+    #[test]
+    fn ref_model_validate_rejects_invalid_cfg_geometry_and_ordinals() {
+        let valid = build_tiny_synthetic_model();
+        assert!(valid.validate().is_ok());
+
+        // Residual streams > 8 (GPU kernels have fixed 8-element scratch arrays).
+        let mut bad_streams = valid.clone();
+        bad_streams.cfg.num_residual_streams = 9;
+        assert!(bad_streams.validate().is_err());
+
+        // Mismatched GDP QK vs V head counts.
+        let mut bad_gdp_heads = valid.clone();
+        bad_gdp_heads.cfg.gdp_n_qk_heads += 1;
+        assert!(bad_gdp_heads.validate().is_err());
+
+        // Out-of-bounds head_dim > 256.
+        let mut bad_hd = valid.clone();
+        bad_hd.cfg.head_dim = 512;
+        assert!(bad_hd.validate().is_err());
+
+        // Mismatched layer count / dense ordinal.
+        let mut bad_ord = valid.clone();
+        bad_ord.cfg.num_gdp_layers += 1;
+        assert!(bad_ord.validate().is_err());
+
+        let mut bad_blk_ord = valid;
+        bad_blk_ord.cfg.blocks[0].gdp_idx = Some(5);
+        bad_blk_ord.blocks[0].spec.gdp_idx = Some(5);
+        assert!(bad_blk_ord.validate().is_err());
     }
 }

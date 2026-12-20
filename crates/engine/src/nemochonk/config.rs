@@ -578,7 +578,7 @@ impl NemoChonkConfig {
             return Err("hybrid_layer_pattern produced zero decoder blocks".to_owned());
         }
 
-        Ok(Self {
+        let cfg = Self {
             dim,
             n_sublayers,
             n_heads,
@@ -622,7 +622,253 @@ impl NemoChonkConfig {
             num_gdp_layers,
             num_attn_layers,
             num_moe_layers,
-        })
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate all structural, kernel-bound, floating-point, checked-sizing,
+    /// and block-ordinal invariants of this configuration. Shared by both
+    /// `params.json` parsing and in-memory `RefModel::validate()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error on any out-of-range dimension, unsupported
+    /// head/residual geometry, non-finite float, overflowed derived size, or
+    /// mismatched block/layer ordinal.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.n_kv_heads != 1 {
+            return Err(format!(
+                "unsupported n_kv_heads={} (expected 1 for NoPE MQA-1)",
+                self.n_kv_heads
+            ));
+        }
+        if !(1..=8).contains(&self.num_residual_streams) {
+            return Err(format!(
+                "unsupported num_residual_streams={} (supported 1..=8)",
+                self.num_residual_streams
+            ));
+        }
+        if self.gdp_n_qk_heads == 0 || self.gdp_n_qk_heads != self.gdp_n_v_heads {
+            return Err(format!(
+                "unsupported GDP head ratio: qk={} vs v={}",
+                self.gdp_n_qk_heads, self.gdp_n_v_heads
+            ));
+        }
+        if !(2..=8).contains(&self.gdp_conv_kernel) {
+            return Err(format!(
+                "unsupported gdp_conv_kernel={}",
+                self.gdp_conv_kernel
+            ));
+        }
+        if self.gdp_num_householder == 0 || self.gdp_num_householder > 8 {
+            return Err(format!(
+                "unsupported gdp_num_householder={}",
+                self.gdp_num_householder
+            ));
+        }
+        if !self.moe_shortcut_pos1 {
+            return Err(
+                "unsupported moe.shortcut_moe_pos1=false (NemoChonk requires Shortcut MoE)"
+                    .to_owned(),
+            );
+        }
+        if self.moe_top_k == 0 || self.moe_top_k > self.moe_num_experts || self.moe_top_k > 32 {
+            return Err(format!(
+                "invalid moe top_k={} for num_experts={}",
+                self.moe_top_k, self.moe_num_experts
+            ));
+        }
+        if self.dim == 0
+            || self.dim > 65_536
+            || self.hidden_dim == 0
+            || self.moe_latent_dim == 0
+            || self.moe_expert_hidden_dim == 0
+            || !self.dim.is_multiple_of(32)
+            || !self.moe_latent_dim.is_multiple_of(32)
+            || !self.moe_expert_hidden_dim.is_multiple_of(32)
+            || !self.hidden_dim.is_multiple_of(32)
+        {
+            return Err("NemoChonk linear dimensions must be non-zero multiples of 32".to_owned());
+        }
+        if self.vocab_size == 0 || self.vocab_size > 4_194_304 || self.max_position_embeddings == 0
+        {
+            return Err(format!(
+                "invalid vocab_size={} or max_position_embeddings={}",
+                self.vocab_size, self.max_position_embeddings
+            ));
+        }
+        if self.tied_embeddings {
+            return Err("tied_embeddings=true is not supported for NemoChonk".to_owned());
+        }
+        if self.n_heads == 0
+            || self.head_dim == 0
+            || self.head_dim > 256
+            || !self.head_dim.is_multiple_of(2)
+            || self.gdp_n_v_heads == 0
+            || self.gdp_qk_head_dim == 0
+            || self.gdp_qk_head_dim > 256
+            || !self.gdp_qk_head_dim.is_multiple_of(2)
+            || self.gdp_v_head_dim == 0
+            || self.gdp_v_head_dim > 256
+            || !self.gdp_v_head_dim.is_multiple_of(2)
+            || self.dsa_n_heads == 0
+            || self.dsa_head_dim == 0
+            || self.dsa_head_dim > 256
+            || !self.dsa_head_dim.is_multiple_of(2)
+            || self.dsa_topk == 0
+            || self.moe_num_shared_experts == 0
+        {
+            return Err(
+                "NemoChonk head counts, head dimensions (even, <= 256), dsa_topk, and shared experts must be valid"
+                    .to_owned(),
+            );
+        }
+        let floats_valid = self.norm_eps.is_finite()
+            && self.norm_eps > 0.0
+            && self.clamp_scale.is_finite()
+            && self.clamp_scale > 0.0
+            && self.dsa_norm_eps.is_finite()
+            && self.dsa_norm_eps > 0.0
+            && self.moe_routed_scale.is_finite()
+            && self.wide_residual_max_forget.is_finite()
+            && (0.0..=1.0).contains(&self.wide_residual_max_forget)
+            && self.gdp_decay_lower_bound.is_none_or(f32::is_finite);
+        if !floats_valid {
+            return Err("non-finite or out-of-range NemoChonk float hyperparameter".to_owned());
+        }
+        if self.mtp_n_layers > 1 || self.mtp_depth > 8 {
+            return Err(format!(
+                "unsupported MTP geometry: n_layers={}, depth={}",
+                self.mtp_n_layers, self.mtp_depth
+            ));
+        }
+        if self.mtp_n_layers > 0 && (!self.mtp_is_moe || !self.mtp_shortcut_moe) {
+            return Err(
+                "unsupported MTP layout (NemoChonk MTP requires is_moe=true and shortcut_moe=true)"
+                    .to_owned(),
+            );
+        }
+
+        // Checked u32 GPU kernel bounds and derived sizing products.
+        let gdp_q = self.gdp_n_qk_heads.checked_mul(self.gdp_qk_head_dim);
+        let gdp_k = gdp_q.and_then(|q| q.checked_mul(self.gdp_num_householder));
+        let gdp_o = self.gdp_n_v_heads.checked_mul(self.gdp_v_head_dim);
+        let gdp_v = gdp_o.and_then(|o| o.checked_mul(self.gdp_num_householder));
+        let conv_dim = gdp_q
+            .and_then(|q| gdp_k.and_then(|k| q.checked_add(k)))
+            .and_then(|qk| gdp_v.and_then(|v| qk.checked_add(v)));
+        let conv_bytes = conv_dim
+            .and_then(|cd| (self.gdp_conv_kernel - 1).checked_mul(cd))
+            .and_then(|n| n.checked_mul(4));
+        let ssm_bytes = gdp_o
+            .and_then(|o| o.checked_mul(self.gdp_qk_head_dim))
+            .and_then(|n| n.checked_mul(4));
+        let exp_w1 = self
+            .moe_expert_hidden_dim
+            .checked_mul(self.moe_latent_dim / 2);
+        let exp_w1s = self
+            .moe_expert_hidden_dim
+            .checked_mul(self.moe_latent_dim / 32);
+        let exp_w2 = self
+            .moe_latent_dim
+            .checked_mul(self.moe_expert_hidden_dim / 2);
+        let exp_w2s = self
+            .moe_latent_dim
+            .checked_mul(self.moe_expert_hidden_dim / 32);
+        let exp_bytes = exp_w1
+            .and_then(|a| exp_w1s.and_then(|b| a.checked_add(b)))
+            .and_then(|ab| exp_w2.and_then(|c| ab.checked_add(c)))
+            .and_then(|abc| exp_w2s.and_then(|d| abc.checked_add(d)));
+        let checked_u32_dims = [
+            self.n_heads.checked_mul(self.head_dim),
+            gdp_q,
+            gdp_k,
+            gdp_o,
+            gdp_v,
+            conv_dim,
+            self.dsa_n_heads.checked_mul(self.dsa_head_dim),
+            self.moe_expert_hidden_dim
+                .checked_mul(self.moe_num_shared_experts),
+            self.dim.checked_mul(2),
+            self.num_residual_streams.checked_mul(self.dim),
+        ];
+        if checked_u32_dims
+            .iter()
+            .any(|v| v.is_none_or(|n| u32::try_from(n).is_err()))
+            || u32::try_from(self.vocab_size).is_err()
+            || u32::try_from(self.max_position_embeddings).is_err()
+            || self
+                .vocab_size
+                .checked_mul(self.dim)
+                .and_then(|n| n.checked_mul(4))
+                .is_none()
+            || conv_bytes.is_none()
+            || ssm_bytes.is_none()
+            || exp_bytes.is_none()
+        {
+            return Err(
+                "NemoChonk dimension product overflows GPU kernel or byte bounds".to_owned(),
+            );
+        }
+
+        // Validate block list and dense mixer/FFN ordinals.
+        if self.blocks.is_empty() {
+            return Err("NemoChonk config must contain at least one decoder block".to_owned());
+        }
+        let mut next_gdp = 0_usize;
+        let mut next_attn = 0_usize;
+        let mut next_moe = 0_usize;
+        for (idx, blk) in self.blocks.iter().enumerate() {
+            if blk.block_idx != idx {
+                return Err(format!("block[{idx}].block_idx={} != {idx}", blk.block_idx));
+            }
+            match blk.mixer {
+                MixerKind::Gdp => {
+                    if blk.gdp_idx != Some(next_gdp) || blk.attn_idx.is_some() || blk.has_indexer {
+                        return Err(format!(
+                            "block[{idx}] GDP ordinal/indexer mismatch (expected gdp_idx=Some({next_gdp}))"
+                        ));
+                    }
+                    next_gdp += 1;
+                }
+                MixerKind::SparseMqa => {
+                    if blk.attn_idx != Some(next_attn) || blk.gdp_idx.is_some() {
+                        return Err(format!(
+                            "block[{idx}] SparseMqa ordinal mismatch (expected attn_idx=Some({next_attn}))"
+                        ));
+                    }
+                    next_attn += 1;
+                }
+            }
+            match blk.ffn {
+                FfnKind::None | FfnKind::Dense => {
+                    if blk.moe_idx.is_some() {
+                        return Err(format!(
+                            "block[{idx}] non-MoE FFN unexpectedly sets moe_idx"
+                        ));
+                    }
+                }
+                FfnKind::ShortcutMoE => {
+                    if blk.moe_idx != Some(next_moe) {
+                        return Err(format!(
+                            "block[{idx}] MoE ordinal mismatch (expected moe_idx=Some({next_moe}))"
+                        ));
+                    }
+                    next_moe += 1;
+                }
+            }
+        }
+        if next_gdp != self.num_gdp_layers
+            || next_attn != self.num_attn_layers
+            || next_moe != self.num_moe_layers
+        {
+            return Err(format!(
+                "layer count mismatch: counted (gdp={next_gdp}, attn={next_attn}, moe={next_moe}) != declared (gdp={}, attn={}, moe={})",
+                self.num_gdp_layers, self.num_attn_layers, self.num_moe_layers
+            ));
+        }
+        Ok(())
     }
 
     /// Bytes per single packed MXFP4 routed expert (`w1 + w1_scale + w2 + w2_scale`).
@@ -1085,6 +1331,16 @@ impl NemoChonkArchive {
                 &[rows, cols],
             )?;
             checked.set(checked.get() + 1);
+            let qsc_name = format!("{prefix}.qscale_weight");
+            if self.get(&qsc_name).is_some() {
+                if !cols.is_multiple_of(32) {
+                    return Err(format!(
+                        "{qsc_name}: present on projection whose cols ({cols}) is not divisible by 32"
+                    ));
+                }
+                let _ = self.require(&qsc_name, TensorDtype::F32, &[rows, cols / 32])?;
+                checked.set(checked.get() + 1);
+            }
             Ok(())
         };
         let req_experts = |prefix: &str| -> Result<(), String> {
@@ -1701,10 +1957,8 @@ mod tests {
         assert_eq!(archive.cfg.num_moe_layers, 28);
         assert_eq!(archive.tensor_count(), 60_861);
         let validated = archive.validate_checkpoint_tensors(true).unwrap();
-        assert!(
-            validated >= 60_000,
-            "validated too few checkpoint tensors: {validated}"
-        );
+        // 60,861 total indexed tensors = 60,585 text/MXFP4/MTP/qscale + 276 vision/multimodal tensors.
+        assert_eq!(validated, 60_585);
         assert!(archive.get("tok_embeddings.weight").is_some());
         assert!(archive.get("layers.12.experts.0.w1.weight").is_some());
     }

@@ -540,12 +540,23 @@ struct VramExpertSlot {
     last_used: u64,
 }
 
+/// Deferred expert-cache metadata commit waiting for GPU DMA completion to be
+/// host-confirmed via `compute_stream.wait_event(copy_done)` + `compute_stream.synchronize()`.
+struct PendingExpertCommit {
+    next_tick: u64,
+    hit_slots: Vec<usize>,
+    assigned_slots: Vec<(usize, usize)>,
+    moe_table_id: usize,
+    packed_bytes: usize,
+}
+
 /// Bounded GPU VRAM Expert LRU Cache + pinned PCIe 5.0 async DMA staging ring.
 struct ExpertLruCache {
     _backing_slabs: Vec<Buffer>,
     slots: Vec<VramExpertSlot>,
     key_to_slot: HashMap<(usize, usize), usize>,
     tick: u64,
+    pending_commit: Option<PendingExpertCommit>,
     /// Per-slot pinned host buffers (`top_k` slots, each `packed_expert_bytes`) for async DMA!
     pinned_staging: Vec<PinnedBytes>,
     /// Disjoint host read buffers (`top_k` slots) for lock-free parallel `pread` of cache misses!
@@ -608,6 +619,7 @@ impl ExpertLruCache {
             slots,
             key_to_slot: HashMap::with_capacity(cap),
             tick: 0,
+            pending_commit: None,
             pinned_staging,
             host_scratches,
             w1_bytes,
@@ -624,9 +636,53 @@ impl ExpertLruCache {
         })
     }
 
+    /// Abort any uncommitted asynchronous DMA upload, waiting for `copy_stream`
+    /// to drain and invalidating every victim slot whose VRAM buffers were touched.
+    fn abort_pending(&mut self, copy_stream: &Stream) {
+        let Some(pending) = self.pending_commit.take() else {
+            return;
+        };
+        let _ = copy_stream.synchronize();
+        for (slot_idx, _eid) in pending.assigned_slots {
+            if let Some(old_key) = self.slots[slot_idx].key.take() {
+                self.key_to_slot.remove(&old_key);
+                self.stats.resident_slots = self.stats.resident_slots.saturating_sub(1);
+            }
+            self.slots[slot_idx].last_used = 0;
+        }
+    }
+
+    /// Publish pending expert mappings ONLY after `compute_stream.wait_event(copy_done)`
+    /// and `compute_stream.synchronize()` have confirmed DMA completion on the host.
+    fn commit_pending(&mut self) {
+        let Some(pending) = self.pending_commit.take() else {
+            return;
+        };
+        self.tick = pending.next_tick;
+        for &slot_idx in &pending.hit_slots {
+            self.slots[slot_idx].last_used = pending.next_tick;
+        }
+        self.stats.hits += pending.hit_slots.len() as u64;
+        for (slot_idx, eid) in pending.assigned_slots {
+            if let Some(old_key) = self.slots[slot_idx].key.take() {
+                self.key_to_slot.remove(&old_key);
+            } else {
+                self.stats.resident_slots += 1;
+            }
+            let new_key = (pending.moe_table_id, eid);
+            self.slots[slot_idx].key = Some(new_key);
+            self.slots[slot_idx].last_used = pending.next_tick;
+            self.key_to_slot.insert(new_key, slot_idx);
+            self.stats.misses += 1;
+            self.stats.bytes_transferred += pending.packed_bytes as u64;
+        }
+    }
+
     /// Resolve all `top_k` selected experts for `moe_table_id` into VRAM slot
     /// indices, issuing asynchronous PCIe DMA uploads on `copy_stream` for every
-    /// cache miss and recording `copy_done` on `copy_stream`!
+    /// cache miss and recording `copy_done` on `copy_stream`! Missed slot mappings
+    /// remain uncommitted in `pending_commit` until `commit_pending()` runs after
+    /// `compute_stream.wait_event(copy_done)` + `compute_stream.synchronize()`.
     fn prepare_and_prefetch(
         &mut self,
         archive: Option<&NemoChonkArchive>,
@@ -636,6 +692,8 @@ impl ExpertLruCache {
         copy_stream: &Stream,
         copy_done: &Event,
     ) -> Result<(Vec<usize>, bool), Refusal> {
+        // Defensive: never overlap or leak a prior uncommitted upload.
+        self.abort_pending(copy_stream);
         let next_tick = self.tick.wrapping_add(1);
 
         // Phase 1: Identify hits and misses without mutating any slot metadata
@@ -797,26 +855,16 @@ impl ExpertLruCache {
             return Err(err);
         }
 
-        // Phase 5: Commit metadata ONLY after all host reads, GPU uploads, and
-        // event recording succeeded.
-        self.tick = next_tick;
-        for &slot_idx in &hit_slots {
-            self.slots[slot_idx].last_used = next_tick;
-        }
-        self.stats.hits += hit_slots.len() as u64;
-        for &(slot_idx, eid) in &assigned_slots {
-            if let Some(old_key) = self.slots[slot_idx].key.take() {
-                self.key_to_slot.remove(&old_key);
-            } else {
-                self.stats.resident_slots += 1;
-            }
-            let new_key = (moe_table_id, eid);
-            self.slots[slot_idx].key = Some(new_key);
-            self.slots[slot_idx].last_used = next_tick;
-            self.key_to_slot.insert(new_key, slot_idx);
-            self.stats.misses += 1;
-            self.stats.bytes_transferred += packed_bytes as u64;
-        }
+        // Phase 5: Defer publishing `slots` / `key_to_slot` / `stats` until
+        // `compute_stream.wait_event(copy_done)` + `compute_stream.synchronize()`
+        // confirm DMA completion on the host!
+        self.pending_commit = Some(PendingExpertCommit {
+            next_tick,
+            hit_slots,
+            assigned_slots,
+            moe_table_id,
+            packed_bytes,
+        });
         Ok((slot_ids, true))
     }
 }
@@ -1499,10 +1547,11 @@ impl NemoChonkCudaEngine {
             if allow_mxfp8
                 && opts.use_mxfp8_spine
                 && cols.is_multiple_of(32)
-                && let Some(s_loc) = archive.get(&qsc_name)
-                && s_loc.dtype == TensorDtype::F32
-                && s_loc.shape == [rows, cols / 32]
+                && archive.get(&qsc_name).is_some()
             {
+                let _ = archive
+                    .require(&qsc_name, TensorDtype::F32, &[rows, cols / 32])
+                    .map_err(|e| shape("nemochonk-load", e))?;
                 let w_id = plan.reserve(rows * cols)?;
                 let s_id = plan.reserve(rows * (cols / 32))?;
                 jobs.push(UploadJob::MxFp8FromQscale {
@@ -2770,6 +2819,7 @@ impl NemoChonkCudaEngine {
     /// DSA indexer caches, MTP KV cache, and trunk/MTP hidden buffers, and
     /// reset sequence positions to `0`.
     pub fn reset(&mut self) -> Result<(), Refusal> {
+        self.expert_cache.abort_pending(&self.copy_stream);
         self.compute_stream.synchronize()?;
         let zero_chunk = vec![0.0_f32; 262_144]; // 1 MiB bounded host scratch
         let conv_words = (self.cfg.gdp_conv_kernel - 1)
@@ -3094,6 +3144,18 @@ impl NemoChonkCudaEngine {
         tok_id: u32,
         compute_logits: bool,
     ) -> Result<Option<Vec<f32>>, Refusal> {
+        let res = self.step_inner_body(tok_id, compute_logits);
+        if res.is_err() {
+            self.expert_cache.abort_pending(&self.copy_stream);
+        }
+        res
+    }
+
+    fn step_inner_body(
+        &mut self,
+        tok_id: u32,
+        compute_logits: bool,
+    ) -> Result<Option<Vec<f32>>, Refusal> {
         if self.pos >= self.max_ctx {
             return Err(shape(
                 "nemochonk-step",
@@ -3161,6 +3223,9 @@ impl NemoChonkCudaEngine {
                         &self.latent_in,
                     )?;
                     self.compute_stream.synchronize()?;
+                    // Previous MoE block's `wait_event(copy_done)` + this sync confirms
+                    // any prior async DMA completed before we touch `expert_cache` again.
+                    self.expert_cache.commit_pending();
                     self.router_logits
                         .download_words(0, &mut self.host_router_logits)?;
                     let (topk_ids, topk_weights) = route_sigmoid_bias_topk(
@@ -3557,6 +3622,7 @@ impl NemoChonkCudaEngine {
                 &self.logits_out,
             )?;
             self.compute_stream.synchronize()?;
+            self.expert_cache.commit_pending();
 
             let mut logits = vec![0.0_f32; self.cfg.vocab_size];
             self.logits_out.download_words(0, &mut logits)?;
@@ -3564,6 +3630,7 @@ impl NemoChonkCudaEngine {
             Ok(Some(logits))
         } else {
             self.compute_stream.synchronize()?;
+            self.expert_cache.commit_pending();
             self.pos += 1;
             Ok(None)
         }
@@ -3573,6 +3640,14 @@ impl NemoChonkCudaEngine {
     /// (`use_trunk_hidden = true` for draft step 0, `false` for chained steps 1..2),
     /// returning FP32 draft logits `[vocab_size]`.
     pub fn mtp_step(&mut self, tok_id: u32, use_trunk_hidden: bool) -> Result<Vec<f32>, Refusal> {
+        let res = self.mtp_step_body(tok_id, use_trunk_hidden);
+        if res.is_err() {
+            self.expert_cache.abort_pending(&self.copy_stream);
+        }
+        res
+    }
+
+    fn mtp_step_body(&mut self, tok_id: u32, use_trunk_hidden: bool) -> Result<Vec<f32>, Refusal> {
         if self.mtp.is_none() {
             return Err(shape("nemochonk-mtp", "MTP head not loaded"));
         }
@@ -3848,6 +3923,7 @@ impl NemoChonkCudaEngine {
             &self.logits_out,
         )?;
         self.compute_stream.synchronize()?;
+        self.expert_cache.commit_pending();
 
         let mut logits = vec![0.0_f32; self.cfg.vocab_size];
         self.logits_out.download_words(0, &mut logits)?;
@@ -4050,6 +4126,10 @@ impl NemoChonkCudaEngine {
         }
 
         self.compute_stream.synchronize()?;
+        // Record dirty row high-water marks BEFORE writing MQA/MTP rows so even
+        // a partially failed upload is fully cleared on the next `reset()`.
+        self.mqa_dirty_rows = self.mqa_dirty_rows.max(snap.pos);
+        self.mtp_dirty_rows = self.mtp_dirty_rows.max(snap.mtp_pos);
         for (i, gs) in self.gdp_states.iter().enumerate() {
             gs.conv_buf.upload_words(0, &snap.gdp_conv[i])?;
             gs.ssm.upload_words(0, &snap.gdp_ssm[i])?;
@@ -4083,8 +4163,6 @@ impl NemoChonkCudaEngine {
         self.pos = snap.pos;
         self.mtp_pos = snap.mtp_pos;
         self.mtp_valid_len = snap.mtp_pos;
-        self.mqa_dirty_rows = self.mqa_dirty_rows.max(snap.pos);
-        self.mtp_dirty_rows = self.mtp_dirty_rows.max(snap.mtp_pos);
         Ok(())
     }
 
@@ -4182,15 +4260,20 @@ mod tests {
     use crate::ffi::cuda::Cuda;
     use crate::nemochonk::reference::{RefState, build_tiny_synthetic_model};
 
+    fn open_cuda_for_test() -> Option<Context> {
+        let res = Cuda::load()
+            .and_then(|c| c.device(0))
+            .and_then(|d| d.context());
+        if std::env::var_os("SLIPSTONE_REQUIRE_CUDA").is_some() {
+            Some(res.unwrap())
+        } else {
+            res.ok()
+        }
+    }
+
     #[test]
     fn cuda_matches_cpu_reference_across_gdp_sdsa_shortcut_mxfp4_moe_and_mtp() {
-        let Ok(cuda) = Cuda::load() else {
-            return;
-        };
-        let Ok(dev) = cuda.device(0) else {
-            return;
-        };
-        let Ok(ctx) = dev.context() else {
+        let Some(ctx) = open_cuda_for_test() else {
             return;
         };
 
@@ -4303,13 +4386,7 @@ mod tests {
             dot_bf16_row_f32, dot_mxfp8_row_f32, f32_to_bf16, fp8_e4m3_lut,
             quantize_bf16_to_mxfp8_with_qscale,
         };
-        let Ok(cuda) = Cuda::load() else {
-            return;
-        };
-        let Ok(dev) = cuda.device(0) else {
-            return;
-        };
-        let Ok(ctx) = dev.context() else {
+        let Some(ctx) = open_cuda_for_test() else {
             return;
         };
         let k = NemoChonkCudaKernels::load(&ctx).unwrap();

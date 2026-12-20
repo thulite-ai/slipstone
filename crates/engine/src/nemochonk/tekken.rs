@@ -42,6 +42,12 @@ use crate::ffi::sys;
 /// Maximum permitted `tekken.json` file size (96 MiB; Nano's is ~32 MiB).
 const MAX_TEKKEN_JSON_BYTES: u64 = 96 * 1024 * 1024;
 
+/// Maximum permitted Tekken vocabulary size before allocating lookup vectors.
+const MAX_TEKKEN_VOCAB_SIZE: usize = 1_048_576;
+
+/// Maximum permitted Tekken special-token slot count before allocating lookup vectors.
+const MAX_TEKKEN_SPECIAL_TOKENS: usize = 65_536;
+
 /// Maximum byte length merged in a single BPE piece before splitting on a
 /// UTF-8 character boundary (bounds worst-case merge memory on adversarial
 /// multi-megabyte single-token runs).
@@ -214,9 +220,13 @@ impl TekkenTokenizer {
             .and_then(json_to_u64)
             .and_then(|v| usize::try_from(v).ok())
             .ok_or_else(|| "tekken.json missing config.default_vocab_size".to_owned())?;
-        if (num_special as usize) >= vocab_size {
+        if (num_special as usize) == 0
+            || (num_special as usize) > MAX_TEKKEN_SPECIAL_TOKENS
+            || vocab_size > MAX_TEKKEN_VOCAB_SIZE
+            || (num_special as usize) >= vocab_size
+        {
             return Err(format!(
-                "invalid tekken config: num_special={num_special} >= vocab_size={vocab_size}"
+                "invalid tekken config: num_special={num_special}, vocab_size={vocab_size}"
             ));
         }
 
@@ -715,6 +725,7 @@ fn split_tekken_pieces(text: &str) -> Vec<&str> {
         }
 
         // Branch 3 & 4: right-aligned 1..=3 digit grouping `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`
+        // scanned once in linear time over the full contiguous digit run.
         if is_number(c) {
             let mut end = i + 1;
             while end < n && is_number(chars[end].1) {
@@ -722,9 +733,14 @@ fn split_tekken_pieces(text: &str) -> Vec<&str> {
             }
             let total = end - i;
             let rem = total % 3;
-            let take = if rem == 0 { 3 } else { rem };
-            pieces.push(slice(i, i + take));
-            i += take;
+            if rem > 0 {
+                pieces.push(slice(i, i + rem));
+                i += rem;
+            }
+            while i < end {
+                pieces.push(slice(i, i + 3));
+                i += 3;
+            }
             continue;
         }
 
@@ -874,6 +890,16 @@ mod tests {
         let ids = tok.encode_text(&big);
         assert_eq!(ids.len(), (256 * 1024) / 8);
         assert!(ids.iter().all(|&id| id == tok.num_special + 258));
+    }
+
+    #[test]
+    fn tekken_pretokenizer_handles_256kib_digit_run_linearly() {
+        let digits = "9".repeat(256 * 1024);
+        let pieces = split_tekken_pieces(&digits);
+        // 262,144 % 3 == 1 => leading "9" followed by 87,381 "999" chunks.
+        assert_eq!(pieces.len(), 87_382);
+        assert_eq!(pieces[0], "9");
+        assert!(pieces[1..].iter().all(|&p| p == "999"));
     }
 
     #[test]
