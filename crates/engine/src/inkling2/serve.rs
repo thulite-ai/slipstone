@@ -3384,6 +3384,8 @@ pub enum PromptDialect {
     Inkling2,
     /// Qwen 3.5 / Bonsai 2.5 (`<think>...</think>`, `<tool_call>...</tool_call>`).
     Qwen35,
+    /// Mistral v15 / `NemoChonk` (`[THINK]...[/THINK]`, `[TOOL_CALLS]name[ARGS]{...}`).
+    MistralV15,
 }
 
 /// Cumulative speculative decoding counters reported by a serving engine.
@@ -7676,9 +7678,135 @@ impl Qwen35Parser {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MistralV15Mode {
+    Content,
+    Think,
+    ToolName,
+    ToolArgs,
+}
+
+/// Streaming parser for Mistral v15 / `NemoChonk` output:
+/// `[THINK]...[/THINK]` for reasoning and `[TOOL_CALLS]<name>[ARGS]<json_obj>`
+/// for tool calls, strictly gated on Tekken v15 special-token IDs when `is_special`
+/// is supplied so plain text can never forge control frames.
+struct MistralV15Parser {
+    declared_tools: Vec<String>,
+    mode: MistralV15Mode,
+    tool_name: String,
+    tool_args: String,
+    dropped_tool_frame: bool,
+}
+
+impl MistralV15Parser {
+    fn new(tools: &[Tool]) -> Self {
+        let declared_tools = tools.iter().map(|t| t.function.name.clone()).collect();
+        Self {
+            declared_tools,
+            mode: MistralV15Mode::Content,
+            tool_name: String::new(),
+            tool_args: String::new(),
+            dropped_tool_frame: false,
+        }
+    }
+
+    fn finish_tool(&mut self) -> Option<ToolCall> {
+        let name = self.tool_name.trim().to_owned();
+        let raw_args = self.tool_args.trim().to_owned();
+        self.tool_name.clear();
+        self.tool_args.clear();
+        self.mode = MistralV15Mode::Content;
+        if name.is_empty() || !self.declared_tools.iter().any(|d| d == &name) {
+            self.dropped_tool_frame = true;
+            return None;
+        }
+        let Ok(doc) = go_json::parse(&raw_args) else {
+            self.dropped_tool_frame = true;
+            return None;
+        };
+        let Json::Object(ref entries) = doc else {
+            self.dropped_tool_frame = true;
+            return None;
+        };
+        let mut args = ToolCallFunctionArguments::default();
+        for (k, v) in entries {
+            let Ok(a) = go_json::to_any(v, false) else {
+                self.dropped_tool_frame = true;
+                return None;
+            };
+            args.set(k, a);
+        }
+        Some(ToolCall {
+            id: String::new(),
+            function: ToolCallFunction {
+                index: 0,
+                name,
+                arguments: args,
+            },
+        })
+    }
+
+    fn add_token(
+        &mut self,
+        piece: &str,
+        is_special: bool,
+        done: bool,
+    ) -> (String, String, Vec<ToolCall>) {
+        let mut content = String::new();
+        let mut thinking = String::new();
+        let mut calls = Vec::new();
+        let in_tool = matches!(
+            self.mode,
+            MistralV15Mode::ToolName | MistralV15Mode::ToolArgs
+        );
+
+        if is_special {
+            match piece {
+                "[THINK]" if !in_tool => {
+                    self.mode = MistralV15Mode::Think;
+                }
+                "[/THINK]" if self.mode == MistralV15Mode::Think => {
+                    self.mode = MistralV15Mode::Content;
+                }
+                "[TOOL_CALLS]" if !self.declared_tools.is_empty() => {
+                    if in_tool && let Some(tc) = self.finish_tool() {
+                        calls.push(tc);
+                    }
+                    self.mode = MistralV15Mode::ToolName;
+                }
+                "[ARGS]" if self.mode == MistralV15Mode::ToolName => {
+                    self.mode = MistralV15Mode::ToolArgs;
+                }
+                // Never leak raw Tekken control tokens into user text.
+                _ => {}
+            }
+        } else if !piece.is_empty() {
+            match self.mode {
+                MistralV15Mode::ToolName => self.tool_name.push_str(piece),
+                MistralV15Mode::ToolArgs => self.tool_args.push_str(piece),
+                MistralV15Mode::Think => thinking.push_str(piece),
+                MistralV15Mode::Content => content.push_str(piece),
+            }
+        }
+
+        if done
+            && matches!(
+                self.mode,
+                MistralV15Mode::ToolName | MistralV15Mode::ToolArgs
+            )
+            && let Some(tc) = self.finish_tool()
+        {
+            calls.push(tc);
+        }
+
+        (content, thinking, calls)
+    }
+}
+
 enum StreamParser {
     Inkling2(Inkling2Parser),
     Qwen35(Qwen35Parser),
+    MistralV15(MistralV15Parser),
 }
 
 impl StreamParser {
@@ -7688,14 +7816,15 @@ impl StreamParser {
         match self {
             Self::Inkling2(_) => false,
             Self::Qwen35(p) => p.dropped_tool_frame,
+            Self::MistralV15(p) => p.dropped_tool_frame,
         }
     }
     /// The thinking-budget frame for `prompt`: Inkling 2's own. The Qwen 3.5
-    /// dialect has none (Bonsai caps its thinking with `--thinking-cap`).
+    /// and Mistral v15 dialects cap thinking via `--thinking-cap`.
     fn think_budget_frame(&self, prompt: &str) -> Option<ThinkBudgetFrame> {
         match self {
             Self::Inkling2(p) => p.think_budget_frame(prompt),
-            Self::Qwen35(_) => None,
+            Self::Qwen35(_) | Self::MistralV15(_) => None,
         }
     }
 }
@@ -8013,6 +8142,7 @@ impl Answer<'_> {
                 Some(flag) => p.add_token(chunk, flag, done),
                 None => p.add(chunk, done),
             },
+            StreamParser::MistralV15(p) => p.add_token(chunk, is_special.unwrap_or(false), done),
         };
         self.rs.thinking(&thinking, self.ids, &mut self.out);
         // The text is all from before any call: the Qwen 3.5 parser stops at
@@ -8126,6 +8256,7 @@ fn stream_generation<M: Model>(
             let starts_in_think = prompt.ends_with("<think>\n") || prompt.ends_with("<think>");
             StreamParser::Qwen35(Qwen35Parser::new(starts_in_think, &turn.tools))
         }
+        PromptDialect::MistralV15 => StreamParser::MistralV15(MistralV15Parser::new(&turn.tools)),
     };
     let served_alias = if turn.fast_mode {
         cfg.fast_alias.as_deref().unwrap_or(&cfg.alias)

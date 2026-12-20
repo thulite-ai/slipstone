@@ -489,6 +489,41 @@ const FORBIDDING: &[(&str, &str)] = &[
         "cli/qwen4_cli.rs",
         include_str!("../../cli/src/qwen4_cli.rs"),
     ),
+    ("nemochonk/mod.rs", include_str!("../src/nemochonk/mod.rs")),
+    (
+        "nemochonk/config.rs",
+        include_str!("../src/nemochonk/config.rs"),
+    ),
+    (
+        "nemochonk/quant.rs",
+        include_str!("../src/nemochonk/quant.rs"),
+    ),
+    (
+        "nemochonk/tekken.rs",
+        include_str!("../src/nemochonk/tekken.rs"),
+    ),
+    (
+        "nemochonk/reference.rs",
+        include_str!("../src/nemochonk/reference.rs"),
+    ),
+    ("nemochonk/ptx.rs", include_str!("../src/nemochonk/ptx.rs")),
+    (
+        "nemochonk/cuda.rs",
+        include_str!("../src/nemochonk/cuda.rs"),
+    ),
+    ("nemochonk/msl.rs", include_str!("../src/nemochonk/msl.rs")),
+    (
+        "nemochonk/metal.rs",
+        include_str!("../src/nemochonk/metal.rs"),
+    ),
+    (
+        "nemochonk/serve.rs",
+        include_str!("../src/nemochonk/serve.rs"),
+    ),
+    (
+        "cli/nemochonk_cli.rs",
+        include_str!("../../cli/src/nemochonk_cli.rs"),
+    ),
 ];
 
 /// Every CUDA handle's release status reaches the fault latch, as

@@ -15,6 +15,7 @@ use slipstone_engine::inkling2;
 use slipstone_engine::inkling2::metal::{msl as ink_msl, msl_dflash2, msl_dspark, msl_vision};
 use slipstone_engine::kernel_audit::{audit_msl_source, audit_ptx_source};
 use slipstone_engine::nanbeige;
+use slipstone_engine::nemochonk;
 use slipstone_engine::qwen4;
 use slipstone_engine::recurloop;
 
@@ -83,6 +84,11 @@ fn all_msl_modules_pass_static_invariants_and_entry_parity() {
             qwen4::msl::SOURCE,
             qwen4::msl::ENTRIES,
         ),
+        (
+            "nemochonk::msl::SOURCE",
+            nemochonk::msl::SOURCE,
+            nemochonk::msl::ENTRIES,
+        ),
     ];
 
     let mut total_kernels = 0_usize;
@@ -96,8 +102,8 @@ fn all_msl_modules_pass_static_invariants_and_entry_parity() {
         total_kernels = total_kernels.saturating_add(rep.entries.len());
     }
     assert!(
-        total_kernels >= 160,
-        "expected >= 160 audited MSL kernels across all 13 libraries, found {total_kernels}"
+        total_kernels >= 180,
+        "expected >= 180 audited MSL kernels across all 14 libraries, found {total_kernels}"
     );
 }
 
@@ -156,6 +162,11 @@ fn all_ptx_modules_pass_static_invariants_and_entry_parity() {
             "qwen4::ptx_moe::TEXT",
             qwen4::ptx_moe::TEXT.to_str().unwrap(),
             qwen4::ptx_moe::ENTRIES,
+        ),
+        (
+            "nemochonk::ptx::TEXT",
+            nemochonk::ptx::TEXT.to_str().unwrap(),
+            nemochonk::ptx::ENTRIES,
         ),
     ];
     let mut total_kernels = 0_usize;
@@ -217,8 +228,8 @@ fn all_ptx_modules_pass_static_invariants_and_entry_parity() {
         total_kernels = total_kernels.saturating_add(rep.entries.len());
     }
     assert!(
-        total_kernels >= 250,
-        "expected >= 250 audited PTX kernels across all 21 modules, found {total_kernels}"
+        total_kernels >= 270,
+        "expected >= 270 audited PTX kernels across all 22 modules, found {total_kernels}"
     );
 }
 
@@ -273,6 +284,8 @@ fn kernel_manifest_covers_every_msl_and_ptx_file_in_engine() {
         "src/nanbeige/msl.rs",
         "src/nanbeige/ptx_ops.rs",
         "src/nanbeige/ptx_quant.rs",
+        "src/nemochonk/msl.rs",
+        "src/nemochonk/ptx.rs",
         "src/qwen4/msl.rs",
         "src/qwen4/ptx_moe.rs",
         "src/qwen4/ptx_ops.rs",

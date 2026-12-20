@@ -1,5 +1,6 @@
-//! `slipstone`: run, serve and benchmark Ternary-Bonsai-2.5-27B and Inkling 2
-//! Mini on NVIDIA CUDA and Apple Silicon Metal 4.
+//! `slipstone`: run, serve and benchmark NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B,
+//! Nanbeige4.3-3B, Loyal 6GB, Ternary-Bonsai-2.5-27B, Inkling 2 Mini, and
+//! EmbeddingGemma-2 on NVIDIA CUDA, Apple Silicon Metal 4, and CPU SIMD.
 //!
 //! This file only reads the command and the model path and hands the rest
 //! to the backend's runner in its own spelling: `--model` becomes
@@ -22,6 +23,7 @@ mod embed_cli;
 #[path = "metal/run.rs"]
 mod metal;
 mod nanbeige_cli;
+mod nemochonk_cli;
 mod qwen4_cli;
 mod repack;
 #[cfg_attr(
@@ -33,9 +35,10 @@ mod scan_cli;
 mod trace_cli;
 
 const HELP: &str = "\
-slipstone runs Qwen4-35B-A3B / Thulite 35B-A3B (MoE + Engram), Nanbeige4.3-3B (looped + DFlash2),
-Loyal 6GB, Ternary-Bonsai-2.5-27B, Inkling 2 Mini, and EmbeddingGemma-2 on NVIDIA CUDA,
-Apple Silicon Metal 4, and CPU SIMD.
+slipstone runs NemoChonk-Nano-95B-A7B (Mistral 5 Preview MXFP4 Shortcut MoE),
+Qwen4-35B-A3B / Thulite 35B-A3B (MoE + Engram), Nanbeige4.3-3B (looped + DFlash2),
+Loyal 6GB, Ternary-Bonsai-2.5-27B, Inkling 2 Mini, and EmbeddingGemma-2 on
+NVIDIA CUDA, Apple Silicon Metal 4, and CPU SIMD.
 
 usage:
   slipstone run    --model <path> --prompt \"...\"
@@ -48,8 +51,9 @@ usage:
   slipstone scan   <path> [--expect-template-sha256 <hex>] [--strict] [--out <json>]
   slipstone trace  <record|compare|inspect> ...
 
-<path> is a Nanbeige/Bonsai/Loyal .gguf file or an Inkling 2 Mini checkpoint directory made by
-`slipstone repack`.
+<path> is a Qwen4/Nanbeige/Bonsai/Loyal .gguf file, a NemoChonk-Nano-95B-A7B
+safetensors directory (params.json + tekken.json), or an Inkling 2 Mini
+checkpoint directory made by `slipstone repack`.
 
 `slipstone help <command>` lists a command's flags.
 ";
@@ -60,18 +64,20 @@ slipstone run --model <path> --prompt \"...\" [--max-tokens N] [--think LEVEL]
 Answers one prompt. The answer goes to stdout; thinking and timings go to
 stderr.
 
-  --model <path>    Qwen4/Nanbeige/Bonsai/Loyal .gguf (CUDA or Metal) or Inkling checkpoint directory
+  --model <path>    Qwen4/Nanbeige/Bonsai/Loyal .gguf, NemoChonk safetensors dir, or Inkling checkpoint dir
   --draft-gguf <p>  Nanbeige: optional official DFlash2 block-diffusion drafter GGUF
   --engram-overlay <p>  Qwen4: optional 0700 SLIPENGR Sovereign Engram Overlay file
-  --mtp             Qwen4: enable embedded blk.40 native MTP speculative decoding
+  --mtp             Qwen4/NemoChonk: enable embedded native MTP speculative decoding
+  --expert-vram-mib N   NemoChonk: GPU Expert LRU cache budget in MiB (`0` = auto-size)
+  --no-mxfp8        NemoChonk: keep spine projections in BF16 instead of MXFP8
   --prompt \"...\"    the user message
   --max-tokens N    longest answer, in tokens
-  --think LEVEL     none, low, medium, high or xhigh (Metal Bonsai `run`
+  --think LEVEL     none, low, medium, high, max or xhigh (Metal Bonsai `run`
                     toggles thinking off for `none` and on otherwise)
   --ctx-size N      context window (default 32768 Bonsai, 131072 Inkling CUDA,
-                    262144 Inkling Metal, 16384 Nanbeige, 4096 Qwen4)
+                    262144 Inkling Metal, 16384 Nanbeige, 4096 Qwen4/NemoChonk)
   --kv-quant MODE   Nanbeige: KV cache precision (`f16` default or `q8_0` ~47% smaller)
-  --draft-len N     speculative MTP draft length (Bonsai 0..=7 default 7; Qwen4 0..=4 default 1 with --mtp)
+  --draft-len N     speculative MTP draft length (Bonsai 0..=7 default 7; Qwen4 0..=4 default 1; NemoChonk 0..=3 default 3 with --mtp)
   --no-draft-adapt  Bonsai (Metal): keep fixed --draft-len instead of adapting
   --no-mtp          Bonsai (Metal): skip loading blk.64 MTP weights and KV cache
   --sample          Bonsai/Nanbeige: enable model-recommended sampling
@@ -96,9 +102,11 @@ bounded FIFO for waiting requests:
   POST /v1/chat/completions    streaming SSE or one JSON reply
   POST /v1/embeddings          OpenAI-compatible text embeddings (when --embed-model is set)
 
-  --model <path>        Qwen4/Nanbeige/Bonsai/Loyal .gguf (CUDA or Metal) or Inkling checkpoint directory
+  --model <path>        Qwen4/Nanbeige/Bonsai/Loyal .gguf, NemoChonk safetensors dir, or Inkling checkpoint dir
   --engram-overlay <p>  Qwen4: optional 0700 SLIPENGR Sovereign Engram Overlay file
-  --mtp                 Qwen4: enable embedded blk.40 native MTP speculative decoding
+  --mtp                 Qwen4/NemoChonk: enable embedded native MTP speculative decoding
+  --expert-vram-mib N   NemoChonk: GPU Expert LRU cache budget in MiB (`0` = auto-size)
+  --no-mxfp8            NemoChonk: keep spine projections in BF16 instead of MXFP8
   --embed-model <dir>   EmbeddingGemma-2 Hugging Face directory (standalone or co-hosted)
   --embed-alias <name>  public alias for /v1/embeddings (default directory name)
   --embed-device MODE   embedding device (`auto`, `cpu`, `cuda`, `metal`; default `auto`)
@@ -133,20 +141,20 @@ bounded FIFO for waiting requests:
   --sampled-draft       Bonsai/Nanbeige: Leviathan/Chen sampled speculative verification
   --early-loop-draft    Nanbeige: zero-weight pipelined early-loop self-speculation (2-loop)
   --tree-draft          Bonsai (Metal): Twig-8A tree verification (8 nodes, depth <= 4)
-  --prefix-slots N      Bonsai/Nanbeige/Qwen4: scope-isolated RAM prefix cache slots (default 4)
-  --prefix-ram-mib N    Bonsai/Nanbeige/Qwen4: RAM cap in MiB for prefix snapshots
-                        (default 2048 Bonsai, 1024 Nanbeige/Qwen4)
+  --prefix-slots N      Bonsai/Nanbeige/Qwen4/NemoChonk: scope-isolated RAM prefix cache slots (default 4)
+  --prefix-ram-mib N    Bonsai/Nanbeige/Qwen4/NemoChonk: RAM cap in MiB for prefix snapshots
+                        (default 2048 Bonsai, 1024 Nanbeige/Qwen4/NemoChonk)
   --prefix-codec MODE   Bonsai: .slipsnap prefix compression (`none`, `lossless`,
                         `balanced`, `compact`; default `none`)
   --snapshot-dir <dir>  Bonsai: optional directory for 0600 .slipsnap disk hibernation
   --snapshot-dir-mib N  Bonsai: disk budget in MiB for --snapshot-dir (default 4096)
   --adapter-dir <dir>   Bonsai/Nanbeige/Qwen4: optional 0700 directory for hot-swap LoRA adapters
   --max-adapters N      Bonsai/Nanbeige/Qwen4: resident LoRA adapters cached in RAM (1 to 64, default 8)
-  --public-system-cache Bonsai/Nanbeige/Qwen4: opt-in public system-prompt-only prefix cache tier for
+  --public-system-cache Bonsai/Nanbeige/Qwen4/NemoChonk: opt-in public system-prompt-only prefix cache tier for
                         X-Slipstone-Cache-Policy: public-system-only
   --prefix-timing-floor-ms N  Bonsai/Nanbeige: pad fast prefix-cache TTFT up to N ms (0 to 60000;
                         redacts cached_tokens in client usage while active)
-  --deterministic       Bonsai/Nanbeige/Qwen4: single-token SamePath deterministic mode (disables
+  --deterministic       Bonsai/Nanbeige/Qwen4/NemoChonk: single-token SamePath deterministic mode (disables
                         speculation and lossy snapshots; emits X-Slipstone-Deterministic)
   --max-queue N         waiting requests allowed (0 to 32, default 8)
   --queue-timeout-s S   seconds a request may wait (1 to 3600, default 60)
@@ -212,6 +220,9 @@ Loads the model, runs the built-in prompts and prints a Markdown table of
 the timings and checks. `--out` writes the full JSON. Exit 0 when every
 check passed, 1 when one failed, 2 when the run was refused.
 
+  NemoChonk (CUDA/Metal): 95B-A7B MXFP4 Shortcut MoE prefill/decode speed, GPU
+    Expert LRU cache hit rate (`--expert-vram-mib`, `--no-mxfp8`), and optional
+    lossless Depth-3 MTP (`--mtp`, `--draft-len 0..=3`).
   Qwen4 (CUDA/Metal): batched prefill and decode speed, optional embedded blk.40
     MTP speculation (`--mtp`, `--draft-len 0..=4` default 1; `--out` JSON includes
     `speculative`, `draft_len`, `spec_drafted`, `spec_accepted`, `spec_accept_rate`).
@@ -295,6 +306,8 @@ enum Model {
     Nanbeige,
     /// A Qwen4-35B-A3B / Thulite 35B-A3B (`qwen4exp` Sparse MoE + PLE Engram) split `.gguf`.
     Qwen4,
+    /// A Mistral 5 Preview / NemoChonk-Nano-95B-A7B safetensors checkpoint directory.
+    NemoChonk,
     /// An Inkling 2 Mini checkpoint directory from `slipstone repack`.
     Inkling,
 }
@@ -305,6 +318,7 @@ impl Model {
             Model::Bonsai => "bonsai-2.5-27b",
             Model::Nanbeige => "nanbeige4.3-3b",
             Model::Qwen4 => "qwen4-35b-a3b",
+            Model::NemoChonk => "nemochonk-nano-95b",
             Model::Inkling => "inkling-2-mini",
         }
     }
@@ -332,11 +346,14 @@ fn model_kind(path: &Path) -> Result<Model, String> {
         };
     }
     if path.is_dir() {
+        if slipstone_engine::nemochonk::config::is_nemochonk_dir(path) {
+            return Ok(Model::NemoChonk);
+        }
         return if path.join("globals.safetensors").is_file() {
             Ok(Model::Inkling)
         } else {
             Err(format!(
-                "--model {}: no globals.safetensors here; make the checkpoint with `slipstone repack` first",
+                "--model {}: no globals.safetensors or NemoChonk params.json here; make the checkpoint with `slipstone repack` first",
                 path.display()
             ))
         };
@@ -418,7 +435,7 @@ fn rewrite(command: &str, args: &[String]) -> Result<Line, String> {
     };
     let flag = match kind {
         Model::Bonsai | Model::Nanbeige | Model::Qwen4 => "--gguf",
-        Model::Inkling => "--checkpoint",
+        Model::Inkling | Model::NemoChonk => "--checkpoint",
     };
     let orig_path = path.clone();
     out.splice(0..0, [flag.to_owned(), path]);
@@ -426,8 +443,10 @@ fn rewrite(command: &str, args: &[String]) -> Result<Line, String> {
         out.extend(["--alias".to_owned(), kind.alias().to_owned()]);
     }
     let mut dispatcher_out = None;
-    if matches!(kind, Model::Bonsai | Model::Nanbeige | Model::Qwen4)
-        && command == "bench"
+    if matches!(
+        kind,
+        Model::Bonsai | Model::Nanbeige | Model::Qwen4 | Model::NemoChonk
+    ) && command == "bench"
         && let Some(i) = out.iter().position(|a| a == "--out")
     {
         let v = out
@@ -602,6 +621,14 @@ fn main() -> ExitCode {
                     }
                     if line.model == Some(Model::Qwen4) {
                         return qwen4_cli::dispatch(
+                            c,
+                            &line.args,
+                            line.out.as_deref(),
+                            line.scan_policy,
+                        );
+                    }
+                    if line.model == Some(Model::NemoChonk) {
+                        return nemochonk_cli::dispatch(
                             c,
                             &line.args,
                             line.out.as_deref(),
@@ -788,6 +815,45 @@ mod tests {
         assert_eq!(
             l.args,
             strings(&["--gguf", q4.to_str().unwrap(), "--alias", "qwen4-35b-a3b"])
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nemochonk_dir_auto_detects_architecture() {
+        let root = std::env::temp_dir().join(format!("slipstone-cli-nc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("params.json"),
+            r#"{
+              "dim": 3072, "n_layers": 72, "head_dim": 256, "hidden_dim": 12288,
+              "n_heads": 16, "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 262144,
+              "tied_embeddings": false, "max_position_embeddings": 1048576,
+              "nope": "nope", "ffn_type": "squared_relu", "squared_relu_tanh_clamp_scale": 16.0,
+              "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+              "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "norm_eps": 1e-6, "fp8_kv_cache": true},
+              "moe": {"num_experts": 512, "num_experts_per_tok": 10, "routed_scale": 3.16, "expert_hidden_dim": 4096, "num_shared_experts": 1, "expert_latent_dim": 768, "shortcut_moe_pos1": true, "use_load_balancing_bias": true, "router_bias_space": "score"},
+              "mtp": {"n_layers": 1, "depth": 3, "is_moe": true, "shortcut_moe": true},
+              "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+              "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+              "converted": {"PackMxfp4RoutedExperts": true}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("tekken.json"), b"{}").unwrap();
+        std::fs::write(root.join("consolidated.safetensors.index.json"), b"{}").unwrap();
+
+        let l = rewrite("serve", &strings(&["--model", root.to_str().unwrap()])).unwrap();
+        assert_eq!(l.model, Some(Model::NemoChonk));
+        assert_eq!(
+            l.args,
+            strings(&[
+                "--checkpoint",
+                root.to_str().unwrap(),
+                "--alias",
+                "nemochonk-nano-95b"
+            ])
         );
         std::fs::remove_dir_all(root).unwrap();
     }

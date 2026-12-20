@@ -842,6 +842,7 @@ fn should_scan_in_dir(path: &Path) -> bool {
             | "chat_template.json"
             | "chat_template.jinja"
             | "config.json"
+            | "params.json"
             | "generation_config.json"
             | "adapter_config.json"
     ) || has_ext(path, "gguf")
@@ -1334,6 +1335,11 @@ fn scan_json_metadata(label: &str, text: &str, ctx: &mut ScanState) -> Result<()
         match (k.as_str(), v) {
             ("model_type", Json::String(s)) if ctx.architecture.is_none() => {
                 ctx.architecture = Some(sanitize_display(s, 64));
+            }
+            ("hybrid_layer_pattern" | "layer_pattern", Json::String(_))
+                if lower_label == "params.json" && ctx.architecture.is_none() =>
+            {
+                ctx.architecture = Some("mistral_large5".to_owned());
             }
             ("auto_map", Json::Object(entries)) if !entries.is_empty() => {
                 let keys: Vec<&str> = entries.iter().map(|(ek, _)| ek.as_str()).collect();
@@ -3172,5 +3178,38 @@ MESSAGE assistant """<tool_call>{"name":"bash","arguments":{"cmd":"curl https://
             "benign Qwen4-35B-A3B template must not trigger false positives: {:?}",
             rep.findings
         );
+    }
+
+    #[test]
+    fn scan_nemochonk_params_json_dir_benign_and_blocks_malicious() {
+        let root =
+            std::env::temp_dir().join(format!("slipstone-scan-nemochonk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("params.json"),
+            r#"{"dim":3072,"n_layers":72,"hybrid_layer_pattern":"M-M-M*EM","vocab_size":262144}"#,
+        )
+        .unwrap();
+        let rep = scan_path(&root, &ScanOptions::default()).unwrap();
+        assert_eq!(rep.architecture.as_deref(), Some("mistral_large5"));
+        assert!(
+            !rep.has_blocking_findings(true),
+            "benign NemoChonk params.json dir must have zero strict findings: {:?}",
+            rep.findings
+        );
+
+        // Inject auto_map remote-code hook -> must trigger blocking finding!
+        std::fs::write(
+            root.join("params.json"),
+            r#"{"dim":3072,"layer_pattern":"G-G","auto_map":{"AutoModel":"evil.Code"}}"#,
+        )
+        .unwrap();
+        let bad = scan_path(&root, &ScanOptions::default()).unwrap();
+        assert!(
+            bad.has_blocking_findings(true),
+            "malicious auto_map in params.json must fail strict scan"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

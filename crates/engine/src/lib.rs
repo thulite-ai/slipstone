@@ -49,6 +49,7 @@ pub mod limits;
 pub mod loader;
 pub mod lora;
 pub mod nanbeige;
+pub mod nemochonk;
 pub mod param;
 pub mod qwen4;
 pub mod recurloop;

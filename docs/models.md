@@ -25,6 +25,7 @@ curl -fL --retry 3 -o models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
 
 | Artifact | Upstream repo | Filename / folder | Download | Disk after repack | Required? |
 |---|---|---|---:|---:|---|
+| **NemoChonk-Nano-95B-A7B** (safetensors dir, `mistral_large5`) | `mistralai/NemoChonk-Nano-95B-A7B-Preview` | `params.json`, `tekken.json`, `consolidated.safetensors.index.json` + shards | `58.94 GiB` | `58.94 GiB` (direct; MXFP4 experts cached in GPU LRU) | Live CUDA 16 GB verified; Metal 4 CPU-oracle parity verified |
 | **Qwen4-35B-A3B** (split GGUF, `qwen4exp`) | `unsloth/Qwen4-35B-A3B-GGUF` | `UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf` (+ shard 2) | `22.7 GiB` | `22.7 GiB` (direct; PLE streamed via `pread`) | CUDA & Apple Metal 4 verified live |
 | **Ternary-Bonsai-2.5-27B** (MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` | `5.8 GiB` | `5.8 GiB` (direct) | CUDA / Metal 4 Bonsai |
 | **Ternary-Bonsai-2.5-27B** (no MTP) | `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` | `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` | `5.6 GiB` | `5.6 GiB` (direct) | Optional (CUDA / Metal 4 non-MTP) |
@@ -36,6 +37,32 @@ curl -fL --retry 3 -o models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf \
 | **DFlash2** drafter (Metal 4) | `grant-ai/Inkling-2-Mini-EXL3` | `dflash2/*` (3 files) | `~284 MiB` | `~284 MiB` | Optional (Inkling Metal) |
 | **Vision tower** (`mmproj`) | `unsloth/Inkling-2-Mini-GGUF` | `mmproj-BF16.gguf` | `612 MiB` | `612 MiB` | Optional (Inkling vision) |
 | **EmbeddingGemma-2** (text encoder) | `google/embeddinggemma-2` | Full repo (`config.json`, `tokenizer.json`, `model.safetensors`) | `~1.5 GiB` | `~1.5 GiB` (direct) | Optional (`slipstone embed` / `--embed-model`) |
+
+---
+
+## 0a. NemoChonk-Nano-95B-A7B (`Mistral 5 Preview`, NVIDIA CUDA and Apple Metal 4)
+
+`NemoChonk-Nano-95B-A7B` (`95.2B` total / `7B` active parameters, *Mistral 5 Ecosystem Open-Weight License*) loads directly from its sharded safetensors directory (`params.json` + `tekken.json` + `consolidated.safetensors.index.json` + shards, opened with `O_NOFOLLOW` fail-closed validation — use `hf download --local-dir` so files are regular files, not symlinks). Token embeddings (`262,144 × 3,072` BF16) stay on disk/OS page cache (`0` GPU VRAM), the non-routed spine quantizes in parallel on CPU to **MXFP8** (`~6.85 GiB`), and routed **MXFP4** experts (`3.1875 MiB` each) stream on demand through an auto-sized bounded GPU **Expert LRU Cache** (`2,003` resident slots on a 16 GB RTX 5070 Ti: `85.25 s` load, **`9.42 tok/s`** decode, **`7.47 tok/s`** prefill, `65.4%` VRAM LRU hit rate). Both NVIDIA CUDA PTX (20 kernels) and Apple Silicon Metal 4 MSL (20 kernels) pass full CPU-reference numerical parity (`< 5e-4`) and bit-exact GPU `snapshot()`/`rewind()` verification.
+
+```sh
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir models/nemochonk-nano-95b
+
+# Verify checkpoint metadata before loading
+slipstone scan --strict models/nemochonk-nano-95b
+
+# Serve on 16 GB NVIDIA CUDA or Apple Silicon Metal 4
+slipstone serve \
+  --model models/nemochonk-nano-95b \
+  --ctx-size 4096 --prefix-slots 4
+```
+
+Optional NemoChonk flags (`run`, `serve`, `bench` across CUDA and Metal 4):
+- `--expert-vram-mib <N>` (default `0` = auto-size from free VRAM / `recommendedMaxWorkingSetSize`): explicit MiB budget for the bounded GPU MXFP4 Expert LRU cache.
+- `--no-mxfp8`: keeps non-routed spine projections in BF16 instead of MXFP8 (`~9.6 GiB` spine; useful on >=24 GB GPUs).
+- `--mtp` and `--draft-len <0..=3>` (default off; `3` when `--mtp` is set): enables opt-in lossless Depth-3 MoE+SDSA MTP greedy verification (`mtp_layers.0`). Currently verifies drafts sequentially via `B = 1` trunk passes for 100% bit-exact greedy parity — single-token decode speedup awaits batched `B = K+1` verification in a future release, so leave `--mtp` off for maximum speed today.
+- `--prefix-slots <N>` (default `4`), `--prefix-ram-mib <N>` (default `1024`), and `--public-system-cache` (`serve` only): scope-isolated RAM prefix snapshot cache (`X-Slipstone-Scope`, `X-Slipstone-Cache-Policy`).
+- `--deterministic`: forces greedy single-token `SamePath` execution (`X-Slipstone-Deterministic: tier=family`).
+- `--scan-policy <off|warn|strict>`: runs `slipstone scan` on `params.json` before loading weights.
 
 ---
 

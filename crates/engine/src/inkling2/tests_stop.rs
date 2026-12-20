@@ -54,6 +54,7 @@ impl Model for Script {
     fn render_turn(&self, turn: &Turn) -> Result<String, HttpError> {
         match self.dialect {
             PromptDialect::Qwen35 => Ok("<|im_start|>assistant\n<think>\n".to_owned()),
+            PromptDialect::MistralV15 => Ok("<s>[INST]hi[/INST]".to_owned()),
             PromptDialect::Inkling2 => turn.render(),
         }
     }

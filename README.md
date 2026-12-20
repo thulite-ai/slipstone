@@ -2,7 +2,7 @@
 
 **slipstone** is a standalone GPU inference engine written in pure Rust for **NVIDIA CUDA** (Linux x86_64, `sm_80+`, driver CUDA 11.8+) and **Apple Silicon Metal 4** (macOS arm64). One `cargo build --release` produces a single binary with zero crates.io dependencies, zero `build.rs` scripts, no Python runtime, no C/C++ wrapper, and no CUDA toolkit or Xcode project.
 
-`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/models`, `/v1/stats`, and `/health`) with per-request sampling, bounded `logprobs` (`top_logprobs: 0..=20` across Qwen4-35B-A3B, Bonsai, Loyal 6GB, Nanbeige4.3-3B, and Inkling 2 Mini on CUDA & Metal 4), token-ID control framing, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, standalone or co-hosted packed-varlen GPU `EmbeddingGemma-2` embeddings (CUDA Tensor Core & Metal 4 MPP BF16 GEMM, Matryoshka `dimensions`, `float`/`base64`), a bounded FIFO queue with client disconnect cancellation (between prefill chunks on Metal and Nanbeige and between decode steps), prefix-preserving inline `<think>` multi-turn & post-generation full-turn KV/GDN prefix caching with optional `.slipsnap` (`SinkState` + `KVTC`) compression, disk hibernation (`--snapshot-dir`), `X-Slipstone-Scope` isolation, SafeKV cache policies (`X-Slipstone-Cache-Policy`, `--public-system-cache`, `--prefix-timing-floor-ms`), per-request hot-swap LoRA adapters (`X-Slipstone-Adapter`, `--adapter-dir`), opt-in zero-weight pipelined early-loop self-speculation (`--early-loop-draft` on 2-loop Nanbeige), `--deterministic` (`SamePath`) serving on Qwen4-35B-A3B, Bonsai, Loyal 6GB, and Nanbeige4.3-3B, opt-in supply-chain metadata scanning (`slipstone scan`, `--scan-policy`), opt-in token-ID session resume (`--max-sessions`) with optional watermark soft context rollover (`--soft-reset-watermark`, `--soft-reset-keep-tail`), `X-Slipstone-Usage` metering headers, optional off-by-default `x402` v2 payment middleware (`--x402-*`), and graceful `SIGINT`/`SIGTERM` shutdown.
+`slipstone serve` exposes a local OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/models`, `/v1/stats`, and `/health`) with per-request sampling, bounded `logprobs` (`top_logprobs: 0..=20` across NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B, Bonsai, Loyal 6GB, Nanbeige4.3-3B, and Inkling 2 Mini on CUDA & Metal 4), token-ID control framing, UTF-8 streaming `stop` sequences, grammar-constrained JSON Schema decoding, function tool calling, standalone or co-hosted packed-varlen GPU `EmbeddingGemma-2` embeddings (CUDA Tensor Core & Metal 4 MPP BF16 GEMM, Matryoshka `dimensions`, `float`/`base64`), a bounded FIFO queue with client disconnect cancellation (between prefill chunks on Metal and Nanbeige and between decode steps), prefix-preserving inline `<think>` multi-turn & post-generation full-turn KV/GDN prefix caching with optional `.slipsnap` (`SinkState` + `KVTC`) compression, disk hibernation (`--snapshot-dir`), `X-Slipstone-Scope` isolation, SafeKV cache policies (`X-Slipstone-Cache-Policy`, `--public-system-cache`, `--prefix-timing-floor-ms`), per-request hot-swap LoRA adapters (`X-Slipstone-Adapter`, `--adapter-dir`), opt-in zero-weight pipelined early-loop self-speculation (`--early-loop-draft` on 2-loop Nanbeige), `--deterministic` (`SamePath`) serving on NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B, Bonsai, Loyal 6GB, and Nanbeige4.3-3B, opt-in supply-chain metadata scanning (`slipstone scan`, `--scan-policy`), opt-in token-ID session resume (`--max-sessions`) with optional watermark soft context rollover (`--soft-reset-watermark`, `--soft-reset-keep-tail`), `X-Slipstone-Usage` metering headers, optional off-by-default `x402` v2 payment middleware (`--x402-*`), and graceful `SIGINT`/`SIGTERM` shutdown.
 
 ## 1. Install and verify (no GPU required)
 
@@ -49,6 +49,7 @@ Exits `0` when a supported NVIDIA (`sm_80+`) or Apple Metal 4 GPU is usable, or 
 
 | Model | Backends | Download | Disk | Recommended `--ctx-size` | Measured memory |
 |---|---|---:|---:|---:|---:|
+| **NemoChonk-Nano-95B-A7B** (Mistral 5 Preview, MXFP4 Shortcut LatentMoE + Gated DeltaProduct `H=3` + NoPE MQA-1 DSA + Wide Residual) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `58.94 GiB` sharded safetensors (`params.json` + `tekken.json`) | `58.94 GiB` (direct; MXFP4 experts streamed via GPU LRU) | `4096` `run`/`bench`, `16384` `serve` (`1024` measured live on 16 GB CUDA) | `~6.85 GiB` MXFP8 spine + auto-sized GPU MXFP4 Expert LRU (`2,003` slots / `~6.4 GiB` on 16 GB RTX 5070 Ti: **`9.42 tok/s`** decode, **`7.47 tok/s`** prefill, `65.4%` LRU hit rate); Metal 4 parity-verified vs CPU oracle |
 | **Qwen4-35B-A3B** (Alibaba Cloud, hybrid GDN + QSA Sparse MoE + zero-VRAM PLE Engram) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `22.7 GiB` split GGUF (`UD-IQ2_XS`, 2 shards) | `22.7 GiB` (direct) | `2048`–`4096` measured (`serve` default `16384`; `blk.1` PLE streamed via host `pread`, `0` VRAM) | `11.60 GiB` trunk / `12.05 GiB` `--mtp` CUDA (`91.1` / `105.8 tok/s`, `163–174 tok/s` prefill RTX 5070 Ti); `11.72 GiB` / `12.43 GiB` Metal 4 (`32.0–32.2 tok/s` trunk, `35.2–41.7 tok/s` prefill Apple M6) |
 | **Ternary-Bonsai-2.5-27B** (Prism ML, Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.8 GiB` GGUF | `5.8 GiB` | `262144` CUDA / `65536` Metal | `13.46 GiB` CUDA (262K) / `7.36 GiB` Metal GPU buffers (64K, MTP) |
 | **Loyal 6GB** (LoyalAI, `TQ1_0` + `explicit-post` Gated DeltaNet) | NVIDIA CUDA (`sm_80+`) & Apple Metal 4 | `5.74 GiB` GGUF (`6.16 GB`) | `5.74 GiB` | `4096` measured (`18.0 KiB/tok` KV) | `6.26 GiB` (640 ctx) / `6.32 GiB` (4K ctx) CUDA / `6.16 GiB` Metal GPU buffers (4K ctx) |
@@ -62,6 +63,21 @@ See [docs/models.md](docs/models.md) for `hf` installation, `curl` alternatives,
 ---
 
 ## 3. Start a server and send your first request
+
+### NemoChonk-Nano-95B-A7B (`Mistral 5 Preview`, MXFP4 Shortcut MoE on 16 GB CUDA or Apple Metal 4)
+
+```sh
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir models/nemochonk-nano-95b
+
+# Auto-detects params.json + tekken.json + consolidated.safetensors.index.json;
+# streams 262K token embeddings via host pread (0 GPU VRAM), loads the spine in MXFP8
+# (~6.85 GiB), and auto-sizes a bounded GPU MXFP4 Expert LRU cache (2,003 slots on 16 GB CUDA)
+# with async PCIe DMA overlapped behind GDP/SDSA execution (~9.42 tok/s decode on RTX 5070 Ti).
+# Optional: --expert-vram-mib <N>, --no-mxfp8, --mtp (lossless sequential-verify Depth-3 MTP).
+./target/release/slipstone serve \
+  --model models/nemochonk-nano-95b \
+  --ctx-size 4096 --prefix-slots 4
+```
 
 ### Qwen4-35B-A3B (hybrid GDN + QSA Sparse MoE + zero-VRAM PLE Engram, CUDA or Metal 4)
 

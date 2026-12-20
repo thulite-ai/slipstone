@@ -22,6 +22,8 @@ Always size `--ctx-size` to your available memory. CUDA `serve` and Inkling Meta
 
 | Model | Backend | `--ctx-size` | Extras | Observed memory | Tested hardware |
 |---|---|---:|---|---:|---|
+| **NemoChonk-Nano-95B-A7B** (`58.94 GiB` safetensors, `mistral_large5`) | CUDA (`MXFP8` spine + `MXFP4` GPU Expert LRU + `0`-VRAM `pread` embeddings) | `1,024` measured (`serve` default `16,384`) | `2,003`-slot auto-sized VRAM Expert LRU + async PCIe DMA (`--expert-vram-mib 0`) | **`~6.85 GiB`** spine + **`~6.4 GiB`** Expert LRU (`~13.8 GiB` total on 16 GB card) | RTX 5070 Ti 16 GB (`9.42 tok/s` decode, `7.47 tok/s` prefill, `65.4%` LRU hit rate, `85.25 s` load) |
+| **NemoChonk-Nano-95B-A7B** (`58.94 GiB` safetensors, `mistral_large5`) | Metal 4 (`MXFP8` spine + unified-memory `MXFP4` Expert LRU) | `4,096` / `16,384` | Bounded unified-memory Expert LRU (`--expert-vram-mib 0` auto-sizes from working set) | Scales to `recommendedMaxWorkingSetSize` (`~6.85 GiB` spine + LRU) | Apple M6 Mac mini 32 GiB (all 20 MSL kernels parity-verified `< 5e-4` vs CPU oracle + bit-exact `snapshot()`/`rewind()`) |
 | **Qwen4-35B-A3B** (`UD-IQ2_XS` split GGUF, `qwen4exp`) | CUDA (`f16` QSA KV + `0`-VRAM `pread` PLE) | `2,048` (`serve` default `16,384`) | Arena-packed Sparse MoE trunk; live `--mtp` (`blk.40` `+464 MiB`) + `--prefix-slots 4` | **`11.60 GiB`** trunk (`11,879 MiB`) / **`12.05 GiB`** with `--mtp` (`12,344 MiB`) | RTX 5070 Ti 16 GB (`163–174 tok/s` prefill, `91.1` trunk / `105.8 tok/s` `--mtp d=1`) |
 | **Qwen4-35B-A3B** (`UD-IQ2_XS` split GGUF, `qwen4exp`) | Metal 4 (`f16` QSA KV + `0`-VRAM `pread` PLE) | `2,048` (`serve` default `16,384`) | Bit-exact batched quantized prefill; live `--mtp` (`blk.40` `+722 MiB`) + `--prefix-slots 4` | **`11.72 GiB`** trunk (`12,003 MiB`) / **`12.43 GiB`** with `--mtp` (`12,726 MiB`) | Apple M6 Mac mini 32 GiB (`35.2–41.7 tok/s` prefill, `32.0–32.2` trunk / `30.6 tok/s` `--mtp d=1`) |
 | **Ternary-Bonsai-2.5-27B** | CUDA (`q4_0` KV) | `262,144` | MTP `d=7`, `--prefix-slots 4` | **`13.46 GiB`** peak VRAM (`13,783 MiB`) | RTX 5070 Ti 16 GB, driver `620.85.02` |
@@ -50,10 +52,10 @@ In `0.4.0` on Apple M6, Metal 4 MPP Flash-SDPA and opt-in `--tree-draft` (`Twig`
 
 ### CLI default context windows (when `--ctx-size` is omitted)
 
-| Command | Qwen4-35B-A3B (CUDA / Metal 4) | Bonsai (CUDA) | Bonsai (Metal 4) | Inkling (CUDA) | Inkling (Metal 4) |
-|---|---:|---:|---:|---:|---:|
-| `slipstone serve` | `16,384` | `262,144` | `65,536` | `262,144` | `262,144` |
-| `slipstone run` | `4,096` | `32,768` | `32,768` | `131,072` | `262,144` |
-| `slipstone bench` | `4,096` | `262,144` | `32,768` | `131,072` | `262,144` |
+| Command | NemoChonk-Nano-95B (CUDA / Metal 4) | Qwen4-35B-A3B (CUDA / Metal 4) | Bonsai (CUDA) | Bonsai (Metal 4) | Inkling (CUDA) | Inkling (Metal 4) |
+|---|---:|---:|---:|---:|---:|---:|
+| `slipstone serve` | `16,384` | `16,384` | `262,144` | `65,536` | `262,144` | `262,144` |
+| `slipstone run` | `4,096` | `4,096` | `32,768` | `32,768` | `131,072` | `262,144` |
+| `slipstone bench` | `4,096` | `4,096` | `262,144` | `32,768` | `131,072` | `262,144` |
 
 See [docs/benchmarks.md](benchmarks.md) for full throughput, prefill, needle, and prefix-cache numbers.
