@@ -589,11 +589,6 @@ impl Qwen4MetalEngine {
         compute_digest: bool,
     ) -> Result<Self, Refusal> {
         let split = SplitGguf::open(gguf_path)?;
-        let model_fingerprint = if compute_digest {
-            Some(split.fingerprint_sha256()?)
-        } else {
-            None
-        };
         let cfg = Qwen4Config::from_split_gguf(&split)?;
         if ctx_limit == 0 || ctx_limit > cfg.context_length {
             return Err(bad(format!(
@@ -601,6 +596,11 @@ impl Qwen4MetalEngine {
                 cfg.context_length
             )));
         }
+        let model_fingerprint = if compute_digest {
+            Some(split.fingerprint_sha256()?)
+        } else {
+            None
+        };
 
         let lib = dev.library(msl::SOURCE, (3, 2))?;
         let mut pipes = Vec::with_capacity(msl::ENTRIES.len());
@@ -871,7 +871,10 @@ impl Qwen4MetalEngine {
         let k_used = cfg.expert_used_count.max(1);
         let exp_ffn = cfg.expert_ffn_dim.max(1);
         let sh_ffn = cfg.shared_expert_ffn_dim.max(1);
-        let max_sel = cfg.indexer_top_k + cfg.indexer_kpool.max(4);
+        let max_sel = cfg
+            .indexer_top_k
+            .checked_add(cfg.indexer_kpool.max(4))
+            .ok_or(Refusal::Size)?;
         let idx_q_elems = cfg
             .indexer_n_head
             .checked_mul(cfg.indexer_head_size)

@@ -645,8 +645,16 @@ mod tests {
             last_logits = lg;
             last_h = h;
         }
+        // MTP position validation: starting at pos=1 on empty cache must fail closed,
+        // and repeating pos=0 must overwrite slot 0 without reading stale KV.
+        assert!(
+            ref_model.step_mtp(&mut st, 11, 1, &last_h).is_err(),
+            "step_mtp skipping ahead to pos=1 on empty MTP cache must fail closed"
+        );
         let (m1, h1) = ref_model.step_mtp(&mut st, 11, 0, &last_h).unwrap();
         let (m2, _) = ref_model.step_mtp(&mut st, 22, 1, &h1).unwrap();
+        let (m1_repeat, _) = ref_model.step_mtp(&mut st, 11, 0, &last_h).unwrap();
+        assert_eq!(m1, m1_repeat, "repeating mtp_pos=0 must overwrite slot 0 without stale KV");
         assert!(m1.iter().all(|v| v.is_finite()));
         assert!(m2.iter().all(|v| v.is_finite()));
         assert_eq!(last_logits.len(), cfg.vocab_size);

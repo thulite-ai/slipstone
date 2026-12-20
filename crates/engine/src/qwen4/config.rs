@@ -608,11 +608,12 @@ impl Qwen4Config {
         if self.indexer_n_head == 0
             || self.indexer_head_size == 0
             || self.indexer_head_size > MAX_HEAD_DIM
+            || !self.indexer_head_size.is_multiple_of(64)
             || self.rope_dim > self.indexer_head_size
             || self.indexer_top_k == 0
         {
             return Err(bad(
-                "invalid QSA indexer dimensions (require rope_dim <= indexer_head_size <= 256)",
+                "invalid QSA indexer dimensions (require rope_dim <= indexer_head_size <= 256 and indexer_head_size % 64 == 0)",
             ));
         }
         let idx_q_width = self
@@ -627,6 +628,13 @@ impl Qwen4Config {
         {
             return Err(bad("invalid QSA indexer_kpool / indexer_top_k"));
         }
+        let max_sel = self
+            .indexer_top_k
+            .checked_add(self.indexer_kpool.max(4))
+            .ok_or_else(|| bad("QSA indexer_top_k + indexer_kpool overflow"))?;
+        let _ = max_sel
+            .checked_mul(4)
+            .ok_or_else(|| bad("QSA indexer selection buffer size overflow"))?;
 
         let ssm_inner = self
             .ssm_num_v_heads
@@ -823,6 +831,17 @@ mod tests {
         // Hadamard divisibility check.
         let mut c = valid_cfg();
         c.hidden_size = 768;
+        assert!(c.validate().is_err());
+
+        // Indexer head alignment (must be multiple of 64 for 256-byte CUDA subslice)
+        // and checked max_sel overflow.
+        let mut c = valid_cfg();
+        c.indexer_head_size = 96;
+        assert!(c.validate().is_err());
+
+        let mut c = valid_cfg();
+        c.indexer_kpool = 0;
+        c.indexer_top_k = usize::MAX;
         assert!(c.validate().is_err());
     }
 }

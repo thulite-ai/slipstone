@@ -342,10 +342,15 @@ impl SplitGguf {
             let file_len = before.len();
             let n_chunks = usize::try_from(file_len.div_ceil(CHUNK_BYTES))
                 .map_err(|_| bad("shard chunk count overflow"))?;
-            let workers = std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .clamp(1, 8)
-                .min(n_chunks.max(1));
+            let workers = if cfg!(unix) {
+                std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .clamp(1, 8)
+                    .min(n_chunks.max(1))
+            } else {
+                // Non-unix read_exact_at uses seek+read on a cloned fd sharing a file offset.
+                1
+            };
 
             let mut chunk_hashes = vec![[0_u8; 32]; n_chunks];
             if workers <= 1 || n_chunks <= 1 {

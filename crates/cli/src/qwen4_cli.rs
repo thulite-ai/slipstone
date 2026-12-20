@@ -193,7 +193,15 @@ fn run_cmd(args: &[String]) -> ExitCode {
                     .map(|n| ctx_size = n)
                     .map_err(|_| format!("invalid --ctx-size {v:?}"))
             }),
-            "--think" => next(&mut i, a).map(|v| think_effort = v),
+            "--think" => next(&mut i, a).and_then(|v| match v.as_str() {
+                "none" | "off" | "low" | "minimal" | "medium" | "high" | "xhigh" => {
+                    think_effort = v;
+                    Ok(())
+                }
+                _ => Err(format!(
+                    "invalid --think {v:?} (expected none, off, low, minimal, medium, high, or xhigh)"
+                )),
+            }),
             "--mtp" => {
                 load_mtp = true;
                 Ok(())

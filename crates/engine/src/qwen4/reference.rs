@@ -1108,7 +1108,7 @@ impl Qwen4RefModel {
                     out
                 }
                 RefMixer::Qsa(qsa) => {
-                    let out = self.step_qsa(qsa, &cur, pos, il, qsa_idx, state);
+                    let out = self.step_qsa(qsa, &cur, pos, il, qsa_idx, state)?;
                     qsa_idx += 1;
                     out
                 }
@@ -1152,6 +1152,19 @@ impl Qwen4RefModel {
         if tok >= cfg.vocab_size || h_nextn.len() != hc_dim {
             return Err(shape("qwen4 ref", "MTP token_id or h_nextn shape invalid"));
         }
+        let mtp_qsa_slot = cfg.qsa_trunk_count();
+        let kv_stride = cfg.attn_kv_heads * cfg.attn_head_dim;
+        let cur_mtp_len = state.qsa_k[mtp_qsa_slot].len() / kv_stride;
+        if mtp_pos >= cfg.context_length || mtp_pos > cur_mtp_len {
+            return Err(shape(
+                "qwen4 ref",
+                format!(
+                    "MTP position {mtp_pos} out of valid range 0..={} (ctx {})",
+                    cur_mtp_len.min(cfg.context_length.saturating_sub(1)),
+                    cfg.context_length
+                ),
+            ));
+        }
 
         let emb = &self.tok_embd.data[tok * hidden..(tok + 1) * hidden];
         let e_norm = rms_norm_ref(emb, &mtp.enorm, cfg.rms_norm_eps);
@@ -1173,8 +1186,7 @@ impl Qwen4RefModel {
 
         let (cur, attn_inject) = hc_mix_ref(&res_hc, &mtp.hc_attn, hc, hidden, cfg.rms_norm_eps);
         let attn_inject = attn_inject.ok_or_else(|| shape("qwen4 ref", "missing mtp attn inject"))?;
-        let mtp_qsa_slot = cfg.qsa_trunk_count();
-        let attn_out = self.step_qsa(&mtp.qsa, &cur, mtp_pos, mtp.layer_idx, mtp_qsa_slot, state);
+        let attn_out = self.step_qsa(&mtp.qsa, &cur, mtp_pos, mtp.layer_idx, mtp_qsa_slot, state)?;
         hc_combine_ref(&mut res_hc, &attn_out, &attn_inject, hc, hidden);
 
         let (ffn_in, ffn_inject) = hc_mix_ref(&res_hc, &mtp.hc_ffn, hc, hidden, cfg.rms_norm_eps);
@@ -1300,7 +1312,7 @@ impl Qwen4RefModel {
         il: usize,
         qsa_idx: usize,
         state: &mut Qwen4RefState,
-    ) -> Vec<f32> {
+    ) -> Result<Vec<f32>, Refusal> {
         let cfg = &self.cfg;
         let nh = cfg.attn_heads;
         let nkv = cfg.attn_kv_heads;
@@ -1308,6 +1320,25 @@ impl Qwen4RefModel {
         let kpool = cfg.compress_ratios[il];
         let idx_dim = cfg.indexer_head_size;
         let n_idx_h = cfg.indexer_n_head;
+        let kv_stride = nkv * hd;
+        let cur_len = state.qsa_k[qsa_idx].len() / kv_stride;
+        if pos >= cfg.context_length || pos > cur_len {
+            return Err(shape(
+                "qwen4 ref",
+                format!(
+                    "QSA position {pos} out of valid range 0..={cur_len} (ctx {})",
+                    cfg.context_length
+                ),
+            ));
+        }
+        if pos < cur_len {
+            state.qsa_k[qsa_idx].truncate(pos * kv_stride);
+            state.qsa_v[qsa_idx].truncate(pos * kv_stride);
+            if let Some(n_keep_blocks) = pos.checked_div(kpool) {
+                state.idx_k_raw[qsa_idx].truncate(pos * idx_dim);
+                state.idx_k_pooled[qsa_idx].truncate(n_keep_blocks * idx_dim);
+            }
+        }
 
         // 1) Update indexer cache and compute selected KV positions when QSA is active.
         let selected: Option<Vec<usize>> = if let Some(n_blocks) = (pos + 1).checked_div(kpool) {
@@ -1362,7 +1393,7 @@ impl Qwen4RefModel {
                     block_scores.push((b, sum));
                 }
                 block_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                let mut keep = Vec::with_capacity(cfg.indexer_top_k + kpool);
+                let mut keep = Vec::with_capacity(cfg.indexer_top_k.saturating_add(kpool));
                 for &(b, _) in block_scores.iter().take(max_blocks) {
                     for m in 0..kpool {
                         keep.push(b * kpool + m);
@@ -1463,7 +1494,7 @@ impl Qwen4RefModel {
 
         let mut o_out = w.wo.matvec(&attn_out);
         apply_ref_lora(lora.and_then(|l| l.o.as_ref()), &attn_out, &mut o_out);
-        o_out
+        Ok(o_out)
     }
 
     fn step_moe(&self, w: &RefMoeWeights, cur: &[f32]) -> Vec<f32> {
@@ -1490,9 +1521,7 @@ impl Qwen4RefModel {
         probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let topk = &probs[..k_used.min(n_exp)];
         let sum_k: f64 = topk.iter().map(|(_, p)| *p).sum::<f64>().max(6.103_515_625e-5);
-        let scale = if cfg.expert_weights_scale.abs() > f32::EPSILON
-            && (cfg.expert_weights_scale - 1.0).abs() > f32::EPSILON
-        {
+        let scale = if cfg.expert_weights_scale > 0.0 {
             f64::from(cfg.expert_weights_scale)
         } else {
             1.0
