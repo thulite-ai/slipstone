@@ -726,7 +726,7 @@ fn serve_cmd(args: &[String]) -> ExitCode {
         env!("CARGO_PKG_VERSION"),
         if speculative {
             format!(", mtp=draft_len:{eff_draft_len}")
-        } else if load_mtp {
+        } else if load_mtp && !deterministic {
             ", mtp=loaded".to_owned()
         } else {
             String::new()

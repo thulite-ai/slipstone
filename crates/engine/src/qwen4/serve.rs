@@ -1557,13 +1557,14 @@ impl<B: Qwen4Backend> Model for Qwen4ServeModel<B> {
                 let rem_max = max.saturating_sub(generated);
                 let rem_ctx = ctx_cap.saturating_sub(self.backend.pos() + 1);
                 let think_draft_cap = if let Some(cap) = think_cap {
+                    let rem_think = cap.saturating_sub(think_tokens);
                     if in_think {
-                        cap.saturating_sub(think_tokens).saturating_sub(1)
+                        rem_think.saturating_sub(1)
                     } else {
-                        // Even if `<think>` opens on the first accepted draft token,
-                        // at most `eff_d - 1` subsequent tokens in this round can be
-                        // thinking content; bounding by `cap` prevents any overshoot.
-                        cap
+                        // Even if `<think>` opens (or reopens) on the first accepted draft
+                        // token, at most `eff_d - 1` subsequent tokens in this round can be
+                        // thinking content; bounding by remaining budget prevents any overshoot.
+                        rem_think
                     }
                 } else {
                     usize::MAX

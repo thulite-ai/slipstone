@@ -3276,9 +3276,9 @@ impl Qwen4MetalEngine {
         Ok((best[0], lg))
     }
 
-    /// Prefill `tokens` in `B <= 8` batched chunks using pure-FP32 `simdgroup_float8x8`
-    /// tiled GEMM on Apple Silicon, skipping the LM head on non-final tokens and
-    /// optionally priming embedded `blk.40` MTP KV caches.
+    /// Prefill `tokens` in `B <= 8` batched chunks using bit-exact single-pass
+    /// quantized GEMM on Apple Silicon, skipping the LM head on non-final tokens
+    /// and optionally priming embedded `blk.40` MTP KV caches.
     pub fn prefill_tokens(
         &mut self,
         tokens: &[u32],

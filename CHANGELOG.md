@@ -4,6 +4,8 @@ All notable changes to **slipstone** are documented in this file.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-20
+
 ### Added
 - **Turbocharged `Qwen4-35B-A3B` / `Thulite 35B-A3B` (`qwen4exp`): Bit-Exact Batched `B <= 8` Prefill, Live Embedded `blk.40` MTP Speculative Decoding, and Scope-Isolated RAM Prefix Caching on NVIDIA CUDA & Apple Silicon Metal 4 (`qwen4`, `cli`):**
   - Eliminated all 20 GPU sync / Metal command-buffer splits inside QSA RoPE/pooling by precomputing the full `f64` RoPE cos/sin table on-device (`d_rope_table`) and skipping the `417 MiB` LM head (`LmHeadMode::None` / `LmHeadMode::LastOnly`) on non-final prefill tokens.
