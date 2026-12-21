@@ -12,15 +12,15 @@ Download the Linux x86_64 (`glibc 2.35+`) or Apple Silicon macOS arm64 archive a
 
 ```sh
 # Example (Linux x86_64; substitute aarch64-macos on Apple Silicon)
-curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.13.0/slipstone-v0.13.0-x86_64-linux.tar.gz
-curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.13.0/SHA256SUMS
+curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.14.0/slipstone-v0.14.0-x86_64-linux.tar.gz
+curl -fLO https://github.com/thulite-ai/slipstone/releases/download/v0.14.0/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf slipstone-v0.13.0-x86_64-linux.tar.gz
-cd slipstone-v0.13.0-x86_64-linux
+tar -xzf slipstone-v0.14.0-x86_64-linux.tar.gz
+cd slipstone-v0.14.0-x86_64-linux
 ./slipstone --version
 ```
 
-On macOS, verify with `shasum -a 256 --ignore-missing -c SHA256SUMS`, `cd slipstone-v0.13.0-aarch64-macos`, and clear Gatekeeper quarantine on the extracted binary (`xattr -dr com.apple.quarantine ./slipstone`).
+On macOS, verify with `shasum -a 256 --ignore-missing -c SHA256SUMS`, `cd slipstone-v0.14.0-aarch64-macos`, and clear Gatekeeper quarantine on the extracted binary (`xattr -dr com.apple.quarantine ./slipstone`).
 
 ### Or build from source
 
@@ -212,12 +212,12 @@ hf download google/embeddinggemma-2 --local-dir models/embeddinggemma-2
 
 ## Architecture
 
-<p align="center"><img src="docs/assets/architecture-schematic-1600x1080.png" alt="slipstone 0.13.0 single-binary Rust architecture: safe Rust HTTP/FIFO/embeddings/SafeKV/rollover/metering/optional x402, text/f64 sampling/.slipsnap/hot-swap LoRA/supply-chain scan/vision, direct PTX and Metal 4 MSL engines (Qwen4-35B-A3B MoE+PLE+MTP+PrefixCache, Bonsai, Loyal 6GB PTQ1/TQ1, Nanbeige4.3-3B + Q8 KV + LoRA + DFlash2 + Early-Loop, Inkling, EmbeddingGemma-2, Recurloop), isolated ffi/ unsafe boundary (CUDA, Metal, POSIX, CPU SIMD) with static kernel verifier, runtime GPU drivers, and offline slipstone trace channel" width="800"></p>
+<p align="center"><img src="docs/assets/architecture-schematic-1600x1080.png" alt="slipstone 0.14.0 single-binary Rust architecture: safe Rust HTTP/FIFO/embeddings/SafeKV/rollover/metering/optional x402, text/f64 sampling/.slipsnap/hot-swap LoRA/supply-chain scan/vision, direct PTX and Metal 4 MSL engines (NemoChonk-Nano-95B-A7B MXFP4+GDP+DSA+ShortcutMoE, Qwen4-35B-A3B MoE+PLE+MTP+PrefixCache, Bonsai, Loyal 6GB PTQ1/TQ1, Nanbeige4.3-3B + Q8 KV + LoRA + DFlash2 + Early-Loop, Inkling, EmbeddingGemma-2, Recurloop), isolated ffi/ unsafe boundary (CUDA, Metal, POSIX, CPU SIMD) with static kernel verifier, runtime GPU drivers, and offline slipstone trace channel" width="800"></p>
 
 | Property | How it is enforced |
 |---|---|
 | **No vendor SDK at build time** | Kernels are authored directly as PTX (ISA 7.8, `sm_80`) and Metal Shading Language text in `.rs` files and compiled by the vendor driver at load (`0` `build.rs`, no `nvcc`, no Xcode). Every PTX and MSL module is statically checked by `crates/engine/src/kernel_audit.rs` (`tests/kernel_verify.rs`). |
-| **Minimal link surface (`0.13.0`)** | macOS arm64 binary (`5.18 MiB` Mach-O) links only `/usr/lib/libSystem.B.dylib`; Linux x86_64 (`11.11 MiB` unstripped ELF PIE) links only `libc`, `libm`, and `libgcc_s`. `libcuda.so.1` and `Metal.framework` are opened at run time. |
+| **Minimal link surface (`0.14.0`)** | macOS arm64 binary (`5.51 MiB` Mach-O) links only `/usr/lib/libSystem.B.dylib`; Linux x86_64 (`11.57 MiB` unstripped ELF PIE) links only `libc`, `libm`, and `libgcc_s`. `libcuda.so.1` and `Metal.framework` are opened at run time. |
 | **Zero external dependencies** | Three workspace crates (`slipstone`, `slipstone-engine`, `slipstone-text`), verified by `sh scripts/check-zero-deps.sh`. |
 | **Isolated `unsafe` boundary** | Workspace lints set `unsafe_code = "forbid"`; `crates/engine/Cargo.toml` sets `unsafe_code = "deny"` so `crates/engine/src/ffi/mod.rs` holds the sole `#[allow(unsafe_code)]`, with `// SAFETY:` comments on every block, verified across all `.rs` files by `crates/engine/tests/lints.rs`. |
 | **Hardened driver load & fuzz-tested readers** | `crates/engine/src/loader.rs` refuses `LD_PRELOAD`/`LD_LIBRARY_PATH`/`LD_AUDIT`, refuses group- or world-writable paths (`mode & 0o022 != 0`), checks `/proc/self/maps`, and records the driver SHA-256 (does not pin it). All 10 untrusted binary/HTTP/JSON/image/adapter parser readers check bounds before allocating and are exercised by both a zero-dependency CI adversarial mutation suite (`crates/engine/tests/fuzz_corpus.rs`) and an isolated out-of-workspace 10-target `cargo-fuzz` harness ([fuzz/](fuzz/), [SECURITY.md](SECURITY.md)); stateful session orchestration is verified by dedicated HTTP unit/integration tests. |

@@ -125,7 +125,7 @@ bounded FIFO for waiting requests:
   --kv-quant MODE       Nanbeige: KV cache precision (`f16` default or `q8_0` ~47% smaller)
   --max-output-tokens N longest reply
   --thinking-cap N      Bonsai/Nanbeige/Qwen4/NemoChonk: thinking token cap
-                        (`0` = unlimited; default 14336 on Bonsai/Qwen4/NemoChonk)
+                        (`0` = unlimited; default 14336)
   --draft-gguf <gguf>   Nanbeige: official DFlash2 drafter GGUF; Inkling: dspark drafter GGUF
   --dflash2-dir <dir>   Inkling (Metal): the DFlash2 speculative drafter folder
   --dflash2-softcap F   Inkling (Metal): DFlash2 softcap (30.0 for public build)
